@@ -87,7 +87,7 @@ stopped filing CVEs — scanners will not flag an old engine build (also noted b
 * Net: **the native pin is patched for every published advisory** (the one advisory with no recorded patched
   version, GHSA-rxpx-wj25-jhqq, targets a code path that 0.16.0 replaced — see the table), and **the preview WASM
   (0.12.1) is not**: seven advisories are fixed only upstream of 0.12.1 — one critical, two high, two medium
-  (including CVE-2026-3979) and two low. The server `wasm-js` backend (0.10.1) inherits all of them.
+  (including CVE-2026-3979) and two low. The server `wasm-js` backend (0.10.1) inherits most of them, but **not** CVE-2026-3979 (`js_iterator_concat_return` does not exist at 0.10.1) — corrected per-advisory reachability in `docs/research/qjs-wasm-upgrade.md` §4.
   Preview and the backend still execute guest bundles, so the guest is untrusted there too; treat the engine lag
   as the main security finding of this survey.
 
