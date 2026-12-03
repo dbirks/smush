@@ -10,7 +10,7 @@ object TreeValidator {
         "Screen" to "title", "VStack" to "spacing alignment", "HStack" to "spacing alignment", "ZStack" to "spacing alignment", "ScrollView" to "axis", "Text" to "text lineLimit", "Button" to "label icon role disabled onPress", "Icon" to "name size", "Image" to "asset width height fit", "List" to "onEndReached", "Divider" to "", "Spacer" to "", "TextInput" to "value placeholder multiline maxLength dictation onChange onSubmit", "Toggle" to "label value disabled onToggle", "Picker" to "label value options onChange", "Slider" to "value min max step label onChange", "Progress" to "value label", "NavigationLink" to "label onPress", "Modal" to "open title onDismiss", "EmptyState" to "title message icon"
     )
     fun validate(tree: UiTree): Boolean {
-        if (tree.protocol != 1 || tree.instanceId.length > 64 || tree.revision < 0) return false
+        if (tree.protocol != 1 || tree.instanceId.isEmpty() || tree.instanceId.length > 64 || tree.revision < 0) return false
         val ids = mutableSetOf<String>()
         fun visit(n: UiNode, depth: Int): Boolean {
             val allowed = properties[n.type] ?: return false

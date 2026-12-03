@@ -4,7 +4,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 
 /** Immutable release directories and atomically replaced pointer files. */
 class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null) {
@@ -46,16 +49,36 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         setPointer("staged", releaseId)
         return manifest
     }
+    @Serializable private data class Journal(val current: String? = null, val previous: String? = null, val sequence: Long = 0)
+    private fun journal(): Journal = root.resolve("journal.json").takeIf(Files::exists)?.let {
+        Json.decodeFromString<Journal>(Files.readString(it))
+    } ?: Journal(pointer("current"), pointer("last-good"))
+    private fun writeJournal(value: Journal) {
+        val temp = Files.createTempFile(root, ".journal-", ".tmp")
+        try {
+            FileChannel.open(temp, StandardOpenOption.WRITE).use { channel ->
+                val bytes = Json.encodeToString(Journal.serializer(), value).toByteArray(Charsets.UTF_8)
+                val buffer = java.nio.ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+            Files.move(temp, root.resolve("journal.json"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            FileChannel.open(root, StandardOpenOption.READ).use { it.force(true) }
+        } finally { Files.deleteIfExists(temp) }
+    }
+    fun sequence(): Long = journal().sequence
     fun beginBoot(): Path {
         val candidate = requireNotNull(pointer("staged"))
         verifyCached(candidate)
         setPointer("boot", "$candidate\n${clock()}")
         return root.resolve(candidate).resolve("bundle.js")
     }
-    fun ready() {
+    fun ready(sequence: Long = journal().sequence + 1) {
         val parts = requireNotNull(pointer("boot")).split('\n'); require(parts.size == 2 && clock() - parts[1].toLong() in 0..2000)
-        pointer("current")?.let { setPointer("last-good", it) }
-        setPointer("current", parts[0]); Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
+        val old = journal()
+        require(sequence > old.sequence) { "Stale deployment sequence" }
+        writeJournal(Journal(parts[0], old.current, sequence))
+        Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
     }
     private fun verifyCached(id: String): Path {
         require(id.matches(Regex("[0-9a-f]{64}")))
@@ -80,11 +103,10 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         return bundle
     }
     fun current(): Path? {
-        for (name in listOf("current", "last-good")) {
-            val id = pointer(name) ?: continue
+        val state = journal()
+        for (id in listOfNotNull(state.current, state.previous)) {
             val verified = runCatching { verifyCached(id) }.getOrNull()
             if (verified != null) return verified
-            Files.deleteIfExists(root.resolve(name))
             if (id.matches(Regex("[0-9a-f]{64}"))) {
                 val dir = root.resolve(id)
                 if (Files.exists(dir)) Files.move(dir, root.resolve(".quarantine-$id-${clock()}"))

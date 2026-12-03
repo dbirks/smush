@@ -31,7 +31,10 @@ class MainActivity : ComponentActivity() {
     @Composable fun Shell(safe: Boolean, demo: String?) {
         var screen by remember { mutableStateOf(if (safe) "Safe mode" else if (demo != null) "Demo" else "Apps") }
         var menu by remember { mutableStateOf(false) }
-        val repository = remember { HostRepository(this) }
+        var candidate by remember { mutableStateOf<Pair<UiTree, () -> Unit>?>(null) }
+        val repository = remember { HostRepository(this) { tree, rendered ->
+            runOnUiThread { candidate = tree to rendered }
+        } }
         var apps by remember { mutableStateOf(repository.installed()) }
         var selected by remember { mutableStateOf<String?>(null) }
         var syncStatus by remember { mutableStateOf("") }
@@ -45,6 +48,7 @@ class MainActivity : ComponentActivity() {
                     apps = repository.installed()
                     syncStatus = result.exceptionOrNull()?.message ?: "Sync complete"
                     syncing = false
+                    candidate = null
                 }
             }
         }
@@ -53,6 +57,10 @@ class MainActivity : ComponentActivity() {
             val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && CredentialStore(this@MainActivity).read() != null) sync() }
             owner.lifecycle.addObserver(observer)
             onDispose { owner.lifecycle.removeObserver(observer) }
+        }
+        candidate?.let { (tree, rendered) ->
+            RenderNode(tree.root) { _, _, _, _ -> }
+            SideEffect { rendered() }
         }
         Column(Modifier.fillMaxSize()) {
             Box { Button(onClick = { menu = true }) { Text("Menu") }; DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -134,18 +142,24 @@ class MainActivity : ComponentActivity() {
         var error by remember { mutableStateOf<String?>(null) }
         val activity = this
         val storage = remember(appId) { AppStorage(this, appId) }
+        val repository = remember(appId) { HostRepository(this) }
+        lateinit var dispatcher: BridgeDispatcher
         val engine = remember(appId, source) { QuickJsEngine { message ->
             try {
                 val obj = Json.parseToJsonElement(message).jsonObject
+                if (obj["type"]?.jsonPrimitive?.content == "bridge.request") dispatcher.post(message)
                 if (obj["type"]?.jsonPrimitive?.content == "ui.commit") {
                     val candidate = Json.decodeFromJsonElement<UiTree>(obj["tree"]!!)
                     if (TreeValidator.validate(candidate)) activity.runOnUiThread { tree = candidate }
                 }
             } catch (e: Exception) { activity.runOnUiThread { error = e.message } }
         } }
+        dispatcher = remember(engine) { BridgeDispatcher({
+            CapabilityBroker(storage, repository.grants(appId), { buildJsonObject { put("platform", "android") } }, {}, {})
+        }) { response -> runCatching { engine.deliver(response) } } }
         DisposableEffect(engine) {
             engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
-            onDispose { engine.close(); storage.close() }
+            onDispose { dispatcher.close(); engine.close(); storage.close() }
         }
         error?.let { Text("Runtime error: $it") }
         tree?.let { current -> RenderNode(current.root, asset = { HostRepository(activity).asset(appId, it) }) { node, type, handler, payload ->

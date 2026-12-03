@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 
 /** The trust root is pinned at enrollment, never replaced by the sync response. */
-class HostRepository(private val context: Context) {
+class HostRepository(private val context: Context, private val renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) {
     private val prefs = context.getSharedPreferences("installed-apps", Context.MODE_PRIVATE)
     private val credentials = CredentialStore(context)
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache {
@@ -40,6 +40,7 @@ class HostRepository(private val context: Context) {
         val bundle = runCatching { cache(id, pinnedVerifier()).current() }.getOrNull() ?: return null
         return bundle.parent.resolve("assets").resolve(path).toFile().takeIf { it.isFile }?.readBytes()
     }
+    fun grants(id: String): Set<String> = prefs.getStringSet("$id.grants", emptySet()) ?: emptySet()
     fun wipe(id: String) { AppStorage(context, id).use { it.wipe() } }
 
     @Synchronized fun sync() {
@@ -60,17 +61,48 @@ class HostRepository(private val context: Context) {
             key.getValue("keyId").jsonPrimitive.content to Base64.getDecoder().decode(key.getValue("publicKey").jsonPrimitive.content)
         }
         require(keys.isNotEmpty()) { "Enrollment has no pinned trust root" }
-        val verifier = ReleaseVerifier(keys)
         val response = authorized { api.sync(it) }
-        // Rotation hook: process authenticated trustRotations here once the sync contract supplies them.
         require(response.getValue("protocol").jsonPrimitive.int == 1)
         require(response.getValue("serverId") == initial.getValue("serverId")) { "Server identity changed" }
+        val rotatedKeys = TrustRotations.verify(keys, response["trustRotations"]?.jsonArray ?: JsonArray(emptyList()))
+        if (rotatedKeys.size != keys.size) {
+            val roots = JsonArray(rotatedKeys.map { (id, key) -> buildJsonObject {
+                put("keyId", id); put("publicKey", Base64.getEncoder().encodeToString(key))
+            } })
+            tokens = JsonObject(tokens + ("trustRoot" to roots))
+            credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
+        }
+        val verifier = ReleaseVerifier(rotatedKeys)
+        val grantsByApp = mutableMapOf<String, MutableSet<String>>()
+        val deniedByApp = mutableMapOf<String, MutableSet<String>>()
+        response["grants"]?.jsonArray?.forEach { value ->
+            val grant = value.jsonObject
+            val id = grant["appUuid"]?.jsonPrimitive?.contentOrNull
+            val capability = grant["capability"]?.jsonPrimitive?.contentOrNull
+            val decision = grant["decision"]?.jsonPrimitive?.contentOrNull
+            val expires = grant["expiresAt"]?.jsonPrimitive?.contentOrNull
+            val valid = expires == null
+            if (id != null && capability != null) {
+                // Until device-scoped and expiring grants can be evaluated at call time,
+                // only timeless app-wide allows are accepted. Any deny wins.
+                if (decision == "allow" && valid && grant["deviceId"]?.jsonPrimitive?.contentOrNull == null)
+                    grantsByApp.getOrPut(id) { mutableSetOf() }.add(capability)
+                if (decision == "deny") deniedByApp.getOrPut(id) { mutableSetOf() }.add(capability)
+            }
+        }
+        val grantEditor = prefs.edit()
+        for (item in response.getValue("apps").jsonArray) {
+            val id = item.jsonObject.getValue("appUuid").jsonPrimitive.content
+            grantEditor.putStringSet("$id.grants", (grantsByApp[id] ?: emptySet()) - (deniedByApp[id] ?: emptySet()))
+        }
+        check(grantEditor.commit())
         for (item in response.getValue("apps").jsonArray) {
             val app = item.jsonObject
             val id = app.getValue("appUuid").jsonPrimitive.content
             val deployment = app.getValue("deployment").jsonObject
             val sequence = deployment.getValue("sequence").jsonPrimitive.long
-            if (sequence <= prefs.getLong("$id.sequence", 0)) continue
+            val releaseCache = cache(id, verifier)
+            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) continue
             val generation = deployment.getValue("desiredGeneration").jsonPrimitive.long
             fun ack(status: String, detail: String? = null) {
                 authorized { token -> api.ack(token, buildJsonObject {
@@ -79,7 +111,6 @@ class HostRepository(private val context: Context) {
                     if (detail != null) put("detail", detail.take(512))
                 }) }
             }
-            val releaseCache = cache(id, verifier)
             try {
                 ack("downloading")
                 val release = Json.decodeFromJsonElement<SignedRelease>(app.getValue("release"))
@@ -90,20 +121,30 @@ class HostRepository(private val context: Context) {
                 releaseCache.stage(release, bundle, assets)
                 ack("activating")
                 val candidate = releaseCache.beginBoot()
-                val ready = CountDownLatch(1)
-                var fatal = false
+                val rendered = CountDownLatch(1)
+                val failed = java.util.concurrent.atomic.AtomicBoolean(false)
                 val engine = QuickJsEngine { message ->
-                    runCatching { Json.parseToJsonElement(message).jsonObject["type"]?.jsonPrimitive?.content }.getOrNull().let {
-                        if (it == "ready") ready.countDown()
-                        if (it == "fatal") { fatal = true; ready.countDown() }
-                    }
+                    try {
+                        val obj = Json.parseToJsonElement(message).jsonObject
+                        when (obj["type"]?.jsonPrimitive?.content) {
+                            "fatal" -> { failed.set(true); rendered.countDown() }
+                            "ui.commit" -> {
+                                val tree = Json.decodeFromJsonElement<UiTree>(obj.getValue("tree"))
+                                if (TreeValidator.validate(tree)) renderCandidate?.invoke(tree) { rendered.countDown() }
+                            }
+                        }
+                    } catch (_: Exception) { /* Invalid guest messages never count as health. */ }
                 }
                 try {
-                    engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }
-                    check(ready.await(2, TimeUnit.SECONDS) && !fatal) { "App did not become ready within 2 seconds" }
-                    releaseCache.ready()
+                    val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
+                        failed.set(true); rendered.countDown(); null
+                    }
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                    start.get(2, TimeUnit.SECONDS)
+                    check(rendered.await((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS) && !failed.get()) { "App did not render a valid UI within 2 seconds" }
+                    releaseCache.ready(sequence)
                 } finally { engine.close() }
-                check(prefs.edit().putString("$id.name", manifest.displayName ?: manifest.appId).putLong("$id.sequence", sequence).commit())
+                check(prefs.edit().putString("$id.name", manifest.displayName ?: manifest.appId).commit())
             } catch (e: Exception) {
                 val previous = releaseCache.recover()
                 runCatching { ack("failed", e.message ?: "Install failed") }

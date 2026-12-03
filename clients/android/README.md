@@ -9,3 +9,5 @@ Use JDK 21 and Android SDK platform 37.1, build-tools 37.0.0, NDK 30.0.16248370 
 Locally, JVM tests, app and instrumentation Kotlin compilation, and debug APK assembly have run with API 37.1. Instrumented pairing and release installation tests have not been implemented. CI configuration exists, but no CI result was observed for these changes. No emulator or physical phone has been tested.
 
 For a physical-phone build the owner must create and retain their own signing key, configure a private signing setup outside this repository, produce a signed release APK, verify its signature and install it with Android tooling. No signing credentials belong in the repository. Device installation and behavior require separate owner verification.
+
+Sync may include `trustRotations`, an ordered array of `{statement, signature}` records. Each statement is verified with its pinned predecessor before its new Ed25519 public key is retained; the full chain must validate before any new keys are saved. The current server sync schema does not yet expose this optional field.

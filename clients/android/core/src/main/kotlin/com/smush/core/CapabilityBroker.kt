@@ -12,7 +12,13 @@ class CapabilityBroker(private val storage: KeyValueStorage, private val grants:
     @Synchronized fun call(method: String, args: JsonObject): JsonElement {
         val supported = method in setOf("log.debug", "log.info", "log.warn", "log.error", "device.info", "storage.get", "storage.set", "storage.delete", "haptics.play")
         if (!supported) throw CapabilityException("UNAVAILABLE")
-        if (method !in grants) throw CapabilityException("DENIED")
+        val grant = when {
+            method.startsWith("storage.") -> "storage.local"
+            method.startsWith("log.") -> "log"
+            method.startsWith("device.") -> "device"
+            else -> "haptics"
+        }
+        if (method !in grants && grant !in grants) throw CapabilityException("DENIED")
         if (method.startsWith("log.")) { log(args["message"]?.jsonPrimitive?.content ?: ""); return JsonNull }
         if (method == "device.info") return deviceInfo()
         if (method == "haptics.play") { haptic(); return JsonNull }
