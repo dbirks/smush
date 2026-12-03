@@ -40,7 +40,21 @@
       "properties": {
         "kind": { "enum": ["none", "external", "wasm-js", "oci"] },
         "object": { "$ref": "#/$defs/Hash" },
-        "image": { "type": "string", "maxLength": 256, "description": "OCI image pinned by digest" }
+        "image": { "type": "string", "maxLength": 256, "description": "OCI image pinned by digest" },
+        "jobs": {
+          "type": "array",
+          "maxItems": 32,
+          "description": "Durable job types this backend handles (J-01). The bundle exports a handler for each under `jobs`; the server rejects submissions of undeclared types.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+              "safeToRetry": { "type": "boolean", "default": false, "description": "May a started attempt whose outcome is unknown (crash, timeout, lease expiry) be re-run? false settles it as unknown_outcome (J-01: never replay ambiguous side effects)." }
+            }
+          }
+        }
       }
     },
     "sourceObject": { "$ref": "#/$defs/Hash" },

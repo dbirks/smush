@@ -244,3 +244,54 @@ Replay targets are `POST /api/v1/providers/{alias}/chat?app=<apps.id>` and
 `apps.id` UUID. Device calls (always, including outbox replays) require an `Idempotency-Key` header (optional for admin callers) and must return the
 stored response for the same key and body within 24 hours without calling the
 upstream again. Reusing a key with a different body during that period returns `409 CONFLICT`.
+
+## 12. App job kinds (J-01, AC-11)
+
+An app declares each background job kind it runs, and its backend bundle implements them.
+The server runs a claimed job on the backend generation recorded when the job was submitted.
+
+**Declaration.** `smush.toml` declares kinds with `[[backend.jobs]] type = "research"` and `safe_to_retry = false`.
+- Types match `^[a-z][a-z0-9_.-]{0,63}$`, with at most 32 per app and no duplicates.
+- A declared kind requires `[backend]` with an `entry`; `internal/build` rejects anything else with INVALID_ARGUMENT, citing the field.
+- The build copies the declarations into the manifest as `backend.jobs: [{type, safeToRetry}]`. The fields are in `protocol/schemas/manifest.v1.json`, and the Go struct `releases.Backend.Jobs []BackendJob` uses the same JSON tags.
+- The manifest is signed, so the declaration is part of the generation.
+
+**Bundle.** The backend entry module may export `jobs`, an object mapping each type to a handler.
+- `BundleBackend` boots the bundle with `globalThis.__smushBackend = {handle: m.handle ?? m.default, jobs: m.jobs}`.
+- `handle` becomes optional when `jobs` is present.
+- `Validate` and `Prepare` accept a bundle exporting either.
+- `@smush/server` exports these types:
+  - `JobContext = BackendContext & {job: {id: string; type: string; attempt: number}}`
+  - `JobHandler<I = unknown, R = unknown> = (input: I, ctx: JobContext) => R | Promise<R>`
+  - `defineJobs<T extends Record<string, JobHandler>>(jobs: T): T`, an identity helper for typing.
+- A handler has the same sandbox and limits as `handle` (fresh guest, `ctx.db`, `ctx.log`, BE-02 budgets, including the 5 s wall clock).
+- Its JSON-serialisable return value becomes the job `result`, and `undefined` becomes `null`. A result larger than `MaxResponseBytes` fails with QUOTA, non-retryable.
+- A throw fails the attempt as INTERNAL, retryable, unless the thrown value has `retryable === false`.
+- A missing handler for the type fails the job as UNAVAILABLE, non-retryable.
+
+**Submit.** `POST /apps/{id}/jobs` (`jobs.Routes(q, jobs.RouteDeps{Resolve})`) works in this order:
+1. An existing job with the same (app, device, idempotency key) is returned unchanged, as today, before any validation. Outbox replays therefore stay stable across deploys.
+2. `Resolve(ctx, appID, actor)` returns the generation and its declared kinds:
+   - for a device actor, the generation healthy on that device (wire.go `deviceGeneration`);
+   - for an admin or dev actor, the latest generation.
+3. With no generation, or a generation with no backend, the response is `UNAVAILABLE` ("app has no deployed backend").
+4. A type that is not declared is rejected with `INVALID_ARGUMENT` ("job type %q is not declared in smush.toml [[backend.jobs]]").
+5. The job row stores `generation` and `safe_to_retry`. Migration `006_job_kind_policy.sql` adds `safe_to_retry INTEGER NOT NULL DEFAULT 0` to `jobs`.
+- A nil `Resolve` skips steps 2–4 (unit tests only). `internal/api/wire.go` always sets it.
+
+**Claim.** The replay guard becomes `(safe_to_retry = 1 OR type IN (<RegisterKind safe types>))`.
+- An expired lease on a kind declared `safe_to_retry = false` becomes `unknown_outcome`, as today.
+- `RegisterKind` remains for server-internal kinds.
+
+**Dispatch.** `jobs.Runner.Fallback Handler` runs any claimed job whose type has no `Register`ed handler. The Runner keeps the existing UNAVAILABLE failure when `Fallback` is nil. `wire.go` sets it to `backendMgr.RunJob`.
+- `(*backend.Manager).RunJob(ctx, job *jobs.Job)` must not import `jobs`. Pass a `backend.JobInvocation{AppID, Generation, DeviceID, JobID, Type, Attempt, Payload}` and adapt it in wire.go.
+- `RunJob` works in this order:
+  1. Resolve the app.
+  2. Load that exact generation.
+  3. Call `EnsureStarted`.
+  4. Call the driver's optional `backend.JobDriver` interface, `InvokeJob(ctx, bctx Context, job JobRequest) (json.RawMessage, error)`. A driver without it is UNAVAILABLE, non-retryable. The OCI driver does not implement it in V1.
+- It shares the Manager's concurrency limit and `recordLog`.
+- `wasm.Driver.InvokeJob` evaluates `globalThis.__smushBackend.jobs[type](input, ctx)`. Here `ctx` is the `handle` context plus `job`, and `input` is the stored job payload. Native hosts send the SDK's `jobs.submit` `input` as `payload`.
+- Errors come back as `*httpx.Problem`, so `toProblem` keeps their retryability.
+
+**Example.** Idea Inbox declares `[[backend.jobs]] type = "research"` and `safe_to_retry = true`. Its handler is deterministic: it writes `research/<ideaId>` to `ctx.db` and returns the same value. This makes the outbox submit → server job → result path testable end to end (AC-11 server-kill test `internal/api/jobs_sigkill_test.go`).
