@@ -1,0 +1,50 @@
+package com.smush.core
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import kotlinx.serialization.json.Json
+
+/** Immutable release directories and atomically replaced pointer files. */
+class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis) {
+    init { Files.createDirectories(root) }
+    private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let(Files::readString)
+    private fun setPointer(name: String, value: String) {
+        val temp = Files.createTempFile(root, ".pointer-", ".tmp")
+        Files.writeString(temp, value)
+        Files.move(temp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+    fun stage(release: SignedRelease, bundle: ByteArray): Manifest {
+        val manifest = verifier.verify(release)
+        require(manifest.schemaVersion == 1 && manifest.entryBytes == bundle.size.toLong())
+        val hash = MessageDigest.getInstance("SHA-256").digest(bundle).joinToString("") { "%02x".format(it) }
+        require(manifest.entryObject == "sha256:$hash")
+        require(manifest.assets.isEmpty()) { "Asset-bearing releases are not supported yet" }
+        val releaseJson = Json.encodeToString(SignedRelease.serializer(), release)
+        val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseJson.toByteArray()).joinToString("") { "%02x".format(it) }
+        val dir = root.resolve(releaseId)
+        if (!Files.exists(dir)) {
+            val temp = Files.createTempDirectory(root, ".stage-")
+            Files.write(temp.resolve("bundle.js"), bundle)
+            Files.writeString(temp.resolve("release.json"), releaseJson)
+            Files.move(temp, dir, StandardCopyOption.ATOMIC_MOVE)
+        }
+        setPointer("staged", releaseId)
+        return manifest
+    }
+    fun beginBoot(): Path {
+        val candidate = requireNotNull(pointer("staged"))
+        setPointer("boot", "$candidate\n${clock()}")
+        return root.resolve(candidate).resolve("bundle.js")
+    }
+    fun ready() {
+        val parts = requireNotNull(pointer("boot")).split('\n'); require(parts.size == 2 && clock() - parts[1].toLong() in 0..2000)
+        pointer("current")?.let { setPointer("last-good", it) }
+        setPointer("current", parts[0]); Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
+    }
+    fun recover(): Path? {
+        if (Files.exists(root.resolve("boot"))) { Files.delete(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged")) }
+        return (pointer("current") ?: pointer("last-good"))?.let { root.resolve(it).resolve("bundle.js") }
+    }
+}

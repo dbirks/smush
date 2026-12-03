@@ -1,0 +1,1 @@
+(function () { globalThis.__smushGuest = {start:function(){__smushHost.post(JSON.stringify({type:'ui.commit',tree:{protocol:1,instanceId:'hello',revision:0,root:{id:'hello',type:'Text',props:{text:'Hello, Smush!'},children:[]}}})); __smushHost.post(JSON.stringify({type:'ready',entryKind:'script'}));},receive:function(){}}; })();
