@@ -34,7 +34,7 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "api", routes: s.ownRoutes()},
 		{owner: "auth", routes: s.auth.Routes()},
 		{owner: "vault", routes: s.vault.Routes()},
-		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker)},
+		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker, connections.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested})},
 		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested})},
 		{owner: "appconfig", routes: appconfig.Routes(s.appConfig, s.lookupAppSchema)},
 		{owner: "jobs", routes: jobs.Routes(s.jobsQueue)},
