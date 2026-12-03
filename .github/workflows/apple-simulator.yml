@@ -44,7 +44,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$HOME/.local/xcodegen"
-          cp -R "$(dirname "$xg_bin")/.." "$HOME/.local/xcodegen/"
+          cp -R "$(dirname "$(dirname "$xg_bin")")/." "$HOME/.local/xcodegen/"
           echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
           "$HOME/.local/xcodegen/bin/xcodegen" --version
 
