@@ -80,6 +80,7 @@ public actor CapabilityBroker {
     private var outboxStore: (any OutboxStore)?
     private var outboxInstance: Outbox?
     private var currentPairing: OutboxPairing?
+    private var releaseCache: ReleaseCache?
 
     public init(
         baseDirectory: URL? = nil,
@@ -96,6 +97,10 @@ public actor CapabilityBroker {
         }
         self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
         self.outboxInstance = outbox
+    }
+
+    public func setReleaseCache(_ cache: ReleaseCache) {
+        releaseCache = cache
     }
 
     public func setPairing(_ pairing: OutboxPairing?) {
@@ -207,6 +212,19 @@ public actor CapabilityBroker {
                     "sdkVersion": .string("1.0.0")
                 ])
             )
+
+        case "config.get":
+            guard request.args.isEmpty else { return invalidArg(request.requestId, "config.get takes no arguments") }
+            let cache = releaseCache ?? ReleaseCache(baseDirectory: baseDirectory.appendingPathComponent("releases"))
+            do {
+                let config = try await cache.state(for: context.appId).config
+                return .success(requestId: request.requestId, result: .object([
+                    "values": .object(config?.values ?? [:]),
+                    "aliases": .object((config?.aliases ?? [:]).mapValues { .string($0) })
+                ]))
+            } catch {
+                return .failure(requestId: request.requestId, error: SmushError(code: .INTERNAL, message: "Unable to read config"))
+            }
 
         case "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction":
             guard isStorageGranted(context: context) else {

@@ -216,6 +216,18 @@ public struct DeviceSyncObject: Codable, Sendable, Equatable {
     }
 }
 
+public struct DeviceAppConfig: Codable, Sendable, Equatable {
+    public let version: Int
+    public let values: [String: JSONValue]
+    public let aliases: [String: String]
+
+    public init(version: Int, values: [String: JSONValue], aliases: [String: String]) {
+        self.version = version
+        self.values = values
+        self.aliases = aliases
+    }
+}
+
 public struct DeviceSyncApp: Codable, Sendable, Equatable {
     public let appUuid: String
     public let appId: String
@@ -224,6 +236,7 @@ public struct DeviceSyncApp: Codable, Sendable, Equatable {
     public let deployment: DeviceSyncDeployment
     public let release: SignedRelease?
     public let objects: [DeviceSyncObject]
+    public let config: DeviceAppConfig?
 
     public init(
         appUuid: String,
@@ -232,7 +245,8 @@ public struct DeviceSyncApp: Codable, Sendable, Equatable {
         isLauncher: Bool = false,
         deployment: DeviceSyncDeployment,
         release: SignedRelease?,
-        objects: [DeviceSyncObject] = []
+        objects: [DeviceSyncObject] = [],
+        config: DeviceAppConfig? = nil
     ) {
         self.appUuid = appUuid
         self.appId = appId
@@ -241,6 +255,23 @@ public struct DeviceSyncApp: Codable, Sendable, Equatable {
         self.deployment = deployment
         self.release = release
         self.objects = objects
+        self.config = config
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case appUuid, appId, name, isLauncher, deployment, release, objects, config
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        appUuid = try c.decode(String.self, forKey: .appUuid)
+        appId = try c.decode(String.self, forKey: .appId)
+        name = try c.decode(String.self, forKey: .name)
+        isLauncher = try c.decode(Bool.self, forKey: .isLauncher)
+        deployment = try c.decode(DeviceSyncDeployment.self, forKey: .deployment)
+        release = try c.decodeIfPresent(SignedRelease.self, forKey: .release)
+        objects = try c.decode([DeviceSyncObject].self, forKey: .objects)
+        config = try? c.decode(DeviceAppConfig.self, forKey: .config)
     }
 }
 

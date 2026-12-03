@@ -141,6 +141,7 @@ public actor SyncService {
                 return appInstance.broker
             }
             seenBrokers[ObjectIdentifier(broker)] = broker
+            await broker.setReleaseCache(releaseCache)
             await broker.setGrants(grantedSet, for: app.appId)
             await broker.setPairing(outboxPairing)
 
@@ -158,6 +159,7 @@ public actor SyncService {
                 if app.deployment.sequence == existingState.highestSeenSequence,
                    existingState.currentGeneration == app.deployment.desiredGeneration,
                    existingState.bootAttempt?.status == .healthy {
+                    if let config = app.config { try? await releaseCache.updateConfig(config, for: app.appId) }
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -385,6 +387,7 @@ public actor SyncService {
 
             switch report.outcome {
             case .healthy(let cached):
+                if let config = app.config { try? await releaseCache.updateConfig(config, for: app.appId) }
                 if let healthyAck = try? ackMachine.transition(
                     to: .healthy,
                     observedGeneration: cached.manifest.generation,
@@ -479,6 +482,7 @@ public actor SyncService {
                 return appInstance.broker
             }
             seenBrokers[ObjectIdentifier(broker)] = broker
+            await broker.setReleaseCache(releaseCache)
             await broker.setGrants(grantedSet, for: cachedAppId)
             await broker.setPairing(outboxPairing)
         }

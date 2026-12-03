@@ -129,6 +129,7 @@ public actor ReleaseCache {
         public var failedGenerations: [Int: String]
         public var failedReleaseHashes: [Int: String]
         public var bootAttempt: BootAttempt?
+        public var config: DeviceAppConfig?
 
         enum CodingKeys: String, CodingKey {
             case appUuid
@@ -143,6 +144,7 @@ public actor ReleaseCache {
             case failedGenerations
             case failedReleaseHashes
             case bootAttempt
+            case config
         }
 
         public init(
@@ -157,7 +159,8 @@ public actor ReleaseCache {
             highestSeenGeneration: Int = 0,
             failedGenerations: [Int: String] = [:],
             failedReleaseHashes: [Int: String] = [:],
-            bootAttempt: BootAttempt? = nil
+            bootAttempt: BootAttempt? = nil,
+            config: DeviceAppConfig? = nil
         ) {
             self.appUuid = appUuid
             self.displayName = displayName
@@ -171,6 +174,7 @@ public actor ReleaseCache {
             self.failedGenerations = failedGenerations
             self.failedReleaseHashes = failedReleaseHashes
             self.bootAttempt = bootAttempt
+            self.config = config
         }
 
         public init(from decoder: Decoder) throws {
@@ -187,6 +191,7 @@ public actor ReleaseCache {
             self.failedGenerations = try c.decodeIfPresent([Int: String].self, forKey: .failedGenerations) ?? [:]
             self.failedReleaseHashes = try c.decodeIfPresent([Int: String].self, forKey: .failedReleaseHashes) ?? [:]
             self.bootAttempt = try c.decodeIfPresent(BootAttempt.self, forKey: .bootAttempt)
+            self.config = try c.decodeIfPresent(DeviceAppConfig.self, forKey: .config)
         }
     }
 
@@ -249,6 +254,55 @@ public actor ReleaseCache {
     public func state(for appId: String) throws -> AppReleaseState {
         let appDir = try validatedAppDirectory(appId)
         return try loadState(in: appDir)
+    }
+
+    /// Store only config compatible with the currently active release.
+    public func updateConfig(_ config: DeviceAppConfig, for appId: String) throws {
+        let appDir = try validatedAppDirectory(appId)
+        var state = try loadState(in: appDir)
+        guard let generation = state.currentGeneration, config.version >= 0,
+              config.values.count <= 128, config.aliases.count <= 32,
+              config.aliases.values.allSatisfy({ $0.count <= 256 }),
+              config.values.values.allSatisfy({ (try? JSONEncoder().encode($0).count).map { $0 <= 262144 } ?? false }) else { return }
+        let url = appDir.appendingPathComponent("generations/\(generation)/manifest.json")
+        guard let data = try? Data(contentsOf: url),
+              let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: data),
+              let schema = manifest.configSchema,
+              Self.configValue(.object(config.values), matches: schema) else { return }
+        state.config = config
+        try saveState(state, in: appDir)
+    }
+
+    private static func configValue(_ value: JSONValue, matches schema: JSONValue) -> Bool {
+        guard case .object(let rules) = schema, case .string(let type) = rules["type"] else { return false }
+        if case .array(let choices) = rules["enum"], !choices.contains(value) { return false }
+        switch (type, value) {
+        case ("object", .object(let object)):
+            let properties = rules["properties"]?.objectValue ?? [:]
+            if case .array(let required) = rules["required"] {
+                for item in required {
+                    guard case .string(let key) = item, object[key] != nil else { return false }
+                }
+            }
+            return object.allSatisfy { key, child in
+                guard let rule = properties[key] else { return false }
+                return configValue(child, matches: rule)
+            }
+        case ("string", .string(let text)):
+            let count = Double(text.unicodeScalars.count)
+            if case .number(let min) = rules["minLength"], count < min { return false }
+            if case .number(let max) = rules["maxLength"], count > max { return false }
+            if rules["x-smush-secret"] != nil,
+               text.range(of: "^[a-z0-9][a-z0-9_.-]{0,63}$", options: .regularExpression) == nil { return false }
+            return true
+        case ("number", .number(let number)), ("integer", .number(let number)):
+            if type == "integer" && number.rounded(.towardZero) != number { return false }
+            if case .number(let min) = rules["minimum"], number < min { return false }
+            if case .number(let max) = rules["maximum"], number > max { return false }
+            return true
+        case ("boolean", .bool): return true
+        default: return false
+        }
     }
 
     public func setGrants(_ capabilities: [String], for appId: String) throws {
