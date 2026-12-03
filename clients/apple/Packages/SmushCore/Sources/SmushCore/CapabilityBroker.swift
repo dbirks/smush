@@ -449,7 +449,10 @@ public actor CapabilityBroker {
                 }
 
                 let encodedPayload = try Outbox.encodePayloadJSON(payloadValue)
-                let resolvedServerId = context.serverId ?? currentPairing?.serverId ?? "local-server"
+                guard let resolvedServerId = context.serverId ?? currentPairing?.serverId,
+                      !resolvedServerId.isEmpty, resolvedServerId != "local-server" else {
+                    throw SmushError(code: .UNAVAILABLE, message: "Server pairing is required for outbox enqueue")
+                }
                 let resolvedDeviceId = context.deviceId != "local-device"
                     ? context.deviceId
                     : (currentPairing?.deviceId ?? context.deviceId)

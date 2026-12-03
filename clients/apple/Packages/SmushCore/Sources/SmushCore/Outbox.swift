@@ -436,6 +436,7 @@ public actor Outbox {
             guard (400...499).contains(statusCode) else {
                 return nil
             }
+            // Retry only when the server says so (problem.retryable) or the status is transient; other 4xx fail fast.
             if problem?.retryable == true {
                 return nil
             }
@@ -558,6 +559,9 @@ public enum OutboxReplayHTTP {
     ) async throws {
         _ = configuration
         let spec = try buildRequestSpec(item: item, appUuid: appUuid)
+        guard apiClient.pinnedServerSPKI(for: baseURL) != nil else {
+            throw APIClientError.untrustedServerCertificate("Outbox replay requires a pinned server certificate")
+        }
         try await apiClient.sendAuthenticatedDPoPRequest(
             method: spec.method,
             path: spec.path,

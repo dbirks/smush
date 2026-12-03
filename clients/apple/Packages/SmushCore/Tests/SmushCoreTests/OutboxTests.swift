@@ -151,6 +151,42 @@ final class OutboxTests: XCTestCase {
         }
     }
 
+    func testEnqueueRequiresServerIdentity() async throws {
+        let broker = CapabilityBroker()
+        let context = CapabilityBroker.AppContext(
+            appId: "dev.smush.test", deviceId: "device-test", generation: 1,
+            grantedCapabilities: ["outbox"]
+        )
+        let response = await broker.handle(
+            BridgeRequest(requestId: "unpaired", method: "outbox.enqueue", args: [
+                "operation": "jobs.submit", "payload": ["type": "test", "input": [:]],
+                "idempotencyKey": "fake-key-unpaired"
+            ]), context: context
+        )
+        XCTAssertFalse(response.ok)
+        XCTAssertEqual(response.error?.code, .UNAVAILABLE)
+    }
+
+    func testReplayRequiresCertificatePin() async throws {
+        let state = OutboxMockServerState()
+        let client = APIClient(configuration: .ephemeral)
+        let item = OutboxItem(
+            id: "10000000-0000-4000-8000-000000000001", appId: state.appId,
+            appUuid: state.appUuid, serverId: state.serverId, deviceId: state.deviceId,
+            targetGeneration: 1, operation: "jobs.submit", payload: #"{"type":"test","input":{}}"#,
+            idempotencyKey: "fake-key-replay", createdAtMs: 1
+        )
+        do {
+            try await OutboxReplayHTTP.send(item: item, baseURL: state.baseURL,
+                accessToken: "fake-token", deviceKey: DeviceKey.ephemeralForTesting(), apiClient: client)
+            XCTFail("Expected missing pin to fail")
+        } catch APIClientError.untrustedServerCertificate {
+            // Expected before any request is sent.
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
     func testPersistedBeforeResolveAndSurvivesSQLiteReopen() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("smush-outbox-sqlite-\(UUID().uuidString)", isDirectory: true)
@@ -770,6 +806,7 @@ final class OutboxTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OutboxMockURLProtocol.self]
         let apiClient = APIClient(configuration: config)
+        try apiClient.pinServerSPKI(Data(repeating: 1, count: 32).base64EncodedString(), for: state.baseURL)
         let serverStore = ServerStore(inMemoryOnly: true)
         try await serverStore.save(ServerSession(
             serverURL: state.baseURL.absoluteString,
@@ -957,6 +994,7 @@ final class OutboxTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OutboxMockURLProtocol.self]
         let apiClient = APIClient(configuration: config)
+        try apiClient.pinServerSPKI(Data(repeating: 1, count: 32).base64EncodedString(), for: state.baseURL)
         let deviceKey = DeviceKey.ephemeralForTesting()
 
         let items: [OutboxItem] = [
@@ -1184,6 +1222,7 @@ final class OutboxTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OutboxMockURLProtocol.self]
         let apiClient = APIClient(configuration: config)
+        try apiClient.pinServerSPKI(Data(repeating: 1, count: 32).base64EncodedString(), for: state.baseURL)
         let serverStore = ServerStore(inMemoryOnly: true)
         try await serverStore.save(ServerSession(
             serverURL: state.baseURL.absoluteString,
