@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
@@ -144,4 +145,33 @@ func (s *Service) clearFails(keys []string) {
 	for _, k := range keys {
 		delete(s.fails, k)
 	}
+}
+
+// MintSession creates a short-lived session with explicitly limited scopes.
+func (s *Service) MintSession(ctx context.Context, adminID string, scopes []string, ttl time.Duration) (cookie, csrf string, err error) {
+	if adminID == "" || ttl <= 0 || ttl > 2*time.Hour {
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid administrator or session lifetime")
+	}
+	if err := ValidateScopes(scopes); err != nil {
+		return "", "", err
+	}
+	for _, scope := range scopes {
+		if scope == "admin" {
+			return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "minted sessions cannot have admin scope")
+		}
+	}
+	cookie, err = newSecret(32)
+	if err != nil {
+		return "", "", err
+	}
+	csrf, err = newSecret(32)
+	if err != nil {
+		return "", "", err
+	}
+	now := s.now().UTC()
+	_, err = s.db.ExecContext(ctx, `INSERT INTO admin_sessions (id_hash, admin_id, csrf_token, scopes, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, hashSecret(cookie), adminID, csrf, encodeJSON(scopes), store.FormatTime(now), store.FormatTime(now.Add(ttl)), store.FormatTime(now))
+	if err != nil {
+		return "", "", errInternal("create session", err)
+	}
+	return cookie, csrf, nil
 }

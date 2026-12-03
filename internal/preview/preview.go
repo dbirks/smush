@@ -3,9 +3,15 @@ package preview
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"net"
+
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/dbirks/smush/internal/auth"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -21,14 +27,18 @@ type Service struct {
 	now     func() time.Time
 	mu      sync.Mutex
 	signals map[string]chan struct{}
+	tokens  map[[32]byte]driverToken
+	auth    *auth.Service
 }
 
 func New(db *sql.DB, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{db: db, now: now, signals: map[string]chan struct{}{}}
+	return &Service{db: db, now: now, signals: map[string]chan struct{}{}, tokens: map[[32]byte]driverToken{}}
 }
+func (s *Service) SetAuth(a *auth.Service) { s.auth = a }
+
 func (s *Service) signal(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,6 +131,9 @@ func (s *Service) Routes() []httpx.Route {
 		{Method: "GET", Pattern: base + "/{id}", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.get},
 		{Method: "POST", Pattern: base + "/{id}/close", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.close},
 		{Method: "POST", Pattern: base + "/{id}/commands", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.command},
+		{Method: "POST", Pattern: base + "/{id}/driver-token", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.issueDriverToken},
+		{Method: "POST", Pattern: "/preview/driver/redeem", Auth: httpx.AuthNone, Handler: s.redeemDriverToken},
+		{Method: "GET", Pattern: base + "/{id}/driver-next", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.driverNext},
 		{Method: "GET", Pattern: base + "/{id}/next", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.next},
 		{Method: "POST", Pattern: base + "/{id}/results", Auth: httpx.AuthAdmin, Scope: "dev", MaxBody: 2 << 20, Handler: s.result},
 	}
@@ -302,7 +315,9 @@ func (s *Service) command(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 }
-func (s *Service) next(w http.ResponseWriter, r *http.Request) error {
+func (s *Service) next(w http.ResponseWriter, r *http.Request) error       { return s.poll(w, r, false) }
+func (s *Service) driverNext(w http.ResponseWriter, r *http.Request) error { return s.poll(w, r, true) }
+func (s *Service) poll(w http.ResponseWriter, r *http.Request, driver bool) error {
 	if !httpx.ActorFrom(r.Context()).Session {
 		return httpx.Errorf(httpx.CodeForbidden, "a browser session is required")
 	}
@@ -327,7 +342,11 @@ func (s *Service) next(w http.ResponseWriter, r *http.Request) error {
 			return e
 		}
 		var id, command, args string
-		e = s.db.QueryRowContext(r.Context(), `UPDATE debug_commands SET status='delivered',updated_at=? WHERE id=(SELECT id FROM debug_commands WHERE session_id=? AND status='pending' AND command != 'screenshot' ORDER BY created_at,id LIMIT 1) AND status='pending' RETURNING id,command,args_json`, s.now().UTC().Format(time.RFC3339Nano), v.ID).Scan(&id, &command, &args)
+		op := "!="
+		if driver {
+			op = "="
+		}
+		e = s.db.QueryRowContext(r.Context(), `UPDATE debug_commands SET status='delivered',updated_at=? WHERE id=(SELECT id FROM debug_commands WHERE session_id=? AND status='pending' AND command `+op+` 'screenshot' ORDER BY created_at,id LIMIT 1) AND status='pending' RETURNING id,command,args_json`, s.now().UTC().Format(time.RFC3339Nano), v.ID).Scan(&id, &command, &args)
 		if e == nil {
 			var a any
 			if e = json.Unmarshal([]byte(args), &a); e != nil {
@@ -389,4 +408,80 @@ func (s *Service) result(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.signal(v.ID)
 	return httpx.WriteJSON(w, 200, map[string]bool{"accepted": true})
+}
+
+type driverToken struct {
+	session, admin string
+	expires        time.Time
+}
+
+func (s *Service) issueDriverToken(w http.ResponseWriter, r *http.Request) error {
+	v, err := s.session(r.Context(), r.PathValue("id"), origin(r))
+	if err != nil {
+		return err
+	}
+	if err = allowed(r, v); err != nil {
+		return err
+	}
+	actor := httpx.ActorFrom(r.Context())
+	// Session rows cannot represent app restrictions; never broaden an app-scoped token.
+	if actor == nil || actor.Kind != httpx.ActorAdmin || actor.ID == "" || len(actor.AppIDs) != 0 {
+		return httpx.Errorf(httpx.CodeForbidden, "unrestricted admin actor required")
+	}
+	var raw [32]byte
+	if _, err = rand.Read(raw[:]); err != nil {
+		return err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw[:])
+	hash := sha256.Sum256([]byte(token))
+	s.mu.Lock()
+	for k, t := range s.tokens {
+		if !s.now().Before(t.expires) {
+			delete(s.tokens, k)
+		}
+	}
+	s.tokens[hash] = driverToken{v.ID, actor.ID, s.now().Add(5 * time.Minute)}
+	s.mu.Unlock()
+	return httpx.WriteJSON(w, http.StatusCreated, map[string]string{"token": token})
+}
+func (s *Service) redeemDriverToken(w http.ResponseWriter, r *http.Request) error {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+		return httpx.Errorf(httpx.CodeForbidden, "loopback required")
+	}
+	var in struct {
+		Token string `json:"token"`
+	}
+	if err := httpx.DecodeJSON(r, &in); err != nil {
+		return err
+	}
+	hash := sha256.Sum256([]byte(in.Token))
+	s.mu.Lock()
+	token, ok := s.tokens[hash]
+	delete(s.tokens, hash)
+	s.mu.Unlock()
+	if !ok || !s.now().Before(token.expires) {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "invalid driver token")
+	}
+	v, err := s.session(r.Context(), token.session, origin(r))
+	if err != nil {
+		return err
+	}
+	if s.auth == nil {
+		return httpx.Errorf(httpx.CodeUnavailable, "session minting unavailable")
+	}
+	ttl := 2 * time.Hour
+	exp, err := time.Parse(time.RFC3339Nano, v.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	if remaining := exp.Sub(s.now()); remaining < ttl {
+		ttl = remaining
+	}
+	cookie, csrf, err := s.auth.MintSession(r.Context(), token.admin, []string{"dev"}, ttl)
+	if err != nil {
+		return err
+	}
+	http.SetCookie(w, auth.CookieFor(cookie, r.TLS != nil, ttl))
+	return httpx.WriteJSON(w, http.StatusOK, map[string]string{"csrfToken": csrf, "consoleUrl": v.ConsoleURL})
 }

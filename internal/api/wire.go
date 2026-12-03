@@ -9,6 +9,7 @@ import (
 	"github.com/dbirks/smush/internal/appconfig"
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/preview"
 	"github.com/dbirks/smush/internal/providers"
 	"github.com/dbirks/smush/internal/web"
 )
@@ -19,6 +20,8 @@ type routeGroup struct {
 }
 
 func (s *Server) routeGroups() []routeGroup {
+	previewSvc := preview.New(s.db, s.now)
+	previewSvc.SetAuth(s.auth)
 	return []routeGroup{
 		{owner: "api", routes: s.ownRoutes()},
 		{owner: "auth", routes: s.auth.Routes()},
@@ -34,7 +37,7 @@ func (s *Server) routeGroups() []routeGroup {
 		// TODO(permissions): wire internal/permissions routes once package exists.
 		// TODO(snapshots): wire internal/snapshots routes once package exists.
 		// TODO(backend): wire internal/backend routes and job handlers once HTTP routes exist.
-		// TODO(preview): wire internal/preview routes once package exists.
+		{owner: "preview", routes: previewSvc.Routes()},
 		// TODO(debug): wire internal/debug routes once package exists.
 	}
 }

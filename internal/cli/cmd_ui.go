@@ -89,6 +89,9 @@ func addUI(root *cobra.Command, app *App) {
 		}}
 		c.Flags().StringVar(&session, "session", "", "Preview session ID")
 		c.Flags().IntVar(&timeout, "timeout-ms", 0, "Maximum relay wait in milliseconds")
+		if name == "screenshot" {
+			c.Flags().String("output", "", "Output PNG file")
+		}
 		if name == "scroll" {
 			c.Flags().StringVar(&direction, "direction", "down", "Scroll direction")
 		}
