@@ -24,4 +24,11 @@ class BootHealthTest {
         composed!!()
         assertTrue(health.await(0))
     }
+    @Test fun fatalAfterComposedCommitFailsHealth() {
+        val health = BootHealth { _, done -> done() }
+        val tree = UiTree(1, "instance", 1, UiNode("root", "Text", buildJsonObject { put("text", "hello") }, emptyList()))
+        health.message(buildJsonObject { put("type", "ui.commit"); put("tree", Json.encodeToJsonElement(tree)) }.toString())
+        health.message("""{"type":"fatal","message":"failed"}""")
+        assertFalse(health.await(0))
+    }
 }
