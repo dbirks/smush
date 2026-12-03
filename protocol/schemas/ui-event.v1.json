@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/ui-event.v1.json",
+  "title": "UiEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["instanceId", "revision", "nodeId", "eventType", "handlerId"],
+  "properties": {
+    "instanceId": { "type": "string", "maxLength": 64 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "nodeId": { "type": "string", "maxLength": 64 },
+    "eventType": { "type": "string", "enum": ["press", "change", "submit", "toggle", "dismiss", "endReached"] },
+    "handlerId": { "type": "string", "pattern": "^h[0-9]{1,15}$" },
+    "payload": {
+      "description": "change: {value:string|number}; toggle: {value:boolean}; submit: {value:string}; press/dismiss/endReached: none",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "value": { "type": ["string", "number", "boolean"], "maxLength": 4096 } }
+    }
+  }
+}

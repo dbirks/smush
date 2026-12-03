@@ -1,0 +1,36 @@
+# Architecture decision records
+
+Each ADR: context, decision, consequences, status. Reversible unless noted. Proposed choices from spec §22.1 are
+recorded here as they are adopted or changed.
+
+## ADR-0001 Go server is pure Go (no cgo); SQLite via modernc.org/sqlite
+Status: accepted (2026-12-03). Context: S-01 requires single binaries for Linux/macOS/Windows; the dev host has no C
+toolchain and cross-compiling cgo is fragile. Decision: no cgo in the server; `modernc.org/sqlite`. Consequences:
+somewhat slower SQLite than the C driver; acceptable for the 10-device/50-app target. Online backup uses the
+driver's backup API or `VACUUM INTO` (verified in snapshots tests).
+
+## ADR-0002 Backend JS sandbox: QuickJS-NG compiled to WASM, run in wazero via fastschema/qjs (spike)
+Status: proposed, pending M0 spike evidence. Context: BE-02. `github.com/fastschema/qjs` (MIT) embeds QuickJS-NG WASM
+in wazero without cgo. Decision: use it if the spike proves eval, host functions, promises, memory limits and
+termination; otherwise build our own ABI shim on `quickjs-ng` `qjs-wasi-reactor.wasm`.
+
+## ADR-0003 Browser preview on a dedicated origin
+Status: accepted. Context: SEC-04/W-02 require user code never to run on the admin origin. Decision: `smush serve`
+opens a second listener (default admin port + 1) that serves only preview assets with a strict CSP; the console
+embeds it in a sandboxed iframe and talks over validated postMessage. QuickJS-NG via quickjs-emscripten in a Worker.
+
+## ADR-0004 One engine family everywhere: QuickJS-NG v0.18.0
+Status: accepted. Context: R-01 asks for identical engine semantics where practical. Decision: QuickJS-NG on
+Apple/Android (C amalgamation, sha256-pinned, fetched not committed), browser (`@jitl/quickjs-ng-wasmfile-release-sync`)
+and server (fastschema/qjs embeds QuickJS-NG). Consequences: one set of semantics; we track NG security releases.
+
+## ADR-0005 Apple project generated with XcodeGen in CI
+Status: accepted. Context: no local Mac (P-09). Decision: commit `clients/apple/project.yml`; CI installs a pinned
+XcodeGen and generates the project on the hosted macOS runner. Shared code in SwiftPM package `SmushCore`.
+
+## ADR-0006 Device authorization is a restricted first-party DPoP profile
+Status: accepted. Context: A-02. Decision: RFC 8628-style phrase enrollment + RFC 9449 DPoP proofs (ES256 only),
+implemented with go-jose for JOSE primitives. Labelled "restricted first-party profile", not full OAuth compliance.
+
+## ADR-0007 TypeScript 6.0.3 rather than 7.x
+Status: accepted. typescript-eslint 8.74 supports TS < 6.1. Revisit when it supports 7.x.

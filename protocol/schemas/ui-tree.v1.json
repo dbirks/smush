@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/ui-tree.v1.json",
+  "title": "UiTree",
+  "description": "Full-tree commit (R-02). Hosts additionally enforce: depth <= 32, node count <= 500 (watch) / 2000 (phone), serialized size <= 256 KiB (watch), unique node ids, handler tokens only in handler props.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "instanceId", "revision", "root"],
+  "properties": {
+    "protocol": { "const": 1 },
+    "instanceId": { "type": "string", "maxLength": 64 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "root": { "$ref": "#/$defs/Node" }
+  },
+  "$defs": {
+    "Id": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" },
+    "Handler": { "type": "string", "pattern": "^h[0-9]{1,15}$" },
+    "Text": { "type": "string", "maxLength": 4096 },
+    "Color": {
+      "description": "Portable design token or #RRGGBB / #RRGGBBAA",
+      "type": "string",
+      "pattern": "^(primary|secondary|accent|danger|success|warning|muted|background|surface|text|textSecondary|#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?)$"
+    },
+    "Space": { "type": "number", "minimum": 0, "maximum": 64 },
+    "Style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "color": { "$ref": "#/$defs/Color" },
+        "background": { "$ref": "#/$defs/Color" },
+        "padding": { "$ref": "#/$defs/Space" },
+        "paddingH": { "$ref": "#/$defs/Space" },
+        "paddingV": { "$ref": "#/$defs/Space" },
+        "cornerRadius": { "type": "number", "minimum": 0, "maximum": 64 },
+        "fontSize": { "enum": ["caption", "footnote", "body", "headline", "title", "largeTitle"] },
+        "fontWeight": { "enum": ["regular", "medium", "semibold", "bold"] },
+        "textAlign": { "enum": ["leading", "center", "trailing"] },
+        "flex": { "type": "number", "minimum": 0, "maximum": 12 },
+        "align": { "enum": ["leading", "center", "trailing", "stretch"] },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "Common": {
+      "description": "Props allowed on every node",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 128 },
+        "accessibilityLabel": { "$ref": "#/$defs/Text" },
+        "accessibilityHint": { "$ref": "#/$defs/Text" },
+        "testId": { "type": "string", "maxLength": 64 },
+        "hidden": { "type": "boolean" },
+        "style": { "$ref": "#/$defs/Style" }
+      }
+    },
+    "Node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "props", "children"],
+      "properties": {
+        "id": { "$ref": "#/$defs/Id" },
+        "type": {
+          "enum": ["Screen", "VStack", "HStack", "ZStack", "ScrollView", "Text", "Button", "Icon", "Image", "List",
+                   "Divider", "Spacer", "TextInput", "Toggle", "Picker", "Slider", "Progress", "NavigationLink",
+                   "Modal", "EmptyState"]
+        },
+        "props": { "type": "object" },
+        "children": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/Node" } }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "Screen" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ScreenProps" } } } },
+        { "if": { "properties": { "type": { "enum": ["VStack", "HStack", "ZStack"] } } }, "then": { "properties": { "props": { "$ref": "#/$defs/StackProps" } } } },
+        { "if": { "properties": { "type": { "const": "ScrollView" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ScrollProps" } } } },
+        { "if": { "properties": { "type": { "const": "Text" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/TextProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Button" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ButtonProps" } } } },
+        { "if": { "properties": { "type": { "const": "Icon" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/IconProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Image" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ImageProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "List" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ListProps" } } } },
+        { "if": { "properties": { "type": { "enum": ["Divider", "Spacer"] } } }, "then": { "properties": { "props": { "$ref": "#/$defs/PlainProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "TextInput" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/TextInputProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Toggle" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ToggleProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Picker" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/PickerProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Slider" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/SliderProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "Progress" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ProgressProps" }, "children": { "maxItems": 0 } } } },
+        { "if": { "properties": { "type": { "const": "NavigationLink" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/NavigationLinkProps" } } } },
+        { "if": { "properties": { "type": { "const": "Modal" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/ModalProps" } } } },
+        { "if": { "properties": { "type": { "const": "EmptyState" } } }, "then": { "properties": { "props": { "$ref": "#/$defs/EmptyStateProps" }, "children": { "maxItems": 0 } } } }
+      ]
+    },
+    "PlainProps": { "$ref": "#/$defs/Common", "unevaluatedProperties": false },
+    "ScreenProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": { "title": { "$ref": "#/$defs/Text" } }
+    },
+    "StackProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": {
+        "spacing": { "$ref": "#/$defs/Space" },
+        "alignment": { "enum": ["leading", "center", "trailing", "top", "bottom", "stretch"] }
+      }
+    },
+    "ScrollProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": { "axis": { "enum": ["vertical", "horizontal"] } }
+    },
+    "TextProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["text"],
+      "properties": { "text": { "$ref": "#/$defs/Text" }, "lineLimit": { "type": "integer", "minimum": 1, "maximum": 100 } }
+    },
+    "ButtonProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": {
+        "label": { "$ref": "#/$defs/Text" },
+        "icon": { "type": "string", "maxLength": 64 },
+        "role": { "enum": ["default", "primary", "destructive", "cancel"] },
+        "disabled": { "type": "boolean" },
+        "onPress": { "$ref": "#/$defs/Handler" }
+      }
+    },
+    "IconProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "enum": ["mic", "check", "close", "plus", "minus", "trash", "gear", "back", "forward", "home", "list",
+                           "star", "heart", "info", "warning", "error", "refresh", "send", "search", "play", "pause",
+                           "stop", "cloud", "cloud-off", "lock", "unlock", "user", "bolt", "clock"] },
+        "size": { "type": "number", "minimum": 8, "maximum": 96 }
+      }
+    },
+    "ImageProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["asset"],
+      "properties": {
+        "asset": { "type": "string", "pattern": "^[A-Za-z0-9_./-]{1,128}$", "description": "path in manifest assets" },
+        "width": { "type": "number", "minimum": 1, "maximum": 2048 },
+        "height": { "type": "number", "minimum": 1, "maximum": 2048 },
+        "fit": { "enum": ["contain", "cover"] }
+      }
+    },
+    "ListProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": { "onEndReached": { "$ref": "#/$defs/Handler" } }
+    },
+    "TextInputProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": {
+        "value": { "$ref": "#/$defs/Text" },
+        "placeholder": { "$ref": "#/$defs/Text" },
+        "multiline": { "type": "boolean" },
+        "maxLength": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "dictation": { "type": "boolean", "description": "prefer native dictation entry on watch" },
+        "onChange": { "$ref": "#/$defs/Handler" },
+        "onSubmit": { "$ref": "#/$defs/Handler" }
+      }
+    },
+    "ToggleProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["value"],
+      "properties": { "label": { "$ref": "#/$defs/Text" }, "value": { "type": "boolean" }, "disabled": { "type": "boolean" }, "onToggle": { "$ref": "#/$defs/Handler" } }
+    },
+    "PickerProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["options"],
+      "properties": {
+        "label": { "$ref": "#/$defs/Text" },
+        "value": { "type": "string", "maxLength": 256 },
+        "options": {
+          "type": "array", "maxItems": 100,
+          "items": { "type": "object", "additionalProperties": false, "required": ["value", "label"],
+                     "properties": { "value": { "type": "string", "maxLength": 256 }, "label": { "$ref": "#/$defs/Text" } } }
+        },
+        "onChange": { "$ref": "#/$defs/Handler" }
+      }
+    },
+    "SliderProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "number" }, "min": { "type": "number" }, "max": { "type": "number" }, "step": { "type": "number", "exclusiveMinimum": 0 },
+        "label": { "$ref": "#/$defs/Text" }, "onChange": { "$ref": "#/$defs/Handler" }
+      }
+    },
+    "ProgressProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "properties": { "value": { "type": "number", "minimum": 0, "maximum": 1, "description": "omit for indeterminate" }, "label": { "$ref": "#/$defs/Text" } }
+    },
+    "NavigationLinkProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["label"],
+      "properties": { "label": { "$ref": "#/$defs/Text" }, "onPress": { "$ref": "#/$defs/Handler" } }
+    },
+    "ModalProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["open"],
+      "properties": { "open": { "type": "boolean" }, "title": { "$ref": "#/$defs/Text" }, "onDismiss": { "$ref": "#/$defs/Handler" } }
+    },
+    "EmptyStateProps": {
+      "$ref": "#/$defs/Common", "unevaluatedProperties": false,
+      "required": ["title"],
+      "properties": { "title": { "$ref": "#/$defs/Text" }, "message": { "$ref": "#/$defs/Text" }, "icon": { "type": "string", "maxLength": 64 } }
+    }
+  }
+}

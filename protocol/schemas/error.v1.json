@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/error.v1.json",
+  "title": "SmushError",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "message", "retryable"],
+  "properties": {
+    "code": {
+      "type": "string",
+      "enum": ["UNAVAILABLE", "DENIED", "OFFLINE", "QUOTA", "TIMEOUT", "INVALID_ARGUMENT", "CONFLICT",
+               "STALE_REVISION", "INCOMPATIBLE", "INTERNAL", "UNAUTHENTICATED", "FORBIDDEN", "NOT_FOUND", "CANCELLED"]
+    },
+    "message": { "type": "string", "maxLength": 2048 },
+    "retryable": { "type": "boolean" },
+    "details": { "type": "object" }
+  }
+}

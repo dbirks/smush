@@ -1,0 +1,213 @@
+# Smush architecture and implementation contract
+
+This document is the binding contract between all workstreams. The product spec is
+`SMUSH_IMPLEMENTATION_SPEC.md` (requirement IDs like `S-01`, `AC-04` refer to it). When code and this
+document disagree, fix one of them in the same change and note it in `docs/DECISIONS.md`.
+
+## 1. Toolchain (pinned)
+
+| Tool | Version | Notes |
+|---|---|---|
+| Go | 1.27.x (`go.mod`) | pure Go only: **no cgo** in the server (cross-compiles everywhere) |
+| Node | >= 26 | only for repo development and app builds, never at server runtime |
+| pnpm | 12.23.0 (`packageManager`) | workspaces; `pnpm install --frozen-lockfile` in CI |
+| TypeScript | 6.0.3 | 7.x not yet supported by typescript-eslint |
+| Vite 8.4.1 · Vitest 5.1.2 · Playwright 1.65.2 · React 19.3.1 + react-reconciler 0.34.0 | | pin exactly, no `^` |
+| esbuild Go API | v0.28.2 | `github.com/evanw/esbuild/pkg/api` |
+| SQLite | `modernc.org/sqlite` v1.64.0 | driver name `sqlite` |
+| CLI | `github.com/spf13/cobra` v1.10.2 | |
+| JOSE | `github.com/go-jose/go-jose/v4` v4.1.9 | JWK thumbprints, JWS verify for DPoP |
+| JCS (RFC 8785) | `github.com/gowebpki/jcs` v1.0.2 | canonical manifest bytes |
+| JSON Schema (Go) | `github.com/santhosh-tekuri/jsonschema/v6` v6.0.3 | validate protocol payloads |
+| TOML | `github.com/BurntSushi/toml` v1.6.0 | `smush.toml` |
+| WASM | `github.com/tetratelabs/wazero` v1.12.0 | backend sandbox |
+| Backend JS engine | QuickJS-NG via `github.com/fastschema/qjs` v0.0.6 (spike, ADR-0002) | |
+| Native/browser engine | QuickJS-NG v0.18.0 (`quickjs-amalgam.zip`, sha256-pinned in `engines/quickjs/VERSION`) | browser: `quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync` 0.32.0 |
+
+Python is not used unless a later ADR adds it (uv, P-16).
+
+## 2. Repository layout (who owns what)
+
+```
+cmd/smush/main.go              CLI entry: calls internal/cli.Execute()
+internal/
+  cli/            cobra commands; one file per command group (cmd_<group>.go); output.go = JSON/human/exit codes
+  config/         paths (XDG / SMUSH_HOME), server config file, instance lock
+  store/          *sql.DB open (WAL, FKs, busy_timeout), migrations/NNN_*.sql (embedded), tx helper
+  httpx/          shared HTTP helpers: JSON IO, Problem errors, request IDs, Route type, middleware   [orchestrator-owned]
+  api/            server assembly: builds mux from every package's Routes(), auth middleware, embedded web
+  auth/           admin bootstrap, Argon2id, sessions, CSRF, scoped CLI tokens, scope checks
+  pairing/        enrollment state machine, word list, device code/phrase hashing, approval
+  devices/        device records, DPoP verification, access/refresh tokens, revocation, /device/sync, /device/ack
+  registry/       apps CRUD
+  releases/       manifest model, JCS canonicalisation, Ed25519 signing key, generations, deployments, rollback
+  build/          smush.toml parsing, esbuild bundling, import policy, deps install (isolated pnpm)
+  objects/        content-addressed object store (sha256), GC
+  vault/          AEAD secret storage, master key
+  connections/    connection registry + broker (SSRF-safe dialer)
+  permissions/    grants matrix, capability registry loading (embedded protocol/capabilities)
+  audit/          append-only audit events
+  jobs/           durable SQLite job queue + workers
+  backend/        driver interface; backend/wasm (QuickJS-on-wazero), backend/oci (podman CLI)
+  providers/      LLM/STT provider registry, OpenAI-compatible + fake adapters
+  appconfig/      per-install configuration schema/values (CFG-01)
+  snapshots/      backups (SQLite online backup), restore
+  preview/        preview sessions + semantic debug command relay (W-03)
+  debug/          native device debug sessions
+  doctor/         `smush doctor` checks
+  scaffold/       embedded starter templates (examples/* copied in at build time), `smush init`
+  skills/         embedded skills + `smush skills install`
+  web/            go:embed of web/dist (built console) + preview origin assets
+api/openapi.yaml               control/device HTTP API (source of truth for routes)
+protocol/
+  schemas/*.json               wire schemas (JSON Schema 2020-12)          [orchestrator-owned]
+  capabilities/*.json          capability registry, one file per namespace
+  fixtures/                    golden fixtures shared by Go/TS/Swift/Kotlin
+packages/<name>/               @smush/<name>, each: package.json, tsconfig.json, src/, test/
+tooling/                       @smush/tooling: schema->TS generation, sdk docs, sdk pack, drift check
+web/                           Vite React admin console + preview host page + e2e tests
+clients/apple/                 XcodeGen project.yml, Packages/SmushCore (SwiftPM), Watch/, iOS/, Tests/
+clients/android/               Gradle wrapper, app/ (Compose), quickjs/ (NDK CMake + JNI)
+engines/quickjs/               VERSION (tag + sha256), fetch.sh, LICENSE notes; sources fetched not committed
+examples/<name>/               starter projects (also embedded into the binary by internal/scaffold)
+skills/smush-app-development/  SKILL.md
+scripts/                       fetch-quickjs.sh, secret-scan.sh, verify.sh …
+```
+
+## 3. Go conventions
+
+- Every domain package exposes `func Routes(d *httpx.Deps) []httpx.Route` (when it has HTTP surface) and a
+  `Service` struct with methods taking `ctx context.Context`. No package imports `internal/api` or `internal/cli`.
+- DB access: each package queries only its own tables (see §5). Cross-package reads go through the other
+  package's Service. `store.Tx(ctx, db, func(tx *sql.Tx) error)` for transactions.
+- IDs: UUIDv7 strings (`github.com/google/uuid` `uuid.NewV7()`); times: `time.Time` UTC, wire RFC 3339 with `Z`.
+- Errors: return `*httpx.Problem` (see `internal/httpx/problem.go`) for anything that reaches a client. Codes are
+  the SDK error codes (`UNAVAILABLE`, `DENIED`, `OFFLINE`, `QUOTA`, `TIMEOUT`, `INVALID_ARGUMENT`, `CONFLICT`,
+  `STALE_REVISION`, `INCOMPATIBLE`, `INTERNAL`) plus control-plane codes `UNAUTHENTICATED`, `FORBIDDEN`,
+  `NOT_FOUND`, `CANCELLED`.
+- Logging: `log/slog` JSON. Never log secrets, tokens, phrases, audio or prompts.
+- Tests: `go test ./...` and `go test -race ./...`; use `t.TempDir()` for all data; no network.
+- `gofmt` and `go vet` clean.
+
+## 4. HTTP API shape
+
+Base: `/api/v1`. JSON. Errors are `{"error":{"code":"NOT_FOUND","message":"…","retryable":false,"details":{}},"requestId":"…"}`
+with HTTP status mapping in `httpx`. Every response has `X-Request-Id`. Pagination: `?cursor=&limit=` (max 100),
+response `{"items":[…],"nextCursor":"…"|null}`.
+
+Actors and auth (resolved by `api` middleware, exposed via `httpx.ActorFrom(ctx)`):
+- `admin`: `Authorization: Bearer smush_adm_<token>` (CLI token file, scoped) or session cookie `smush_session`
+  + `X-CSRF-Token` for unsafe methods (web console).
+- `device`: `Authorization: DPoP <access token>` + `DPoP: <proof JWS>` header.
+- `preview`: none on the admin origin; the preview origin talks only via postMessage to the console.
+
+Admin scopes: `admin` (all), `dev`, `deploy`, `logs.read`, `backend.admin`, `vault`, `devices`.
+
+Route ownership (package → routes) is listed in `api/openapi.yaml` with `x-smush-package`.
+
+## 5. Control database (internal/store/migrations/001_init.sql)
+
+Tables and owning package: servers(store) · administrators, admin_sessions, admin_tokens(auth) ·
+enrollments(pairing) · devices, device_tokens, dpop_jti(devices) · apps(registry) · generations, deployments,
+signing_keys(releases) · grants(permissions) · secrets(vault) · connections(connections) · jobs(jobs) ·
+app_backends(backend) · objects(objects) · snapshots(snapshots) · audit_events(audit) · debug_sessions(debug) ·
+preview_sessions, debug_commands(preview) · providers(providers) · app_configs(appconfig) · outbox_receipts(jobs, idempotency).
+
+Column definitions are in `001_init.sql`; add new columns only via new migration files `NNN_<pkg>_<what>.sql`
+(one file per worker, never edit an existing migration after it is committed).
+
+## 6. Wire protocol (protocol/schemas)
+
+| Schema | Purpose |
+|---|---|
+| `error.v1.json` | `{code,message,retryable,details?}` |
+| `ui-tree.v1.json` | full-tree commit `{protocol:1,instanceId,revision,root:Node}`; Node = `{id,type,props,children}` |
+| `ui-event.v1.json` | `{instanceId,revision,nodeId,eventType,handlerId,payload?}` |
+| `bridge-request.v1.json` | `{v:1,requestId,method,methodVersion,args}` |
+| `bridge-response.v1.json` | `{v:1,requestId,ok:true,result}` or `{v:1,requestId,ok:false,error}` |
+| `manifest.v1.json` | release manifest (B-03) |
+| `capability.v1.json` | one capability registry record (SDK-03) |
+| `smush-toml.v1.json` | app project manifest (B-01), validated after TOML decode |
+| `device-sync.v1.json` | `/device/sync` response |
+| `device-ack.v1.json` | `/device/ack` request |
+
+UI node types (R-03) and their allowed props are defined in `ui-tree.v1.json` `$defs`. Limits: depth ≤ 32,
+watch ≤ 500 nodes / 256 KiB serialized, phone ≤ 2000 nodes. Handler props (`onPress`, `onChange`, `onSubmit`,
+`onToggle`) carry opaque string tokens `h<digits>`.
+
+### 6.1 Guest ↔ host bridge (what every runtime implements: browser preview, Swift, Kotlin, Go tests)
+
+The guest bundle is an IIFE that assigns `globalThis.__smushApp = { kind: "script"|"react", default: <fn|Component> }`.
+The host provides exactly these globals before evaluating the bundle (nothing else: no fetch, no DOM, no std/os):
+
+```
+__smushHost.post(json: string): void          // guest -> host messages (bridge requests, ui commits, logs)
+__smushHost.now(): number                     // ms epoch (deterministic in tests)
+setTimeout / clearTimeout                     // host-implemented, bounded (max 256 pending)
+console.log/info/warn/error                   // routed to app log ring, bounded
+```
+
+The host delivers messages to the guest by calling `globalThis.__smushGuest.receive(json: string)` and then
+draining pending jobs with a deadline. `@smush/runtime` installs `__smushGuest` and owns the event pump.
+
+Guest → host message union (`type` field): `bridge.request` (bridge-request.v1), `ui.commit` (ui-tree.v1),
+`log` `{level,message}`, `ready` `{entryKind}`, `fatal` `{message,stack?}`.
+Host → guest: `bridge.response` (bridge-response.v1), `ui.event` (ui-event.v1), `lifecycle` `{phase:"start"|"resume"|"suspend"|"stop"}`.
+
+Every message is a JSON string ≤ 1 MiB; hosts reject larger, cyclic, NaN/Infinity. Fixtures for every message
+type live in `protocol/fixtures/bridge/*.json` and `protocol/fixtures/ui/*.json`; all four runtimes test against them.
+
+## 7. TypeScript packages
+
+| Package | Depends on | Exports |
+|---|---|---|
+| `@smush/protocol` | – | generated types from schemas (`src/generated/`), constants, `validateTree()`, error codes |
+| `@smush/runtime` | protocol | `installGuest()`, bridge `call(method, args, {version,timeoutMs})`, event pump, timers shim |
+| `@smush/ui` | protocol, runtime | `node(type, props, children?)`, `ui.createRoot()`, `root.render(node)`, handler table |
+| `@smush/sdk` | protocol, runtime | namespaces `device, capabilities, config, ui(delegates), navigation, apps, storage, db, files, voice, connections, backend, jobs, ai, outbox, haptics, notifications, permissions, log` |
+| `@smush/react` | ui, react, react-reconciler | host components `Screen, VStack, …`, `mount(Component)` |
+| `@smush/preview` | protocol | browser host: QuickJS-NG VM in a Worker, DOM renderer, fake capability providers, debug snapshot API |
+| `@smush/server` | protocol | backend handler types `handle(request, context)`, `ctx.db`, `ctx.log` |
+| `@smush/client` | protocol | Node control-plane client (fetch) |
+| `@smush/testing` | protocol, runtime | `createMockHost()`, capability fakes, fixture loaders (never bundled into apps) |
+| `@smush/create-app` | client | thin wrapper that shells `smush init` with argument validation |
+
+Every package: `"private": true`, `"type": "module"`, `exports` with `types` + `import` → `dist/`, `build` = `tsc -p tsconfig.build.json`,
+`typecheck` = `tsc --noEmit`, `test` = `vitest run`. Source in `src/`, tests in `test/*.test.ts`. `workspace:*` deps.
+No DOM lib in protocol/runtime/ui/sdk/react/server (tsconfig `lib: ["ES2022"]`).
+
+## 8. Build pipeline (internal/build)
+
+`smush build --project DIR` → read `smush.toml` → validate → esbuild Go API: `Bundle:true, Format:IIFE,
+Platform:neutral, Target:ES2020, MainFields:["module","main"], Conditions:["smush","import"], Write:false,
+Metafile:true, LegalComments:none, Charset:UTF8, JSX: automatic, JSXImportSource:"react"`. A synthetic entry wraps the user entry:
+`import * as m from "<entry>"; globalThis.__smushApp = {kind: "<entry_kind>", default: m.default};`.
+Resolution: `@smush/*` resolves to the SDK kit (`node_modules/@smush/*` in the project). Import policy rejects
+Node builtins (`fs`, `node:*`, …), dynamic `import()` of non-literal, `.node` files, and packages outside the
+lockfile. Output: bundle bytes (deterministic), metafile report, dependency report. Then `releases` turns it into
+a generation (objects + manifest + signature).
+
+## 9. Preview isolation (W-02, SEC-04)
+
+`smush serve` opens two listeners: admin `127.0.0.1:8080` and preview origin `127.0.0.1:8081`
+(`--preview-listen`). The preview origin serves only `@smush/preview` static assets with CSP
+`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'`
+and no cookies. The console embeds it in `<iframe sandbox="allow-scripts">` and sends the bundle + fixtures by
+`postMessage` with an origin check on both sides. The preview never calls the admin API.
+Semantic debug (`smush ui snapshot|tap|…`) goes CLI → admin API (`/api/v1/preview/sessions/{id}/commands`) →
+console page (long-poll) → postMessage → preview → result back. For headless CLI use, `smush preview start`
+drives the console page with Playwright when available, else returns `UNAVAILABLE` with a remedy.
+
+## 10. Ports for tests and workers
+
+Workers pick random ports in 9000–9999. CI uses 18080/18081.
+
+## 11. Native clients
+
+Shared C engine: QuickJS-NG amalgamation fetched by `scripts/fetch-quickjs.sh` into `engines/quickjs/src/`
+(gitignored) and verified against the sha256 in `engines/quickjs/VERSION`.
+Apple: `clients/apple/project.yml` (XcodeGen, generated in CI), SwiftPM package `Packages/SmushCore` with targets
+`CQuickJS` (C, the amalgamation + `smush_shim.c`), `SmushCore` (API client, crypto, storage, runtime, renderer
+model), app targets `SmushWatch` (watchOS 10) and `SmushPhone` (iOS 17), SwiftUI.
+Android: `clients/android` Gradle (Kotlin DSL, version catalog), module `quickjs` (NDK CMake + JNI shim
+`smush_jni.c`), module `app` (Compose, minSdk 26). Both implement §6.1 and run the shared fixtures.

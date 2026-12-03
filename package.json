@@ -1,0 +1,25 @@
+{
+  "name": "smush-monorepo",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "engines": { "node": ">=26.0.0" },
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 --filter './packages/*' --filter ./web run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r --filter './packages/*' --filter ./web --filter ./tooling run test",
+    "lint": "eslint .",
+    "test:e2e": "pnpm --filter ./web run test:e2e",
+    "sdk:generate": "pnpm --filter ./tooling run sdk:generate",
+    "sdk:check": "pnpm --filter ./tooling run sdk:check",
+    "sdk:pack": "pnpm --filter ./tooling run sdk:pack"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

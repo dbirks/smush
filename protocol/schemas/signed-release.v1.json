@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/signed-release.v1.json",
+  "title": "SignedRelease",
+  "description": "What devices receive in /device/sync: manifest JSON text exactly as signed, plus detached signature.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest", "signature", "keyId", "alg"],
+  "properties": {
+    "manifest": { "type": "string", "description": "RFC 8785 canonical JSON text of manifest.v1; verify signature over its UTF-8 bytes BEFORE parsing" },
+    "signature": { "type": "string", "description": "base64 (std, padded) Ed25519 signature" },
+    "keyId": { "type": "string" },
+    "alg": { "const": "Ed25519" }
+  }
+}

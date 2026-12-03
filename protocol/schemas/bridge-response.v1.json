@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/bridge-response.v1.json",
+  "title": "BridgeResponse",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "requestId", "ok", "result"],
+      "properties": {
+        "v": { "const": 1 },
+        "requestId": { "type": "string" },
+        "ok": { "const": true },
+        "result": {}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "requestId", "ok", "error"],
+      "properties": {
+        "v": { "const": 1 },
+        "requestId": { "type": "string" },
+        "ok": { "const": false },
+        "error": { "$ref": "error.v1.json" }
+      }
+    }
+  ]
+}

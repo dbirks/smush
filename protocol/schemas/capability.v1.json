@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/capability.v1.json",
+  "title": "CapabilityNamespaceFile",
+  "description": "One file per SDK namespace in protocol/capabilities/<namespace>.json (SDK-03).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["namespace", "description", "methods"],
+  "properties": {
+    "namespace": { "type": "string", "pattern": "^[a-z][a-zA-Z]*$" },
+    "description": { "type": "string" },
+    "methods": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Method" } }
+  },
+  "$defs": {
+    "Method": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "grant", "targets", "location", "interaction", "offline", "timeoutMs", "input", "output", "errors", "sensitive", "idempotent", "description"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-zA-Z]*\\.[a-z][a-zA-Z]*$" },
+        "version": { "type": "integer", "minimum": 1 },
+        "grant": { "type": ["string", "null"], "description": "grant id required, or null when always allowed (e.g. log.info)" },
+        "targets": { "type": "array", "uniqueItems": true, "items": { "enum": ["watchos", "ios", "android", "preview"] } },
+        "location": { "enum": ["device", "server", "preview"] },
+        "interaction": { "enum": ["query", "mutation", "user-initiated"] },
+        "offline": { "enum": ["works", "queued", "unavailable", "platform-dependent"] },
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "input": { "type": "object", "description": "inline JSON Schema for args" },
+        "output": { "description": "inline JSON Schema for result" },
+        "errors": { "type": "array", "uniqueItems": true, "items": { "enum": ["UNAVAILABLE", "DENIED", "OFFLINE", "QUOTA", "TIMEOUT", "INVALID_ARGUMENT", "CONFLICT", "STALE_REVISION", "INCOMPATIBLE", "INTERNAL", "NOT_FOUND", "CANCELLED"] } },
+        "sensitive": { "type": "boolean" },
+        "consent": { "type": "string", "description": "user consent required, e.g. 'os-microphone'" },
+        "idempotent": { "type": "boolean" },
+        "limits": { "type": "object", "description": "e.g. {maxBytes, maxPerMinute}" },
+        "description": { "type": "string" },
+        "examples": { "type": "array", "items": { "type": "object", "required": ["args"], "properties": { "args": {}, "result": {} } } },
+        "deprecated": { "type": "boolean" }
+      }
+    }
+  }
+}

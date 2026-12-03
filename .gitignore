@@ -1,0 +1,33 @@
+node_modules/
+dist/
+/bin/
+/smush
+*.test
+coverage/
+.smush-dev/
+smush-data/
+/tmp/
+*.log
+test-results/
+playwright-report/
+.playwright-cli/
+.vite/
+*.tsbuildinfo
+.DS_Store
+# native
+clients/android/.gradle/
+clients/android/build/
+clients/android/**/build/
+clients/android/local.properties
+clients/apple/**/*.xcodeproj/xcuserdata/
+clients/apple/DerivedData/
+clients/apple/.build/
+# never commit keys
+*.pem
+*.key
+*.p12
+*.mobileprovision
+.env
+.env.*
+# per-worker scratch
+.work-*/
