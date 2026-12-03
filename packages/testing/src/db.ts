@@ -1,0 +1,422 @@
+import { capabilityLimit, fail } from "./registry.js";
+import type { Fake } from "./host.js";
+
+/** Declared field of a mock collection (db.createCollection). */
+export interface FieldDecl {
+  name: string;
+  type: "string" | "number" | "integer" | "boolean" | "json" | "datetime";
+  indexed?: boolean;
+  required?: boolean;
+}
+
+export interface MockCollection {
+  name: string;
+  primaryKey: string;
+  fields: FieldDecl[];
+  version: number;
+  rows: Map<string, Record<string, unknown>>;
+}
+
+export interface WhereClause {
+  field: string;
+  op: "=" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "prefix";
+  value: unknown;
+}
+
+export interface OrderClause {
+  field: string;
+  dir?: "asc" | "desc";
+}
+
+const NAME_PATTERN = /^[a-z][A-Za-z0-9_]{0,63}$/u;
+const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/u;
+const DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/u;
+const DEFAULT_QUERY_LIMIT = 100;
+
+function asString(value: unknown): string {
+  return String(value);
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => deepEqual(item, b[index]));
+  }
+  if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+    const ka = Object.keys(a as object).sort();
+    const kb = Object.keys(b as object).sort();
+    return (
+      ka.length === kb.length &&
+      ka.every((key, index) => key === kb[index] && deepEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
+    );
+  }
+  return false;
+}
+
+/** `null` sorts before every value (SQLite ASC semantics); incomparable pairs return null. */
+function compareValues(a: unknown, b: unknown): number | null {
+  if (a === undefined || a === null || b === undefined || b === null) {
+    const an = a === undefined || a === null;
+    const bn = b === undefined || b === null;
+    if (an && bn) return 0;
+    return an ? -1 : 1;
+  }
+  if (typeof a === "number" && typeof b === "number") return a === b ? 0 : a < b ? -1 : 1;
+  if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
+  if (typeof a === "string" && typeof b === "string") return a === b ? 0 : a < b ? -1 : 1;
+  return null;
+}
+
+function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereClause[]): boolean {
+  for (const clause of clauses) {
+    const actual = record[clause.field];
+    switch (clause.op) {
+      case "=":
+        if (!deepEqual(actual ?? null, clause.value ?? null)) return false;
+        break;
+      case "!=":
+        if (deepEqual(actual ?? null, clause.value ?? null)) return false;
+        break;
+      case "in": {
+        if (!Array.isArray(clause.value)) fail("INVALID_ARGUMENT", `where op "in" needs an array value, got ${typeof clause.value}`);
+        if (!(clause.value as unknown[]).some((candidate) => deepEqual(actual ?? null, candidate ?? null))) return false;
+        break;
+      }
+      case "prefix": {
+        if (typeof actual !== "string" || typeof clause.value !== "string") return false;
+        if (!actual.startsWith(clause.value)) return false;
+        break;
+      }
+      default: {
+        // SQL-like three-valued logic: NULL never satisfies a comparison.
+        if (actual === undefined || actual === null || clause.value === undefined || clause.value === null) return false;
+        const order = compareValues(actual, clause.value);
+        if (order === null) return false;
+        if (clause.op === "<" && !(order < 0)) return false;
+        if (clause.op === "<=" && !(order <= 0)) return false;
+        if (clause.op === ">" && !(order > 0)) return false;
+        if (clause.op === ">=" && !(order >= 0)) return false;
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+function compareRecords(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+  orderBy: readonly OrderClause[],
+  primaryKey: string,
+): number {
+  for (const clause of orderBy) {
+    const order = compareValues(a[clause.field], b[clause.field]);
+    if (order === null) continue;
+    if (order !== 0) return clause.dir === "desc" ? -order : order;
+  }
+  const idA = asString(a[primaryKey] ?? "");
+  const idB = asString(b[primaryKey] ?? "");
+  return idA === idB ? 0 : idA < idB ? -1 : 1;
+}
+
+export function jsonBytes(value: unknown): number {
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? 0 : Buffer.byteLength(encoded, "utf8");
+}
+
+function checkFieldTypes(where: unknown): readonly WhereClause[] {
+  if (where === undefined) return [];
+  if (!Array.isArray(where)) fail("INVALID_ARGUMENT", "where must be an array of clauses");
+  return (where as unknown[]).map((raw) => {
+    const clause = raw as Partial<WhereClause>;
+    if (typeof clause?.field !== "string" || !NAME_PATTERN.test(clause.field)) {
+      fail("INVALID_ARGUMENT", `where clause field name is not a valid identifier: ${String(clause?.field)}`);
+    }
+    if (typeof clause.op !== "string" || !["=", "!=", "<", "<=", ">", ">=", "in", "prefix"].includes(clause.op)) {
+      fail("INVALID_ARGUMENT", `unsupported where op: ${String(clause.op)}`);
+    }
+    if (!("value" in clause)) fail("INVALID_ARGUMENT", `where clause ${clause.field} is missing its value`);
+    return { field: clause.field, op: clause.op as WhereClause["op"], value: clause.value };
+  });
+}
+
+function checkOrderBy(orderBy: unknown): readonly OrderClause[] {
+  if (orderBy === undefined) return [];
+  if (!Array.isArray(orderBy)) fail("INVALID_ARGUMENT", "orderBy must be an array of clauses");
+  return (orderBy as unknown[]).map((raw) => {
+    const clause = raw as Partial<OrderClause>;
+    if (typeof clause?.field !== "string" || !NAME_PATTERN.test(clause.field)) {
+      fail("INVALID_ARGUMENT", `orderBy field name is not a valid identifier: ${String(clause?.field)}`);
+    }
+    if (clause.dir !== undefined && clause.dir !== "asc" && clause.dir !== "desc") {
+      fail("INVALID_ARGUMENT", `unsupported orderBy direction: ${String(clause.dir)}`);
+    }
+    return { field: clause.field, ...(clause.dir ? { dir: clause.dir } : {}) };
+  });
+}
+
+function parseCursor(cursor: unknown): number {
+  if (cursor === undefined) return 0;
+  if (typeof cursor !== "string" || !/^c\d+$/u.test(cursor)) {
+    fail("INVALID_ARGUMENT", `unrecognised cursor: ${String(cursor)}`);
+  }
+  return Number(cursor.slice(1));
+}
+
+/** Registry-shaped description of one collection. */
+export function describe(collection: MockCollection): {
+  name: string;
+  primaryKey: string;
+  fields: FieldDecl[];
+  recordCount: number;
+} {
+  return {
+    name: collection.name,
+    primaryKey: collection.primaryKey,
+    fields: collection.fields.map((field) => ({ ...field })),
+    recordCount: collection.rows.size,
+  };
+}
+
+function valueMatchesDecl(value: unknown, decl: FieldDecl): boolean {
+  switch (decl.type) {
+    case "string":
+      return typeof value === "string";
+    case "datetime":
+      return typeof value === "string" && DATETIME_PATTERN.test(value);
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "json":
+      return value === null || typeof value === "object";
+  }
+}
+
+/** Validate a record (or patch) against the declared schema; throws INVALID_ARGUMENT. */
+function validateRecord(collection: MockCollection, record: Record<string, unknown>, partial: boolean): void {
+  if (record === null || typeof record !== "object" || Array.isArray(record)) {
+    fail("INVALID_ARGUMENT", `${collection.name}: record must be an object`);
+  }
+  const declared = new Map(collection.fields.map((field) => [field.name, field]));
+  for (const key of Object.keys(record)) {
+    if (key === collection.primaryKey && !declared.has(key)) continue;
+    const decl = declared.get(key);
+    if (decl === undefined) fail("INVALID_ARGUMENT", `${collection.name}: undeclared field "${key}"`);
+    const value = record[key];
+    if (value === undefined || value === null) {
+      if (!partial && decl.required === true) fail("INVALID_ARGUMENT", `${collection.name}: required field "${key}" is missing`);
+      continue;
+    }
+    if (!valueMatchesDecl(value, decl)) {
+      fail("INVALID_ARGUMENT", `${collection.name}: field "${key}" is not of declared type ${decl.type}`);
+    }
+  }
+  if (!partial) {
+    for (const decl of collection.fields) {
+      if (decl.required === true && !(decl.name in record)) {
+        fail("INVALID_ARGUMENT", `${collection.name}: required field "${decl.name}" is missing`);
+      }
+    }
+  }
+}
+
+export interface DbState {
+  collections: Map<string, MockCollection>;
+}
+
+interface CollectionSnapshot {
+  rows: [string, Record<string, unknown>][];
+  version: number;
+}
+
+/**
+ * `db.*` fakes: typed collections with validated records, filters (`=`,`!=`,`<`,`<=`,`>`,`>=`,`in`,`prefix`),
+ * ordering, limit + cursor pagination, and an atomic `db.transaction` that rolls every op back on failure.
+ */
+export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
+  const state: DbState = { collections: new Map<string, MockCollection>() };
+  const maxCollections = () => capabilityLimit("db.createCollection", "maxCollections", 64);
+
+  function need(collection: unknown): MockCollection {
+    const name = asString(collection);
+    const found = state.collections.get(name);
+    if (found === undefined) fail("NOT_FOUND", `collection "${name}" is not declared`);
+    return found;
+  }
+
+  function page(records: Record<string, unknown>[], limit: number, offset: number): Record<string, unknown> {
+    const slice = records.slice(offset, offset + limit);
+    const next = offset + slice.length;
+    const result: Record<string, unknown> = { records: slice.map((row) => ({ ...row })), truncated: next < records.length };
+    if (next < records.length) result["nextCursor"] = `c${String(next)}`;
+    return result;
+  }
+
+  /** One op of db.transaction; returns an undo closure. Throws to roll the batch back. */
+  function applyOp(op: Record<string, unknown>): void {
+    const kind = op["op"];
+    const collection = need(op["collection"]);
+    if (kind === "insert") {
+      const record = op["record"];
+      if (record === null || typeof record !== "object" || Array.isArray(record)) {
+        fail("INVALID_ARGUMENT", `${collection.name}: insert needs a record object`);
+      }
+      const value = record as Record<string, unknown>;
+      validateRecord(collection, value, false);
+      const id = asString(value[collection.primaryKey]);
+      if (!ID_PATTERN.test(id)) fail("INVALID_ARGUMENT", `${collection.name}: invalid primary key ${id}`);
+      if (collection.rows.has(id)) fail("CONFLICT", `${collection.name}: record ${id} already exists`);
+      collection.rows.set(id, { ...value });
+      return;
+    }
+    if (kind === "update") {
+      const id = asString(op["id"]);
+      const patch = op["patch"];
+      if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
+        fail("INVALID_ARGUMENT", `${collection.name}: update needs a patch object`);
+      }
+      if (Object.keys(patch as object).includes(collection.primaryKey)) {
+        fail("CONFLICT", `${collection.name}: the primary key "${collection.primaryKey}" is immutable`);
+      }
+      validateRecord(collection, patch as Record<string, unknown>, true);
+      const row = collection.rows.get(id);
+      if (row === undefined) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
+      Object.assign(row, patch);
+      return;
+    }
+    if (kind === "delete") {
+      const id = asString(op["id"]);
+      if (!collection.rows.delete(id)) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
+      return;
+    }
+    fail("INVALID_ARGUMENT", `unsupported transaction op: ${String(kind)}`);
+  }
+
+  const fakes: Record<string, Fake> = {
+    "db.collections": () => [...state.collections.values()].sort((a, b) => a.name.localeCompare(b.name)).map(describe),
+
+    "db.createCollection": (args) => {
+      const name = asString(args["name"]);
+      if (!NAME_PATTERN.test(name)) fail("INVALID_ARGUMENT", `collection name is not a valid identifier: ${name}`);
+      const declared = new Set<string>();
+      const fields: FieldDecl[] = [];
+      for (const [fieldName, raw] of Object.entries((args["fields"] ?? {}) as Record<string, Record<string, unknown>>)) {
+        if (!NAME_PATTERN.test(fieldName)) fail("INVALID_ARGUMENT", `field name is not a valid identifier: ${fieldName}`);
+        const type = raw?.["type"];
+        if (type !== "string" && type !== "number" && type !== "integer" && type !== "boolean" && type !== "json" && type !== "datetime") {
+          fail("INVALID_ARGUMENT", `field ${fieldName} needs a supported type`);
+        }
+        const decl: FieldDecl = {
+          name: fieldName,
+          type,
+          ...(raw["indexed"] === true ? { indexed: true } : {}),
+          ...(raw["required"] === true ? { required: true } : {}),
+        };
+        declared.add(fieldName);
+        fields.push(decl);
+      }
+      if (fields.length > capabilityLimit("db.createCollection", "maxFields", 64)) {
+        fail("INVALID_ARGUMENT", `at most ${String(capabilityLimit("db.createCollection", "maxFields", 64))} fields are allowed`);
+      }
+      const primaryKey = args["primaryKey"] === undefined ? "id" : asString(args["primaryKey"]);
+      if (!NAME_PATTERN.test(primaryKey)) fail("INVALID_ARGUMENT", `primary key name is not a valid identifier: ${primaryKey}`);
+      if (!declared.has(primaryKey)) fail("INVALID_ARGUMENT", `primary key "${primaryKey}" must be declared as a field`);
+      if (state.collections.size >= maxCollections()) {
+        fail("QUOTA", `at most ${String(maxCollections())} collections are allowed`);
+      }
+      if (state.collections.has(name)) fail("CONFLICT", `collection "${name}" already exists`);
+      state.collections.set(name, { name, primaryKey, fields, version: 1, rows: new Map() });
+      return { name, created: true, version: 1 };
+    },
+
+    "db.insert": (args) => {
+      const collection = need(args["collection"]);
+      const record = args["record"];
+      if (record === null || typeof record !== "object" || Array.isArray(record)) {
+        fail("INVALID_ARGUMENT", `${collection.name}: insert needs a record object`);
+      }
+      const value = record as Record<string, unknown>;
+      validateRecord(collection, value, false);
+      const id = asString(value[collection.primaryKey]);
+      if (!ID_PATTERN.test(id)) fail("INVALID_ARGUMENT", `${collection.name}: invalid primary key ${id}`);
+      if (collection.rows.has(id)) fail("CONFLICT", `${collection.name}: record ${id} already exists`);
+      collection.rows.set(id, { ...value });
+      return { id, created: true };
+    },
+
+    "db.query": (args) => {
+      const collection = need(args["collection"]);
+      const where = checkFieldTypes(args["where"]);
+      const orderBy = checkOrderBy(args["orderBy"]);
+      const limit = args["limit"] === undefined ? DEFAULT_QUERY_LIMIT : Number(args["limit"]);
+      if (!Number.isInteger(limit) || limit < 1) fail("INVALID_ARGUMENT", "limit must be a positive integer");
+      const maxLimit = capabilityLimit("db.query", "maxLimit", 500);
+      if (limit > maxLimit) fail("INVALID_ARGUMENT", `limit may not exceed ${String(maxLimit)}`);
+      const offset = parseCursor(args["cursor"]);
+      let rows = [...collection.rows.values()];
+      if (where.length > 0) rows = rows.filter((row) => matchesWhere(row, where));
+      if (orderBy.length > 0) rows.sort((a, b) => compareRecords(a, b, orderBy, collection.primaryKey));
+      return page(rows, limit, offset);
+    },
+
+    "db.update": (args) => {
+      const collection = need(args["collection"]);
+      const id = asString(args["id"]);
+      const patch = args["patch"];
+      if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
+        fail("INVALID_ARGUMENT", `${collection.name}: update needs a patch object`);
+      }
+      if (Object.keys(patch as object).includes(collection.primaryKey)) {
+        fail("CONFLICT", `${collection.name}: the primary key "${collection.primaryKey}" is immutable`);
+      }
+      validateRecord(collection, patch as Record<string, unknown>, true);
+      const row = collection.rows.get(id);
+      if (row === undefined) return { id, updated: false };
+      Object.assign(row, patch);
+      return { id, updated: true };
+    },
+
+    "db.delete": (args) => {
+      const collection = need(args["collection"]);
+      const id = asString(args["id"]);
+      return { id, deleted: collection.rows.delete(id) };
+    },
+
+    "db.transaction": (args) => {
+      const ops = args["ops"];
+      if (!Array.isArray(ops) || ops.length === 0) fail("INVALID_ARGUMENT", "ops must be a non-empty array");
+      if (ops.length > capabilityLimit("db.transaction", "maxOps", 200)) fail("INVALID_ARGUMENT", "too many ops in one transaction");
+      // Snapshot the affected collections first: any failure rolls the whole batch back.
+      const snapshot = new Map<string, CollectionSnapshot>();
+      for (const raw of ops as Record<string, unknown>[]) {
+        const name = asString(raw?.["collection"]);
+        const collection = state.collections.get(name);
+        if (collection === undefined) fail("NOT_FOUND", `collection "${name}" is not declared`);
+        if (!snapshot.has(name)) {
+          snapshot.set(name, {
+            version: collection.version,
+            rows: [...collection.rows.entries()].map(([id, row]) => [id, structuredClone(row)] as [string, Record<string, unknown>]),
+          });
+        }
+      }
+      try {
+        for (const raw of ops as Record<string, unknown>[]) applyOp(raw);
+      } catch (err) {
+        for (const [name, copy] of snapshot) {
+          const collection = state.collections.get(name);
+          if (collection !== undefined) {
+            collection.rows = new Map(copy.rows.map(([id, row]) => [id, structuredClone(row)] as [string, Record<string, unknown>]));
+            collection.version = copy.version;
+          }
+        }
+        throw err;
+      }
+      return { applied: true, count: (ops as unknown[]).length };
+    },
+  };
+
+  return { fakes, state };
+}

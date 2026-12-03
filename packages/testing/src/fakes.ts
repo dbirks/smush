@@ -1,0 +1,421 @@
+import { capabilityLimit, fail } from "./registry.js";
+import type { Fake } from "./host.js";
+import { jsonBytes } from "./db.js";
+
+const KEY_PATTERN = /^[A-Za-z0-9_.:-]{1,256}$/u;
+const UUID_TAIL = (kind: string, n: number) => `${kind}${n.toString(16).padStart(11, "0")}`;
+/** Deterministic, schema-shaped UUID for jobs/outbox ids. */
+export function fakeUuid(kind: string, n: number): string {
+  return `00000000-0000-4000-8000-${UUID_TAIL(kind, n)}`;
+}
+
+function cursorOffset(cursor: unknown, what: string): number {
+  if (cursor === undefined) return 0;
+  if (typeof cursor !== "string" || !/^c\d+$/u.test(cursor)) fail("INVALID_ARGUMENT", `unrecognised ${what} cursor: ${String(cursor)}`);
+  return Number(cursor.slice(1));
+}
+
+// ---------------------------------------------------------------- storage
+
+export interface StorageState {
+  values: Map<string, unknown>;
+  quotaBytes: number;
+  usedBytes(): number;
+}
+
+function usedBytesOf(values: Map<string, unknown>): number {
+  let total = 0;
+  for (const value of values.values()) total += jsonBytes(value);
+  return total;
+}
+
+/** `storage.*` fakes with a byte quota and an all-or-nothing `storage.transaction`. */
+export function storageFakes(options: { quotaBytes?: number } = {}): {
+  fakes: Record<string, Fake>;
+  state: StorageState;
+} {
+  const values = new Map<string, unknown>();
+  const quotaBytes = options.quotaBytes ?? 1024 * 1024;
+  const maxValueBytes = capabilityLimit("storage.set", "maxValueBytes", 262144);
+  const state: StorageState = {
+    values,
+    quotaBytes,
+    usedBytes: () => usedBytesOf(values),
+  };
+
+  function sizeOf(key: string, value: unknown): number {
+    const bytes = jsonBytes(value);
+    if (bytes > maxValueBytes) fail("QUOTA", `storage: value for "${key}" is ${String(bytes)} bytes, over the per-value limit of ${String(maxValueBytes)}`);
+    return bytes;
+  }
+
+  function checkQuota(nextValues: Map<string, unknown>): void {
+    const used = usedBytesOf(nextValues);
+    if (used > quotaBytes) fail("QUOTA", `storage: ${String(used)} bytes exceed the app quota of ${String(quotaBytes)}`);
+  }
+
+  function plan(ops: unknown): { op: string; key: string; value?: unknown }[] {
+    if (!Array.isArray(ops) || ops.length === 0) fail("INVALID_ARGUMENT", "storage.transaction: ops must be a non-empty array");
+    if (ops.length > capabilityLimit("storage.transaction", "maxOps", 100)) fail("INVALID_ARGUMENT", "storage.transaction: too many ops");
+    return (ops as Record<string, unknown>[]).map((raw) => {
+      const op = raw?.["op"];
+      const key = String(raw?.["key"] ?? "");
+      if (op !== "set" && op !== "delete") fail("INVALID_ARGUMENT", `storage.transaction: unsupported op ${String(op)}`);
+      if (!KEY_PATTERN.test(key)) fail("INVALID_ARGUMENT", `storage.transaction: invalid key ${key}`);
+      return { op, key, ...(op === "set" ? { value: raw["value"] } : {}) };
+    });
+  }
+
+  const fakes: Record<string, Fake> = {
+    "storage.get": ({ key }) => {
+      const name = String(key);
+      return values.has(name) ? { found: true, value: values.get(name) } : { found: false, value: null };
+    },
+    "storage.set": ({ key, value }) => {
+      const name = String(key);
+      const bytes = sizeOf(name, value);
+      const next = new Map(values);
+      next.set(name, value);
+      checkQuota(next);
+      values.clear();
+      for (const [k, v] of next) values.set(k, v);
+      return { applied: true, sizeBytes: bytes };
+    },
+    "storage.delete": ({ key }) => ({ deleted: values.delete(String(key)) }),
+    "storage.keys": ({ prefix = "", limit = 1000, cursor }) => {
+      if (typeof prefix !== "string" || !KEY_PATTERN.test(prefix)) fail("INVALID_ARGUMENT", `storage.keys: invalid prefix ${String(prefix)}`);
+      const max = Number(limit);
+      if (!Number.isInteger(max) || max < 1 || max > 1000) fail("INVALID_ARGUMENT", "storage.keys: limit must be 1..1000");
+      const offset = cursorOffset(cursor, "storage.keys");
+      const all = [...values.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const slice = all.slice(offset, offset + max);
+      const next = offset + slice.length;
+      return {
+        keys: slice,
+        truncated: next < all.length,
+        ...(next < all.length ? { cursor: `c${String(next)}` } : {}),
+      };
+    },
+    "storage.transaction": ({ ops }) => {
+      const steps = plan(ops);
+      const next = new Map(values);
+      for (const step of steps) {
+        if (step.op === "set") {
+          sizeOf(step.key, step.value);
+          next.set(step.key, step.value);
+        } else {
+          next.delete(step.key);
+        }
+      }
+      checkQuota(next); // throws before anything is applied
+      values.clear();
+      for (const [k, v] of next) values.set(k, v);
+      return { applied: true, count: steps.length };
+    },
+  };
+
+  return { fakes, state };
+}
+
+// ---------------------------------------------------------------- jobs
+
+export type JobState = "queued" | "queued_local" | "running" | "succeeded" | "failed" | "cancelled" | "blocked";
+
+export interface JobRecord {
+  id: string;
+  type: string;
+  state: JobState;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+  nextAttemptAt?: string;
+  error?: string;
+  input?: unknown;
+  idempotencyKey: string;
+}
+
+const TERMINAL: readonly JobState[] = ["succeeded", "failed"];
+
+export interface JobsState {
+  jobs: JobRecord[];
+}
+
+/** `jobs.*` fakes: submit is idempotent per `idempotencyKey`, cancel is CANCELLED-safe and CONFLICT on terminal. */
+export function jobsFakes(now: () => number, options: { maxPerHour?: number } = {}): {
+  fakes: Record<string, Fake>;
+  state: JobsState;
+} {
+  const jobs: JobRecord[] = [];
+  const byKey = new Map<string, JobRecord>();
+  let seq = 0;
+  const iso = () => new Date(now()).toISOString();
+
+  function projection(job: JobRecord): Record<string, unknown> {
+    return {
+      id: job.id,
+      type: job.type,
+      state: job.state,
+      attempts: job.attempts,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      ...(job.nextAttemptAt === undefined ? {} : { nextAttemptAt: job.nextAttemptAt }),
+      ...(job.error === undefined ? {} : { error: job.error }),
+    };
+  }
+
+  function need(id: unknown): JobRecord {
+    const job = jobs.find((row) => row.id === String(id));
+    if (job === undefined) fail("NOT_FOUND", `job ${String(id)} is unknown`);
+    return job;
+  }
+
+  const fakes: Record<string, Fake> = {
+    "jobs.submit": ({ type, input, idempotencyKey }) => {
+      const kind = String(type);
+      const key = String(idempotencyKey);
+      const payload = JSON.stringify(input ?? null);
+      const existing = byKey.get(key);
+      if (existing !== undefined) {
+        if (existing.type !== kind || JSON.stringify(existing.input ?? null) !== payload) {
+          fail("CONFLICT", `jobs.submit: idempotencyKey ${key} was already used for a different job`);
+        }
+        // A replay is not new work: it never consumes the hourly budget.
+        return { id: existing.id, state: existing.state, duplicate: true };
+      }
+      const limit = options.maxPerHour ?? capabilityLimit("jobs.submit", "maxPerHour", 200);
+      const hourAgo = now() - 3_600_000;
+      const recent = jobs.filter((job) => Date.parse(job.createdAt) >= hourAgo).length;
+      if (recent >= limit) fail("QUOTA", `jobs.submit: ${String(limit)} jobs per hour exceeded`);
+      seq += 1;
+      const stamp = iso();
+      const job: JobRecord = {
+        id: fakeUuid("1", seq),
+        type: kind,
+        state: "queued",
+        attempts: 0,
+        createdAt: stamp,
+        updatedAt: stamp,
+        input,
+        idempotencyKey: key,
+      };
+      jobs.push(job);
+      byKey.set(key, job);
+      return { id: job.id, state: job.state, duplicate: false };
+    },
+    "jobs.get": ({ id }) => projection(need(id)),
+    "jobs.list": ({ state, limit = 50, cursor }) => {
+      const max = Number(limit);
+      if (!Number.isInteger(max) || max < 1 || max > 200) fail("INVALID_ARGUMENT", "jobs.list: limit must be 1..200");
+      const offset = cursorOffset(cursor, "jobs.list");
+      const filter = state === undefined ? undefined : String(state);
+      if (filter !== undefined && !["queued", "queued_local", "running", "succeeded", "failed", "cancelled", "blocked"].includes(filter)) {
+        fail("INVALID_ARGUMENT", `jobs.list: unknown state filter ${filter}`);
+      }
+      const rows = jobs.filter((job) => filter === undefined || job.state === filter);
+      const slice = rows.slice(offset, offset + max);
+      const next = offset + slice.length;
+      return { jobs: slice.map(projection), ...(next < rows.length ? { nextCursor: `c${String(next)}` } : {}) };
+    },
+    "jobs.cancel": ({ id }) => {
+      const job = need(id);
+      if (TERMINAL.includes(job.state)) fail("CONFLICT", `job ${job.id} already ${job.state}`);
+      if (job.state !== "cancelled") {
+        job.state = "cancelled";
+        job.updatedAt = iso();
+      }
+      return { id: job.id, state: job.state };
+    },
+  };
+
+  return { fakes, state: { jobs } };
+}
+
+// ---------------------------------------------------------------- outbox
+
+export type OutboxStatus = "queued_local" | "queued" | "sending" | "delivered" | "failed" | "cancelled" | "blocked";
+
+export interface OutboxRecord {
+  id: string;
+  operation: string;
+  status: OutboxStatus;
+  attempts: number;
+  capturedAt: string;
+  target?: string;
+  error?: string;
+  payload?: unknown;
+  idempotencyKey: string;
+}
+
+const SETTLED: readonly OutboxStatus[] = ["delivered", "cancelled"];
+
+export interface OutboxState {
+  items: OutboxRecord[];
+}
+
+/** `outbox.*` fakes: enqueue is idempotent per `idempotencyKey`, retry/cancel follow the documented states. */
+export function outboxFakes(now: () => number, options: { maxItems?: number } = {}): {
+  fakes: Record<string, Fake>;
+  state: OutboxState;
+} {
+  const items: OutboxRecord[] = [];
+  const byKey = new Map<string, OutboxRecord>();
+  let seq = 0;
+  const iso = () => new Date(now()).toISOString();
+
+  function projection(item: OutboxRecord): Record<string, unknown> {
+    return {
+      id: item.id,
+      operation: item.operation,
+      status: item.status,
+      attempts: item.attempts,
+      capturedAt: item.capturedAt,
+      ...(item.target === undefined ? {} : { target: item.target }),
+      ...(item.error === undefined ? {} : { error: item.error }),
+    };
+  }
+
+  function need(id: unknown): OutboxRecord {
+    const item = items.find((row) => row.id === String(id));
+    if (item === undefined) fail("NOT_FOUND", `outbox item ${String(id)} is unknown`);
+    return item;
+  }
+
+  const fakes: Record<string, Fake> = {
+    "outbox.enqueue": ({ operation, payload, idempotencyKey, target }) => {
+      const key = String(idempotencyKey);
+      const kind = String(operation);
+      const bytes = jsonBytes(payload ?? null);
+      if (bytes > capabilityLimit("outbox.enqueue", "maxPayloadBytes", 262144)) {
+        fail("QUOTA", `outbox.enqueue: payload of ${String(bytes)} bytes exceeds the payload limit`);
+      }
+      const existing = byKey.get(key);
+      if (existing !== undefined) {
+        if (existing.operation !== kind || JSON.stringify(existing.payload ?? null) !== JSON.stringify(payload ?? null)) {
+          fail("CONFLICT", `outbox.enqueue: idempotencyKey ${key} was already used for a different operation`);
+        }
+        return { id: existing.id, status: existing.status };
+      }
+      if (items.length >= (options.maxItems ?? capabilityLimit("outbox.enqueue", "maxItems", 512))) fail("QUOTA", "outbox is full");
+      seq += 1;
+      const item: OutboxRecord = {
+        id: fakeUuid("2", seq),
+        operation: kind,
+        status: "queued_local",
+        attempts: 0,
+        capturedAt: iso(),
+        payload,
+        idempotencyKey: key,
+        ...(target === undefined ? {} : { target: String(target) }),
+      };
+      items.push(item);
+      byKey.set(key, item);
+      return { id: item.id, status: item.status };
+    },
+    "outbox.status": ({ id }) => {
+      if (id === undefined) {
+        return {
+          items: items.map(projection),
+          pending: items.filter((item) => !SETTLED.includes(item.status) && item.status !== "failed").length,
+        };
+      }
+      return { items: [projection(need(id))], pending: items.filter((item) => !SETTLED.includes(item.status) && item.status !== "failed").length };
+    },
+    "outbox.retry": ({ id }) => {
+      const item = need(id);
+      if (SETTLED.includes(item.status)) fail("CONFLICT", `outbox item ${item.id} is ${item.status} and cannot be retried`);
+      item.status = "sending";
+      item.attempts += 1;
+      delete item.error;
+      return { id: item.id, status: item.status };
+    },
+    "outbox.cancel": ({ id }) => {
+      const item = need(id);
+      if (item.status === "delivered") fail("CONFLICT", `outbox item ${item.id} was already delivered`);
+      if (item.status !== "cancelled") item.status = "cancelled";
+      return { id: item.id, status: item.status };
+    },
+  };
+
+  return { fakes, state: { items } };
+}
+
+// ---------------------------------------------------------------- voice
+
+export type DictationEntry =
+  | string
+  | { text: string; source?: "native" | "remote" | "typed" }
+  | { cancelled: true; source?: "native" | "remote" | "typed" }
+  | { error: { code: string; message: string } };
+
+export interface VoiceOptions {
+  dictation?: DictationEntry[];
+  recordings?: { text?: string; cancelled?: boolean; durationMs?: number; bytes?: number }[];
+}
+
+export interface Recording {
+  handle: string;
+  durationMs: number;
+  bytes: number;
+  text: string;
+}
+
+export interface VoiceState {
+  recordings: Recording[];
+  dictationScript: DictationEntry[];
+}
+
+const MAX_DICTATION_CHARS = 32768;
+
+/**
+ * `voice.*` fakes driven by a script. The script is consumed in order; every entry is either a spoken
+ * string, `{ text, source }`, an explicit `{ cancelled: true }`, or an error to surface. An exhausted
+ * (or empty) script answers `cancelled`, which is what a user who never spoke produces.
+ */
+export function voiceFakes(options: VoiceOptions = {}): { fakes: Record<string, Fake>; state: VoiceState } {
+  const script = [...(options.dictation ?? [])];
+  const recordingScript = [...(options.recordings ?? [])];
+  const recordings: Recording[] = [];
+  let handleSeq = 0;
+
+  function nextDictation(): Record<string, unknown> {
+    const entry = script.shift();
+    if (entry === undefined) return { cancelled: true, source: "typed" };
+    if (typeof entry === "string") {
+      if (entry.length > MAX_DICTATION_CHARS) fail("INVALID_ARGUMENT", `dictation text exceeds ${String(MAX_DICTATION_CHARS)} chars`);
+      return { cancelled: false, text: entry, source: "typed" };
+    }
+    if ("error" in entry) fail(entry.error.code, entry.error.message);
+    if ("cancelled" in entry) return { cancelled: true, source: entry.source ?? "typed" };
+    if (entry.text.length > MAX_DICTATION_CHARS) fail("INVALID_ARGUMENT", `dictation text exceeds ${String(MAX_DICTATION_CHARS)} chars`);
+    return { cancelled: false, text: entry.text, source: entry.source ?? "typed" };
+  }
+
+  const fakes: Record<string, Fake> = {
+    "voice.dictate": ({ maxSeconds }) => {
+      if (maxSeconds !== undefined && (typeof maxSeconds !== "number" || maxSeconds < 1 || maxSeconds > 120)) {
+        fail("INVALID_ARGUMENT", `voice.dictate: maxSeconds must be 1..120, got ${String(maxSeconds)}`);
+      }
+      return nextDictation();
+    },
+    "voice.record": () => {
+      const entry = recordingScript.shift();
+      if (entry === undefined || entry.cancelled === true) return { cancelled: true };
+      handleSeq += 1;
+      const recording: Recording = {
+        handle: `mockrec${String(handleSeq).padStart(4, "0")}`,
+        durationMs: entry.durationMs ?? 1000,
+        bytes: entry.bytes ?? 1024,
+        text: entry.text ?? "",
+      };
+      recordings.push(recording);
+      return { cancelled: false, handle: recording.handle, durationMs: recording.durationMs, bytes: recording.bytes };
+    },
+    "voice.transcribe": ({ handle }) => {
+      const recording = recordings.find((row) => row.handle === String(handle));
+      if (recording === undefined) fail("NOT_FOUND", `no recording with handle ${String(handle)}`);
+      return { text: recording.text, durationMs: recording.durationMs };
+    },
+  };
+
+  return { fakes, state: { recordings, dictationScript: script } };
+}
