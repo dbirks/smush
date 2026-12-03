@@ -11,19 +11,19 @@ import okhttp3.RequestBody.Companion.toRequestBody
 class ApiException(val status: Int, val code: String, val state: String?, message: String) : Exception(message)
 
 /** A client is bound to one HTTPS origin and one device key. */
-class ApiClient(private val base: String, private val key: KeyPair) {
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build()
+class ApiClient internal constructor(private val base: String, private val key: KeyPair, private val client: OkHttpClient, private val nowSeconds: () -> Long) {
+    constructor(base: String, key: KeyPair) : this(base, key, OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build(), { System.currentTimeMillis() / 1000 })
     @Volatile private var clockOffsetSeconds = 0L
     private fun updateClock(date: String?) {
         if (date == null) return
         val server = runCatching { java.time.ZonedDateTime.parse(date, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() }.getOrNull() ?: return
-        val offset = server - System.currentTimeMillis() / 1000
+        val offset = server - nowSeconds()
         require(offset in -300..300) { "Server clock differs by more than five minutes" }
         clockOffsetSeconds = offset
     }
     private fun execute(builder: Request.Builder, method: String, url: String, token: String?, proof: Boolean): okhttp3.Response {
         fun send(nonce: String?): okhttp3.Response {
-            if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, System.currentTimeMillis() / 1000 + clockOffsetSeconds, nonce))
+            if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, nowSeconds() + clockOffsetSeconds, nonce))
             return client.newCall(builder.build()).execute()
         }
         val first = send(null)

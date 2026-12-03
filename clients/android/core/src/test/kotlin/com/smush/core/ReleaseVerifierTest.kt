@@ -7,6 +7,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReleaseVerifierTest {
+    @Test fun restartAndCorruptionRecoverOnlyVerifiedReleases() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val root = java.nio.file.Files.createTempDirectory("smush-recovery")
+        val verifier = ReleaseVerifier(mapOf("key" to pair.public.encoded.takeLast(32).toByteArray()))
+        fun cache() = ReleaseCache(root, verifier)
+        fun stage(text: String): java.nio.file.Path {
+            val bytes = text.toByteArray()
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val manifest = """{"schemaVersion":1,"appId":"test.app","appUuid":"00000000-0000-0000-0000-000000000000","generation":1,"runtimeRange":"*","sdkVersion":"1.0.0","uiProtocolVersion":1,"targets":["android"],"entryKind":"script","entryObject":"sha256:$hash","entryBytes":${bytes.size},"assets":[],"requestedCapabilities":[],"storageSchemaVersion":0,"createdAt":"2026-01-01T00:00:00Z"}"""
+            val signer = Signature.getInstance("Ed25519"); signer.initSign(pair.private); signer.update(manifest.toByteArray())
+            cache().stage(SignedRelease(manifest, Base64.getEncoder().encodeToString(signer.sign()), "key", "Ed25519"), bytes)
+            return cache().beginBoot()
+        }
+        val first = stage("first")
+        cache().ready(1)
+        val second = stage("second")
+        assertEquals(first, cache().recover()) // process died before promotion
+        assertEquals(1L, cache().sequence())
+        stage("second")
+        cache().ready(2)
+        java.nio.file.Files.writeString(root.resolve("boot"), "interrupted") // death after journal rename
+        assertEquals(second, cache().recover())
+        assertEquals(2L, cache().sequence())
+        stage("third")
+        assertTrue(runCatching { cache().ready(2) }.isFailure)
+        cache().recover()
+        java.nio.file.Files.writeString(second, "corrupt")
+        assertEquals(first, cache().current())
+        java.nio.file.Files.writeString(first.parent.resolve("release.json"), "corrupt")
+        assertNull(cache().current())
+    }
     @Test fun cacheRejectsModifiedAssetsAndTraversal() {
         val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val asset = "image".toByteArray()

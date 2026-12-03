@@ -5,7 +5,6 @@ import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
 import java.security.MessageDigest
 import java.util.Base64
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 
@@ -121,29 +120,26 @@ class HostRepository(private val context: Context, private val renderCandidate: 
                 releaseCache.stage(release, bundle, assets)
                 ack("activating")
                 val candidate = releaseCache.beginBoot()
-                val rendered = CountDownLatch(1)
-                val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val health = BootHealth(renderCandidate)
+                val storage = AppStorage(context, id)
+                lateinit var dispatcher: HostBridge
                 val engine = QuickJsEngine { message ->
                     try {
                         val obj = Json.parseToJsonElement(message).jsonObject
-                        when (obj["type"]?.jsonPrimitive?.content) {
-                            "fatal" -> { failed.set(true); rendered.countDown() }
-                            "ui.commit" -> {
-                                val tree = Json.decodeFromJsonElement<UiTree>(obj.getValue("tree"))
-                                if (TreeValidator.validate(tree)) renderCandidate?.invoke(tree) { rendered.countDown() }
-                            }
-                        }
+                        if (obj["type"]?.jsonPrimitive?.content == "bridge.request") dispatcher.post(message)
+                        else health.message(message)
                     } catch (_: Exception) { /* Invalid guest messages never count as health. */ }
                 }
+                dispatcher = HostBridge(storage, { grants(id) }) { response -> runCatching { engine.deliver(response) } }
                 try {
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
-                        failed.set(true); rendered.countDown(); null
+                        health.fail(); null
                     }
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                     start.get(2, TimeUnit.SECONDS)
-                    check(rendered.await((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS) && !failed.get()) { "App did not render a valid UI within 2 seconds" }
+                    check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence)
-                } finally { engine.close() }
+                } finally { dispatcher.close(); engine.close(); storage.close() }
                 check(prefs.edit().putString("$id.name", manifest.displayName ?: manifest.appId).commit())
             } catch (e: Exception) {
                 val previous = releaseCache.recover()

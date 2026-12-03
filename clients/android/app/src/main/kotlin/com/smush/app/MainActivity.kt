@@ -143,7 +143,7 @@ class MainActivity : ComponentActivity() {
         val activity = this
         val storage = remember(appId) { AppStorage(this, appId) }
         val repository = remember(appId) { HostRepository(this) }
-        lateinit var dispatcher: BridgeDispatcher
+        lateinit var dispatcher: HostBridge
         val engine = remember(appId, source) { QuickJsEngine { message ->
             try {
                 val obj = Json.parseToJsonElement(message).jsonObject
@@ -154,9 +154,7 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) { activity.runOnUiThread { error = e.message } }
         } }
-        dispatcher = remember(engine) { BridgeDispatcher({
-            CapabilityBroker(storage, repository.grants(appId), { buildJsonObject { put("platform", "android") } }, {}, {})
-        }) { response -> runCatching { engine.deliver(response) } } }
+        dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }) { response -> runCatching { engine.deliver(response) } } }
         DisposableEffect(engine) {
             engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
             onDispose { dispatcher.close(); engine.close(); storage.close() }
