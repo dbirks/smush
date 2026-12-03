@@ -29,6 +29,14 @@ type Backend struct {
 	Kind   string `json:"kind"`
 	Object string `json:"object,omitempty"`
 	Image  string `json:"image,omitempty"`
+	// Jobs are the job kinds the backend implements (J-01, ARCHITECTURE §12).
+	Jobs []BackendJob `json:"jobs,omitempty"`
+}
+
+// BackendJob declares one app job kind (smush.toml [[backend.jobs]]).
+type BackendJob struct {
+	Type        string `json:"type"`
+	SafeToRetry bool   `json:"safeToRetry,omitempty"`
 }
 
 // Manifest is the unsigned release manifest (B-03, protocol/schemas/manifest.v1.json).
