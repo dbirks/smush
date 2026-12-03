@@ -27,6 +27,7 @@ class LauncherTwoAppsTest {
             compose.onNodeWithText("Test App B").performClick()
             compose.waitUntil(10000) { compose.onAllNodesWithTag("increment").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("increment").performClick()
+            compose.waitUntil(5000) { compose.onAllNodesWithText("1").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("1").assertExists()
             compose.onNodeWithText("Menu").performClick()
             compose.onNode(hasText("Apps") and hasClickAction()).performClick()

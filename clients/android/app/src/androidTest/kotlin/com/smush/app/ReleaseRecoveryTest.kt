@@ -26,8 +26,11 @@ internal class InstalledFixture {
     private val credentials = CredentialStore(context)
     private val previousCredentials = credentials.read()
     private val ids = mutableSetOf<String>()
-    private val keyId = "SOf2RF7Qf0uxhi0DAzDVzQ"
-    private val publicKey = "4Ry0YfM0Mbq/epICGG9BkHZdHiO0RYKpjdwyVvwYnRM="
+    // Throwaway test signing key: its private half was discarded after signing assets/recovery/*.json. To change a
+    // guest there, re-sign all three releases with a fresh Ed25519 key (keyId = base64url(sha256(pub)[:16])) and update
+    // these two constants and the copy in LauncherCrashRecoveryTest.
+    private val keyId = "f61sDfThDglWx5_JbjL60w"
+    private val publicKey = "1CZt8pXs7SneIcj8CiumMUBiQjjRZSLscdpZfOfGHbw="
     private val verifier = ReleaseVerifier(mapOf(keyId to Base64.getDecoder().decode(publicKey)))
 
     fun prepare() {

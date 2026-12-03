@@ -60,10 +60,7 @@ fun uiColor(token: String?): Color? {
     }
 }
 
-private fun argbColor(argb: Int): Color = Color(
-    (argb shr 24 and 0xFF) / 255f, (argb shr 16 and 0xFF) / 255f,
-    (argb shr 8 and 0xFF) / 255f, (argb and 0xFF) / 255f
-)
+internal fun argbColor(argb: Int): Color = Color(argb)
 
 private fun fontWeightOf(name: String?): FontWeight? = when (name) {
     "regular" -> FontWeight.Normal

@@ -37,7 +37,7 @@ class LauncherCrashRecoveryTest {
         fixture.prepare()
         fixture.install("b1")
         val key = assets.open("launcher/public.txt").bufferedReader().use { it.readText() }
-        CredentialStore(context).write("""{"server":"https://127.0.0.1:9","serverId":"fake-server","credentials":{"accessToken":"fake-access","refreshToken":"fake-refresh","deviceId":"fake-device","serverId":"fake-server","trustRoot":[{"keyId":"SOf2RF7Qf0uxhi0DAzDVzQ","publicKey":"4Ry0YfM0Mbq/epICGG9BkHZdHiO0RYKpjdwyVvwYnRM=","status":"active"},{"keyId":"fake-launcher-key","publicKey":"$key","status":"active"}]}}""")
+        CredentialStore(context).write("""{"server":"https://127.0.0.1:9","serverId":"fake-server","credentials":{"accessToken":"fake-access","refreshToken":"fake-refresh","deviceId":"fake-device","serverId":"fake-server","trustRoot":[{"keyId":"f61sDfThDglWx5_JbjL60w","publicKey":"1CZt8pXs7SneIcj8CiumMUBiQjjRZSLscdpZfOfGHbw=","status":"active"},{"keyId":"fake-launcher-key","publicKey":"$key","status":"active"}]}}""")
         val verifier = ReleaseVerifier(mapOf("fake-launcher-key" to Base64.getDecoder().decode(key)))
         val release = Json.decodeFromString<SignedRelease>(assets.open("launcher/crash.json").bufferedReader().use { it.readText() })
         val cache = ReleaseCache(root, verifier, appId = id)

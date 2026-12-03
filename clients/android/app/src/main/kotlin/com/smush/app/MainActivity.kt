@@ -215,7 +215,7 @@ class MainActivity : ComponentActivity() {
                     "bridge.request" -> dispatcher.post(message)
                     "fatal" -> fail(obj["message"]?.jsonPrimitive?.content ?: "App failed")
                     "ui.commit" -> {
-                        val candidate = Json.decodeFromJsonElement<UiTree>(obj.getValue("tree"))
+                        val candidate = decodeUiCommit(obj)
                         require(TreeValidator.validate(candidate)) { "Invalid UI tree" }
                         activity.runOnUiThread { if (active.get() && error == null) tree = candidate }
                     }
@@ -253,10 +253,26 @@ class MainActivity : ComponentActivity() {
             tree?.let { current ->
                 SideEffect { if (!bootComplete) { bootComplete = true; onHealthy?.invoke() } }
                 RenderTree(current, asset = { repository.asset(appId, it) }) { node, type, handler, payload ->
-                val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
+                val event = encodeUiEvent(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))
                 runCatching { engine.deliver(event.toString()).exceptionally { fail(it.message ?: "App event failed"); null } }
                     .onFailure { fail(it.message ?: "App event failed") }
             } } ?: ShellColumn { Text("Loading…") }
         }
+    }
+}
+
+/** Decode a guest `ui.commit`: the canonical shape is `{"type":"ui.commit","tree":{...}}` (packages/runtime wire.ts). */
+internal fun decodeUiCommit(obj: JsonObject): UiTree {
+    val raw = obj["tree"]?.takeUnless { it is JsonNull } ?: throw IllegalArgumentException("ui.commit without tree")
+    return Json.decodeFromJsonElement<UiTree>(raw)
+}
+
+/** Encode `ui.event` with both nested `event` (runtime) and flat fields (hand-written guests). */
+internal fun encodeUiEvent(event: UiEvent): JsonObject {
+    val encoded = Json.encodeToJsonElement(event).jsonObject
+    return buildJsonObject {
+        put("type", "ui.event")
+        encoded.forEach { (key, value) -> put(key, value) }
+        put("event", encoded)
     }
 }

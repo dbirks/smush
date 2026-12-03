@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -71,17 +72,17 @@ class RendererComposeTest {
                 node(
                     "root", "Screen", """{"title":"Styles"}""",
                     listOf(
-                        node("cap", "Text", """{"text":"caption text","style":{"fontSize":"caption"}}"""),
+                        node("cap", "Text", """{"text":"caption text","testId":"cap","style":{"fontSize":"caption"}}"""),
                         node(
                             "big", "Text",
-                            """{"text":"title text","lineLimit":1,"style":{"fontSize":"largeTitle","fontWeight":"bold","textAlign":"center","color":"#112233"}}"""
+                            """{"text":"title text","testId":"big","lineLimit":1,"style":{"fontSize":"largeTitle","fontWeight":"bold","textAlign":"center","color":"#112233"}}"""
                         )
                     )
                 )
             )
         )
-        compose.onNodeWithTag("cap").assertIsDisplayed()
-        compose.onNodeWithTag("big").assertIsDisplayed()
+        compose.onNodeWithTag("cap").assertIsDisplayed().assertTextEquals("caption text")
+        compose.onNodeWithTag("big").assertIsDisplayed().assertTextEquals("title text")
     }
 
     @Test fun buttonDisabledAndMissingHandlerStatesAreApplied() {

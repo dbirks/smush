@@ -3,6 +3,7 @@
   function render() {
     __smushHost.post(JSON.stringify({
       type: "ui.commit",
+      tree: {
       protocol: 1,
       instanceId: "raw-counter-1",
       revision: count,
@@ -21,6 +22,7 @@
             ]
           }
         ]
+      }
       }
     }));
   }
