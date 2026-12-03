@@ -373,7 +373,11 @@ class CapabilityBrokerTest {
     }
 
     @Test fun unsupportedMethodsAndMissingOutboxFailClosed() {
-        assertEquals("UNAVAILABLE", code { broker().call("files.list", args("""{}""")) })
+        // A registry method whose grant is missing is DENIED even if Android does not implement it (AC-27);
+        // with the grant held, an unimplemented method is UNAVAILABLE; an unknown method is UNAVAILABLE.
+        assertEquals("DENIED", code { broker().call("files.list", args("""{}""")) })
+        assertEquals("UNAVAILABLE", code { broker(grants = setOf("storage.files")).call("files.list", args("""{}""")) })
+        assertEquals("UNAVAILABLE", code { broker().call("nope.method", args("""{}""")) })
         assertEquals("UNAVAILABLE", code { broker(grants = setOf("outbox")).call("outbox.enqueue", args("""{}""")) })
     }
 }

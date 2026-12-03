@@ -51,7 +51,8 @@ private fun applyStorageOp(storage: KeyValueStorage, op: StorageOp) {
 
 /**
  * Guest capability dispatch for exactly one app install (K-01, K-03). Results follow the canonical
- * contracts in `protocol/capabilities` exactly; unknown methods and missing grants fail closed.
+ * contracts in `protocol/capabilities` exactly; methods with no registry record and missing grants
+ * fail closed (UNAVAILABLE and DENIED respectively, per AC-27).
  *
  * `config` answers `config.get` from the host's per-install cache (CFG-01); it is read on every call
  * so a sync that lands while the app runs takes effect on the next read, and the default serves the
@@ -68,11 +69,17 @@ class CapabilityBroker(
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
-        if (method !in SUPPORTED) throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available")
-        val grant = grantFor(method)
+        // AC-27 refusal order: (a) no registry record -> UNAVAILABLE, (b) registered but the grant is
+        // not held -> DENIED, (c) registered and permitted but not implemented on this host ->
+        // UNAVAILABLE, (d) otherwise dispatch. A missing grant is never reported as UNAVAILABLE.
+        if (!CapabilityRegistry.isRegistered(method)) {
+            throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available")
+        }
+        val grant = CapabilityRegistry.grantFor(method)
         if (grant != null && method !in grants && grant !in grants) {
             throw CapabilityException("DENIED", "Capability '$method' requires grant '$grant'")
         }
+        if (method !in SUPPORTED) throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available on this host")
         return when {
             method.startsWith("outbox.") -> (outbox ?: throw CapabilityException("UNAVAILABLE", "outbox is unavailable")).call(method, args)
             method.startsWith("log.") -> logResult(method, args)
@@ -265,17 +272,10 @@ class CapabilityBroker(
         )
 
         /**
-         * Registry-owned grant requirement (`grant` in protocol/capabilities): `device.*`, `log.*`,
-         * `config.get` and `haptics.play` carry `grant: null` and are always allowed, exactly like the
-         * server decision (`internal/permissions/grants.go`) and the Apple/preview hosts. Everything
-         * else stays default deny until its named grant is present.
+         * Methods this Android host implements; everything else in the registry is permitted (when its
+         * grant is held) but answered UNAVAILABLE. Grant requirements themselves come from
+         * [CapabilityRegistry], the generated mirror of `protocol/capabilities`.
          */
-        private fun grantFor(method: String): String? = when {
-            method.startsWith("outbox.") -> "outbox"
-            method.startsWith("storage.") -> "storage.local"
-            else -> null
-        }
-
         private fun String.matchesField(field: String): Boolean = when (field) {
             "platform" -> this in setOf("watchos", "ios", "android", "preview")
             "screenClass" -> this in setOf("compact", "regular")
