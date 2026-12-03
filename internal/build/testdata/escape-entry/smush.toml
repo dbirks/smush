@@ -1,0 +1,6 @@
+schema = 1
+id = "com.example.escape"
+name = "Escape"
+entry = "../outside.ts"
+entry_kind = "script"
+targets = ["preview"]

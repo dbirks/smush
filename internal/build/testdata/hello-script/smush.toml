@@ -1,0 +1,6 @@
+schema = 1
+id = "com.example.hello"
+name = "Hello"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["watchos", "ios", "android", "preview"]

@@ -1,0 +1,6 @@
+schema = 1
+name = "Bad"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["preview"]
+totally_unknown_key = 42

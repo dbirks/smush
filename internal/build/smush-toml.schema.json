@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/smush-toml.v1.json",
+  "title": "SmushToml",
+  "description": "smush.toml after TOML decoding (B-01).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "name", "entry", "entry_kind", "targets"],
+  "properties": {
+    "schema": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$", "maxLength": 128 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "entry": { "type": "string", "pattern": "^[A-Za-z0-9_./-]+\\.(ts|tsx|js|jsx)$" },
+    "entry_kind": { "enum": ["script", "react"] },
+    "targets": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["watchos", "ios", "android", "preview"] } },
+    "minimum_runtime": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+    "launcher": { "type": "boolean" },
+    "config_schema": { "type": "string", "description": "path to config.schema.json" },
+    "assets": { "type": "string", "description": "assets directory, default 'assets'" },
+    "backend": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["none", "external", "wasm-js", "oci"] },
+        "entry": { "type": "string" },
+        "image": { "type": "string" },
+        "connection": { "type": "string" }
+      }
+    },
+    "storage": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "schema_version": { "type": "integer", "minimum": 0 },
+        "collections": { "type": "string", "description": "path to collections.json" }
+      }
+    }
+  }
+}

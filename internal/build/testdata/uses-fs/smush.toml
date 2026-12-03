@@ -1,0 +1,6 @@
+schema = 1
+id = "com.example.usesfs"
+name = "UsesFs"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["preview"]

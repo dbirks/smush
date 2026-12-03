@@ -1,0 +1,15 @@
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      leftpad-lite:
+        specifier: 1.0.0
+        version: 1.0.0
+
+snapshots:
+
+  leftpad-lite@1.0.0:
+    resolution: {integrity: sha512-fakefakefakefakefakefakefakefakefakefakefakefakefakefakefakefakefakefakefakefake==}
+    engines: {node: '>=0.10'}

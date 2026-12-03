@@ -1,0 +1,6 @@
+schema = 1
+id = "com.example.dynamic"
+name = "Dynamic"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["preview"]
