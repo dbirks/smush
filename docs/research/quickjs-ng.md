@@ -128,6 +128,12 @@ Two more divergences that do not fit the two-column comparison above:
   closes the whole guest module (`driver.go:313`, `guest.go:29`). Array-method and other in-engine loops therefore
   run to the deadline instead of being interrupted at the next check, and memory-limit accounting on that build
   predates the 0.17.0 WASI fix. Same ES-subset concern as preview, but on the server side.
+* **Guest filesystem mutations on the server `wasm-js` backend (sandbox behaviour):** every write op reachable via
+  `import("qjs:os")` / `import("qjs:std")` (`os.mkdir`, `os.open` with write flags, `os.rename`, `os.remove`, `os.symlink`,
+  `std.open("w")`, `std.writeFile`) always fails at the nonexistent WASI deny mount — negative errno / `null` / throw,
+  never a documented success value and never a host write — because the module exports are sealed against replacement
+  or removal by lockdown (assignment, `defineProperty`, `delete`, `freeze` all rejected; `globalThis.os`/`std` are the
+  same sealed module namespace, ADR-0002); pinned by `internal/backend/wasm/fs_write_test.go`.
 
 ## Recommended action
 
