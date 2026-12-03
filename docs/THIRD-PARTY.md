@@ -327,6 +327,7 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 
 | Item | Version | License | Scope | Purpose |
 | --- | --- | --- | --- | --- |
+| framework:AppIntents | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:AppKit | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:Combine | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:CoreGraphics | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
@@ -360,4 +361,4 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 | --- | --- | --- | --- |
 | quickjs-ng | 0.18.0 | MIT | embedded JS engine, https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip (sha256-pinned, sources fetched not committed; license verified in fetched source at engines/quickjs/src/quickjs-amalgam.c:9 (MIT)) |
 
-Audit summary: 283 components (48 Go, 197 npm, 37 native/toolchain, 1 embedded engine), 27 recorded-only, 0 violations.
+Audit summary: 284 components (48 Go, 197 npm, 38 native/toolchain, 1 embedded engine), 28 recorded-only, 0 violations.

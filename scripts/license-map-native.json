@@ -205,6 +205,7 @@
     "licenseText": "https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html",
     "note": "System frameworks and libraries are provided by watchOS/iOS/macOS and the Xcode toolchain under Apple's SDK license; Smush links them dynamically and does not redistribute them. Xcode itself is licensed separately by Apple.",
     "frameworks": [
+      "AppIntents",
       "AppKit", "Combine", "CoreGraphics", "CryptoKit", "Foundation", "ImageIO",
       "Security", "SwiftUI", "UIKit", "WatchKit", "XCTest"
     ],

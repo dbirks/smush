@@ -56,6 +56,7 @@ Android (Gradle/Maven) dependencies shipped in the app:
   - org.jetbrains.kotlinx:kotlinx-serialization-json 1.13.0 — Apache-2.0 <https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json/1.13.0/kotlinx-serialization-json-1.13.0.pom>
 
 Apple system libraries and frameworks (platform-provided, linked dynamically, never redistributed):
+  - framework:AppIntents os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:AppKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:Combine os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:CoreGraphics os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
