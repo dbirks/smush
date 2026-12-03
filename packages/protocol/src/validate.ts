@@ -223,11 +223,63 @@ function serializedBytes(value: unknown): number | undefined {
   }
 }
 
+// Bound untrusted input before recursive schema evaluation or JSON serialization.
+function preflight(value: unknown, maxBytes: number, maxNodes?: number): ValidationResult {
+  try {
+    const active = new WeakSet<object>();
+    const stack: { value: unknown; depth: number; exit?: boolean; node?: boolean; children?: boolean; nodeDepth?: number }[] = [{ value, depth: 0 }];
+    let bytes = 0;
+    let nodes = 0;
+    while (stack.length > 0) {
+      const item = stack.pop()!;
+      const v = item.value;
+      if (item.exit) { active.delete(v as object); continue; }
+      if (item.depth > LIMITS.maxDepth * 3 + 8) throw new Error("maximum nesting depth exceeded");
+      if (item.node && (item.nodeDepth ?? 0) > LIMITS.maxDepth) throw new Error("maximum tree depth exceeded");
+      if (item.node && ++nodes > (maxNodes ?? Infinity)) throw new Error("nodes exceed maximum count");
+      if (v === null || typeof v !== "object") {
+        if (typeof v === "number" && !Number.isFinite(v)) throw new Error("non-finite number");
+        const encoded = JSON.stringify(v);
+        if (encoded !== undefined) bytes += utf8Length(encoded);
+      } else {
+        if (active.has(v)) throw new Error("cyclic reference");
+        active.add(v);
+        stack.push({ value: v, depth: item.depth, exit: true });
+        const record = v as Record<string, unknown>;
+        const keys = Object.keys(v);
+        bytes += 2 + Math.max(0, keys.length - 1);
+        for (const key of keys) {
+          if (!Array.isArray(v)) bytes += utf8Length(JSON.stringify(key)) + 1;
+          const child = record[key];
+          const isNode = key === "root" && item.depth === 0 || (Array.isArray(v) && item.children === true);
+          const childNodes = key === "children" && item.node === true;
+          const nodeDepth = key === "root" && item.depth === 0 ? 1 : item.children ? (item.nodeDepth ?? 0) + 1 : item.nodeDepth;
+          stack.push({ value: child, depth: item.depth + 1, node: isNode, children: childNodes, nodeDepth });
+        }
+      }
+      if (bytes > maxBytes) throw new Error("serialized bytes exceed maximum size");
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, errors: [{ path: "$", message: error instanceof Error ? error.message : "invalid input" }] };
+  }
+}
+
 /** Validate a full UI tree commit (ui-tree.v1) against a device profile (§6 limits). */
 export function validateTree(tree: unknown, profile: TreeProfile): ValidationResult {
+  try {
+    return validateTreeUnchecked(tree, profile);
+  } catch {
+    return { ok: false, errors: [{ path: "$", message: "invalid input" }] };
+  }
+}
+
+function validateTreeUnchecked(tree: unknown, profile: TreeProfile): ValidationResult {
   if (!isRecord(tree)) return { ok: false, errors: [{ path: "$", message: "tree must be an object" }] };
-  const errors: ValidationError[] = [...validateWithSchema(tree, UI_TREE, UI_TREE, ALL_SCHEMAS, "$")];
   const limits = profile === "watch" ? LIMITS.watch : LIMITS.phone;
+  const bounded = preflight(tree, limits.maxTreeBytes, limits.maxNodes);
+  if (!bounded.ok) return bounded;
+  const errors: ValidationError[] = [...validateWithSchema(tree, UI_TREE, UI_TREE, ALL_SCHEMAS, "$")];
   const size = serializedBytes(tree);
   if (size === undefined) {
     errors.push({ path: "$", message: "tree contains a cycle or a non-finite number" });
@@ -251,7 +303,17 @@ export function validateTree(tree: unknown, profile: TreeProfile): ValidationRes
 
 /** Validate a UI event (ui-event.v1), including payload shape per event type. */
 export function validateEvent(event: unknown): ValidationResult {
+  try {
+    return validateEventUnchecked(event);
+  } catch {
+    return { ok: false, errors: [{ path: "$", message: "invalid input" }] };
+  }
+}
+
+function validateEventUnchecked(event: unknown): ValidationResult {
   if (!isRecord(event)) return { ok: false, errors: [{ path: "$", message: "event must be an object" }] };
+  const bounded = preflight(event, LIMITS.maxMessageBytes);
+  if (!bounded.ok) return bounded;
   const errors: ValidationError[] = [...validateWithSchema(event, UI_EVENT, UI_EVENT, ALL_SCHEMAS, "$")];
   const eventType = event["eventType"];
   const handlerId = event["handlerId"];
@@ -278,13 +340,33 @@ export function validateEvent(event: unknown): ValidationResult {
 
 /** Validate a bridge request (bridge-request.v1). */
 export function validateBridgeRequest(request: unknown): ValidationResult {
+  try {
+    return validateBridgeRequestUnchecked(request);
+  } catch {
+    return { ok: false, errors: [{ path: "$", message: "invalid input" }] };
+  }
+}
+
+function validateBridgeRequestUnchecked(request: unknown): ValidationResult {
   if (!isRecord(request)) return { ok: false, errors: [{ path: "$", message: "request must be an object" }] };
+  const bounded = preflight(request, LIMITS.maxMessageBytes);
+  if (!bounded.ok) return bounded;
   return finish(validateWithSchema(request, BRIDGE_REQUEST, BRIDGE_REQUEST, ALL_SCHEMAS, "$"));
 }
 
 /** Validate a bridge response (bridge-response.v1) and ok/error consistency. */
 export function validateBridgeResponse(response: unknown): ValidationResult {
+  try {
+    return validateBridgeResponseUnchecked(response);
+  } catch {
+    return { ok: false, errors: [{ path: "$", message: "invalid input" }] };
+  }
+}
+
+function validateBridgeResponseUnchecked(response: unknown): ValidationResult {
   if (!isRecord(response)) return { ok: false, errors: [{ path: "$", message: "response must be an object" }] };
+  const bounded = preflight(response, LIMITS.maxMessageBytes);
+  if (!bounded.ok) return bounded;
   const errors: ValidationError[] = [...validateWithSchema(response, BRIDGE_RESPONSE, BRIDGE_RESPONSE, ALL_SCHEMAS, "$")];
   const status = response["ok"];
   if (status === true && !Object.prototype.hasOwnProperty.call(response, "result")) {

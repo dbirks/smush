@@ -101,6 +101,7 @@ export function createPreview(iframe: HTMLIFrameElement, previewOrigin: string):
   const readyListeners = new Set<() => void>();
 
   let nextDebugId = 1;
+  let transferId = 0;
   let readyFired = false;
   let disposed = false;
 
@@ -182,12 +183,25 @@ export function createPreview(iframe: HTMLIFrameElement, previewOrigin: string):
 
   return {
     load(options) {
-      postToFrame({
-        t: "load",
-        bundle: options.bundle,
-        manifest: options.manifest,
-        profile: options.profile,
-        fixtures: options.fixtures,
+      const bytes = new TextEncoder().encode(options.bundle);
+      if (bytes.byteLength > 10 * 1024 * 1024) throw new Error("Bundle exceeds 10 MiB");
+      const id = ++transferId;
+      void crypto.subtle.digest("SHA-256", bytes).then((digest) => {
+        if (disposed || id !== transferId) return;
+        const sha256 = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+        const chunks: string[] = [];
+        for (let start = 0; start < options.bundle.length;) {
+          let end = Math.min(start + 65536, options.bundle.length);
+          if (end < options.bundle.length && /[\uD800-\uDBFF]/.test(options.bundle[end - 1]!)) end--;
+          chunks.push(options.bundle.slice(start, end));
+          start = end;
+        }
+        for (const [index, data] of chunks.entries()) postToFrame({ t: "bundle.chunk", transferId: id, index, data });
+        postToFrame({ t: "load", transferId: id, chunks: chunks.length, sha256,
+          manifest: options.manifest, profile: options.profile, fixtures: options.fixtures });
+      }).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        for (const cb of fatalListeners) cb(message);
       });
     },
     sendEvent(event) {

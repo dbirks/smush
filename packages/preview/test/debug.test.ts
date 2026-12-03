@@ -37,6 +37,7 @@ describe("PreviewDebugger (W-03)", () => {
       onLog: () => {},
       onFatal: () => {},
     });
+    host.configure({ profile: "watch" });
     const dbg = new PreviewDebugger({ host });
     commitSampleTree(host, 1);
 
@@ -76,6 +77,7 @@ describe("PreviewDebugger (W-03)", () => {
       onLog: () => {},
       onFatal: () => {},
     });
+    host.configure({ profile: "watch" });
     const dbg = new PreviewDebugger({ host });
     commitSampleTree(host, 1);
 
@@ -110,6 +112,7 @@ describe("PreviewDebugger (W-03)", () => {
       onLog: () => {},
       onFatal: () => {},
     });
+    host.configure({ profile: "watch" });
     const dbg = new PreviewDebugger({ host });
 
     const res = await dbg.execute("eval", {
@@ -122,5 +125,21 @@ describe("PreviewDebugger (W-03)", () => {
 
     const loopRes = await dbg.execute("eval", { code: "while (true) {}" });
     expect(loopRes.ok).toBe(false);
+  });
+});
+
+describe("preview commit ordering", () => {
+  it("rejects older, replayed, and foreign commits and resets on replacement", () => {
+    const host = new PreviewHost({ deliverToGuest: () => {}, onTree: () => {}, onInvalidTree: () => {}, onLog: () => {}, onFatal: () => {} });
+    host.configure({ profile: "watch" });
+    commitSampleTree(host, 3);
+    commitSampleTree(host, 2);
+    commitSampleTree(host, 3);
+    const foreign = { ...commitSampleTree(host, 4), instanceId: "foreign", revision: 5 };
+    host.handleGuestMessage(JSON.stringify({ type: "ui.commit", tree: foreign }));
+    expect(host.getCurrentTree()?.revision).toBe(4);
+    host.configure({ profile: "watch" });
+    host.handleGuestMessage(JSON.stringify({ type: "ui.commit", tree: { ...foreign, revision: 1 } }));
+    expect(host.getCurrentTree()?.revision).toBe(1);
   });
 });

@@ -70,6 +70,7 @@ class SmushRoot implements Root {
 
   unmount(): void {
     this.mounted = false;
+    this.queue = Promise.resolve();
     this.table.clear();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
@@ -101,8 +102,15 @@ class SmushRoot implements Root {
   };
 
   private async invoke(entry: HandlerEntry, event: UiEvent): Promise<void> {
+    const current = this.table.lookUp(event.handlerId);
+    if (!this.mounted || event.instanceId !== getInstanceId() || current !== entry ||
+        !this.table.matches(entry, event) ||
+        (event.revision !== this.revisionValue && event.revision !== this.revisionValue - 1)) {
+      log("debug", `smush ui: stale handler ${event.handlerId}`);
+      return;
+    }
     try {
-      await entry.fn(event.payload);
+      await current.fn(event.payload);
     } catch (err) {
       // A handler error is never fatal for the runtime (SDK-02).
       const message = err instanceof Error ? err.message : String(err);

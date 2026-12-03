@@ -4,6 +4,17 @@ import { validateTree, validateEvent, validateBridgeRequest, validateBridgeRespo
 import { call } from "@smush/runtime";
 import { createMockHost } from "./index.js";
 
+function validateEnvelope(data: Record<string, unknown>): { ok: boolean } {
+  const keys = Object.keys(data);
+  switch (data["type"]) {
+    case "log": return { ok: keys.every(k => ["type", "level", "message"].includes(k)) && ["debug", "info", "warn", "error"].includes(String(data["level"])) && typeof data["message"] === "string" };
+    case "ready": return { ok: keys.every(k => ["type", "entryKind"].includes(k)) && ["script", "react"].includes(String(data["entryKind"])) };
+    case "fatal": return { ok: keys.every(k => ["type", "message", "stack"].includes(k)) && typeof data["message"] === "string" && (data["stack"] === undefined || typeof data["stack"] === "string") };
+    case "lifecycle": return { ok: keys.every(k => ["type", "phase"].includes(k)) && ["start", "resume", "suspend", "stop"].includes(String(data["phase"])) };
+    default: return { ok: false };
+  }
+}
+
 export interface ConformanceResult { id: string; passed: boolean; detail: string }
 export async function runConformance(fixturesDir: string): Promise<ConformanceResult[]> {
   const results: ConformanceResult[] = [];
@@ -12,7 +23,7 @@ export async function runConformance(fixturesDir: string): Promise<ConformanceRe
       const id = `${dir}/${name}`;
       try {
         const data = JSON.parse(await readFile(join(fixturesDir, dir, name), "utf8")) as Record<string, unknown>;
-        const verdict = dir === "ui" ? validateTree(data, "watch") : "eventType" in data ? validateEvent(data) : "method" in data ? validateBridgeRequest(data) : validateBridgeResponse(data);
+        const verdict = dir === "ui" ? validateTree(data, "watch") : "type" in data ? validateEnvelope(data) : "eventType" in data ? validateEvent(data) : "method" in data ? validateBridgeRequest(data) : validateBridgeResponse(data);
         const expected = !name.startsWith("invalid-");
         results.push({ id, passed: verdict.ok === expected, detail: `expected ${expected ? "valid" : "invalid"}, got ${verdict.ok ? "valid" : "invalid"}` });
       } catch (err) { results.push({ id, passed: false, detail: String(err) }); }

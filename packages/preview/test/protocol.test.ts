@@ -143,7 +143,7 @@ describe("message validation", () => {
     expect(
       validateParentToFrameMessage({
         t: "load",
-        bundle: "console.log('hi')",
+        transferId: 1, chunks: 1, sha256: "a".repeat(64),
         profile: "watch",
       }),
     ).not.toBeNull();

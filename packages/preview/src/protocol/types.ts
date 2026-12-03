@@ -185,11 +185,14 @@ export type DebugCommand =
 export type ParentToFrameMessage =
   | {
       t: "load";
-      bundle: string;
+      transferId: number;
+      chunks: number;
+      sha256: string;
       manifest?: PreviewManifest;
       profile: PreviewProfile;
       fixtures?: PreviewFixtures;
     }
+  | { t: "bundle.chunk"; transferId: number; index: number; data: string }
   | {
       t: "event";
       event: UiEvent;

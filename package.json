@@ -10,7 +10,7 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "pnpm -r --filter './packages/*' --filter ./web --filter ./tooling run test",
     "lint": "eslint .",
-    "test:e2e": "pnpm --filter ./web run test:e2e",
+    "test:e2e": "pnpm --filter ./web run test:e2e && pnpm --filter @smush/preview run test:e2e",
     "sdk:generate": "pnpm --filter ./tooling run sdk:generate",
     "sdk:check": "pnpm --filter ./tooling run sdk:check",
     "sdk:pack": "pnpm --filter ./tooling run sdk:pack"

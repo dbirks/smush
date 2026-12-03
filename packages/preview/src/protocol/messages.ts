@@ -190,12 +190,16 @@ export function validateParentToFrameMessage(raw: unknown): ParentToFrameMessage
 
   switch (raw["t"]) {
     case "load": {
-      if (typeof raw["bundle"] !== "string") return null;
+      if (!Number.isSafeInteger(raw["transferId"]) || !Number.isSafeInteger(raw["chunks"]) || (raw["chunks"] as number) < 0 || (raw["chunks"] as number) > 10240 || typeof raw["sha256"] !== "string" || !/^[a-f0-9]{64}$/.test(raw["sha256"])) return null;
       if (typeof raw["profile"] !== "string" || !PROFILES.has(raw["profile"] as PreviewProfile)) {
         return null;
       }
       if (raw["manifest"] !== undefined && !isPlainObject(raw["manifest"])) return null;
       if (raw["fixtures"] !== undefined && !isPlainObject(raw["fixtures"])) return null;
+      return raw as ParentToFrameMessage;
+    }
+    case "bundle.chunk": {
+      if (!assertJsonSafeAndSized(raw, 512 * 1024).ok || !Number.isSafeInteger(raw["transferId"]) || !Number.isSafeInteger(raw["index"]) || (raw["index"] as number) < 0 || typeof raw["data"] !== "string") return null;
       return raw as ParentToFrameMessage;
     }
     case "event": {

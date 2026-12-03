@@ -77,3 +77,32 @@ describe("SDK-02 counter example", () => {
     expect(host.commits()).toHaveLength(2);
   });
 });
+
+describe("queued event disposal", () => {
+  for (const action of ["remove", "replace", "unmount"] as const) {
+    it(`drops a queued handler after ${action}`, async () => {
+      const host = boot();
+      const root = ui.createRoot();
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      let calls = 0;
+      const first = () => blocked;
+      const second = () => { calls++; };
+      const render = (handler: () => void) => root.render(node("VStack", {}, [
+        node("Button", { label: "first", onPress: first, key: "first" }),
+        node("Button", { label: "second", onPress: handler, key: "second" }),
+      ]));
+      render(second);
+      host.tap({ handlerId: "h1", nodeId: "n0.k:first" });
+      host.tap({ handlerId: "h2", nodeId: "n0.k:second" });
+      await Promise.resolve();
+      if (action === "remove") root.render(node("VStack", {}, []));
+      else if (action === "replace") render(() => { calls += 10; });
+      else root.unmount();
+      release();
+      await flush();
+      expect(calls).toBe(0);
+      root.unmount();
+    });
+  }
+});

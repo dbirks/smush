@@ -289,3 +289,18 @@ describe("safeJson", () => {
     expect(isRecord(JSON.parse(safeJson(value)))).toBe(true);
   });
 });
+
+describe("bounded validation", () => {
+  it("rejects deeply nested, cyclic, large and wide inputs without throwing", () => {
+    let deep = node("leaf", "Text", { text: "x" });
+    for (let i = 0; i < 2000; i++) deep = node(`n${i}`, "VStack", {}, [deep]);
+    expect(validateTree(tree(deep), "phone").ok).toBe(false);
+    const cyclic: Record<string, unknown> = {}; cyclic["self"] = cyclic;
+    expect(validateTree(tree(cyclic), "phone").ok).toBe(false);
+    expect(validateTree(tree(node("root", "VStack", {}, Array.from({ length: 100000 }, (_, i) => node(`n${i}`, "Text", { text: "x" })))), "phone").ok).toBe(false);
+    expect(validateTree(tree(node("root", "Text", { text: "x".repeat(1100000) })), "phone").ok).toBe(false);
+    expect(validateEvent(cyclic).ok).toBe(false);
+    expect(validateBridgeRequest(cyclic).ok).toBe(false);
+    expect(validateBridgeResponse(cyclic).ok).toBe(false);
+  });
+});

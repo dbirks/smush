@@ -45,6 +45,7 @@ export class PreviewHost {
   private sim: SimSettings = {};
   private permissionOverrides = new Map<string, PermissionState>();
   private currentTree: UiTree | null = null;
+  private instanceId = "";
 
   constructor(callbacks: HostCallbacks) {
     this.callbacks = callbacks;
@@ -56,6 +57,7 @@ export class PreviewHost {
     manifest?: PreviewManifest;
     fixtures?: PreviewFixtures;
   }): void {
+    this.instanceId = "";
     this.profile = opts.profile;
     this.manifest = opts.manifest ?? {};
     this.fixtures = opts.fixtures ?? {};
@@ -149,6 +151,12 @@ export class PreviewHost {
           this.callbacks.onInvalidTree(errMsg);
           return;
         }
+        if ((this.instanceId !== "" && result.tree.instanceId !== this.instanceId) ||
+            (this.currentTree !== null && result.tree.revision <= this.currentTree.revision)) {
+          this.addLog("warn", "Rejected stale or foreign UI commit");
+          return;
+        }
+        this.instanceId = result.tree.instanceId;
         this.currentTree = result.tree;
         this.callbacks.onTree(result.tree);
         return;

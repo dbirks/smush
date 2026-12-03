@@ -52,3 +52,7 @@ Rules:
 
 `storage.get` args `{key:"counter"}` and result `{found:true,value:7}` are fake
 values; they never refer to real user data.
+
+The `valid-*` and `invalid-*` log, ready, fatal, and lifecycle files contain full
+envelopes. Go, Swift, and Kotlin conformance runners must consume these vectors;
+coverage by those runners has not been established by the TypeScript run.

@@ -307,6 +307,8 @@ export function bootPreviewFrame(): void {
     }
   };
 
+  let transfer: { id: number; chunks: string[]; bytes: number } | null = null;
+  let transferGeneration = 0;
   window.addEventListener("message", (event: MessageEvent) => {
     if (!expectedParentOrigin) return;
     if (event.source !== window.parent) return;
@@ -315,14 +317,27 @@ export function bootPreviewFrame(): void {
     if (!msg) return;
 
     switch (msg.t) {
-      case "load":
-        void loadApp({
-          bundle: msg.bundle,
-          manifest: msg.manifest,
-          profile: msg.profile,
-          fixtures: msg.fixtures,
-        });
+      case "bundle.chunk": {
+        if (msg.index === 0) { transfer = { id: msg.transferId, chunks: [], bytes: 0 }; transferGeneration++; }
+        if (!transfer || transfer.id !== msg.transferId || msg.index !== transfer.chunks.length) { transfer = null; return; }
+        transfer.bytes += new TextEncoder().encode(msg.data).byteLength;
+        if (transfer.bytes > 10 * 1024 * 1024) { transfer = null; return; }
+        transfer.chunks.push(msg.data);
         return;
+      }
+      case "load": {
+        const current = transfer;
+        transfer = null;
+        if ((!current && msg.chunks !== 0) || (current && (current.id !== msg.transferId || current.chunks.length !== msg.chunks))) return;
+        const generation = ++transferGeneration;
+        const bundle = current?.chunks.join("") ?? "";
+        void crypto.subtle.digest("SHA-256", new TextEncoder().encode(bundle)).then((digest) => {
+          const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+          if (generation !== transferGeneration || actual !== msg.sha256) return;
+          return loadApp({ bundle, manifest: msg.manifest, profile: msg.profile, fixtures: msg.fixtures });
+        }).catch(() => postToParent({ t: "fatal", message: "Bundle verification failed" }));
+        return;
+      }
       case "event":
         host.dispatchUiEvent(msg.event);
         return;
@@ -336,6 +351,8 @@ export function bootPreviewFrame(): void {
         });
         return;
       case "reset":
+        transfer = null;
+        transferGeneration++;
         debuggerApi.invalidateRefs();
         host.resetSession();
         if (lastLoaded) {
