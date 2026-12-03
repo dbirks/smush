@@ -52,7 +52,7 @@ var policyFilter = func() string {
 	}
 	b := "^(?:" + strings.Join(names, "|") + ")$"
 	d := "^(?:react-dom|react-native)(?:/.*)?$"
-	return strings.Join([]string{`^node:`, `^https?:`, `\.node$`, `^/`, b, d}, "|")
+	return strings.Join([]string{`^node:`, `^https?:`, `\.node$`, `^/`, `^\.`, b, d}, "|")
 }()
 
 var urlImportRE = regexp.MustCompile(`^https?://`)
@@ -72,8 +72,12 @@ func packageNameOf(path string) string {
 
 // policyPlugin returns the smush-policy esbuild plugin (B-02, PKG-04). It
 // rejects Node builtins, node:* specifiers, .node native addons, URL imports,
-// absolute imports outside the project, and denied packages.
+// relative or absolute imports that resolve outside the project directory, and
+// denied packages.
 func policyPlugin(root string) api.Plugin {
+	escape := func(p string) string {
+		return fmt.Sprintf("%q resolves outside the project directory; imports must stay inside the project.", p)
+	}
 	return api.Plugin{
 		Name: "smush-policy",
 		Setup: func(b api.PluginBuild) {
@@ -81,6 +85,20 @@ func policyPlugin(root string) api.Plugin {
 				var msg string
 				path := args.Path
 				switch {
+				case strings.HasPrefix(path, "."):
+					// Relative import: reject any `../` that leaves the project root
+					// before esbuild resolves (and bundles) the target (M1-R-003).
+					base := args.ResolveDir
+					if base == "" {
+						base = root
+					}
+					resolved := filepath.Join(base, filepath.FromSlash(path))
+					if !filepath.IsAbs(resolved) {
+						resolved = filepath.Join(root, resolved)
+					}
+					if !inside(root, filepath.Clean(resolved)) {
+						msg = escape(path)
+					}
 				case strings.HasPrefix(path, "node:"):
 					base := strings.TrimPrefix(path, "node:")
 					if base == "fs/promises" || nodeBuiltins[base] {
@@ -100,7 +118,7 @@ func policyPlugin(root string) api.Plugin {
 						// Absolute imports inside the project are allowed.
 						return api.OnResolveResult{Path: resolved}, nil
 					}
-					msg = fmt.Sprintf("%q resolves outside the project directory; imports must stay inside the project.", path)
+					msg = escape(path)
 				default:
 					pkg := packageNameOf(path)
 					if m, ok := deniedPackages[pkg]; ok {

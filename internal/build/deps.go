@@ -19,8 +19,11 @@ import (
 
 // DepsOptions controls InstallDeps (PKG-04).
 type DepsOptions struct {
-	Locked       bool // require --frozen-lockfile (default true for generated apps)
-	AllowNetwork bool // registry access requires separate approval
+	// Locked is kept for call compatibility: generated-app installs always run
+	// with --frozen-lockfile, because relaxing it would let pnpm rewrite the
+	// lockfile the dependency report was produced from.
+	Locked       bool
+	AllowNetwork bool // registry access requires separate approval (--offline when false)
 	PnpmPath     string
 	Timeout      time.Duration
 }
@@ -38,116 +41,215 @@ const approvedRegistry = "https://registry.npmjs.org/"
 // PKG-04 default-deny rules without executing anything.
 func CheckDeps(dir string) (*DepsReport, error) {
 	rep := &DepsReport{}
+	var manifest struct {
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+		Resolutions          map[string]string `json:"resolutions"`
+		Pnpm                 struct {
+			Overrides map[string]any `json:"overrides"`
+		} `json:"pnpm"`
+	}
 	pj, err := os.ReadFile(filepath.Join(dir, "package.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return rep, nil // no package.json: no dependencies
-		}
+	switch {
+	case err != nil && !os.IsNotExist(err):
 		return nil, problem(httpx.CodeInvalidArgument, fmt.Sprintf("read package.json: %v", err),
 			map[string]any{"file": "package.json"})
+	case err == nil:
+		if err := json.Unmarshal(pj, &manifest); err != nil {
+			return nil, problem(httpx.CodeInvalidArgument, fmt.Sprintf("parse package.json: %v", err),
+				map[string]any{"file": "package.json"})
+		}
 	}
-	var manifest struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	if err := json.Unmarshal(pj, &manifest); err != nil {
-		return nil, problem(httpx.CodeInvalidArgument, fmt.Sprintf("parse package.json: %v", err),
-			map[string]any{"file": "package.json"})
-	}
+	// Every map that can name something to fetch (M1-R-005): optional and peer
+	// dependencies install like the others, and resolutions / pnpm.overrides can
+	// retarget any dependency to an arbitrary source.
 	specs := map[string]string{}
-	for name, spec := range manifest.Dependencies {
-		specs[name] = spec
+	installed := map[string]bool{}
+	add := func(m map[string]string, isInstalled bool) {
+		for name, spec := range m {
+			specs[name] = spec
+			if isInstalled {
+				installed[name] = true
+			}
+		}
 	}
-	for name, spec := range manifest.DevDependencies {
-		specs[name] = spec
+	add(manifest.Dependencies, true)
+	add(manifest.DevDependencies, true)
+	add(manifest.OptionalDependencies, true)
+	add(manifest.PeerDependencies, false)
+	add(manifest.Resolutions, false)
+	for path, spec := range flattenOverrides("pnpm.overrides", manifest.Pnpm.Overrides) {
+		specs[path] = spec
 	}
+
 	names := make([]string, 0, len(specs))
 	for name := range specs {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		spec := specs[name]
-		switch {
-		case strings.HasPrefix(spec, "git+") || strings.HasPrefix(spec, "git://") ||
-			strings.HasPrefix(spec, "github:") || strings.HasPrefix(spec, "git:"):
-			rep.Rejected = append(rep.Rejected, Diagnostic{File: "package.json", Kind: "error",
-				Text: fmt.Sprintf("dependency %s uses git spec %q; git dependencies are not allowed for generated apps (PKG-04)", name, spec)})
-		case strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://"):
-			rep.Rejected = append(rep.Rejected, Diagnostic{File: "package.json", Kind: "error",
-				Text: fmt.Sprintf("dependency %s uses URL spec %q; only registry versions are allowed (PKG-04)", name, spec)})
-		case strings.HasPrefix(spec, "file:"):
-			target := strings.TrimPrefix(spec, "file:")
-			abs := filepath.Join(dir, filepath.FromSlash(target))
-			if rel, rerr := filepath.Rel(dir, abs); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				rep.Rejected = append(rep.Rejected, Diagnostic{File: "package.json", Kind: "error",
-					Text: fmt.Sprintf("dependency %s uses file: spec %q that escapes the project directory", name, spec)})
-			}
+		if msg := checkSpec(dir, name, specs[name]); msg != "" {
+			rep.Rejected = append(rep.Rejected, Diagnostic{File: "package.json", Kind: "error", Text: msg})
 		}
 	}
-	rep.Packages = names
-
-	// .npmrc: only the approved registry may be configured.
-	if rc, err := os.ReadFile(filepath.Join(dir, ".npmrc")); err == nil {
-		for _, line := range strings.Split(string(rc), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-				continue
-			}
-			k, v, ok := strings.Cut(line, "=")
-			if !ok {
-				k, v, ok = strings.Cut(line, " ")
-			}
-			if !ok {
-				continue
-			}
-			if strings.TrimSpace(k) == "registry" {
-				val := strings.TrimSpace(v)
-				if !strings.HasSuffix(val, "/") {
-					val += "/"
-				}
-				if val != approvedRegistry {
-					rep.Rejected = append(rep.Rejected, Diagnostic{File: ".npmrc", Kind: "error",
-						Text: fmt.Sprintf("custom registry %q is not allowed; only %s may be used (PKG-04)", strings.TrimSpace(v), approvedRegistry)})
-				}
-			}
+	for _, name := range names {
+		if installed[name] {
+			rep.Packages = append(rep.Packages, name)
 		}
+	}
+
+	// .pnpmfile.* hooks run inside pnpm even with --ignore-scripts (M1-R-005).
+	for _, hook := range []string{".pnpmfile.cjs", ".pnpmfile.mjs", ".pnpmfile.js"} {
+		if _, err := os.Stat(filepath.Join(dir, hook)); err == nil {
+			rep.Rejected = append(rep.Rejected, Diagnostic{File: hook, Kind: "error",
+				Text: fmt.Sprintf("%s is executed by pnpm during install even with --ignore-scripts and is not allowed for generated apps (PKG-04)", hook)})
+		}
+	}
+
+	// .npmrc: only the approved registry may be configured, and no network,
+	// credential or lifecycle-script settings.
+	if rc, err := os.ReadFile(filepath.Join(dir, ".npmrc")); err == nil {
+		rep.Rejected = append(rep.Rejected, checkNpmrc(string(rc))...)
 	}
 
 	// pnpm-lock.yaml: packages flagged requiresBuild must not be installed
 	// with lifecycle scripts running.
 	if lock, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml")); err == nil {
-		for _, d := range lockfileBuildScripts(string(lock)) {
-			rep.Rejected = append(rep.Rejected, Diagnostic{File: "pnpm-lock.yaml", Kind: "error", Text: d})
+		for _, pkg := range parsePnpmLock(lock).buildScriptPackages() {
+			rep.Rejected = append(rep.Rejected, Diagnostic{File: "pnpm-lock.yaml", Kind: "error",
+				Text: fmt.Sprintf("package %s requires build scripts (preinstall/install/postinstall); "+
+					"lifecycle scripts are disabled by default for generated apps (PKG-04)", pkg)})
 		}
 	}
 	sortStrings(rep.Rejected)
 	return rep, nil
 }
 
-var snapshotKeyRE = regexp.MustCompile(`^  (\S+@\S+):\s*$`)
+// flattenOverrides returns every replacement spec in a pnpm.overrides tree,
+// keyed by its path (e.g. "pnpm.overrides.foo").
+func flattenOverrides(path string, v any) map[string]string {
+	out := map[string]string{}
+	switch t := v.(type) {
+	case string:
+		out[path] = t
+	case map[string]any:
+		for k, child := range t {
+			for pk, pv := range flattenOverrides(path+"."+k, child) {
+				out[pk] = pv
+			}
+		}
+	}
+	return out
+}
 
-// lockfileBuildScripts finds snapshot entries with "requiresBuild: true" and
-// returns a rejection message per package.
-func lockfileBuildScripts(lock string) []string {
-	var out []string
-	current := ""
-	for _, line := range strings.Split(lock, "\n") {
-		if m := snapshotKeyRE.FindStringSubmatch(line); m != nil {
-			current = m[1]
+// checkSpec returns a rejection message for a dependency spec that is not a
+// plain registry version, or "" when the spec is allowed (PKG-04).
+func checkSpec(dir, name, spec string) string {
+	s := strings.TrimSpace(spec)
+	switch {
+	case s == "":
+		return fmt.Sprintf("dependency %s has an empty spec; use an exact registry version (PKG-04)", name)
+	case strings.HasPrefix(s, "git+") || strings.HasPrefix(s, "git://") ||
+		strings.HasPrefix(s, "git:") || strings.HasPrefix(s, "github:") ||
+		strings.HasPrefix(s, "gitlab:") || strings.HasPrefix(s, "bitbucket:"):
+		return fmt.Sprintf("dependency %s uses git spec %q; git dependencies are not allowed for generated apps (PKG-04)", name, spec)
+	case strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://"):
+		return fmt.Sprintf("dependency %s uses URL spec %q; only registry versions are allowed (PKG-04)", name, spec)
+	case genericURLSpec(s):
+		return fmt.Sprintf("dependency %s uses non-registry spec %q; only registry versions are allowed (PKG-04)", name, spec)
+	case strings.HasPrefix(s, "/"), strings.HasPrefix(s, "~"), strings.HasPrefix(s, "./"), strings.HasPrefix(s, "../"):
+		return fmt.Sprintf("dependency %s uses local path spec %q; generated apps may only depend on registry packages (PKG-04)", name, spec)
+	case strings.HasPrefix(s, "link:"), strings.HasPrefix(s, "workspace:"),
+		strings.HasPrefix(s, "portal:"), strings.HasPrefix(s, "catalog:"):
+		return fmt.Sprintf("dependency %s uses local spec %q; generated apps may only depend on registry packages (PKG-04)", name, spec)
+	case strings.HasPrefix(s, "file:"):
+		target := strings.TrimPrefix(s, "file:")
+		abs := filepath.Join(dir, filepath.FromSlash(target))
+		if rel, rerr := filepath.Rel(dir, abs); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Sprintf("dependency %s uses file: spec %q that escapes the project directory", name, spec)
+		}
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return fmt.Sprintf("dependency %s uses file: spec %q that cannot be resolved inside the project directory", name, spec)
+		}
+		if !inside(dir, real) {
+			return fmt.Sprintf("dependency %s uses file: spec %q that resolves outside the project directory through a symlink", name, spec)
+		}
+	}
+	return ""
+}
+
+var schemeRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+
+// genericURLSpec reports any spec carrying a URL scheme that is not a plain
+// git/http URL, e.g. `tarball+https://…` or `sftp://…` (M1-R-005).
+func genericURLSpec(s string) bool {
+	if schemeRE.MatchString(s) {
+		return true
+	}
+	return strings.Contains(s, "://")
+}
+
+// npmrcAllowed are the only .npmrc settings a generated app may set. Everything
+// else (scoped registries, proxies, credentials, hook or script switches) is
+// rejected: .npmrc is project-authored and fully attacker-controlled (PKG-04).
+var npmrcAllowed = map[string]bool{
+	"registry": true, "engine-strict": true, "audit": true, "fund": true,
+	"update-notifier": true, "loglevel": true, "color": true, "progress": true,
+}
+
+var (
+	proxyKeyRE  = regexp.MustCompile(`(?i)(^|[-_])proxy$|^https?-agent$|^local-address$`)
+	credKeyRE   = regexp.MustCompile(`(?i)_auth|token|password|username|certfile|keyfile|^ca$|^cafile$|^sso-`)
+	scriptKeyRE = regexp.MustCompile(`(?i)script|pnpmfile|shell|node-version|^runtime$|patch`)
+)
+
+// checkNpmrc returns a diagnostic for every .npmrc setting a generated app may
+// not use (M1-R-005: registry bypasses, proxies, credentials, hooks, scripts).
+func checkNpmrc(rc string) []Diagnostic {
+	var out []Diagnostic
+	d := func(text string) {
+		out = append(out, Diagnostic{File: ".npmrc", Kind: "error", Text: text})
+	}
+	for _, line := range strings.Split(rc, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") && strings.HasSuffix(strings.TrimSpace(line), ":") {
-			current = "" // some other top-level entry
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			k, v, ok = strings.Cut(line, " ")
 		}
-		if strings.TrimSpace(line) == "requiresBuild: true" && current != "" {
-			name := current
-			if at := lastAtSep(name); at > 0 {
-				name = name[:at]
+		if !ok {
+			d(".npmrc line without a value is not allowed; only the approved registry may be configured (PKG-04)")
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		switch {
+		case key == "registry":
+			norm := val
+			if !strings.HasSuffix(norm, "/") {
+				norm += "/"
 			}
-			out = append(out, fmt.Sprintf("package %s requires build scripts (preinstall/install/postinstall); "+
-				"lifecycle scripts are disabled by default for generated apps (PKG-04)", name))
-			current = ""
+			if norm != approvedRegistry {
+				d(fmt.Sprintf("custom registry %q is not allowed; only %s may be used (PKG-04)", val, approvedRegistry))
+			}
+		case !npmrcAllowed[key]:
+			switch {
+			case credKeyRE.MatchString(key):
+				d(fmt.Sprintf(".npmrc setting %q carries a credential; generated-app installs never receive credentials (PKG-04)", key))
+			case proxyKeyRE.MatchString(key):
+				d(fmt.Sprintf(".npmrc setting %q routes the install through a proxy; network policy is controlled by the server (PKG-04)", key))
+			case strings.HasSuffix(key, ":registry") || strings.Contains(key, "registry"):
+				d(fmt.Sprintf("registry override %q is not allowed; dependencies must come from %s (PKG-04)", key, approvedRegistry))
+			case scriptKeyRE.MatchString(key):
+				d(fmt.Sprintf(".npmrc setting %q can enable lifecycle scripts or install-time code execution; installs run with --ignore-scripts (PKG-04)", key))
+			default:
+				d(fmt.Sprintf(".npmrc setting %q is not allowed for generated apps; only the approved registry may be configured (PKG-04)", key))
+			}
 		}
 	}
 	return out
@@ -162,7 +264,9 @@ func sortStrings(d []Diagnostic) {
 }
 
 // InstallDeps runs CheckDeps, then a frozen, script-less pnpm install in a
-// minimal environment (PKG-04). Never invoked automatically.
+// minimal environment (PKG-04). Never invoked automatically. Without
+// DepsOptions.AllowNetwork the install runs with --offline, so it can only use
+// packages already present in the pnpm store (B-02, PKG-04).
 func InstallDeps(ctx context.Context, dir string, o DepsOptions) (*DepsReport, error) {
 	rep, err := CheckDeps(dir)
 	if err != nil {
@@ -185,6 +289,9 @@ func InstallDeps(ctx context.Context, dir string, o DepsOptions) (*DepsReport, e
 	defer cancel()
 
 	args := []string{"install", "--frozen-lockfile", "--ignore-scripts", "--config.side-effects-cache=false"}
+	if !o.AllowNetwork {
+		args = append(args, "--offline")
+	}
 	rep.Command = append([]string{pnpm}, args...)
 
 	home, err := os.MkdirTemp("", "smush-deps-home")

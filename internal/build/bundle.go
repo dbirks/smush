@@ -59,8 +59,8 @@ func sizeLimit(target string) int {
 // Bundle builds the app entry with esbuild exactly as docs/ARCHITECTURE.md §8.
 func Bundle(ctx context.Context, p *Project, o Options) (*Result, error) {
 	entryKind := p.Manifest.EntryKind
-	stdin := fmt.Sprintf("import * as m from \"./%s\"; globalThis.__smushApp = {kind: %q, default: m.default};",
-		p.Manifest.Entry, entryKind)
+	stdin := fmt.Sprintf("import * as m from %q; globalThis.__smushApp = {kind: %q, default: m.default};",
+		"./"+p.Manifest.Entry, entryKind)
 	return bundle(ctx, p, o, stdin, "__smush_entry.ts")
 }
 
@@ -69,8 +69,10 @@ func BundleBackend(ctx context.Context, p *Project, o Options) (*Result, error) 
 	if p.Manifest.Backend == nil || p.Manifest.Backend.Entry == "" {
 		return nil, problem(httpx.CodeInvalidArgument, "project has no backend entry", map[string]any{"file": "smush.toml", "field": "backend.entry"})
 	}
-	stdin := fmt.Sprintf("import * as m from \"./%s\"; globalThis.__smushBackend = {handle: m.handle ?? m.default};",
-		p.Manifest.Backend.Entry)
+	// %q, not \"./%s\": the entry is echoed into generated source and must not
+	// be able to break out of the string literal (M1-R-003).
+	stdin := fmt.Sprintf("import * as m from %q; globalThis.__smushBackend = {handle: m.handle ?? m.default};",
+		"./"+p.Manifest.Backend.Entry)
 	return bundle(ctx, p, o, stdin, "__smush_backend_entry.ts")
 }
 
@@ -160,6 +162,14 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 			}
 		}
 		_ = path
+	}
+	// Every non-virtual input must resolve to a real file inside the project
+	// directory: relative `../` imports and symlinks pointing out of the project
+	// are rejected here even though esbuild happily resolved them (M1-R-003).
+	if diags := inputEscapeCheck(p.Dir, sourcefile, mf); len(diags) > 0 {
+		return nil, problem(httpx.CodeInvalidArgument,
+			fmt.Sprintf("import policy: %s", diags[0].Text),
+			map[string]any{"diagnostics": diags})
 	}
 	for _, w := range diagnosticsFromMessages(res.Warnings, p.Dir, "warning") {
 		if w.Text != "" && strings.Contains(w.Text, "\"import\" expression will not be bundled") {
@@ -287,30 +297,55 @@ func lockfileCheck(dir string, mf *metafile) []Diagnostic {
 }
 
 // lockfilePackages parses pnpm-lock.yaml for the set of package names it lists
-// (simple key scan over importers/snapshots; PKG-04).
+// in its packages:/snapshots: sections (section-aware; PKG-04).
 func lockfilePackages(dir string) (map[string]bool, error) {
-	data, err := os.ReadFile(dir + "/pnpm-lock.yaml")
+	data, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml"))
 	if err != nil {
 		return nil, fmt.Errorf("pnpm-lock.yaml not found; run smush deps install before building")
 	}
-	out := map[string]bool{}
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "   ") {
-			continue // only top-level keys under importers/…/snapshots are indented by 2
+	return parsePnpmLock(data).packageNames(), nil
+}
+
+// inputEscapeCheck rejects metafile inputs that live outside the project
+// directory, following symlinks (M1-R-003). Messages only ever name the
+// project-relative form of the path, never an absolute server path.
+func inputEscapeCheck(dir, sourcefile string, mf *metafile) []Diagnostic {
+	var diags []Diagnostic
+	seen := map[string]bool{}
+	paths := make([]string, 0, len(mf.Inputs))
+	for path := range mf.Inputs {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		if path == sourcefile || strings.HasPrefix(path, "<") {
+			continue // synthetic bootstrap / virtual module
 		}
-		key := strings.TrimSuffix(strings.TrimSpace(line), ":")
-		if key == "." || key == "" {
+		abs := filepath.FromSlash(path)
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(dir, abs)
+		}
+		rel := filepath.ToSlash(path)
+		if r, err := filepath.Rel(dir, abs); err == nil {
+			rel = filepath.ToSlash(r)
+		}
+		if seen[rel] {
 			continue
 		}
-		// importer names ("." handled above; nested deps are deeper indented)
-		// and snapshot keys like "leftpad-lite@1.0.0" or "@scope/pkg@1.0.0"
-		if at := lastAtSep(key); at > 0 {
-			out[key[:at]] = true
-		} else if !strings.Contains(key, "@") {
-			out[key] = true
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			seen[rel] = true
+			diags = append(diags, Diagnostic{File: rel, Kind: "error",
+				Text: fmt.Sprintf("input %s cannot be resolved inside the project directory", rel)})
+			continue
+		}
+		if !inside(dir, real) {
+			seen[rel] = true
+			diags = append(diags, Diagnostic{File: rel, Kind: "error",
+				Text: fmt.Sprintf("%s resolves outside the project directory; imports must stay inside the project", rel)})
 		}
 	}
-	return out, nil
+	return diags
 }
 
 func lastAtSep(key string) int {

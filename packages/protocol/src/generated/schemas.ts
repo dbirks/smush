@@ -823,6 +823,7 @@ export const schemas = {
               "type": "string"
             },
             "entry": {
+              "pattern": "^[A-Za-z0-9_./-]+\\.(ts|tsx|js|jsx)$",
               "type": "string"
             },
             "image": {

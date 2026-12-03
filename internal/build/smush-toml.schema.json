@@ -22,7 +22,7 @@
       "type": "object", "additionalProperties": false, "required": ["kind"],
       "properties": {
         "kind": { "enum": ["none", "external", "wasm-js", "oci"] },
-        "entry": { "type": "string" },
+        "entry": { "type": "string", "pattern": "^[A-Za-z0-9_./-]+\\.(ts|tsx|js|jsx)$" },
         "image": { "type": "string" },
         "connection": { "type": "string" }
       }

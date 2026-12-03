@@ -179,19 +179,15 @@ func LoadProject(dir string) (*Project, error) {
 			"smush.toml: unknown key %q; remove it or check spelling and the schema version", field)
 	}
 
-	// The entry must exist inside the project directory (B-02: no escaping via
-	// .. or symlinks).
-	entryAbs := filepath.Join(root, filepath.FromSlash(t.Entry))
-	if _, err := os.Stat(entryAbs); err != nil {
-		return nil, invalidArgumentAt("entry", posLine(data, "entry"), "entry %q: %v", t.Entry, err)
+	// Every manifest-declared entry point must exist inside the project
+	// directory (B-02: no escaping via .., symlinks, or backend.entry).
+	if err := validateEntry(root, data, t.Entry, "entry", "entry"); err != nil {
+		return nil, err
 	}
-	entryReal, err := filepath.EvalSymlinks(entryAbs)
-	if err != nil {
-		return nil, invalidArgumentAt("entry", posLine(data, "entry"), "entry %q: %v", t.Entry, err)
-	}
-	if !inside(root, entryReal) {
-		return nil, invalidArgumentAt("entry", posLine(data, "entry"),
-			"entry %q resolves outside the project directory; entries must stay inside the project", t.Entry)
+	if t.Backend != nil && t.Backend.Entry != "" {
+		if err := validateEntry(root, data, t.Backend.Entry, "backend.entry", "backend", "entry"); err != nil {
+			return nil, err
+		}
 	}
 
 	p := &Project{Dir: root, Manifest: t}
@@ -227,6 +223,26 @@ func inside(root, target string) bool {
 		return false
 	}
 	return t != ".." && !strings.HasPrefix(t, ".."+string(filepath.Separator))
+}
+
+// validateEntry checks one manifest entry point: it must resolve to an existing
+// file inside the project directory, following symlinks (B-02, M1-R-003). The
+// same check applies to `entry` and `backend.entry`.
+func validateEntry(root string, data []byte, rel, field string, keys ...string) error {
+	line := posLine(data, keys...)
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if _, err := os.Stat(abs); err != nil {
+		return invalidArgumentAt(field, line, "%s %q: %v", field, rel, err)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return invalidArgumentAt(field, line, "%s %q: %v", field, rel, err)
+	}
+	if !inside(root, real) {
+		return invalidArgumentAt(field, line,
+			"%s %q resolves outside the project directory; entries must stay inside the project", field, rel)
+	}
+	return nil
 }
 
 // readInside reads a manifest-referenced file that must stay inside root.

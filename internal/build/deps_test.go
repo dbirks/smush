@@ -148,7 +148,8 @@ func TestInstallDepsMinimalEnv(t *testing.T) {
 	if prob.Code != httpx.CodeInternal {
 		t.Fatalf("code: %s", prob.Code)
 	}
-	if !strings.Contains(prob.Message, "ARGS install --frozen-lockfile --ignore-scripts --config.side-effects-cache=false") {
+	// AllowNetwork is false, so the install must be offline (M1-R-005).
+	if !strings.Contains(prob.Message, "ARGS install --frozen-lockfile --ignore-scripts --config.side-effects-cache=false --offline") {
 		t.Fatalf("wrong args: %s", prob.Message)
 	}
 	if strings.Contains(prob.Message, "SUPERSEKRET-TOKEN") {
@@ -170,7 +171,7 @@ func TestInstallDepsMinimalEnv(t *testing.T) {
 	if rep == nil {
 		t.Fatal("expected a report even on failure")
 	}
-	if len(rep.Command) != 5 || rep.Command[0] != fake {
+	if len(rep.Command) != 6 || rep.Command[0] != fake || rep.Command[5] != "--offline" {
 		t.Fatalf("command: %v", rep.Command)
 	}
 }
