@@ -316,7 +316,15 @@ export function Devices() {
 
   return (
     <>
-      <Header title="Devices" subtitle="Manage devices and pairing requests" />
+      <Header
+        title="Devices"
+        subtitle="Manage devices and pairing requests"
+        actions={
+          <a className="button primary" href="#/devices/pair">
+            Pair a device
+          </a>
+        }
+      />
       {!!error && <ErrorBanner error={error} />}
 
       <section className="section">

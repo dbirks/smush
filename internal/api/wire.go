@@ -81,6 +81,7 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
 		{owner: "snapshots", routes: s.snapshots.Routes()},
 		{owner: "pairing", routes: pairingSvc.Routes()},
+		{owner: "pairing", routes: pairing.QRRoutes(pairing.QROptions{PublicURL: s.cfg.PublicURL, TLSCertFile: s.cfg.TLSCert, TLSKeyFile: s.cfg.TLSKey})},
 		{owner: "devices", routes: deviceSvc.Routes()},
 		{owner: "registry", routes: registry.Routes(registry.New(s.db, s.now))},
 		{owner: "releases", routes: releases.DeployRoutes(deployer, gens, s.objects)},

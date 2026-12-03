@@ -9,10 +9,12 @@ import { Devices } from './pages/Devices';
 import { Jobs } from './pages/Jobs';
 import { Logs } from './pages/Logs';
 import { Overview } from './pages/Overview';
+import { PairDevice } from './pages/PairDevice';
 import { Permissions } from './pages/Permissions';
 import { Preview } from './pages/Preview';
 import { Sdk } from './pages/Sdk';
 import { Secrets } from './pages/Secrets';
+import { SourceEditor } from './pages/SourceEditor';
 import { Settings } from './pages/Settings';
 import { navigation, useRoute } from './router';
 
@@ -138,9 +140,22 @@ export function App() {
     } catch {
       /* keep raw route id */
     }
-    page = <AppDetail id={id} />;
+    page = id.endsWith('/edit') ? (
+      <SourceEditor id={id.slice(0, -'/edit'.length)} />
+    ) : (
+      <>
+        <div className="page-header-actions" style={{ justifyContent: 'flex-end', marginBottom: 12 }}>
+          <a className="button" href={`#/apps/${encodeURIComponent(id)}/edit`}>
+            Edit source
+          </a>
+        </div>
+        <AppDetail id={id} />
+      </>
+    );
   } else if (route === '/devices') {
     page = <Devices />;
+  } else if (route === '/devices/pair') {
+    page = <PairDevice />;
   } else if (route === '/jobs') {
     page = <Jobs />;
   } else if (route === '/connections') {
