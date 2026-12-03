@@ -1,6 +1,10 @@
 package com.smush.app
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.window.Dialog
+import androidx.compose.runtime.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -23,7 +27,8 @@ import kotlinx.serialization.json.*
     text("accessibilityLabel")?.let { label -> modifier = modifier.semantics { contentDescription = label } }
     @Composable fun children() { node.children.forEach { RenderNode(it, event) } }
     when (node.type) {
-        "Screen", "VStack", "List" -> Column(modifier) { children() }
+        "Screen", "VStack" -> Column(modifier) { children() }
+        "List" -> LazyColumn(modifier) { items(node.children, key = { it.id }) { RenderNode(it, event) } }
         "HStack" -> Row(modifier) { children() }
         "ZStack" -> Box(modifier) { children() }
         "ScrollView" -> Column(modifier.verticalScroll(rememberScrollState())) { children() }
@@ -31,7 +36,33 @@ import kotlinx.serialization.json.*
         "Button" -> Button(onClick = { send("onPress", "press") }, enabled = text("disabled") != "true", modifier = modifier) { Text(text("label") ?: ""); children() }
         "Toggle" -> Row(modifier) { Text(text("label") ?: ""); Switch(checked = text("value") == "true", onCheckedChange = { send("onToggle", "toggle", JsonPrimitive(it)) }, enabled = text("disabled") != "true") }
         "TextInput" -> OutlinedTextField(value = text("value") ?: "", onValueChange = { send("onChange", "change", JsonPrimitive(it)) }, modifier = modifier, placeholder = { Text(text("placeholder") ?: "") })
-        "Progress" -> LinearProgressIndicator(modifier = modifier)
+        "NavigationLink" -> Button(onClick = { send("onPress", "press") }, modifier = modifier) { Text(text("label") ?: ""); children() }
+        "Modal" -> if (text("open") == "true") Dialog(onDismissRequest = { send("onDismiss", "dismiss") }) { Surface { Column { text("title")?.let { Text(it) }; children() } } }
+        "Picker" -> {
+            var expanded by remember(node.id) { mutableStateOf(false) }
+            Box(modifier) {
+                Button(onClick = { expanded = true }) { Text(text("label") ?: text("value") ?: "Choose") }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    (p["options"] as? JsonArray)?.forEach { option ->
+                        val item = option.jsonObject
+                        DropdownMenuItem(text = { Text(item["label"]?.jsonPrimitive?.content ?: "") }, onClick = { expanded = false; item["value"]?.let { send("onChange", "change", it) } })
+                    }
+                }
+            }
+        }
+        "Slider" -> {
+            val min = text("min")?.toFloatOrNull() ?: 0f
+            val max = text("max")?.toFloatOrNull() ?: 1f
+            if (min < max) Column(modifier) {
+                text("label")?.let { Text(it) }
+                Slider(value = (text("value")?.toFloatOrNull() ?: min).coerceIn(min, max), valueRange = min..max, onValueChange = { value ->
+                    val step = text("step")?.toFloatOrNull()?.takeIf { it > 0 }
+                    val v = if (step == null) value else (min + kotlin.math.round((value - min) / step) * step).coerceIn(min, max)
+                    send("onChange", "change", JsonPrimitive(v))
+                })
+            }
+        }
+        "Progress" -> text("value")?.toFloatOrNull()?.let { value -> LinearProgressIndicator(progress = { value.coerceIn(0f, 1f) }, modifier = modifier) } ?: LinearProgressIndicator(modifier = modifier)
         "Divider" -> HorizontalDivider(modifier)
         "Spacer" -> Spacer(modifier.height(8.dp))
         "EmptyState" -> Column(modifier) { Text(text("title") ?: ""); text("message")?.let { Text(it) } }

@@ -11,6 +11,10 @@ import androidx.compose.ui.unit.dp
 import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
 import kotlinx.serialization.json.*
+import java.security.interfaces.ECPublicKey
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,7 +42,50 @@ class MainActivity : ComponentActivity() {
     }
     @Composable fun Pairing() {
         var url by remember { mutableStateOf("") }
-        Column { Text("Pair server"); OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTPS server URL") }); Text("Pairing is not yet available") }
+        var status by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        val active = remember { AtomicBoolean(true) }
+        DisposableEffect(Unit) { onDispose { active.set(false) } }
+        Column {
+            Text("Pair server")
+            OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTPS server URL") }, enabled = !busy)
+            Button(enabled = !busy, onClick = {
+                busy = true
+                val address = url.trim()
+                thread {
+                    fun update(message: String) { if (active.get()) runOnUiThread { status = message } }
+                    try {
+                        val pair = DeviceKey.getOrCreate("smush.device").pair
+                        val api = ApiClient(address, pair)
+                        val enrollment = api.enroll(android.os.Build.MODEL.take(64).ifEmpty { "Android" }, UUID.randomUUID().toString())
+                        val phrase = enrollment.getValue("userPhrase").jsonPrimitive.content
+                        val fingerprint = Dpop.thumbprint(pair.public as ECPublicKey).take(16).chunked(4).joinToString("-")
+                        val code = enrollment.getValue("deviceCode").jsonPrimitive.content
+                        var interval = enrollment.getValue("interval").jsonPrimitive.int.coerceAtLeast(5)
+                        update("Phrase: $phrase\nFingerprint: $fingerprint\nApprove this device on the server.")
+                        while (active.get()) {
+                            Thread.sleep(interval * 1000L)
+                            try {
+                                val tokens = api.poll(code)
+                                val saved = buildJsonObject { put("server", address); put("credentials", tokens) }
+                                CredentialStore(this@MainActivity).write(saved.toString())
+                                update("Paired successfully")
+                                break
+                            } catch (e: ApiException) {
+                                when (e.state) {
+                                    "authorization_pending" -> Unit
+                                    "slow_down" -> interval += 5
+                                    "expired_token" -> { update("Pairing expired. Start again."); break }
+                                    else -> { update("Pairing failed: ${e.code}"); break }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) { update("Pairing failed: ${e.message ?: "request error"}") }
+                    if (active.get()) runOnUiThread { busy = false }
+                }
+            }) { Text("Start pairing") }
+            Text(status)
+        }
     }
     @Composable fun Demo(name: String) {
         var tree by remember { mutableStateOf<UiTree?>(null) }
