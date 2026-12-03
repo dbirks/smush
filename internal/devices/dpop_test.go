@@ -59,6 +59,8 @@ type proofClaims struct {
 	HTU string `json:"htu"`
 	Iat any    `json:"iat"`
 	Ath string `json:"ath,omitempty"`
+	// Nonce is the server-issued nonce (RFC 9449 §8); empty omits the claim.
+	Nonce string `json:"nonce,omitempty"`
 }
 
 // buildProof signs the claims with key under header {typ: dpop+jwt, alg: ES256, jwk}.

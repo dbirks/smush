@@ -27,7 +27,9 @@ const PhraseWords = 4
 var words = loadWords()
 
 // loadWords parses and validates the embedded word list at init. A malformed list
-// is a build-time bug and panics.
+// is a build-time bug and panics. The vetting contract behind the file (suitability,
+// distinct first four letters, no homophone pairs) is asserted by TestWordListVetting
+// in wordlist_test.go.
 func loadWords() []string {
 	lines := strings.Split(strings.TrimSpace(wordlistRaw), "\n")
 	if len(lines) != WordListSize {

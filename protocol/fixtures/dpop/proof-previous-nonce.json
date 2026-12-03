@@ -1,0 +1,9 @@
+{
+  "proof": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJ0eXAiOiJkcG9wK2p3dCJ9.eyJqdGkiOiJmaXh0dXJlLXByZXZpb3VzLW5vbmNlIiwiaHRtIjoiUE9TVCIsImh0dSI6Imh0dHBzOi8vc211c2guZXhhbXBsZS9hcGkvdjEvZW5yb2xsbWVudHMvcG9sbCIsImlhdCI6MTc2NzMyMzA0NSwibm9uY2UiOiJtRVRoNW83ZGFMS2t1Q2VsUzk4WjdBIn0.psN-wAGvb5lisx2iAtR0uivQ87aNnh-Wv-OWMJiE5JRBvzn4NuDpY7aydeeBitHNs3_bM_FZZ1uE_JkVMKyV1Q",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectedThumbprint": "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M",
+  "note": "valid: the previous window's nonce is accepted during a rotation",
+  "serverNonce": "mETh5o7daLKkuCelS98Z7A"
+}

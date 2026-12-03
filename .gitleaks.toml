@@ -31,5 +31,5 @@ paths = [
 description = "DPoP golden proof JWTs (TEST ONLY)"
 targetRules = ["jwt"]
 paths = [
-  '''(^|/)protocol/fixtures/dpop/proof-(valid|valid-ath|missing-ath|bad-(alg|alg-none|ath|htm|htu|iat|jti-empty|jti-long|jwk-crv|jwk-private|signature|typ))\.json$''',
+  '''(^|/)protocol/fixtures/dpop/proof-(valid|valid-ath|valid-nonce|previous-nonce|missing-(ath|nonce)|bad-(alg|alg-none|ath|htm|htu|iat|jti-empty|jti-long|jwk-crv|jwk-private|signature|typ|nonce))\.json$''',
 ]

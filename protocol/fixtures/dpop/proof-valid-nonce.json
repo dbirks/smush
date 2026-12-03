@@ -1,0 +1,9 @@
+{
+  "proof": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJ0eXAiOiJkcG9wK2p3dCJ9.eyJqdGkiOiJmaXh0dXJlLXZhbGlkLW5vbmNlIiwiaHRtIjoiUE9TVCIsImh0dSI6Imh0dHBzOi8vc211c2guZXhhbXBsZS9hcGkvdjEvZW5yb2xsbWVudHMvcG9sbCIsImlhdCI6MTc2NzMyMzA0NSwibm9uY2UiOiJvVUhSQ2kzOGJFNmJkLWwwbE5Fdi1nIn0.QJUbKcXvL-qzvb_AVWNW8RvKDA13Gawv-OvzG-h-XZUcYYedhhITz3yZHFHdTkKxvnFVapu1gEuEW-CEkE6x5g",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectedThumbprint": "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M",
+  "note": "valid proof carrying the current server nonce",
+  "serverNonce": "oUHRCi38bE6bd-l0lNEv-g"
+}

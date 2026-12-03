@@ -1,0 +1,9 @@
+{
+  "proof": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJ0eXAiOiJkcG9wK2p3dCJ9.eyJqdGkiOiJmaXh0dXJlLW1pc3Npbmctbm9uY2UiLCJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9zbXVzaC5leGFtcGxlL2FwaS92MS9lbnJvbGxtZW50cy9wb2xsIiwiaWF0IjoxNzY3MzIzMDQ1fQ.kpoD-xf3IVW3o-nUOglQRBAUD4YaRPMcVza1PGPbaWnGBdFC5iHKWjTIudB_aSfna-uESd0L84jEXznur_OFDQ",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectCode": "UNAUTHENTICATED",
+  "note": "no nonce claim while the server requires one: 401 use_dpop_nonce",
+  "requireNonce": true
+}

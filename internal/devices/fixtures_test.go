@@ -47,6 +47,11 @@ type dpopFixture struct {
 	ExpectedThumbprint string `json:"expectedThumbprint,omitempty"`
 	ExpectCode         string `json:"expectCode,omitempty"`
 	Note               string `json:"note,omitempty"`
+	// RequireNonce mirrors the server nonce policy the fixture is verified under:
+	// with true a proof without a nonce claim must be challenged.
+	RequireNonce bool `json:"requireNonce,omitempty"`
+	// ServerNonce is the nonce the proof carries, for auditability (nonce fixtures only).
+	ServerNonce string `json:"serverNonce,omitempty"`
 }
 
 const (
@@ -210,6 +215,36 @@ func genDPoPFixtures(t *testing.T) {
 		add("proof-bad-signature.json", dpopFixture{Proof: hdr + "." + forged + "." + sigPart, Method: fixtureMethod, HTU: fixtureURL, Iat: fixtureIat, ExpectCode: httpx.CodeInvalidArgument, Note: "payload tampered after signing; signature must not verify"})
 	}
 
+	// Server nonce fixtures (RFC 9449 §5.2 / §8). The nonce is derived from the fixed
+	// test secret, so it is reproducible; see protocol/fixtures/dpop/README.md.
+	nm := NewNonceManager(fixtureNonceSecret())
+	at := time.Unix(fixtureIat, 0).UTC()
+	live := nm.Current(at)
+	prev := nm.Previous(at)
+	stale := nm.Current(windowStart(nonceWindowOf(at) - 3))
+
+	withNonce := mk("fixture-valid-nonce")
+	withNonce.Nonce = live
+	if p, err := buildFixtureProof(key, withNonce, nil, jose.ES256, "dpop+jwt"); err == nil {
+		add("proof-valid-nonce.json", dpopFixture{Proof: p, Method: fixtureMethod, HTU: fixtureURL, Iat: fixtureIat, ServerNonce: live, ExpectedThumbprint: tp, Note: "valid proof carrying the current server nonce"})
+	}
+
+	withPrev := mk("fixture-previous-nonce")
+	withPrev.Nonce = prev
+	if p, err := buildFixtureProof(key, withPrev, nil, jose.ES256, "dpop+jwt"); err == nil {
+		add("proof-previous-nonce.json", dpopFixture{Proof: p, Method: fixtureMethod, HTU: fixtureURL, Iat: fixtureIat, ServerNonce: prev, ExpectedThumbprint: tp, Note: "valid: the previous window's nonce is accepted during a rotation"})
+	}
+
+	withStale := mk("fixture-bad-nonce")
+	withStale.Nonce = stale
+	if p, err := buildFixtureProof(key, withStale, nil, jose.ES256, "dpop+jwt"); err == nil {
+		add("proof-bad-nonce.json", dpopFixture{Proof: p, Method: fixtureMethod, HTU: fixtureURL, Iat: fixtureIat, ServerNonce: stale, ExpectCode: httpx.CodeUnauthenticated, Note: "nonce from three windows back: stale, must yield a use_dpop_nonce challenge"})
+	}
+
+	if p, err := buildFixtureProof(key, mk("fixture-missing-nonce"), nil, jose.ES256, "dpop+jwt"); err == nil {
+		add("proof-missing-nonce.json", dpopFixture{Proof: p, Method: fixtureMethod, HTU: fixtureURL, Iat: fixtureIat, RequireNonce: true, ExpectCode: httpx.CodeUnauthenticated, Note: "no nonce claim while the server requires one: 401 use_dpop_nonce"})
+	}
+
 	if err := os.MkdirAll(dpopFixturesDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +293,8 @@ func TestDPoPFixtures(t *testing.T) {
 			}
 			db := testutil.DB(t)
 			now := time.Unix(f.Iat, 0).UTC()
-			tp, err := VerifyProof(ctx, db, now, f.Proof, f.Method, f.HTU, f.AccessToken)
+			nm := NewNonceManager(fixtureNonceSecret())
+			tp, err := VerifyProofWithNonce(ctx, db, now, IatSkew, nm, f.RequireNonce, f.Proof, f.Method, f.HTU, f.AccessToken)
 			if f.ExpectCode == "" {
 				if err != nil {
 					t.Fatalf("fixture should verify: %v", err)

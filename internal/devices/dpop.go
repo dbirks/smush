@@ -8,11 +8,14 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -27,6 +30,204 @@ import (
 
 // IatSkew is the default bound for proof iat claims (RFC 9449 bounded skew).
 const IatSkew = 60 * time.Second
+
+// NonceHeader is the HTTP header the server uses to issue a DPoP nonce and that a
+// client must echo in the proof's nonce claim (RFC 9449 §5.2, draft-ietf-oauth-dpop
+// server nonces).
+const NonceHeader = "DPoP-Nonce"
+
+// NonceError is the sub-error signalled with a 401 when a proof must carry a fresh
+// server nonce (RFC 9449 §5.2 error=use_dpop_nonce). It is carried in
+// Problem.Details["error"] and in the WWW-Authenticate header of the challenge.
+const NonceError = "use_dpop_nonce"
+
+// NonceRotation is how often the server rotates its DPoP nonce. A proof is accepted
+// while it carries the current nonce or the one from the preceding window, so clients
+// racing a rotation still work and a stolen nonce is useless after two windows.
+const NonceRotation = 5 * time.Minute
+
+// nonceDetailsKey is the Problem.Details key holding the nonce to retry with.
+const nonceDetailsKey = "dpopNonce"
+
+const nonceLabel = "smush-dpop-nonce"
+
+// NonceManager issues and checks time-rotated server DPoP nonces. Nonces are
+// derived, not stored: nonce = base64url(HMAC-SHA256(secret, label || window)[0:16]),
+// where window is the 5-minute bucket of the current time. A deployment with several
+// server processes must give them the same secret (see NewNonceManager) so a nonce
+// issued by one process validates in another.
+type NonceManager struct {
+	secret []byte
+	window time.Duration
+}
+
+// NewNonceManager returns a manager deriving nonces from secret. A nil or short
+// secret is replaced by freshly random bytes, which is fine for a single process but
+// means nonces change on restart and do not span processes.
+func NewNonceManager(secret []byte) *NonceManager {
+	if len(secret) < 16 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			panic(fmt.Sprintf("devices: nonce secret: %v", err))
+		}
+	}
+	return &NonceManager{secret: append([]byte{}, secret...), window: NonceRotation}
+}
+
+// Window is the rotation interval.
+func (m *NonceManager) Window() time.Duration { return m.window }
+
+// windowOf is the rotation bucket index for now.
+func (m *NonceManager) windowOf(now time.Time) int64 {
+	return now.UTC().Unix() / int64(m.window.Seconds())
+}
+
+func (m *NonceManager) derive(window int64) string {
+	mac := hmac.New(sha256.New, m.secret)
+	fmt.Fprintf(mac, "%s %d", nonceLabel, window)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// Current returns the nonce for now's rotation window. It is the nonce a client must
+// use on its next attempt and the one sent in DPoP-Nonce with a challenge.
+func (m *NonceManager) Current(now time.Time) string { return m.derive(m.windowOf(now)) }
+
+// Previous returns the nonce of the preceding window, still accepted during a
+// rotation.
+func (m *NonceManager) Previous(now time.Time) string { return m.derive(m.windowOf(now) - 1) }
+
+// Accepts reports whether nonce is the current or the previous nonce.
+func (m *NonceManager) Accepts(nonce string, now time.Time) bool {
+	if nonce == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(nonce), []byte(m.Current(now))) == 1 ||
+		subtle.ConstantTimeCompare([]byte(nonce), []byte(m.Previous(now))) == 1
+}
+
+// NonceChallengeError is returned when a proof must carry a server nonce: the proof
+// had none, or one that is stale or forged. err is a 401 problem whose details carry
+// SubError use_dpop_nonce; the accompanying Nonce is the value to retry with and the
+// value the server publishes in the DPoP-Nonce header.
+type NonceChallengeError struct {
+	Err   *httpx.Problem
+	Nonce string
+}
+
+func (e *NonceChallengeError) Error() string { return e.Err.Error() }
+
+// Unwrap exposes the underlying problem to errors.As/errors.Is.
+func (e *NonceChallengeError) Unwrap() error { return e.Err }
+
+// nonceChallenge builds the use_dpop_nonce problem (HTTP 401) carrying nonce.
+func nonceChallenge(nm *NonceManager, now time.Time, msg string, args ...any) *NonceChallengeError {
+	p := httpx.Errorf(httpx.CodeUnauthenticated, msg, args...)
+	p.Details = map[string]any{"error": NonceError, nonceDetailsKey: nm.Current(now)}
+	return &NonceChallengeError{Err: p, Nonce: nm.Current(now)}
+}
+
+// NonceChallenge returns the nonce a client should retry with when err is a
+// use_dpop_nonce challenge returned by proof verification.
+func NonceChallenge(err error) (string, bool) {
+	var ce *NonceChallengeError
+	if errors.As(err, &ce) && ce.Nonce != "" {
+		return ce.Nonce, true
+	}
+	var p *httpx.Problem
+	if errors.As(err, &p) && p != nil {
+		if sub, _ := p.Details["error"].(string); sub == NonceError {
+			if n, ok := p.Details[nonceDetailsKey].(string); ok && n != "" {
+				return n, true
+			}
+		}
+	}
+	return "", false
+}
+
+// SetNonceHeader copies the nonce of a use_dpop_nonce challenge into the DPoP-Nonce
+// response header (and the matching WWW-Authenticate sub-error), and reports whether
+// it did. Handlers and auth middleware call it before writing the problem, so the
+// client learns the nonce it must sign the next proof with.
+func SetNonceHeader(w http.ResponseWriter, err error) bool {
+	nonce, ok := NonceChallenge(err)
+	if !ok || w == nil {
+		return false
+	}
+	w.Header().Set(NonceHeader, nonce)
+	w.Header().Add("WWW-Authenticate", "DPoP error=\""+NonceError+"\"")
+	return true
+}
+
+// DPoP is a server-side DPoP verifier with the rotating server nonce policy: proofs
+// are verified against db and, when RequireNonce is set, must carry the current or the
+// previous server nonce. Zero value is not usable; call NewDPoP. A deployment that
+// runs several server processes should give every verifier the same nonce secret.
+type DPoP struct {
+	db  *sql.DB
+	now func() time.Time
+
+	// IatSkew bounds proof iat claims; default IatSkew.
+	IatSkew time.Duration
+	// Nonces issues and checks server nonces; never nil after NewDPoP.
+	Nonces *NonceManager
+	// RequireNonce rejects proofs that carry no server nonce with 401
+	// use_dpop_nonce. When false a proof without a nonce still verifies (the first
+	// request of a client that has never seen a nonce, and the enrollment poll), but
+	// a proof carrying a stale or forged nonce is always rejected.
+	RequireNonce bool
+	// TrustProxy lets RequestURL honour X-Forwarded-Proto.
+	TrustProxy bool
+}
+
+// NewDPoP returns a verifier over db with the injected clock and a random nonce
+// secret.
+func NewDPoP(db *sql.DB, now func() time.Time) *DPoP {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &DPoP{db: db, now: now, IatSkew: IatSkew, Nonces: NewNonceManager(nil)}
+}
+
+// NewDPoPWithSecret is NewDPoP with an explicit nonce secret (32 bytes from the
+// server key material), so every process of one deployment derives the same nonces.
+func NewDPoPWithSecret(db *sql.DB, now func() time.Time, secret []byte) *DPoP {
+	d := NewDPoP(db, now)
+	d.Nonces = NewNonceManager(secret)
+	return d
+}
+
+// CurrentNonce is the nonce clients must sign with now; it is what Challenge and
+// VerifyRequest publish in DPoP-Nonce.
+func (d *DPoP) CurrentNonce() string { return d.Nonces.Current(d.now().UTC()) }
+
+// Challenge answers a request with a use_dpop_nonce problem: it writes DPoP-Nonce (and
+// the matching WWW-Authenticate sub-error) on w and returns the 401 problem, which the
+// caller hands to httpx.WriteProblem. This is the answer to a first request from a
+// client that has never seen a nonce.
+func (d *DPoP) Challenge(w http.ResponseWriter) *httpx.Problem {
+	ch := nonceChallenge(d.Nonces, d.now().UTC(), "DPoP proof must carry a server nonce")
+	_ = SetNonceHeader(w, ch)
+	return ch.Err
+}
+
+// VerifyRequest verifies the DPoP proof header of r under the nonce policy, using
+// method/URL from the request and accessToken for the ath binding ("" for token and
+// enrollment requests). A missing or stale nonce publishes DPoP-Nonce on w and returns
+// the 401 use_dpop_nonce problem, so a conforming client can retry once with the new
+// nonce. On success it returns the RFC 7638 thumbprint of the proof key.
+func (d *DPoP) VerifyRequest(w http.ResponseWriter, r *http.Request, accessToken string) (string, error) {
+	thumbprint, err := VerifyProofWithNonce(r.Context(), d.db, d.now().UTC(), d.IatSkew, d.Nonces, d.RequireNonce,
+		r.Header.Get("DPoP"), r.Method, RequestURL(r, d.TrustProxy), accessToken)
+	if err != nil {
+		_ = SetNonceHeader(w, err)
+		var ce *NonceChallengeError
+		if errors.As(err, &ce) {
+			return "", ce.Err
+		}
+		return "", err
+	}
+	return thumbprint, nil
+}
 
 // jtiTTL is how long a DPoP jti stays in the replay cache before PurgeJTI may drop it.
 const jtiTTL = 5 * time.Minute
@@ -106,6 +307,9 @@ type dpopClaims struct {
 	HTU string      `json:"htu"`
 	Iat json.Number `json:"iat"`
 	Ath string      `json:"ath"`
+	// Nonce is the optional server nonce (RFC 9449 §8). Enforced when the service
+	// requires nonces; always validated when the proof carries one.
+	Nonce string `json:"nonce,omitempty"`
 }
 
 // VerifyProof validates a DPoP proof JWS (RFC 9449 restricted first-party profile,
@@ -118,12 +322,32 @@ type dpopClaims struct {
 //	        accessToken != "" and absent otherwise
 //
 // Returns the RFC 7638 thumbprint of the proof key. A replayed jti returns a DENIED
-// problem.
+// problem. Server nonces are not enforced here; see VerifyProofWithNonce.
 func VerifyProof(ctx context.Context, db *sql.DB, now time.Time, proof, method, htu, accessToken string) (string, error) {
-	return verifyProof(ctx, db, now, IatSkew, proof, method, htu, accessToken)
+	return verifyProofNonced(ctx, db, now, IatSkew, nil, false, proof, method, htu, accessToken)
 }
 
+// VerifyProofWithNonce verifies a proof like VerifyProof and additionally applies the
+// server nonce policy:
+//
+//   - nonces == nil: the nonce claim is ignored;
+//   - nonces != nil and require: the proof must carry the current or previous nonce;
+//     a missing, stale or forged one returns a *NonceChallengeError (401 problem,
+//     details error=use_dpop_nonce) whose Nonce is the value to retry with;
+//   - nonces != nil and not require: a proof without a nonce still verifies, but a
+//     proof that carries one must carry a live one, so clients that adopted nonces
+//     cannot be replayed with an old one.
+func VerifyProofWithNonce(ctx context.Context, db *sql.DB, now time.Time, skew time.Duration, nonces *NonceManager, require bool, proof, method, htu, accessToken string) (string, error) {
+	return verifyProofNonced(ctx, db, now, skew, nonces, require, proof, method, htu, accessToken)
+}
+
+// verifyProof is the internal no-nonce-policy entry point used by the service methods
+// that predate server nonces.
 func verifyProof(ctx context.Context, db *sql.DB, now time.Time, skew time.Duration, proof, method, htu, accessToken string) (string, error) {
+	return verifyProofNonced(ctx, db, now, skew, nil, false, proof, method, htu, accessToken)
+}
+
+func verifyProofNonced(ctx context.Context, db *sql.DB, now time.Time, skew time.Duration, nonces *NonceManager, require bool, proof, method, htu, accessToken string) (string, error) {
 	if strings.TrimSpace(proof) == "" {
 		return "", httpx.Errorf(httpx.CodeInvalidArgument, "missing DPoP proof")
 	}
@@ -216,6 +440,17 @@ func verifyProof(ctx context.Context, db *sql.DB, now time.Time, skew time.Durat
 		}
 	} else if claims.Ath != "" {
 		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof must not carry ath for a token request")
+	}
+
+	// Server nonce: enforced when required, and always checked when present.
+	if nonces != nil {
+		if claims.Nonce == "" {
+			if require {
+				return "", nonceChallenge(nonces, now, "DPoP proof missing server nonce")
+			}
+		} else if !nonces.Accepts(claims.Nonce, now) {
+			return "", nonceChallenge(nonces, now, "DPoP proof server nonce is stale or invalid")
+		}
 	}
 
 	// Replay check: record the jti; a second use of the same jti is DENIED.
