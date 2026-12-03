@@ -1,0 +1,234 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"syscall"
+
+	"github.com/dbirks/smush/internal/api"
+	"github.com/dbirks/smush/internal/config"
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/version"
+	"github.com/mattn/go-isatty"
+	"github.com/spf13/cobra"
+)
+
+func init() {
+	Register(addServe)
+}
+
+func addServe(root *cobra.Command, app *App) {
+	var (
+		listen          string
+		previewListen   string
+		tlsCert         string
+		tlsKey          string
+		dataDir         string
+		devInsecureHTTP bool
+		noOpen          bool
+	)
+
+	serveCmd := &cobra.Command{
+		Use:     "serve",
+		Short:   "Start the Smush server",
+		Long:    "Start the Smush HTTP(S) control server, isolated preview origin, and job runner.",
+		Example: "  smush serve --listen 127.0.0.1:8080 --no-open",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			home := dataDir
+			if home == "" {
+				home = app.Home
+			}
+			paths, err := config.ResolvePaths(home)
+			if err != nil {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "%s", err)
+			}
+			cfg, err := config.LoadServer(paths)
+			if err != nil {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "%s", err)
+			}
+
+			flags := cmd.Flags()
+			if flags.Changed("listen") {
+				cfg.Listen = listen
+				if !flags.Changed("preview-listen") {
+					derived, err := config.DefaultPreviewListen(cfg.Listen)
+					if err != nil {
+						return httpx.Errorf(httpx.CodeInvalidArgument, "%s", err)
+					}
+					cfg.PreviewListen = derived
+				}
+			}
+			if flags.Changed("preview-listen") {
+				cfg.PreviewListen = previewListen
+			}
+			if flags.Changed("tls-cert") {
+				cfg.TLSCert = tlsCert
+			}
+			if flags.Changed("tls-key") {
+				cfg.TLSKey = tlsKey
+			}
+			if flags.Changed("dev-insecure-http") {
+				cfg.DevInsecureHTTP = devInsecureHTTP
+			}
+
+			if err := cfg.Validate(); err != nil {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "%s", err)
+			}
+
+			if cfg.DevInsecureHTTP {
+				fmt.Fprint(app.Err, ""+
+					"========================================================================\n"+
+					"WARNING: --dev-insecure-http is enabled!\n"+
+					"Plain HTTP is exposed without TLS. Do NOT use real secrets, device\n"+
+					"enrollment, or production data in this mode (S-04).\n"+
+					"========================================================================\n")
+			}
+
+			var lvl slog.Level
+			if err := lvl.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+				lvl = slog.LevelInfo
+			}
+			logger := slog.New(slog.NewJSONHandler(app.Err, &slog.HandlerOptions{Level: lvl}))
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			srv, err := api.New(ctx, api.Options{
+				Paths:   paths,
+				Server:  cfg,
+				Log:     logger,
+				Version: version.Info(),
+			})
+			if err != nil {
+				if errors.Is(err, config.ErrLocked) {
+					return httpx.Errorf(httpx.CodeConflict, "%s", err)
+				}
+				return err
+			}
+			defer func() { _ = srv.Close() }()
+
+			tok, created, err := srv.Bootstrap(ctx)
+			if err != nil {
+				return err
+			}
+			if created && (isLoopbackListen(cfg.Listen) || isOutTTY(app.Out)) {
+				fmt.Fprintf(app.Err,
+					"First run: redeem this one-time token within 15 minutes:\n"+
+						"  smush login --bootstrap   (paste token)\n"+
+						"Token: %s\n", tok)
+			}
+
+			dashURL := dashboardURLForServer(cfg)
+			fmt.Fprintf(app.Out, "Dashboard: %s\n", dashURL)
+			if !noOpen {
+				openBrowserIfAvailable(dashURL)
+			}
+
+			return srv.Run(ctx)
+		},
+	}
+
+	serveCmd.Flags().StringVar(&listen, "listen", config.DefaultListen, "Admin listen address (host:port)")
+	serveCmd.Flags().StringVar(&previewListen, "preview-listen", "", "Preview origin listen address (host:port)")
+	serveCmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to TLS certificate PEM file")
+	serveCmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to TLS private key PEM file")
+	serveCmd.Flags().StringVar(&dataDir, "data-dir", "", "Override Smush home directory (config, data, cache)")
+	serveCmd.Flags().BoolVar(&devInsecureHTTP, "dev-insecure-http", false, "Allow non-loopback plain HTTP (development only)")
+	serveCmd.Flags().BoolVar(&noOpen, "no-open", false, "Do not open the dashboard URL in a browser")
+	root.AddCommand(serveCmd)
+
+	var dashNoOpen bool
+	dashCmd := &cobra.Command{
+		Use:     "dashboard",
+		Short:   "Print or open the Smush dashboard URL",
+		Long:    "Print the local Smush web console URL and optionally open it in a browser.",
+		Example: "  smush dashboard --no-open",
+		Args:    cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			dashURL := strings.TrimRight(app.Server, "/")
+			if dashURL == "" {
+				dashURL = "http://" + config.DefaultListen
+			}
+			app.Print(map[string]any{"url": dashURL}, func(w io.Writer) {
+				fmt.Fprintln(w, dashURL)
+			})
+			if !dashNoOpen {
+				openBrowserIfAvailable(dashURL)
+			}
+			return nil
+		},
+	}
+	dashCmd.Flags().BoolVar(&dashNoOpen, "no-open", false, "Do not open the URL in a browser")
+	root.AddCommand(dashCmd)
+}
+
+func isOutTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && isatty.IsTerminal(f.Fd())
+}
+
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func dashboardURLForServer(cfg config.Server) string {
+	if cfg.PublicURL != "" {
+		return strings.TrimRight(cfg.PublicURL, "/")
+	}
+	scheme := "http"
+	if cfg.TLSCert != "" {
+		scheme = "https"
+	}
+	host, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return scheme + "://" + cfg.Listen
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	u := url.URL{Scheme: scheme, Host: net.JoinHostPort(host, port)}
+	return u.String()
+}
+
+func canOpenBrowser() bool {
+	switch runtime.GOOS {
+	case "darwin", "windows":
+		return true
+	default:
+		return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+	}
+}
+
+func openBrowserIfAvailable(targetURL string) {
+	if !canOpenBrowser() {
+		return
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	_ = cmd.Start()
+}
