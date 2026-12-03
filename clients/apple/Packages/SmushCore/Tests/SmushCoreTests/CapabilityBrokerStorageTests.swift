@@ -64,7 +64,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         let cursor = try XCTUnwrap(page1.result?["cursor"]?.stringValue)
 
         let page2 = await broker.handle(
-            BridgeRequest(requestId: "r7", method: "storage.keys", args: ["prefix": "entries:", "limit": 10, "cursor": cursor]),
+            BridgeRequest(requestId: "r7", method: "storage.keys", args: ["prefix": "entries:", "limit": 10, "cursor": .string(cursor)]),
             context: ctx
         )
         XCTAssertEqual(page2.result?["keys"]?.arrayValue, [.string("entries:2")])
