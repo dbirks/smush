@@ -62,7 +62,7 @@ Every Critical, High and Medium finding in the listed reviews is recorded below.
 | M4-002 | High | open | Backup source identity not bound to ciphertext. |
 | M4-003 | High | open | Data backup defaults to plaintext. |
 | M4-004 | High | fixed `24e0392` | Bundle and other artifact references retained transactionally; re-review needed. |
-| M4-005 | High | open | `24e0392` wires deployment and sequence checks; review also requires migration approval and recovery acceptance. |
+| M4-005 | High | fixed `24e0392`, `2c8970c` | Deployment/rollback wired with per-device sequence and stale replay rejection; deployments lowering `storageSchemaVersion` need `approveMigration` and are audited. Limit: migrations sharing a schema version are not distinguished (manifest carries only the version). |
 | M4-006 | Medium | open | Concurrent write versus pre-restore snapshot. |
 | M4-007 | Medium | open | Backup key source and vault rotation mismatch. |
 | M4-008 | Medium | open | Object GC/publication race. |
