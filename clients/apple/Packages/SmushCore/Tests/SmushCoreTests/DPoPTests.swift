@@ -93,6 +93,8 @@ final class DPoPTests: XCTestCase {
             let accessToken: String?
             let expectedThumbprint: String?
             let expectCode: String?
+            let serverNonce: String?
+            let requireNonce: Bool?
         }
 
         for url in urls {
@@ -101,6 +103,11 @@ final class DPoPTests: XCTestCase {
             let targetURL = try XCTUnwrap(URL(string: fixture.htu))
             // protocol/fixtures/dpop/README.md: fixtures with `expectCode` must be rejected.
             let isNegative = fixture.expectCode != nil
+            // Nonce freshness depends on server state (`serverNonce`/`requireNonce`), which a client-side
+            // verifier cannot know; those negative cases are enforced by the Go server tests.
+            if isNegative && (fixture.serverNonce != nil || fixture.requireNonce == true) {
+                continue
+            }
             let nowDate = fixture.iat.map { Date(timeIntervalSince1970: TimeInterval($0)) }
 
             if isNegative {
