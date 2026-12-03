@@ -20,7 +20,7 @@ document disagree, fix one of them in the same change and note it in `docs/DECIS
 | JCS (RFC 8785) | `github.com/gowebpki/jcs` v1.0.2 | canonical manifest bytes |
 | JSON Schema (Go) | `github.com/santhosh-tekuri/jsonschema/v6` v6.0.3 | validate protocol payloads |
 | TOML | `github.com/BurntSushi/toml` v1.6.0 | `smush.toml` |
-| WASM | `github.com/tetratelabs/wazero` v1.12.0 | backend sandbox |
+| WASM | `github.com/tetratelabs/wazero` v1.11.0 (via fastschema/qjs; v1.12.0 breaks it across runtimes) | backend sandbox |
 | Backend JS engine | QuickJS-NG via `github.com/fastschema/qjs` v0.0.6 (spike, ADR-0002) | |
 | Native/browser engine | QuickJS-NG v0.18.0 (`quickjs-amalgam.zip`, sha256-pinned in `engines/quickjs/VERSION`) | browser: `quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync` 0.32.0 |
 
