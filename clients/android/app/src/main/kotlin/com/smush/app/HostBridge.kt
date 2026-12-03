@@ -1,16 +1,199 @@
 package com.smush.app
 
+import android.app.Activity
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import android.view.HapticFeedbackConstants
 import com.smush.core.BridgeDispatcher
 import com.smush.core.CapabilityBroker
+import com.smush.core.CapabilityException
 import com.smush.core.KeyValueStorage
 import com.smush.core.OutboxBridge
+import java.util.Locale
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal class HostBridge(storage: KeyValueStorage, grants: () -> Set<String>, outbox: OutboxBridge? = null, deliver: (String) -> Unit) : AutoCloseable {
+/**
+ * Platform side effects a guest may ask the host for. Kept behind one injectable holder so JVM
+ * tests never touch Android services; production uses [BridgeSinks.forStorage].
+ */
+internal class BridgeSinks(
+    val context: Context? = null,
+    val haptic: (String) -> Boolean = AndroidHaptics(context),
+    val log: (String, String, JsonElement?) -> Unit = AndroidLogSink(),
+    val deviceInfo: () -> JsonElement = AndroidDeviceInfo(context),
+) {
+    companion object {
+        /** App-scoped storage created by the host carries the host [Context] (NATIVE-006). */
+        fun forStorage(storage: KeyValueStorage): BridgeSinks =
+            BridgeSinks((storage as? HostContextSource)?.context)
+    }
+}
+
+/** Wiring point between the bridge and the platform; see [HostContextSource]. */
+interface HostContextSource {
+    val context: Context
+}
+
+/**
+ * Bounded asynchronous bridge for one trusted app instance (NATIVE-006). Grants are read per
+ * request so revocations apply to the next call, and every response goes back through [deliver].
+ */
+internal class HostBridge(
+    storage: KeyValueStorage,
+    grants: () -> Set<String>,
+    outbox: OutboxBridge? = null,
+    sinks: BridgeSinks = BridgeSinks.forStorage(storage),
+    deliver: (String) -> Unit,
+) : AutoCloseable {
     private val dispatcher = BridgeDispatcher({
-        CapabilityBroker(storage, grants(), { buildJsonObject { put("platform", "android") } }, {}, {}, outbox)
+        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox)
     }, deliver)
+
     fun post(message: String) = dispatcher.post(message)
     override fun close() = dispatcher.close()
+}
+
+/** `haptics.play` via `View.performHapticFeedback`, falling back to the [Vibrator] service. */
+internal class AndroidHaptics(private val context: Context?) : (String) -> Boolean {
+    private val recent = ArrayList<Long>(MAX_PER_SECOND)
+
+    override fun invoke(pattern: String): Boolean {
+        val feedback = FEEDBACK[pattern] ?: return false
+        if (!acquireSlot()) throw CapabilityException("QUOTA", "haptics are limited to $MAX_PER_SECOND per second")
+        val host = context ?: return false
+        if (host is Activity) {
+            host.runOnUiThread {
+                val view = runCatching { host.window.decorView }.getOrNull()
+                val performed = runCatching { view?.performHapticFeedback(feedback) == true }.getOrDefault(false)
+                if (!performed) vibrate(host, pattern)
+            }
+            return true
+        }
+        return vibrate(host, pattern)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrate(host: Context, pattern: String): Boolean = try {
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (host.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            host.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (vibrator == null || !vibrator.hasVibrator()) false else {
+            vibrator.vibrate(VibrationEffect.createOneShot(DURATIONS[pattern] ?: 20L, VibrationEffect.DEFAULT_AMPLITUDE))
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Sliding-window bound for the `maxPerSecond` limit in protocol/capabilities/haptics.json. */
+    private fun acquireSlot(): Boolean = synchronized(recent) {
+        val now = System.nanoTime()
+        recent.removeAll { it < now - 1_000_000_000L }
+        if (recent.size >= MAX_PER_SECOND) false else recent.add(now).let { true }
+    }
+
+    companion object {
+        const val MAX_PER_SECOND = 5
+
+        private val FEEDBACK = mapOf(
+            "success" to HapticFeedbackConstants.KEYBOARD_TAP,
+            "failure" to HapticFeedbackConstants.LONG_PRESS,
+            "warning" to HapticFeedbackConstants.LONG_PRESS,
+            "click" to HapticFeedbackConstants.CONTEXT_CLICK,
+            "start" to HapticFeedbackConstants.VIRTUAL_KEY,
+            "stop" to HapticFeedbackConstants.VIRTUAL_KEY,
+        )
+
+        private val DURATIONS = mapOf(
+            "success" to 40L, "failure" to 90L, "warning" to 70L,
+            "click" to 20L, "start" to 30L, "stop" to 20L,
+        )
+    }
+}
+
+/** `log.*` into `android.util.Log` under one fixed tag, bounded by protocol/capabilities/log.json. */
+internal class AndroidLogSink(
+    private val maxMessageBytes: Int = MAX_MESSAGE_BYTES,
+    private val maxDataBytes: Int = MAX_DATA_BYTES,
+) : (String, String, JsonElement?) -> Unit {
+    override fun invoke(level: String, message: String, data: JsonElement?) {
+        val line = StringBuilder(truncateUtf8(message, maxMessageBytes))
+        if (data != null) line.append(' ').append(truncateUtf8(data.toString(), maxDataBytes))
+        val text = line.toString()
+        when (level) {
+            "debug" -> Log.d(TAG, text)
+            "warn" -> Log.w(TAG, text)
+            "error" -> Log.e(TAG, text)
+            else -> Log.i(TAG, text)
+        }
+    }
+
+    companion object {
+        const val TAG = "SmushGuest"
+        const val MAX_MESSAGE_BYTES = 4096
+        const val MAX_DATA_BYTES = 8192
+
+        /** Byte-bounded truncation that never splits a UTF-16 surrogate pair. */
+        fun truncateUtf8(value: String, maxBytes: Int): String {
+            if (value.isEmpty() || maxBytes <= 0) return ""
+            var bytes = 0
+            var index = 0
+            while (index < value.length) {
+                val width = utf8Width(value[index])
+                if (bytes + width > maxBytes) break
+                bytes += width
+                index++
+                if (value[index - 1].isHighSurrogate() && index < value.length && value[index].isLowSurrogate()) index++
+            }
+            return value.substring(0, index)
+        }
+
+        private fun utf8Width(char: Char): Int = when {
+            char.code < 0x80 -> 1
+            char.code < 0x800 -> 2
+            char.isHighSurrogate() || char.isLowSurrogate() -> 4
+            else -> 3
+        }
+    }
+}
+
+/** `device.info` for the Android host: platform, screen class, versions and locale (K-01). */
+internal class AndroidDeviceInfo(private val context: Context? = null) : () -> JsonElement {
+    override fun invoke(): JsonElement = buildInfo(context, Locale.getDefault().toLanguageTag())
+
+    companion object {
+        const val PLATFORM = "android"
+        const val RUNTIME_VERSION = "1.0.0"
+        const val SDK_VERSION = "1.0.0"
+        const val REGULAR_MIN_WIDTH_DP = 600
+        const val FALLBACK_LOCALE = "en-US"
+
+        private val LOCALE_TAG = Regex("^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$")
+
+        /** `smallestScreenWidthDp` is 0 before a configuration is attached; unknown stays compact. */
+        fun screenClassOf(smallestWidthDp: Int): String =
+            if (smallestWidthDp >= REGULAR_MIN_WIDTH_DP) "regular" else "compact"
+
+        fun localeOf(tag: String): String =
+            if (tag.length <= 35 && LOCALE_TAG.matches(tag)) tag else FALLBACK_LOCALE
+
+        fun buildInfo(context: Context?, localeTag: String): JsonElement {
+            val smallestWidth = context?.resources?.configuration?.smallestScreenWidthDp ?: 0
+            return buildJsonObject {
+                put("platform", PLATFORM)
+                put("screenClass", screenClassOf(smallestWidth))
+                put("runtimeVersion", RUNTIME_VERSION)
+                put("sdkVersion", SDK_VERSION)
+                put("locale", localeOf(localeTag))
+            }
+        }
+    }
 }

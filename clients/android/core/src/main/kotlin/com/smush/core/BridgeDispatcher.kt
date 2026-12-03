@@ -10,18 +10,18 @@ class BridgeDispatcher(private val broker: () -> CapabilityBroker, private val d
     private val executor = Executors.newSingleThreadExecutor()
     private val slots = Semaphore(256)
     private val closed = AtomicBoolean(false)
-    private fun response(id: String, result: JsonElement?, error: String?) {
+    private fun response(id: String, result: JsonElement?, error: String?, message: String = error ?: "") {
         if (closed.get()) return
-        val message = buildJsonObject {
+        val payload = buildJsonObject {
             put("type", "bridge.response")
             put("response", buildJsonObject {
                 put("v", 1); put("requestId", id); put("ok", error == null)
                 if (error == null) put("result", result ?: JsonNull) else put("error", buildJsonObject {
-                    put("code", error); put("message", error); put("retryable", error == "QUOTA")
+                    put("code", error); put("message", message); put("retryable", error == "QUOTA")
                 })
             })
         }
-        if (!closed.get()) deliver(message.toString())
+        if (!closed.get()) deliver(payload.toString())
     }
     fun post(message: String) {
         if (closed.get() || message.toByteArray().size > 1024 * 1024) return
@@ -38,7 +38,8 @@ class BridgeDispatcher(private val broker: () -> CapabilityBroker, private val d
                     require(request.v == 1 && request.methodVersion == 1 && request.requestId.isNotEmpty())
                     response(request.requestId, broker().call(request.method, request.args.jsonObject), null)
                 } catch (e: Exception) {
-                    response(request.requestId, null, (e as? CapabilityException)?.code ?: "INVALID_ARGUMENT")
+                    val code = (e as? CapabilityException)?.code ?: "INVALID_ARGUMENT"
+                    response(request.requestId, null, code, e.message ?: code)
                 } finally { slots.release() }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) { slots.release() }

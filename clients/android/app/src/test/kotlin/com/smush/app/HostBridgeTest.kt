@@ -26,7 +26,9 @@ class HostBridgeTest {
                 bridge(Storage(), emptySet()).use { denied ->
                     assertEquals("DENIED", call(denied, "storage.get", """{"key":"k"}""").getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
                     assertTrue(call(a, "storage.set", """{"key":"k","value":"private"}""").getValue("ok").jsonPrimitive.boolean)
-                    assertEquals(JsonNull, call(b, "storage.get", """{"key":"k"}""").getValue("result"))
+                    val foreign = call(b, "storage.get", """{"key":"k"}""").getValue("result").jsonObject
+                    assertFalse(foreign.getValue("found").jsonPrimitive.boolean)
+                    assertNull(foreign["value"])
                 }
             }
         }

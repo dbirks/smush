@@ -12,7 +12,7 @@ class BridgeDispatcherTest {
             override fun get(key: String) = "\"$value\""
             override fun set(key: String, value: String) = Unit
             override fun delete(key: String) = Unit
-        }, grants, { JsonNull }, {}, {})
+        }, grants, { JsonNull })
         val responses = LinkedBlockingQueue<JsonObject>()
         fun dispatcher(b: CapabilityBroker) = BridgeDispatcher({ b }) { responses.add(Json.parseToJsonElement(it).jsonObject.getValue("response").jsonObject) }
         val a = dispatcher(broker(setOf("storage.local"), "app-a"))
@@ -22,7 +22,7 @@ class BridgeDispatcherTest {
             a.post(request); b.post(request)
             val results = listOf(responses.poll(2, TimeUnit.SECONDS), responses.poll(2, TimeUnit.SECONDS)).filterNotNull()
             assertEquals(2, results.size)
-            assertTrue(results.any { it["result"]?.jsonPrimitive?.content == "app-a" })
+            assertTrue(results.any { it["result"]?.jsonObject?.get("value")?.jsonPrimitive?.content == "app-a" })
             assertTrue(results.any { it["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content == "DENIED" })
         } finally { a.close(); b.close() }
     }

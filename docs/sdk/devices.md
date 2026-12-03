@@ -81,17 +81,22 @@ Dispatch tables read from the host sources:
 | Namespace | watchOS / iOS host (`CapabilityBroker.swift`) | Android host (`CapabilityBroker.kt`) |
 | --- | --- | --- |
 | `device.info` | yes | yes |
-| `device.capabilities` | yes | no (`UNAVAILABLE`) |
-| `storage.*` | `get`, `set`, `delete`, `keys`, `transaction` | `get`, `set`, `delete` (no `keys`, no `transaction`) |
-| `log.*` | yes (4 levels) | yes (4 levels) |
-| `haptics.play` | yes (registry patterns `success`, `failure`, `warning`, `click`, `start`, `stop`) | yes |
+| `device.capabilities` | yes | yes |
+| `storage.*` | `get`, `set`, `delete`, `keys`, `transaction` | `get`, `set`, `delete`, `keys`, `transaction` (`keys` pages with `prefix`/`limit`/`cursor`; `transaction` is one SQLite transaction) |
+| `log.*` | yes (4 levels) | yes (4 levels, `android.util.Log` under tag `SmushGuest`, message truncated to the registry bound) |
+| `haptics.play` | yes (registry patterns `success`, `failure`, `warning`, `click`, `start`, `stop`) | yes (same registry patterns; `View.performHapticFeedback` with `Vibrator` fallback, bounded to `maxPerSecond` 5 → `QUOTA`) |
 | `outbox.*` | yes (4) — durable SQLite store, see [offline.md](offline.md) | yes (4) |
 | `jobs.submit`, `ai.chat`, `connections.request`, `backend.request` | not dispatched locally; enqueued as outbox operations and replayed by `SyncService` | not implemented |
 | everything else | default branch → `UNAVAILABLE` | `supported` set → `UNAVAILABLE` |
 
 Anything not yet in a broker still has its registry contract: the method name,
 args, errors and timeout are stable, so apps can feature-detect today and light
-up when the host adds it. UI rendering on native hosts goes through
+up when the host adds it. Grant gating follows the registry on both hosts:
+methods whose registry `grant` is `null` (`device.*`, `log.*`, `haptics.play` and
+the other `—` rows above) are served with no grant at all, while `storage.*`
+requires `storage.local` and `outbox.*` requires `outbox` — anything else is
+denied by default.
+UI rendering on native hosts goes through
 `Renderer.swift` / Compose from `ui.commit` messages, which is a bridge message,
 not a capability call.
 

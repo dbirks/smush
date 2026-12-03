@@ -16,7 +16,7 @@ class HostSecurityTest {
             override fun set(key: String, value: String) = error("must not write")
             override fun delete(key: String) = error("must not delete")
         }
-        val broker = CapabilityBroker(storage, emptySet(), { JsonNull }, {}, {})
+        val broker = CapabilityBroker(storage, emptySet(), { JsonNull })
         val failure = runCatching { broker.call("storage.get", buildJsonObject { put("key", "example") }) }.exceptionOrNull()
         assertEquals("DENIED", (failure as CapabilityException).code)
     }

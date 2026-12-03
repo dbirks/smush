@@ -2,34 +2,267 @@ package com.smush.core
 
 import kotlinx.serialization.json.*
 
-class CapabilityException(val code: String) : Exception(code)
+class CapabilityException(val code: String, message: String = code) : Exception(message)
+
+/** One `storage.transaction` operation (`op` is `set` or `delete`; `value` is canonical JSON text). */
+data class StorageOp(val op: String, val key: String, val value: String? = null)
+
+/** One page of `storage.keys` results; `cursor` is only present when more keys remain. */
+data class StoragePage(val keys: List<String>, val truncated: Boolean, val cursor: String? = null)
+
 interface KeyValueStorage {
     fun get(key: String): String?
     fun set(key: String, value: String)
     fun delete(key: String)
+
+    /** Keys matching `prefix`, sorted, after `cursor`, at most `limit` (protocol/capabilities/storage.json). */
+    fun keys(prefix: String? = null, limit: Int = 1000, cursor: String? = null): StoragePage =
+        throw CapabilityException("UNAVAILABLE", "storage.keys is not supported by this storage backend")
+
+    /**
+     * Apply `ops` atomically: either every operation is durable or none is. Transaction-capable
+     * backends override this; the default replays an undo log, which is atomic against single
+     * failures but cannot survive process death.
+     */
+    fun transaction(ops: List<StorageOp>) = applyStorageTransaction(this, ops)
 }
-class CapabilityBroker(private val storage: KeyValueStorage, private val grants: Set<String>, private val deviceInfo: () -> JsonElement, private val haptic: () -> Unit, private val log: (String) -> Unit, private val outbox: OutboxBridge? = null) {
-    @Synchronized fun call(method: String, args: JsonObject): JsonElement {
-        val supported = method in setOf("outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry", "log.debug", "log.info", "log.warn", "log.error", "device.info", "storage.get", "storage.set", "storage.delete", "haptics.play")
-        if (!supported) throw CapabilityException("UNAVAILABLE")
-        val grant = when {
-            method.startsWith("outbox.") -> "outbox"
-            method.startsWith("storage.") -> "storage.local"
-            method.startsWith("log.") -> "log"
-            method.startsWith("device.") -> "device"
-            else -> "haptics"
-        }
-        if (method !in grants && grant !in grants) throw CapabilityException("DENIED")
-        if (method.startsWith("outbox.")) return (outbox ?: throw CapabilityException("UNAVAILABLE")).call(method, args)
-        if (method.startsWith("log.")) { log(args["message"]?.jsonPrimitive?.content ?: ""); return JsonNull }
-        if (method == "device.info") return deviceInfo()
-        if (method == "haptics.play") { haptic(); return JsonNull }
-        val key = args["key"]?.jsonPrimitive?.content ?: throw CapabilityException("INVALID_ARGUMENT")
-        if (!key.matches(Regex("[A-Za-z0-9_.-]{1,128}"))) throw CapabilityException("INVALID_ARGUMENT")
-        return when (method) {
-            "storage.get" -> storage.get(key)?.let(Json::parseToJsonElement) ?: JsonNull
-            "storage.set" -> { storage.set(key, (args["value"] ?: JsonNull).toString()); JsonNull }
-            else -> { storage.delete(key); JsonNull }
-        }
+
+/**
+ * Atomicity emulation for key/value backends without a transaction primitive: capture the prior
+ * value of every touched key, apply in order, and restore the captured values if any op fails.
+ */
+fun applyStorageTransaction(storage: KeyValueStorage, ops: List<StorageOp>) {
+    val undo = ops.map { it.key to storage.get(it.key) }
+    try {
+        for (op in ops) applyStorageOp(storage, op)
+    } catch (failure: Exception) {
+        for ((key, previous) in undo.asReversed()) if (previous == null) storage.delete(key) else storage.set(key, previous)
+        throw failure
     }
 }
+
+private fun applyStorageOp(storage: KeyValueStorage, op: StorageOp) {
+    when (op.op) {
+        "set" -> storage.set(op.key, op.value ?: throw CapabilityException("INVALID_ARGUMENT", "storage set requires a value"))
+        "delete" -> storage.delete(op.key)
+        else -> throw CapabilityException("INVALID_ARGUMENT", "unsupported storage op '${op.op}'")
+    }
+}
+
+/**
+ * Guest capability dispatch for exactly one app install (K-01, K-03). Results follow the canonical
+ * contracts in `protocol/capabilities` exactly; unknown methods and missing grants fail closed.
+ */
+class CapabilityBroker(
+    private val storage: KeyValueStorage,
+    private val grants: Set<String>,
+    private val deviceInfo: () -> JsonElement,
+    private val haptic: (String) -> Boolean = { false },
+    private val log: (String, String, JsonElement?) -> Unit = { _, _, _ -> },
+    private val outbox: OutboxBridge? = null,
+) {
+    @Synchronized
+    fun call(method: String, args: JsonObject): JsonElement {
+        if (method !in SUPPORTED) throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available")
+        val grant = grantFor(method)
+        if (grant != null && method !in grants && grant !in grants) {
+            throw CapabilityException("DENIED", "Capability '$method' requires grant '$grant'")
+        }
+        return when {
+            method.startsWith("outbox.") -> (outbox ?: throw CapabilityException("UNAVAILABLE", "outbox is unavailable")).call(method, args)
+            method.startsWith("log.") -> logResult(method, args)
+            method == "device.info" -> deviceInfoResult()
+            method == "device.capabilities" -> deviceCapabilitiesResult()
+            method == "haptics.play" -> hapticsResult(args)
+            method == "storage.keys" -> storageKeysResult(args).toJson()
+            method == "storage.transaction" -> storageTransactionResult(args)
+            else -> storageResult(method, args)
+        }
+    }
+
+    // ---- log ----
+
+    private fun logResult(method: String, args: JsonObject): JsonElement {
+        val message = args.stringValue("message") ?: throw CapabilityException("INVALID_ARGUMENT", "log message must be a string")
+        if (message.isEmpty() || message.length > MAX_LOG_MESSAGE_CHARS) {
+            throw CapabilityException("INVALID_ARGUMENT", "log message must be 1..$MAX_LOG_MESSAGE_CHARS characters")
+        }
+        log(method.substringAfter("log."), message, args["data"])
+        return buildJsonObject { put("accepted", true) }
+    }
+
+    // ---- device ----
+
+    private fun deviceInfoResult(): JsonObject {
+        val produced = deviceInfo() as? JsonObject ?: throw CapabilityException("INTERNAL", "device.info did not produce an object")
+        val info = buildJsonObject {
+            for (field in DEVICE_INFO_FIELDS) {
+                val value = produced.stringValue(field) ?: throw CapabilityException("INTERNAL", "device.info is missing '$field'")
+                if (!value.matchesField(field)) throw CapabilityException("INTERNAL", "device.info field '$field' violates its contract")
+                put(field, value)
+            }
+        }
+        return info
+    }
+
+    private fun deviceCapabilitiesResult(): JsonObject {
+        val info = deviceInfoResult()
+        return buildJsonObject {
+            put("targets", JsonArray(listOf(JsonPrimitive(info.getValue("platform").jsonPrimitive.content))))
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("runtimeVersion", info.getValue("runtimeVersion"))
+            put("sdkVersion", info.getValue("sdkVersion"))
+        }
+    }
+
+    // ---- haptics ----
+
+    private fun hapticsResult(args: JsonObject): JsonElement {
+        val pattern = args.stringValue("pattern") ?: throw CapabilityException("INVALID_ARGUMENT", "haptics pattern must be a string")
+        if (pattern !in HAPTIC_PATTERNS) throw CapabilityException("INVALID_ARGUMENT", "unsupported haptic pattern '$pattern'")
+        val played = try {
+            haptic(pattern)
+        } catch (denied: CapabilityException) {
+            throw denied
+        } catch (_: Exception) {
+            false
+        }
+        return buildJsonObject {
+            put("played", played)
+            if (!played) put("simulated", true)
+        }
+    }
+
+    // ---- storage ----
+
+    private fun storageResult(method: String, args: JsonObject): JsonElement {
+        val key = args.stringValue("key") ?: throw CapabilityException("INVALID_ARGUMENT", "storage key must be a string")
+        if (!STORAGE_KEY.matches(key)) throw CapabilityException("INVALID_ARGUMENT", "invalid storage key")
+        return when (method) {
+            "storage.get" -> storage.get(key)?.let { raw ->
+                buildJsonObject {
+                    put("found", true)
+                    put("value", parseStoredJson(raw))
+                }
+            } ?: buildJsonObject { put("found", false) }
+
+            "storage.set" -> {
+                val value = args["value"] ?: throw CapabilityException("INVALID_ARGUMENT", "storage.set requires a value")
+                val text = value.toString()
+                if (text.toByteArray(Charsets.UTF_8).size > MAX_STORAGE_VALUE_BYTES) {
+                    throw CapabilityException("QUOTA", "storage value exceeds $MAX_STORAGE_VALUE_BYTES bytes")
+                }
+                storage.set(key, text)
+                buildJsonObject { put("applied", true); put("sizeBytes", text.toByteArray(Charsets.UTF_8).size) }
+            }
+
+            else -> {
+                val deleted = storage.get(key) != null
+                storage.delete(key)
+                buildJsonObject { put("deleted", deleted) }
+            }
+        }
+    }
+
+    private fun storageKeysResult(args: JsonObject): StoragePage {
+        fun invalid(reason: String) = CapabilityException("INVALID_ARGUMENT", reason)
+        for (unknown in args.keys - setOf("prefix", "limit", "cursor")) {
+            throw CapabilityException("INVALID_ARGUMENT", "unexpected storage.keys argument '$unknown'")
+        }
+        val prefix = args.stringValue("prefix") ?: ""
+        if (prefix.isNotEmpty() && !STORAGE_PREFIX.matches(prefix)) throw invalid("invalid storage key prefix")
+        val limit = when (val raw = args["limit"]) {
+            null, JsonNull -> 1000
+            else -> {
+                val number = raw as? JsonPrimitive ?: throw invalid("limit must be an integer")
+                if (number.isString) throw invalid("limit must be an integer")
+                number.intOrNull ?: throw invalid("limit must be an integer")
+            }
+        }
+        if (limit !in 1..1000) throw invalid("limit must be 1..1000")
+        val cursor = args.stringValue("cursor")
+        if (cursor != null && cursor.length > 256) throw invalid("cursor exceeds 256 characters")
+        val page = storage.keys(prefix.ifEmpty { null }, limit, cursor)
+        val keys = page.keys.asSequence().filter { prefix.isEmpty() || it.startsWith(prefix) }.distinct().sorted().take(limit).toList()
+        val truncated = page.truncated || page.keys.size > limit
+        return StoragePage(keys, truncated, if (truncated) page.cursor ?: keys.lastOrNull() else null)
+    }
+
+    private fun StoragePage.toJson(): JsonObject = buildJsonObject {
+        put("keys", JsonArray(keys.map { JsonPrimitive(it) }))
+        put("truncated", truncated)
+        cursor?.let { put("cursor", it) }
+    }
+
+    private fun storageTransactionResult(args: JsonObject): JsonElement {
+        val rawOps = args["ops"] as? JsonArray ?: throw CapabilityException("INVALID_ARGUMENT", "storage.transaction requires ops")
+        if (rawOps.size !in 1..MAX_TRANSACTION_OPS) {
+            throw CapabilityException("INVALID_ARGUMENT", "ops must contain 1..$MAX_TRANSACTION_OPS operations")
+        }
+        val ops = rawOps.map { element ->
+            val item = element as? JsonObject ?: throw CapabilityException("INVALID_ARGUMENT", "transaction op must be an object")
+            val op = item.stringValue("op") ?: throw CapabilityException("INVALID_ARGUMENT", "transaction op is missing 'op'")
+            val key = item.stringValue("key") ?: throw CapabilityException("INVALID_ARGUMENT", "transaction op is missing 'key'")
+            if (op !in setOf("set", "delete")) throw CapabilityException("INVALID_ARGUMENT", "unsupported transaction op '$op'")
+            if (!STORAGE_KEY.matches(key)) throw CapabilityException("INVALID_ARGUMENT", "invalid storage key")
+            if ((item.keys - setOf("op", "key", "value")).isNotEmpty()) {
+                throw CapabilityException("INVALID_ARGUMENT", "unexpected transaction op argument")
+            }
+            val value = item["value"]
+            if (op == "set" && value == null) throw CapabilityException("INVALID_ARGUMENT", "set requires a value")
+            if (value != null && value.toString().toByteArray(Charsets.UTF_8).size > MAX_STORAGE_VALUE_BYTES) {
+                throw CapabilityException("QUOTA", "storage value exceeds $MAX_STORAGE_VALUE_BYTES bytes")
+            }
+            StorageOp(op, key, value?.toString())
+        }
+        storage.transaction(ops)
+        return buildJsonObject { put("applied", true); put("count", ops.size) }
+    }
+
+    companion object {
+        /** Wire contract version implemented by this broker. */
+        const val PROTOCOL_VERSION = 1
+        const val MAX_LOG_MESSAGE_CHARS = 4096
+        const val MAX_STORAGE_VALUE_BYTES = 262144
+        const val MAX_TRANSACTION_OPS = 100
+
+        val STORAGE_KEY: Regex = Regex("^[A-Za-z0-9_.:-]{1,256}$")
+        val STORAGE_PREFIX: Regex = Regex("^[A-Za-z0-9_.:-]{0,256}$")
+        val HAPTIC_PATTERNS = setOf("success", "failure", "warning", "click", "start", "stop")
+        val DEVICE_INFO_FIELDS = listOf("platform", "screenClass", "runtimeVersion", "sdkVersion", "locale")
+
+        private val SUPPORTED = setOf(
+            "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
+            "log.debug", "log.info", "log.warn", "log.error",
+            "device.info", "device.capabilities",
+            "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
+            "haptics.play",
+        )
+
+        /**
+         * Registry-owned grant requirement (`grant` in protocol/capabilities): `device.*`, `log.*`
+         * and `haptics.play` carry `grant: null` and are always allowed, exactly like the server
+         * decision (`internal/permissions/grants.go`) and the Apple/preview hosts. Everything else
+         * stays default deny until its named grant is present.
+         */
+        private fun grantFor(method: String): String? = when {
+            method.startsWith("outbox.") -> "outbox"
+            method.startsWith("storage.") -> "storage.local"
+            else -> null
+        }
+
+        private fun String.matchesField(field: String): Boolean = when (field) {
+            "platform" -> this in setOf("watchos", "ios", "android", "preview")
+            "screenClass" -> this in setOf("compact", "regular")
+            "runtimeVersion", "sdkVersion" -> length <= 32 && Regex("^\\d+\\.\\d+\\.\\d+\$").matches(this)
+            "locale" -> length <= 35 && Regex("^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*\$").matches(this)
+            else -> false
+        }
+
+        internal fun parseStoredJson(text: String): JsonElement =
+            runCatching { Json.parseToJsonElement(text) }.getOrDefault(JsonPrimitive(text))
+    }
+}
+
+private fun JsonObject.stringValue(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
