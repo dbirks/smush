@@ -92,13 +92,15 @@ final class DPoPTests: XCTestCase {
             let iat: Int?
             let accessToken: String?
             let expectedThumbprint: String?
+            let expectCode: String?
         }
 
         for url in urls {
             let data = try Data(contentsOf: url)
             let fixture = try JSONDecoder().decode(DPoPFixture.self, from: data)
             let targetURL = try XCTUnwrap(URL(string: fixture.htu))
-            let isNegative = url.lastPathComponent.contains("bad") || url.lastPathComponent.contains("invalid")
+            // protocol/fixtures/dpop/README.md: fixtures with `expectCode` must be rejected.
+            let isNegative = fixture.expectCode != nil
             let nowDate = fixture.iat.map { Date(timeIntervalSince1970: TimeInterval($0)) }
 
             if isNegative {
