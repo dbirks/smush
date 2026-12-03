@@ -181,8 +181,12 @@ No DOM lib in protocol/runtime/ui/sdk/react/server (tsconfig `lib: ["ES2022"]`).
 ## 8. Build pipeline (internal/build)
 
 `smush build --project DIR` → read `smush.toml` → validate → esbuild Go API: `Bundle:true, Format:IIFE,
-Platform:neutral, Target:ES2020, MainFields:["module","main"], Conditions:["smush","import"], Write:false,
-Metafile:true, LegalComments:none, Charset:UTF8, JSX: automatic, JSXImportSource:"react"`. A synthetic entry wraps the user entry:
+Platform:neutral, Target:ES2020, MainFields:["module","main"], Conditions:["smush","import","default"], Write:false,
+Metafile:true, LegalComments:none, Charset:UTF8, JSX: automatic, JSXImportSource:"react",
+Define:{"process.env.NODE_ENV":"\"production\""}`. Release builds (`smush deploy`) set `Minify` (whitespace, identifiers,
+syntax; never property mangling, because `__smushApp`/`__smushHost`/`__smushGuest` and JSON wire keys cross the bundle
+boundary); `smush build` is unminified unless `--minify`. Inputs matching `*.development.js` fail the build, and the result
+warns at 50% of the target size limit (docs/research/bundle-size.md). A synthetic entry wraps the user entry:
 `import { installGuest } from "@smush/runtime"; import * as m from "<entry>"; globalThis.__smushApp = {kind: "<entry_kind>", default: m.default}; installGuest();`.
 The `installGuest` part is emitted when package.json declares `@smush/runtime` (every starter and `smush sdk install` add it);
 without it the bundle never starts in a host.
