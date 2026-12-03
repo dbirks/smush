@@ -1,6 +1,6 @@
 import { createContext } from "react";
 import ReactReconciler from "react-reconciler";
-import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants";
+import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants.js";
 import { NODE_TYPES } from "@smush/runtime";
 import type { NodeType } from "@smush/runtime";
 import { createRoot, node } from "@smush/ui";

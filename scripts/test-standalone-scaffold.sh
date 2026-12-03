@@ -4,7 +4,6 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ORIG_STORE_DIR="$(pnpm store path 2>/dev/null || true)"
 
 T="$(mktemp -d)"
 cleanup() {
@@ -130,21 +129,38 @@ console.log(`Verified ${foundSmush} @smush/* lockfile entries resolve via file:`
 NODE
 }
 
-step_pnpm_install() {
-  local counter_args=(install --offline)
-  if [ -n "$ORIG_STORE_DIR" ] && [ -d "$ORIG_STORE_DIR" ]; then
-    counter_args+=(--config.store-dir="$ORIG_STORE_DIR")
-  fi
-  (cd "$APP_DIR" && pnpm "${counter_args[@]}") || return 1
-  verify_lockfile_file_deps "$APP_DIR" || return 1
+# Install a scaffolded project's dependencies. Both starters declare vitest
+# (smush init injects the exact version the workspace pins, AC-25), so the
+# frozen install reaches the registry once. Everything goes into the isolated
+# store XDG_DATA_HOME/pnpm/store — the same store `smush build`'s offline
+# dependency install uses (see internal/build/deps.go); pnpm would otherwise
+# fall back to a different store when the project and the default store live on
+# different filesystems, and the build would fail offline.
+PNPM_ARGS=(--config.registry=https://registry.npmjs.org/ --config.store-dir="$XDG_DATA_HOME/pnpm/store")
 
-  # The react starter pulls react/react-reconciler from the registry. Install
-  # into the same store `smush build`'s offline dependency install will use
-  # (XDG_DATA_HOME/pnpm/store, see internal/build/deps.go) — pnpm would
-  # otherwise fall back to a different store when the project and the default
-  # store live on different filesystems, and the build would fail offline.
-  (cd "$APP_REACT_DIR" && pnpm install --config.registry=https://registry.npmjs.org/ --config.store-dir="$XDG_DATA_HOME/pnpm/store") || return 1
+install_project_deps() {
+  local dir="$1" mode="$2"
+  case "$mode" in
+    registry)
+      (cd "$dir" && pnpm install "${PNPM_ARGS[@]}") || return 1 ;;
+    offline)
+      # No network at all: requires the lockfile plus a warm store.
+      (cd "$dir" && pnpm install --offline --frozen-lockfile "${PNPM_ARGS[@]}") || return 1 ;;
+    *)
+      printf 'FAIL internal: unknown install mode %s\n' "$mode" >&2
+      return 1 ;;
+  esac
+}
+
+step_pnpm_install() {
+  install_project_deps "$APP_DIR" registry || return 1
+  verify_lockfile_file_deps "$APP_DIR" || return 1
+  install_project_deps "$APP_REACT_DIR" registry || return 1
   verify_lockfile_file_deps "$APP_REACT_DIR" || return 1
+  # AC-25 also demands the *frozen* install: with lockfiles written and the
+  # store warmed, both projects must reinstall with networking disabled.
+  install_project_deps "$APP_DIR" offline || return 1
+  install_project_deps "$APP_REACT_DIR" offline || return 1
 }
 
 step_smush_build() {
@@ -152,30 +168,65 @@ step_smush_build() {
     "$SMUSH_BIN" build --project "$APP_REACT_DIR" --json
 }
 
-# Run the scaffolded project's own tests if (and only if) the starter declares
-# an exact-version test toolchain in devDependencies. pnpm install (step 5)
-# installed that declared toolchain; standalone projects inherit nothing from
-# the monorepo root, so running `pnpm test` without it would only prove that
-# pnpm can print "command not found". Skip with an explicit message instead.
+# AC-25: a scaffolded standalone project must run its own tests. `smush init`
+# injects an exact vitest devDependency into any starter whose test script runs
+# vitest, so step 5 installs the runner and `pnpm test` must pass outside the
+# monorepo. Only a starter that declares no test script at all may skip.
+project_test_script() {
+  node -e 'const p=require(process.argv[1]);const s=(p.scripts||{}).test;process.stdout.write(s==null?"":String(s))' "$1/package.json"
+}
+
+project_vitest_spec() {
+  node -e 'const p=require(process.argv[1]);const v=(p.devDependencies||{}).vitest;process.stdout.write(v==null?"":String(v))' "$1/package.json"
+}
+
 run_project_tests() {
-  local dir="$1" label="$2"
-  local vitest_spec
-  vitest_spec=$(node -e 'const p=require(process.argv[1]);const v=(p.devDependencies||{}).vitest;process.stdout.write(v==null?"":String(v))' "$dir/package.json") || return 1
-  if [ -z "$vitest_spec" ]; then
-    printf 'SKIP %s tests: %s declares no test toolchain (no devDependencies.vitest); nothing to install or run\n' "$label" "$dir/package.json"
+  local dir="$1" label="$2" mode="$3"
+  local script
+  script=$(project_test_script "$dir") || return 1
+  if [ -z "$script" ]; then
+    printf 'SKIP %s tests: %s declares no test script\n' "$label" "$dir/package.json"
     return 0
+  fi
+  local vitest_spec
+  vitest_spec=$(project_vitest_spec "$dir") || return 1
+  if [ -z "$vitest_spec" ]; then
+    printf 'FAIL %s tests: test script %q is present but package.json declares no devDependencies.vitest\n' "$label" "$script" >&2
+    return 1
   fi
   if ! printf '%s' "$vitest_spec" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
     printf 'FAIL %s tests: starter declares non-exact vitest spec %s\n' "$label" "$vitest_spec" >&2
     return 1
   fi
-  printf 'Running %s tests with declared vitest %s\n' "$label" "$vitest_spec"
-  (cd "$dir" && pnpm test)
+  # Re-run the frozen install so the test toolchain is definitely linked in
+  # (step 6 builds through smush's own offline dependency install).
+  install_project_deps "$dir" "$mode" || return 1
+  local log="$T/tests-${label// /-}.log"
+  printf 'Running %s tests (pnpm test, vitest %s)\n' "$label" "$vitest_spec"
+  if ! (cd "$dir" && pnpm test) >"$log" 2>&1; then
+    printf 'FAIL %s tests: pnpm test exited non-zero; last 40 lines:\n' "$label" >&2
+    sed -e 's/\x1b\[[0-9;]*m//g' "$log" | tail -n 40 >&2
+    return 1
+  fi
+  local summary
+  summary=$(sed -e 's/\x1b\[[0-9;]*m//g' "$log" |
+    grep -E '(Test Files|Tests)[[:space:]]+[0-9]' |
+    sed -e 's/^[[:space:]]*//' || true)
+  if [ -z "$summary" ]; then
+    printf 'FAIL %s tests: pnpm test succeeded but reported no vitest summary; last 20 lines:\n' "$label" >&2
+    sed -e 's/\x1b\[[0-9;]*m//g' "$log" | tail -n 20 >&2
+    return 1
+  fi
+  local line
+  while IFS= read -r line; do
+    printf 'VITEST %s: %s\n' "$label" "$line"
+  done <<<"$summary"
+  return 0
 }
 
 step_project_tests() {
-  run_project_tests "$APP_DIR" "counter app" &&
-    run_project_tests "$APP_REACT_DIR" "react app"
+  run_project_tests "$APP_DIR" "counter app" registry &&
+    run_project_tests "$APP_REACT_DIR" "react app" registry
 }
 
 run_step "1.sdk-pack" step_pack

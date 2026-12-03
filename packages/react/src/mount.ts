@@ -1,6 +1,6 @@
 import React, { createElement } from "react";
 import type { ComponentType } from "react";
-import { LegacyRoot } from "react-reconciler/constants";
+import { LegacyRoot } from "react-reconciler/constants.js";
 import { setReactMounter } from "@smush/runtime";
 import { createRoot, node } from "@smush/ui";
 import { SmushErrorBoundary, safeLogError } from "./errorBoundary.js";
