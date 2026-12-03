@@ -6,6 +6,7 @@ import type {
   UiStyle,
   UiTree,
 } from "../protocol/types.js";
+import { applyBannerProfile, createBanner } from "./chrome.js";
 import { PREVIEW_STYLES } from "./styles.js";
 
 const COLOR_TOKEN_VAR: Record<string, string> = {
@@ -187,9 +188,7 @@ export class PreviewRenderer {
     this.ensureStyles();
     this.container.textContent = "";
 
-    this.bannerEl = this.doc.createElement("div");
-    this.bannerEl.className = "smush-preview-banner";
-    this.bannerEl.textContent = "approximate preview — not a simulator";
+    this.bannerEl = createBanner(this.doc);
 
     this.bezelEl = this.doc.createElement("div");
     this.bezelEl.className = "smush-device-bezel";
@@ -209,8 +208,18 @@ export class PreviewRenderer {
 
     this.screenEl.appendChild(this.viewportEl);
     this.bezelEl.appendChild(this.screenEl);
-    this.container.appendChild(this.bannerEl);
     this.container.appendChild(this.bezelEl);
+    this.applyChromeLayout();
+  }
+
+  /** Re-anchor / re-label the W-02 badge for the current profile. */
+  private applyChromeLayout(): void {
+    applyBannerProfile(this.bannerEl, this.profile, {
+      container: this.container,
+      screen: this.screenEl,
+      bezel: this.bezelEl,
+      viewport: this.viewportEl,
+    });
   }
 
   setProfile(profile: PreviewProfile, manifest?: PreviewManifest): void {
@@ -218,6 +227,7 @@ export class PreviewRenderer {
     if (manifest) this.manifest = manifest;
     this.bezelEl.dataset["profile"] = profile;
     this.screenEl.dataset["profile"] = profile;
+    this.applyChromeLayout();
   }
 
   triggerHapticPulse(): void {

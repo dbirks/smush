@@ -5,6 +5,15 @@ import { describe, expect, it } from "vitest";
 import type { UiEvent, UiTree } from "../src/protocol/types.js";
 import { validateTree } from "../src/protocol/validateTree.js";
 import { PreviewRenderer } from "../src/render/renderer.js";
+import {
+  BANNER_ACCESSIBLE_NAME,
+  BANNER_TEXT,
+  BANNER_TEXT_WATCH,
+  WATCH_BANNER_HEIGHT_PX,
+  WATCH_BANNER_MARGIN_PX,
+  WATCH_CHROME_MAX_HEIGHT_PX,
+} from "../src/render/chrome.js";
+import { PREVIEW_STYLES } from "../src/render/styles.js";
 
 const ALL_20_NODES_TREE: UiTree = {
   protocol: 1,
@@ -102,8 +111,9 @@ describe("PreviewRenderer (jsdom)", () => {
 
     renderer.renderTree(ALL_20_NODES_TREE);
 
-    // Label check
-    expect(container.textContent).toContain("approximate preview — not a simulator");
+    // Label check: watch renders the compact text but keeps the accessible name
+    expect(container.querySelector(".smush-preview-banner")?.getAttribute("aria-label")).toBe("approximate preview — not a simulator");
+    expect(container.querySelector(".smush-preview-banner")?.textContent).toBe("APPROX · NOT A SIMULATOR");
     // XSS check: script tag text rendered as literal text, never an actual <script> element
     expect(container.querySelectorAll("script")).toHaveLength(0);
     expect(container.querySelector("[data-smush-id='text-1']")?.textContent).toBe("<script>alert(1)</script>");
@@ -212,5 +222,101 @@ describe("PreviewRenderer (jsdom)", () => {
       renderer.renderTree(tree);
       expect(dom.window.document.querySelector("[data-smush-id]")).not.toBeNull();
     }
+  });
+});
+
+describe("PreviewRenderer labelling badge chrome (W-02)", () => {
+  type Profile = "watch" | "iphone" | "android";
+
+  function mount(profile: Profile) {
+    const dom = new JSDOM("<!doctype html><html><head></head><body><div id='root'></div></body></html>");
+    const document = dom.window.document;
+    const container = document.getElementById("root")!;
+    const renderer = new PreviewRenderer({ document, container, profile, onEvent: () => {} });
+    const banner = container.querySelector<HTMLElement>(".smush-preview-banner")!;
+    const screen = container.querySelector<HTMLElement>(".smush-device-screen")!;
+    const viewport = container.querySelector<HTMLElement>(".smush-screen-viewport")!;
+    const cs = dom.window.getComputedStyle(banner);
+    return { dom, document, container, renderer, banner, screen, viewport, cs };
+  }
+
+  /** Vertical space the badge consumes: margin + border + padding + content box. */
+  function chromeHeight(cs: CSSStyleDeclaration): number {
+    const px = (v: string) => (/^-?\d+(\.\d+)?px$/.test(v.trim()) ? Number.parseFloat(v) : 0);
+    return (
+      px(cs.height) +
+      px(cs.marginTop) +
+      px(cs.marginBottom) +
+      px(cs.borderTopWidth) +
+      px(cs.borderBottomWidth) +
+      px(cs.paddingTop) +
+      px(cs.paddingBottom)
+    );
+  }
+
+  const profiles: Profile[] = ["watch", "iphone", "android"];
+
+  for (const profile of profiles) {
+    it(`${profile}: badge stays visible and keeps the full accessible name`, () => {
+      const { banner, cs } = mount(profile);
+      expect(banner.getAttribute("aria-label")).toBe(BANNER_ACCESSIBLE_NAME);
+      expect(banner.textContent?.trim()).not.toBe("");
+      expect(cs.display).not.toBe("none");
+      expect(cs.visibility).not.toBe("hidden");
+      // Only ever one badge in the shell.
+      expect(banner.ownerDocument.querySelectorAll(".smush-preview-banner")).toHaveLength(1);
+    });
+  }
+
+  it("watch: single-line 9px label inside the screen, chrome <= 16px", () => {
+    const { banner, screen, viewport, cs } = mount("watch");
+
+    expect(banner.textContent).toBe(BANNER_TEXT_WATCH);
+    expect(banner.parentElement).toBe(screen);
+    expect(banner.compareDocumentPosition(viewport) & 0x04).toBe(0x04); // viewport comes after the badge
+
+    expect(cs.whiteSpace).toBe("nowrap");
+    expect(cs.textTransform).toBe("uppercase");
+    expect(cs.fontSize).toBe("9px");
+    expect(cs.letterSpacing).toBe("0.36px"); // 0.04em at 9px
+    expect(cs.height).toBe(`${WATCH_BANNER_HEIGHT_PX}px`);
+    expect(cs.marginTop).toBe(`${WATCH_BANNER_MARGIN_PX}px`);
+    expect(chromeHeight(cs)).toBeLessThanOrEqual(WATCH_CHROME_MAX_HEIGHT_PX);
+
+    // Content area gets the remaining screen height.
+    const viewportCs = banner.ownerDocument.defaultView!.getComputedStyle(viewport);
+    expect(viewportCs.flexGrow).toBe("1");
+    expect(PREVIEW_STYLES).toContain(".smush-screen-viewport");
+  });
+
+  for (const profile of ["iphone", "android"] as Profile[]) {
+    it(`${profile}: keeps the full badge text above the device frame`, () => {
+      const { banner, container, cs } = mount(profile);
+      expect(banner.textContent).toBe(BANNER_TEXT);
+      expect(banner.parentElement).toBe(container);
+      expect(banner.nextElementSibling?.classList.contains("smush-device-bezel")).toBe(true);
+      // Phone profiles keep the roomy pill, not the compact watch label.
+      expect(cs.fontSize).toBe("11px");
+      expect(cs.paddingTop).toBe("4px");
+      expect(cs.borderTopWidth).toBe("1px");
+      expect(cs.flexBasis).not.toBe(`${WATCH_BANNER_HEIGHT_PX}px`);
+    });
+  }
+
+  it("re-anchors and re-labels the badge when the profile changes", () => {
+    const h = mount("watch");
+    expect(h.banner.textContent).toBe(BANNER_TEXT_WATCH);
+
+    h.renderer.setProfile("iphone");
+    expect(h.banner.textContent).toBe(BANNER_TEXT);
+    expect(h.banner.parentElement).toBe(h.container);
+    expect(h.banner.getAttribute("aria-label")).toBe(BANNER_ACCESSIBLE_NAME);
+    expect(h.banner.dataset["profile"]).toBe("iphone");
+
+    h.renderer.setProfile("watch");
+    expect(h.banner.textContent).toBe(BANNER_TEXT_WATCH);
+    expect(h.banner.parentElement).toBe(h.screen);
+    expect(h.banner.parentElement?.children).toHaveLength(2); // badge + viewport
+    expect(h.banner.getAttribute("aria-label")).toBe(BANNER_ACCESSIBLE_NAME);
   });
 });

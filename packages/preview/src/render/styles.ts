@@ -41,6 +41,37 @@ html, body {
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 999px;
   padding: 4px 10px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/*
+ * Watch profile (W-02): 184x224 CSS px, so the badge must not wrap. It renders
+ * as one 14px line pinned top-center over a 2px transparent margin (16px of
+ * chrome total) inside the screen column; the viewport below keeps the
+ * remaining 208px of screen height. The full wording stays as aria-label.
+ */
+.smush-device-screen[data-profile="watch"] .smush-preview-banner {
+  flex: 0 0 auto;
+  height: 14px;
+  line-height: 14px;
+  margin: 2px auto 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #d4d4d8;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  text-align: center;
+  pointer-events: none;
+  text-shadow: 0 0 3px #000, 0 1px 2px #000;
 }
 
 .smush-device-bezel {

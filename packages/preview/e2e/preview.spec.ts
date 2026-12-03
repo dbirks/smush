@@ -96,7 +96,8 @@ test.describe("@smush/preview cross-origin sandboxed iframe e2e", () => {
 
     const frame = page.frameLocator("#preview-frame");
     await expect(frame.locator("#smush-preview-root")).toHaveAttribute("data-smush-vm-mode", "worker");
-    await expect(frame.locator(".smush-preview-banner")).toHaveText("approximate preview — not a simulator");
+    await expect(frame.locator(".smush-preview-banner")).toHaveText("APPROX · NOT A SIMULATOR");
+    await expect(frame.locator(".smush-preview-banner")).toHaveAttribute("aria-label", "approximate preview — not a simulator");
     await expect(frame.getByTestId("count-value")).toHaveText("0");
 
     await frame.getByTestId("increment").click();
@@ -423,4 +424,53 @@ export default function main(): void {
       hostileSrv.close();
     }
   });
+});
+
+test.describe("W-02 labelling badge chrome", () => {
+  const FULL_LABEL = "approximate preview — not a simulator";
+
+  async function loadProfile(page: Page, profile: "watch" | "iphone" | "android") {
+    await page.setViewportSize({ width: 1280, height: 1020 });
+    await openHarness(page);
+    await loadBundle(page, RAW_COUNTER_BUNDLE, profile);
+    await page.waitForFunction(
+      () => (window as unknown as { __previewState: { trees: unknown[] } }).__previewState.trees.length > 0,
+    );
+    return page.frameLocator("#preview-frame");
+  }
+
+  test("watch: single-line badge, <=16px of chrome, content keeps the rest of 224px", async ({ page }) => {
+    const frame = await loadProfile(page, "watch");
+    const banner = frame.locator(".smush-preview-banner");
+
+    await expect(banner).toHaveText("APPROX · NOT A SIMULATOR");
+    await expect(banner).toHaveAttribute("aria-label", FULL_LABEL);
+    await expect(banner).toBeVisible();
+    await expect(frame.getByRole("note", { name: FULL_LABEL })).toHaveCount(1);
+
+    const bannerBox = (await banner.boundingBox())!;
+    const screenBox = (await frame.locator(".smush-device-screen").boundingBox())!;
+    const viewportBox = (await frame.locator(".smush-screen-viewport").boundingBox())!;
+
+    // box-sizing is border-box, so height includes padding/border: no wrapping.
+    expect(bannerBox.height).toBeLessThanOrEqual(14);
+    const chrome = bannerBox.y + bannerBox.height - screenBox.y;
+    expect(chrome).toBeLessThanOrEqual(16);
+    // Pinned top-centre.
+    expect(Math.abs(bannerBox.x + bannerBox.width / 2 - (screenBox.x + screenBox.width / 2))).toBeLessThanOrEqual(1);
+    // Content area gets the remaining screen height.
+    expect(Math.round(viewportBox.height)).toBeGreaterThanOrEqual(224 - 16);
+    expect(Math.round(viewportBox.y + viewportBox.height - (screenBox.y + screenBox.height))).toBeLessThanOrEqual(1);
+  });
+
+  for (const profile of ["iphone", "android"] as const) {
+    test(`${profile}: keeps the full badge text`, async ({ page }) => {
+      const frame = await loadProfile(page, profile);
+      const banner = frame.locator(".smush-preview-banner");
+      await expect(banner).toHaveText(FULL_LABEL);
+      await expect(banner).toHaveAttribute("aria-label", FULL_LABEL);
+      await expect(frame.locator(".smush-device-screen .smush-preview-banner")).toHaveCount(0);
+      expect(await frame.locator(".smush-preview-banner").count()).toBe(1);
+    });
+  }
 });
