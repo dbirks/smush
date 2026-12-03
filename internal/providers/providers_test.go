@@ -62,7 +62,7 @@ func TestAdapters(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	for _, p := range []Provider{{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "test", SecretName: "vault"}, {Alias: "stt", Kind: "stt", Driver: "openai", BaseURL: server.URL, Model: "test", SecretName: "vault"}, {Alias: "fake", Kind: "llm", Driver: "fake", Model: "demo"}} {
+	for _, p := range []Provider{{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "test", SecretName: "vault", Options: loopbackOpts}, {Alias: "stt", Kind: "stt", Driver: "openai", BaseURL: server.URL, Model: "test", SecretName: "vault", Options: loopbackOpts}, {Alias: "fake", Kind: "llm", Driver: "fake", Model: "demo"}} {
 		if e := reg.Upsert(ctx, p); e != nil {
 			t.Fatal(e)
 		}
@@ -92,7 +92,7 @@ func TestErrorsAndLimits(t *testing.T) {
 		_, _ = w.Write([]byte("fake-secret-value"))
 	}))
 	defer server.Close()
-	if e := reg.Upsert(ctx, Provider{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "m", SecretName: "vault"}); e != nil {
+	if e := reg.Upsert(ctx, Provider{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "m", SecretName: "vault", Options: loopbackOpts}); e != nil {
 		t.Fatal(e)
 	}
 	s := Service{Reg: reg, Secrets: resolver{}, HTTP: func(Provider) *http.Client { return server.Client() }}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -50,6 +51,56 @@ func normalizeBaseURL(s string) (string, error) {
 	u.RawPath = ""
 	return u.String(), nil
 }
+
+// checkSecretTransport is the M1-R-017 policy: a provider that carries a Vault secret must be
+// reached over https, because the request would otherwise put the credential on the wire in
+// cleartext. Plain http is accepted only when the operator explicitly opted into private networks
+// (options.allowPrivate) AND the host is provably loopback or on a private network. Anything else
+// — including hostnames that cannot be classified without resolving them — is refused; use https
+// or an IP literal in 127.0.0.0/8, ::1, RFC1918 or fc00::/7. The caller chooses the problem code:
+// registration reports INVALID_ARGUMENT, a request-time refusal reports DENIED.
+func checkSecretTransport(baseURL, secretName string, opts map[string]any, code string) error {
+	if secretName == "" {
+		return nil
+	}
+	u, e := url.Parse(strings.TrimSpace(baseURL))
+	if e != nil || u.Scheme != "http" {
+		return nil // no scheme at all, or https: nothing to refuse here (normalizeBaseURL checks syntax)
+	}
+	if allow, _ := opts["allowPrivate"].(bool); !allow {
+		return httpx.Errorf(code, "provider base URL must use https when a secret is configured (set options.allowPrivate for a loopback or private endpoint)")
+	}
+	if !privateHost(u.Hostname()) {
+		return httpx.Errorf(code, "provider base URL host %q is not a loopback or private address; use https", u.Hostname())
+	}
+	return nil
+}
+
+// privateHost reports whether host is provably loopback or private without any name resolution:
+// "localhost", or an IP literal in 127.0.0.0/8, ::1, RFC1918/ULA private space. Link-local,
+// CGNAT, metadata, multicast and unspecified addresses are never private enough, and a plain
+// hostname is refused because its address is unknown until it is resolved.
+func privateHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, e := netip.ParseAddr(host)
+	if e != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.Zone() != "" {
+		ip = ip.WithZone("")
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
 func (r *Registry) Upsert(ctx context.Context, p Provider) error {
 	if !aliasPattern.MatchString(p.Alias) || (p.Kind != "llm" && p.Kind != "stt") || (p.Driver != "fake" && p.Driver != "openai") || p.Model == "" || (p.SecretName != "" && !aliasPattern.MatchString(p.SecretName)) {
 		return httpx.Errorf(httpx.CodeInvalidArgument, "invalid provider configuration")
@@ -58,6 +109,9 @@ func (r *Registry) Upsert(ctx context.Context, p Provider) error {
 		var e error
 		p.BaseURL, e = normalizeBaseURL(p.BaseURL)
 		if e != nil {
+			return e
+		}
+		if e = checkSecretTransport(p.BaseURL, p.SecretName, p.Options, httpx.CodeInvalidArgument); e != nil {
 			return e
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -141,6 +142,84 @@ func changes(old, new map[string]any) []Change {
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
 }
+
+// versionAllocateAttempts bounds the retry loop in insertVersion. SQLite serialises writers, so a
+// retry is only needed for the narrow busy-snapshot / duplicate-version windows described below.
+const versionAllocateAttempts = 24
+
+// nextVersion reads the version a dry-run Set would allocate.
+func (s *Service) nextVersion(ctx context.Context, app string) (int, error) {
+	var max int
+	if e := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM app_configs WHERE app_id=?`, app).Scan(&max); e != nil {
+		return 0, e
+	}
+	return max + 1, nil
+}
+
+// allocSQL allocates the version inside the INSERT itself. The statement is the first one of its
+// transaction, so SQLite takes the write lock and reads MAX(version) in the same snapshot: two
+// concurrent Set calls cannot both see the same maximum, and the unique index from migration
+// 002_appconfig_unique makes any residual duplicate a constraint error rather than a lost write.
+const allocSQL = `INSERT INTO app_configs(id,app_id,device_id,version,values_json,created_by,created_at)
+SELECT ?,?,?,(SELECT COALESCE(MAX(version),0)+1 FROM app_configs WHERE app_id=?),?,?,?`
+
+// insertVersion commits one config row with an atomically allocated version and returns it. It
+// retries while SQLite reports a transient write conflict (busy snapshot or, defensively, a
+// duplicate version produced by a racing writer).
+func (s *Service) insertVersion(ctx context.Context, id, app string, device *string, valuesJSON, by string) (int, error) {
+	var lastErr error
+	for attempt := 0; attempt < versionAllocateAttempts; attempt++ {
+		var version int
+		version, lastErr = s.insertVersionOnce(ctx, id, app, device, valuesJSON, by)
+		if lastErr == nil {
+			return version, nil
+		}
+		if ctx.Err() != nil || !retryableAllocation(lastErr) {
+			return 0, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(time.Duration(1+attempt%8) * time.Millisecond):
+		}
+	}
+	return 0, lastErr
+}
+
+func (s *Service) insertVersionOnce(ctx context.Context, id, app string, device *string, valuesJSON, by string) (int, error) {
+	tx, e := s.db.BeginTx(ctx, nil)
+	if e != nil {
+		return 0, e
+	}
+	defer tx.Rollback()
+	if _, e = tx.ExecContext(ctx, allocSQL, id, app, device, app, valuesJSON, by, s.now().UTC().Format(time.RFC3339Nano)); e != nil {
+		return 0, e
+	}
+	var version int
+	if e = tx.QueryRowContext(ctx, `SELECT version FROM app_configs WHERE id=?`, id).Scan(&version); e != nil {
+		return 0, e
+	}
+	if e = tx.Commit(); e != nil {
+		return 0, e
+	}
+	return version, nil
+}
+
+// retryableAllocation reports the two transient failures insertVersion can recover from: SQLite
+// busy/locked (including SQLITE_BUSY_SNAPSHOT escalations, which the busy timeout does not cover)
+// and a duplicate version from a writer that committed first.
+func retryableAllocation(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "database is locked") ||
+		strings.Contains(m, "database table is locked") ||
+		strings.Contains(m, "sqlite_busy") ||
+		strings.Contains(m, "unique constraint failed") ||
+		strings.Contains(m, "sqlite_constraint")
+}
+
 func (s *Service) Set(ctx context.Context, app string, device *string, schema json.RawMessage, values map[string]any, by string, dry bool) (int, []Change, error) {
 	m, e := parse(schema)
 	if e != nil {
@@ -149,18 +228,17 @@ func (s *Service) Set(ctx context.Context, app string, device *string, schema js
 	if values == nil {
 		return 0, nil, httpx.Errorf(httpx.CodeInvalidArgument, "values must be an object")
 	}
-	tx, e := s.db.BeginTx(ctx, nil)
-	if e != nil {
-		return 0, nil, e
-	}
-	defer tx.Rollback()
-	old, _, e := latest(ctx, tx, app, device)
+	// The reads that build the diff and validate the merge are deliberately outside the write
+	// transaction: keeping the allocating INSERT as the first statement of its transaction is what
+	// makes the version counter atomic (M1-R-008). A concurrent Set may therefore report a diff
+	// against a one-version-stale baseline; the stored row and its version stay correct.
+	old, _, e := latest(ctx, s.db, app, device)
 	if e != nil {
 		return 0, nil, e
 	}
 	v := defaults(m)
 	if device != nil {
-		a, _, err := latest(ctx, tx, app, nil)
+		a, _, err := latest(ctx, s.db, app, nil)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -170,15 +248,13 @@ func (s *Service) Set(ctx context.Context, app string, device *string, schema js
 	if errs := Validate(schema, v); len(errs) > 0 {
 		return 0, nil, invalid(errs)
 	}
-	var max int
-	e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM app_configs WHERE app_id=?`, app).Scan(&max)
-	if e != nil {
-		return 0, nil, e
-	}
-	version := max + 1
 	diff := changes(old, values)
 	if dry {
-		return version, diff, nil
+		n, err := s.nextVersion(ctx, app)
+		if err != nil {
+			return 0, nil, err
+		}
+		return n, diff, nil
 	}
 	b, e := json.Marshal(values)
 	if e != nil {
@@ -188,11 +264,8 @@ func (s *Service) Set(ctx context.Context, app string, device *string, schema js
 	if e != nil {
 		return 0, nil, e
 	}
-	_, e = tx.ExecContext(ctx, `INSERT INTO app_configs(id,app_id,device_id,version,values_json,created_by,created_at) VALUES(?,?,?,?,?,?,?)`, id.String(), app, device, version, string(b), by, s.now().UTC().Format(time.RFC3339Nano))
+	version, e := s.insertVersion(ctx, id.String(), app, device, string(b), by)
 	if e != nil {
-		return 0, nil, e
-	}
-	if e = tx.Commit(); e != nil {
 		return 0, nil, e
 	}
 	return version, diff, nil

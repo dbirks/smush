@@ -82,6 +82,11 @@ func (s *Service) request(ctx context.Context, p Provider, method, path, content
 	if e != nil {
 		return nil, e
 	}
+	// Enforced again at request time (M1-R-017): rows written before the policy existed, or rows
+	// edited directly in the database, must still never carry a Vault secret over plaintext http.
+	if e = checkSecretTransport(base, p.SecretName, p.Options, httpx.CodeDenied); e != nil {
+		return nil, e
+	}
 	req, e := http.NewRequestWithContext(ctx, method, base+path, body)
 	if e != nil {
 		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "invalid provider request")

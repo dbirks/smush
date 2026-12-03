@@ -46,14 +46,14 @@ func TestSecretNeverExposedOnProviderFailure(t *testing.T) {
 	}))
 	defer server.Close()
 	reg := NewRegistry(testutil.DB(t), nil)
-	if err := reg.Upsert(context.Background(), Provider{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "m", SecretName: "vault"}); err != nil {
+	if err := reg.Upsert(context.Background(), Provider{Alias: "llm", Kind: "llm", Driver: "openai", BaseURL: server.URL, Model: "m", SecretName: "vault", Options: loopbackOpts}); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
 	s := Service{Reg: reg, Secrets: sensitiveResolver{}, Log: slog.New(slog.NewJSONHandler(&logs, nil)), HTTP: func(Provider) *http.Client { return server.Client() }}
 	req := httptest.NewRequest(http.MethodPost, "/providers/llm/chat?app=app", strings.NewReader(`{"messages":[]}`))
 	req.SetPathValue("alias", "llm")
-	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorAdmin}))
+	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorAdmin, Scopes: []string{"dev"}}))
 	w := httptest.NewRecorder()
 	var err error
 	for _, route := range Routes(reg, &s) {
