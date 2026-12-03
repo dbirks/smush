@@ -12,8 +12,8 @@ final class CaptureRouter: ObservableObject {
 }
 
 struct OpenCaptureIntent: AppIntent {
-    static var title: LocalizedStringResource = "Capture idea"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Capture idea"
+    static let openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
