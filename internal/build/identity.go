@@ -1,6 +1,8 @@
 package build
 
 import (
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -107,11 +109,10 @@ func authorizedByLocalSpec(projectDir string, lock *pnpmLock, dirName string, id
 			if kitErr != nil {
 				continue
 			}
-			if !kitStates(realKit, id.Name, id.Version) {
+			if !inKit || !kitStates(realKit, real, id.Name, id.Version) {
 				continue
 			}
-			// The kit tarball's hash was verified when the kit was installed
-			// (internal/sdkkit); a substituted version is caught by kit.json.
+			// The target and hash match the kit manifest.
 			return true
 		}
 		// A plain in-project `file:` directory: its own manifest must agree.
@@ -130,7 +131,7 @@ func authorizedByLocalSpec(projectDir string, lock *pnpmLock, dirName string, id
 }
 
 // kitStates reports whether the SDK kit manifest lists exactly this identity.
-func kitStates(kitDir, name, version string) bool {
+func kitStates(kitDir, target, name, version string) bool {
 	data, err := os.ReadFile(filepath.Join(kitDir, "kit.json"))
 	if err != nil {
 		return false
@@ -141,9 +142,19 @@ func kitStates(kitDir, name, version string) bool {
 	}
 	for _, p := range m.Packages {
 		if p.Name == name && p.Version == version && p.File != "" {
-			if _, err := os.Stat(filepath.Join(kitDir, filepath.FromSlash(p.File))); err == nil {
-				return true
+			if filepath.Base(p.File) != p.File {
+				continue
 			}
+			file, err := filepath.EvalSymlinks(filepath.Join(kitDir, p.File))
+			if err != nil || !inside(kitDir, file) || file != target {
+				continue
+			}
+			data, err := os.ReadFile(file)
+			if err != nil {
+				continue
+			}
+			sum := sha512.Sum512(data)
+			return p.Integrity == "sha512-"+base64.StdEncoding.EncodeToString(sum[:])
 		}
 	}
 	return false
@@ -297,8 +308,9 @@ func bundledPackageDirs(projectDir string, mf *metafile) (dirs, unknown []string
 type kitManifest struct {
 	KitVersion string `json:"kitVersion"`
 	Packages   []struct {
-		Name    string `json:"name"`
-		Version string `json:"version"`
-		File    string `json:"file"`
+		Name      string `json:"name"`
+		Version   string `json:"version"`
+		File      string `json:"file"`
+		Integrity string `json:"integrity"`
 	} `json:"packages"`
 }

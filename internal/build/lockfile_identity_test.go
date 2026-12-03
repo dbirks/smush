@@ -279,7 +279,7 @@ func TestBundleAllowsSDKKitPackage(t *testing.T) {
 	root := t.TempDir()
 	proj := npmProject(t, filepath.Join(root, "app"), "import { version } from \"@smush/sdk\"; export default version;")
 	installPkg(t, proj, "@smush/sdk", "@smush/sdk", "0.4.0", "export const version = \"0.4.0\";")
-	write(t, proj, "vendor/smush-sdk/kit.json", `{"kitVersion":"0.4.0","packages":[{"name":"@smush/sdk","version":"0.4.0","file":"sdk-0.4.0.tgz"}]}`)
+	write(t, proj, "vendor/smush-sdk/kit.json", `{"kitVersion":"0.4.0","packages":[{"name":"@smush/sdk","version":"0.4.0","file":"sdk-0.4.0.tgz","integrity":"sha512-yTgGTWxldiq6p8mX74VyLsZtwODSlFgbCZxD/F327djmNH2DlcH5GP3JxMhYattIJLcbJJsHVhvF43ujIqbdJw=="}]}`)
 	write(t, proj, "vendor/smush-sdk/sdk-0.4.0.tgz", "fake tarball bytes")
 	// pnpm records a file: dependency under its spec, not a registry version.
 	write(t, proj, "pnpm-lock.yaml", `lockfileVersion: '9.0'
@@ -313,7 +313,7 @@ func TestBundleRejectsSDKKitVersionMismatch(t *testing.T) {
 	root := t.TempDir()
 	proj := npmProject(t, filepath.Join(root, "app"), "import { version } from \"@smush/sdk\"; export default version;")
 	installPkg(t, proj, "@smush/sdk", "@smush/sdk", "0.9.9", "export const version = \"0.9.9\";")
-	write(t, proj, "vendor/smush-sdk/kit.json", `{"kitVersion":"0.4.0","packages":[{"name":"@smush/sdk","version":"0.4.0","file":"sdk-0.4.0.tgz"}]}`)
+	write(t, proj, "vendor/smush-sdk/kit.json", `{"kitVersion":"0.4.0","packages":[{"name":"@smush/sdk","version":"0.4.0","file":"sdk-0.4.0.tgz","integrity":"sha512-yTgGTWxldiq6p8mX74VyLsZtwODSlFgbCZxD/F327djmNH2DlcH5GP3JxMhYattIJLcbJJsHVhvF43ujIqbdJw=="}]}`)
 	write(t, proj, "vendor/smush-sdk/sdk-0.4.0.tgz", "fake tarball bytes")
 	write(t, proj, "pnpm-lock.yaml", `lockfileVersion: '9.0'
 
@@ -390,5 +390,33 @@ func TestIdentitiesFromRealRepoLockfile(t *testing.T) {
 	}
 	if !lock.pinsIdentity("react", packageID{Name: "react", Version: "19.3.1"}) {
 		t.Error("pinsIdentity rejected the pinned react version")
+	}
+}
+
+func TestResolutionIntegrityMapping(t *testing.T) {
+	lock := parsePnpmLock([]byte("packages:\n  one@1.0.0:\n    resolution: {integrity: sha512-inline==}\n  two@1.0.0:\n    resolution:\n      integrity: sha512-block==\n"))
+	ids := lock.identityList()
+	if len(ids) != 2 || ids[0].integrity != "sha512-inline==" || ids[1].integrity != "sha512-block==" {
+		t.Fatalf("resolution integrity: %+v", ids)
+	}
+}
+
+func TestKitLocalSpecRequiresMatchingTargetAndHash(t *testing.T) {
+	proj := t.TempDir()
+	write(t, proj, "vendor/smush-sdk/sdk.tgz", "fake tarball bytes")
+	write(t, proj, "other.tgz", "fake tarball bytes")
+	manifest := `{"kitVersion":"1","packages":[{"name":"@smush/sdk","version":"1.0.0","file":"sdk.tgz","integrity":"sha512-yTgGTWxldiq6p8mX74VyLsZtwODSlFgbCZxD/F327djmNH2DlcH5GP3JxMhYattIJLcbJJsHVhvF43ujIqbdJw=="}]}`
+	write(t, proj, "vendor/smush-sdk/kit.json", manifest)
+	id := packageID{Name: "@smush/sdk", Version: "1.0.0"}
+	check := func(target string) bool {
+		lock := parsePnpmLock([]byte("packages:\n  '@smush/sdk@file:" + target + "': {}\n"))
+		return authorizedByLocalSpec(proj, lock, "@smush/sdk", id)
+	}
+	if !check("vendor/smush-sdk/sdk.tgz") || check("other.tgz") {
+		t.Fatal("kit target authorization incorrect")
+	}
+	write(t, proj, "vendor/smush-sdk/sdk.tgz", "tampered")
+	if check("vendor/smush-sdk/sdk.tgz") {
+		t.Fatal("tampered kit tarball authorized")
 	}
 }

@@ -35,6 +35,7 @@ func parsePnpmLock(data []byte) *pnpmLock {
 	section := ""
 	var nodes []lockNode
 	skipBlock := false // inside a `key: |` block scalar: no keys below it
+	resolution := false
 	skipIndent := -1
 	flush := func() {
 		if section != "" && len(nodes) > 0 {
@@ -72,11 +73,23 @@ func parsePnpmLock(data []byte) *pnpmLock {
 			section = key
 			skipBlock, skipIndent = blockScalar(value), 0
 		case indent == 2 && section != "":
+			resolution = false
 			nodes = append(nodes, lockNode{Key: key, Line: i + 1, Fields: map[string]string{}})
 			skipBlock, skipIndent = blockScalar(value), 2
 		case indent == 4 && len(nodes) > 0:
 			nodes[len(nodes)-1].Fields[strings.ToLower(key)] = value
+			resolution = key == "resolution" && value == ""
+			if key == "resolution" && strings.HasPrefix(value, "{") && strings.HasSuffix(value, "}") {
+				for _, field := range strings.Split(value[1:len(value)-1], ",") {
+					k, v, ok := splitYAMLKey(strings.TrimSpace(field))
+					if ok && k == "integrity" {
+						nodes[len(nodes)-1].Fields["resolution.integrity"] = v
+					}
+				}
+			}
 			skipBlock, skipIndent = blockScalar(value), 4
+		case indent == 6 && len(nodes) > 0 && resolution && key == "integrity":
+			nodes[len(nodes)-1].Fields["resolution.integrity"] = value
 		}
 	}
 	flush()
@@ -271,7 +284,7 @@ func (l *pnpmLock) identityList() []lockIdentityList {
 			}
 			out = append(out, lockIdentityList{
 				name: name, version: version, aliasOf: aliasOf,
-				integrity: n.Fields["resolution"],
+				integrity: n.Fields["resolution.integrity"],
 			})
 		}
 	}
