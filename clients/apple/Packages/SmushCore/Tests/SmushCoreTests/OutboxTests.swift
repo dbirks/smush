@@ -261,7 +261,8 @@ final class OutboxTests: XCTestCase {
             }
         )
 
-        let afterLoss = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched1 = try await box.items(appId: "app").first
+        let afterLoss = try XCTUnwrap(fetched1)
         XCTAssertEqual(afterLoss.status, .pending)
         XCTAssertEqual(afterLoss.attempts, 1)
         XCTAssertEqual(afterLoss.nextAttemptAtMs, 3_000)
@@ -288,7 +289,8 @@ final class OutboxTests: XCTestCase {
         )
         XCTAssertEqual(sendLog.keys, ["fake-key-1", "fake-key-1"])
         XCTAssertEqual(sendLog.committedKeys.count, 1)
-        let delivered = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched2 = try await box.items(appId: "app").first
+        let delivered = try XCTUnwrap(fetched2)
         XCTAssertEqual(delivered.status, .sent)
         XCTAssertNil(delivered.lastError)
     }
@@ -399,7 +401,8 @@ final class OutboxTests: XCTestCase {
             send: { item in sendLog.record(item) }
         )
         XCTAssertTrue(sendLog.keys.isEmpty)
-        var current = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched3 = try await box.items(appId: "app").first
+        var current = try XCTUnwrap(fetched3)
         XCTAssertEqual(current.status, .pending)
         XCTAssertEqual(current.lastError, "belongs to another server")
 
@@ -411,7 +414,8 @@ final class OutboxTests: XCTestCase {
             send: { item in sendLog.record(item) }
         )
         XCTAssertTrue(sendLog.keys.isEmpty)
-        current = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched4 = try await box.items(appId: "app").first
+        current = try XCTUnwrap(fetched4)
         XCTAssertEqual(current.lastError, "belongs to another server")
 
         // Generation mismatch marks item as conflict (bridge status: blocked).
@@ -422,7 +426,8 @@ final class OutboxTests: XCTestCase {
             send: { item in sendLog.record(item) }
         )
         XCTAssertTrue(sendLog.keys.isEmpty)
-        current = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched5 = try await box.items(appId: "app").first
+        current = try XCTUnwrap(fetched5)
         XCTAssertEqual(current.status, .conflict)
         XCTAssertEqual(current.bridgeStatus, "blocked")
         XCTAssertEqual(current.lastError, "generation mismatch")
@@ -441,7 +446,8 @@ final class OutboxTests: XCTestCase {
             send: { item in sendLog.record(item) }
         )
         XCTAssertTrue(sendLog.keys.isEmpty)
-        current = try XCTUnwrap(try await box.items(appId: "app").first)
+        let fetched6 = try await box.items(appId: "app").first
+        current = try XCTUnwrap(fetched6)
         XCTAssertEqual(current.status, .failed)
         XCTAssertEqual(current.lastError, "DENIED")
     }
@@ -466,7 +472,8 @@ final class OutboxTests: XCTestCase {
                 allowed: { _, _ in true },
                 send: { _ in throw URLError(.timedOut) }
             )
-            let item = try XCTUnwrap(try await box.items(appId: "app").first)
+            let fetched7 = try await box.items(appId: "app").first
+            let item = try XCTUnwrap(fetched7)
             let expectedAttempt = index + 1
             XCTAssertEqual(item.attempts, expectedAttempt)
             XCTAssertEqual(item.nextAttemptAtMs, startNow + Int64(1 << expectedAttempt) * 1000)
