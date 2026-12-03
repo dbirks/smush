@@ -54,8 +54,8 @@ HTTP API by hand.
 8. **Fix, then run the project tests.** A project inside this checkout: `pnpm
    --filter <pkg> test`. A standalone scaffold: `pnpm test` / `pnpm typecheck`
    fail with `vitest: command not found` / `tsc: command not found` because the
-   starter declares no test toolchain of its own (its `tsconfig.json` also
-   extends `../../tsconfig.base.json`); add the exact-version dev dependencies or
+   starter declares no test toolchain of its own; add the exact-version dev
+   dependencies or
    say plainly that the tests were not run. Report real output; never claim a
    check you did not run.
 9. **Deploy only to an explicitly selected device.** List devices first:

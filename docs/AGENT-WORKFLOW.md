@@ -252,16 +252,9 @@ $ smush build --project . --json | head -c 200
 
 `data.inputs[]` is every bundled file with its byte count and owning package;
 `data.warnings[]` carries esbuild diagnostics (`file`, `line`, `column`, `text`,
-`kind`). Fix every diagnostic before previewing. A standalone scaffold reports
-one expected warning:
-
-```
-{"file":"tsconfig.json","line":2,"column":14,"kind":"warning",
- "text":"Cannot find base config file \"../../tsconfig.base.json\""}
-```
-
-because the starter's `tsconfig.json` extends this repo's base config; it does
-not affect the bundle.
+`kind`). Fix every diagnostic before previewing. A fresh scaffold builds with
+`"warnings":[]`; its `tsconfig.json` is standalone (no `extends` outside the
+project).
 
 Without `--json`, `build` prints the same object as pretty-printed JSON (there is
 no compact human form yet).
@@ -541,8 +534,7 @@ describes the working command in every case.
   `$HOME/cache/sdk-kit/<version>`, and `smush deps install --project ./proj
   --locked` needs the lockfile from step 5.
 - A standalone scaffold cannot run its own `pnpm test` / `pnpm typecheck`:
-  `vitest`/`typescript` are only provided by this repo's workspace, and
-  `tsconfig.json` extends `../../tsconfig.base.json`.
+  `vitest`/`typescript` are only provided by this repo's workspace.
 - `smush deps install --locked` fails on a scaffold until
   `pnpm install --ignore-workspace` has created `pnpm-lock.yaml`.
 - `smush devices capabilities ID --json` → `UNAVAILABLE`, message
