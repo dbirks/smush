@@ -7,5 +7,7 @@ The admin console should fetch the preview session, load its app generation into
 The server now exposes `driver-token`, loopback-only `driver/redeem`, and a separate
 `driver-next` screenshot queue. Driver tokens are held as hashes in memory and expire
 after five minutes or server restart. App-scoped bearer tokens cannot mint driver
-sessions because the session schema cannot preserve their app restrictions. The
-headless CLI launch and console preview page are still pending integration.
+sessions because the session schema cannot preserve their app restrictions. The CLI launches the local Playwright driver using Node and a repository found via
+`SMUSH_REPO` or a parent directory. Install Playwright and its Chromium browser in
+the repository before starting headless preview. The console fetches the authorized
+generation bundle through the preview session and forwards it to the isolated iframe.

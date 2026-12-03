@@ -2,9 +2,15 @@ package cli
 
 import (
 	"fmt"
+	"github.com/dbirks/smush/internal/config"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/spf13/cobra"
@@ -17,8 +23,18 @@ func addPreview(root *cobra.Command, app *App) {
 	var generation int
 	var headless bool
 	start := &cobra.Command{Use: "start APP_ID", Args: cobra.ExactArgs(1), Short: "Create a preview session", RunE: func(cmd *cobra.Command, args []string) error {
-		if headless || (!cmd.Flags().Changed("headless") && os.Getenv("DISPLAY") == "") {
-			return httpx.Errorf(httpx.CodeUnavailable, "headless preview driver is unavailable; open the console page in a browser")
+		useDriver := headless || (!cmd.Flags().Changed("headless") && os.Getenv("DISPLAY") == "")
+		var nodePath, repo string
+		if useDriver {
+			var err error
+			nodePath, err = exec.LookPath("node")
+			if err != nil {
+				return httpx.Errorf(httpx.CodeUnavailable, "node is required for headless preview; install Node and Playwright or use --headless=false")
+			}
+			repo, err = previewRepo()
+			if err != nil {
+				return err
+			}
 		}
 		client, err := app.Client()
 		if err != nil {
@@ -35,6 +51,20 @@ func addPreview(root *cobra.Command, app *App) {
 		err = client.Do(cmd.Context(), "POST", "/preview/sessions", map[string]any{"appId": args[0], "generation": generation, "profile": profile}, &session)
 		if err != nil {
 			return err
+		}
+		if useDriver {
+			var token struct {
+				Token string `json:"token"`
+			}
+			err = client.Do(cmd.Context(), "POST", "/preview/sessions/"+session.ID+"/driver-token", map[string]any{}, &token)
+			if err == nil {
+				err = launchPreviewDriver(app.Home, nodePath, repo, client.BaseURL, session.ID, token.Token)
+			}
+			if err != nil {
+				var ignored any
+				_ = client.Do(cmd.Context(), "POST", "/preview/sessions/"+session.ID+"/close", map[string]any{}, &ignored)
+				return err
+			}
 		}
 		app.Print(session, func(w io.Writer) { fmt.Fprintf(w, "%s\n%s\n", session.ID, session.ConsoleURL) })
 		return nil
@@ -55,9 +85,97 @@ func addPreview(root *cobra.Command, app *App) {
 		if e != nil {
 			return e
 		}
+		stopPreviewDriver(app.Home, args[0])
 		app.Print(result, func(w io.Writer) { fmt.Fprintln(w, "Preview closed") })
 		return nil
 	}}
 	group.AddCommand(start, stop)
 	root.AddCommand(group)
+}
+
+func previewRepo() (string, error) {
+	dir := os.Getenv("SMUSH_REPO")
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for {
+		data, e := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if e == nil && strings.Contains(string(data), "module github.com/dbirks/smush") {
+			if _, e = os.Stat(filepath.Join(dir, "scripts", "preview-driver.mjs")); e == nil {
+				return dir, nil
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", httpx.Errorf(httpx.CodeUnavailable, "Smush repository not found; set SMUSH_REPO to the repository path")
+}
+func previewPIDFile(home, id string) (string, error) {
+	p, err := config.ResolvePaths(home)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(p.Cache, "preview", id+".pid"), nil
+}
+func launchPreviewDriver(home, node, repo, origin, id, token string) error {
+	pidfile, err := previewPIDFile(home, id)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(pidfile), 0700); err != nil {
+		return err
+	}
+	cmd := exec.Command(node, filepath.Join(repo, "scripts", "preview-driver.mjs"), origin, id, token, pidfile)
+	cmd.Dir = repo
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err = cmd.Start(); err != nil {
+		return httpx.Errorf(httpx.CodeUnavailable, "cannot start preview driver: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err = <-done:
+			return httpx.Errorf(httpx.CodeUnavailable, "preview driver exited: %v; install Playwright and its Chromium browser", err)
+		case <-timer.C:
+			_ = cmd.Process.Kill()
+			return httpx.Errorf(httpx.CodeUnavailable, "preview driver did not start; check Playwright and Chromium installation")
+		case <-tick.C:
+			if data, e := os.ReadFile(pidfile); e == nil && strings.TrimSpace(string(data)) == strconv.Itoa(cmd.Process.Pid) {
+				return nil
+			}
+		}
+	}
+}
+func stopPreviewDriver(home, id string) {
+	file, err := previewPIDFile(home, id)
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err == nil && pid > 1 {
+		if p, e := os.FindProcess(pid); e == nil {
+			_ = p.Signal(syscall.SIGTERM)
+		}
+	}
+	_ = os.Remove(file)
 }

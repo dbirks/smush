@@ -11,6 +11,7 @@ import (
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/preview"
 	"github.com/dbirks/smush/internal/providers"
+	"github.com/dbirks/smush/internal/releases"
 	"github.com/dbirks/smush/internal/web"
 )
 
@@ -22,6 +23,7 @@ type routeGroup struct {
 func (s *Server) routeGroups() []routeGroup {
 	previewSvc := preview.New(s.db, s.now)
 	previewSvc.SetAuth(s.auth)
+	previewSvc.SetBundleSource(previewBundles{s})
 	return []routeGroup{
 		{owner: "api", routes: s.ownRoutes()},
 		{owner: "auth", routes: s.auth.Routes()},
@@ -93,4 +95,18 @@ func mountRoutes(mux *http.ServeMux, groups []routeGroup, wrap func(httpx.Route,
 			mux.Handle(key, wrap(rt, fullPattern))
 		}
 	}
+}
+
+type previewBundles struct{ server *Server }
+
+func (b previewBundles) Bundle(ctx context.Context, app string, generation int) (string, json.RawMessage, error) {
+	g, err := releases.NewStore(b.server.db, nil, b.server.now).Get(ctx, app, int64(generation))
+	if err != nil {
+		return "", nil, err
+	}
+	data, err := b.server.objects.ReadAll(ctx, g.BundleObject, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	return string(data), json.RawMessage(g.ManifestJSON), nil
 }

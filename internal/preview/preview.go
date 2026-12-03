@@ -29,6 +29,7 @@ type Service struct {
 	signals map[string]chan struct{}
 	tokens  map[[32]byte]driverToken
 	auth    *auth.Service
+	bundles BundleSource
 }
 
 func New(db *sql.DB, now func() time.Time) *Service {
@@ -37,7 +38,13 @@ func New(db *sql.DB, now func() time.Time) *Service {
 	}
 	return &Service{db: db, now: now, signals: map[string]chan struct{}{}, tokens: map[[32]byte]driverToken{}}
 }
-func (s *Service) SetAuth(a *auth.Service) { s.auth = a }
+
+type BundleSource interface {
+	Bundle(context.Context, string, int) (string, json.RawMessage, error)
+}
+
+func (s *Service) SetBundleSource(b BundleSource) { s.bundles = b }
+func (s *Service) SetAuth(a *auth.Service)        { s.auth = a }
 
 func (s *Service) signal(id string) {
 	s.mu.Lock()
@@ -128,6 +135,7 @@ func (s *Service) Routes() []httpx.Route {
 	base := "/preview/sessions"
 	return []httpx.Route{
 		{Method: "POST", Pattern: base, Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.create},
+		{Method: "GET", Pattern: base + "/{id}/bundle", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.bundle},
 		{Method: "GET", Pattern: base + "/{id}", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.get},
 		{Method: "POST", Pattern: base + "/{id}/close", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.close},
 		{Method: "POST", Pattern: base + "/{id}/commands", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.command},
@@ -484,4 +492,22 @@ func (s *Service) redeemDriverToken(w http.ResponseWriter, r *http.Request) erro
 	}
 	http.SetCookie(w, auth.CookieFor(cookie, r.TLS != nil, ttl))
 	return httpx.WriteJSON(w, http.StatusOK, map[string]string{"csrfToken": csrf, "consoleUrl": v.ConsoleURL})
+}
+
+func (s *Service) bundle(w http.ResponseWriter, r *http.Request) error {
+	v, err := s.session(r.Context(), r.PathValue("id"), origin(r))
+	if err != nil {
+		return err
+	}
+	if err = allowed(r, v); err != nil {
+		return err
+	}
+	if s.bundles == nil {
+		return httpx.Errorf(httpx.CodeUnavailable, "preview bundle source unavailable")
+	}
+	bundle, manifest, err := s.bundles.Bundle(r.Context(), v.AppID, v.Generation)
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, 200, map[string]any{"bundle": bundle, "manifest": manifest})
 }
