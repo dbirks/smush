@@ -107,4 +107,68 @@ final class EngineTests: XCTestCase {
             }
         }
     }
+
+    func testWatchDefaultLimitsMatchBudget() {
+        let limits = EngineLimits.defaults(for: .watch)
+        XCTAssertEqual(limits.memoryBytes, 16 * 1024 * 1024)
+        XCTAssertEqual(limits.stackBytes, 512 * 1024)
+        XCTAssertEqual(limits.sliceMs, 100)
+        XCTAssertEqual(limits.maxPendingTimers, 256)
+        XCTAssertEqual(limits.maxMessageBytes, 1024 * 1024)
+    }
+
+    func testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine() throws {
+        var limits = EngineLimits.defaults(for: .watch)
+        limits.memoryBytes = 2 * 1024 * 1024
+        limits.sliceMs = 5_000
+        let engine = try Engine(limits: limits) { _ in }
+        defer { engine.disposeSync() }
+        XCTAssertThrowsError(try engine.evalSync(source: "const blocks = []; while (true) blocks.push(new ArrayBuffer(262144));")) { error in
+            guard case EngineError.outOfMemory = error else {
+                return XCTFail("Expected out of memory, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try engine.evalSync(source: "1 + 1")) { error in
+            XCTAssertEqual(error as? EngineError, .disposed)
+        }
+        let replacement = try Engine(limits: limits) { _ in }
+        defer { replacement.disposeSync() }
+        try replacement.evalSync(source: "1 + 1")
+    }
+
+    func testEventInterruptIsReported() throws {
+        var limits = EngineLimits.defaults(for: .watch)
+        limits.sliceMs = 50
+        let engine = try Engine(limits: limits) { _ in }
+        defer { engine.disposeSync() }
+        try engine.evalSync(source: "globalThis.__smushGuest = { receive: function() { while (true) {} } };")
+        let event = UiEvent(instanceId: "test", revision: 1, nodeId: "button", eventType: .press, handlerId: "h1")
+        XCTAssertThrowsError(try engine.deliverSync(json: HostMessage.encodeUiEvent(event))) { error in
+            guard case EngineError.interrupted = error else {
+                return XCTFail("Expected interrupt, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try engine.evalSync(source: "1")) { error in
+            XCTAssertEqual(error as? EngineError, .disposed)
+        }
+    }
+
+    func testTimerInterruptReportsFatal() throws {
+        var limits = EngineLimits.defaults(for: .watch)
+        limits.sliceMs = 50
+        let fatal = expectation(description: "timer interrupt reports fatal")
+        let engine = try Engine(limits: limits) { json in
+            if let message = try? GuestMessage.decode(from: json), case .fatal(let detail, _) = message {
+                XCTAssertTrue(detail.contains("interrupted"), "Unexpected timer fault: \(detail)")
+                fatal.fulfill()
+            }
+        }
+        defer { engine.disposeSync() }
+        try engine.evalSync(source: "setTimeout(function() { while (true) {} }, 5);")
+        wait(for: [fatal], timeout: 5)
+        XCTAssertThrowsError(try engine.evalSync(source: "1")) { error in
+            XCTAssertEqual(error as? EngineError, .disposed)
+        }
+    }
+
 }

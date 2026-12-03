@@ -493,6 +493,120 @@ final class SecurityHardeningTests: XCTestCase {
         instance.stop()
     }
 
+    @MainActor
+    func testRollbackAfterGrantExpiryUsesCurrentPolicy() async throws {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Date(timeIntervalSince1970: 1_767_225_590)
+            func now() -> Date { lock.lock(); defer { lock.unlock() }; return value }
+            func advance() { lock.lock(); defer { lock.unlock() }; value.addTimeInterval(20) }
+        }
+        let clock = Clock()
+        let appId = "dev.smush.grants.rollback"
+        let appUuid = "11111111-2222-4333-8444-333333333333"
+        let signer = Curve25519.Signing.PrivateKey()
+        let trustKey = makeTrustKey(for: signer.publicKey)
+        let probeData = Data(storageProbeGuestJS().utf8)
+        let probeHash = "sha256:" + probeData.sha256Hex()
+        let silentData = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} };".utf8)
+        let silentHash = "sha256:" + silentData.sha256Hex()
+
+        let rel1 = try makeSignedRelease(
+            appId: appId,
+            appUuid: appUuid,
+            generation: 1,
+            entryData: probeData,
+            requestedCapabilities: ["storage.local"],
+            signer: signer
+        )
+        let rel2 = try makeSignedRelease(
+            appId: appId,
+            appUuid: appUuid,
+            generation: 2,
+            entryData: silentData,
+            requestedCapabilities: ["storage.local"],
+            signer: signer
+        )
+
+        let box = SyncServerBox()
+        box.objects[probeHash] = probeData
+        box.objects[silentHash] = silentData
+        box.payload = DeviceSyncResponse(
+            serverId: "srv-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: appUuid,
+                    appId: appId,
+                    name: "Probe",
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: probeHash, bytes: Int64(probeData.count), kind: "entry")]
+                )
+            ],
+            grants: [
+                .object([
+                    "appId": .string(appUuid),
+                    "capability": .string("storage.local"),
+                    "decision": .string("allow"), "expiresAt": .string("2026-01-01T00:00:00Z")
+                ])
+            ]
+        )
+
+        let tempRoot = makeTempDir("grants-rollback")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let controller = try await makePairedController(
+            tempRoot: tempRoot,
+            trustKey: trustKey,
+            serverBox: box,
+            bootTimeout: .milliseconds(250), nowProvider: { clock.now() }
+        )
+        let sync = SyncService(apiClient: controller.apiClient, serverStore: controller.serverStore,
+            releaseCache: controller.releaseCache, deviceKey: controller.deviceKey, profile: .watch,
+            bootTimeout: .milliseconds(250), nowProvider: { clock.now() })
+        _ = try await sync.syncAll(instanceProvider: { controller.instance(for: $0) }, activeAppId: { nil })
+        let initial = controller.instance(for: appId)
+        let initialTree = try await waitForText(instance: initial, matching: { $0 == "ready" })
+        dispatchProbeTap(instance: initial, tree: initialTree)
+        _ = try await waitForText(instance: initial, matching: { $0 == "ok" })
+        clock.advance()
+
+        // Deploy silent gen 2 with the expired grant; its failed boot rolls back.
+        box.withLock { s in
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "Probe",
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: silentHash, bytes: Int64(silentData.count), kind: "entry")]
+                    )
+                ],
+                grants: [.object(["appId": .string(appUuid), "capability": .string("storage.local"), "decision": .string("allow"), "expiresAt": .string("2026-01-01T00:00:00Z")])]
+            )
+        }
+
+        let report2 = try await sync.syncAll(instanceProvider: { controller.instance(for: $0) }, activeAppId: { nil })
+        if case .rolledBack(let failedGen, let activeGen, _) = report2.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected rollback to gen 1, got \(String(describing: report2))")
+        }
+
+        let instance = controller.instance(for: appId)
+        let tree = try await waitForText(instance: instance, matching: { $0 == "ready" })
+        dispatchProbeTap(instance: instance, tree: tree)
+        _ = try await waitForText(instance: instance, matching: { $0 == "err:DENIED" })
+        instance.stop()
+    }
+
     // MARK: - NATIVE-002: HTTPS Enforcement & SPKI Pinning
 
     @MainActor
@@ -1442,7 +1556,8 @@ final class SecurityHardeningTests: XCTestCase {
         tempRoot: URL,
         trustKey: TrustKey,
         serverBox: SyncServerBox,
-        bootTimeout: Duration = .seconds(2)
+        bootTimeout: Duration = .seconds(2),
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) async throws -> SmushHostController {
         HardeningMockRouter.shared.setHandler { request in
             let url = try XCTUnwrap(request.url)
@@ -1501,7 +1616,7 @@ final class SecurityHardeningTests: XCTestCase {
             )
         )
         let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
-        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch)
+        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch, nowProvider: nowProvider)
         return SmushHostController(
             profile: .watch,
             broker: broker,

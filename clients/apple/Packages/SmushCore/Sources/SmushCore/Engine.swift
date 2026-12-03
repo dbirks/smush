@@ -98,6 +98,14 @@ private final class CallbackBox: @unchecked Sendable {
             guard !self.isDisposed, let raw = self.rawEngine else { return }
             let status = smush_engine_fire_timer(raw, id)
             if status == SMUSH_ERR_INTERRUPTED || status == SMUSH_ERR_OOM {
+                let detail = smush_engine_last_error(raw).map { String(cString: $0) } ?? ""
+                let error: EngineError = status == SMUSH_ERR_INTERRUPTED
+                    ? .interrupted(detail) : .outOfMemory(detail)
+                let payload: [String: String] = ["type": "fatal", "message": error.localizedDescription]
+                if let data = try? JSONSerialization.data(withJSONObject: payload),
+                   let json = String(data: data, encoding: .utf8) {
+                    self.onPost(json)
+                }
                 self.disposeOnQueue()
             }
         }

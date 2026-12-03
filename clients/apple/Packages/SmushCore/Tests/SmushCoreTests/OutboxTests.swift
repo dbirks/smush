@@ -744,6 +744,7 @@ final class OutboxTests: XCTestCase {
             .appendingPathComponent("smush-sync-outbox-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
+        let clock = TestClock(1_767_225_590_000)
         let state = OutboxMockServerState()
         let entrySource = try TestResources.loadString(name: "hello", ext: "js")
         let entryData = Data(entrySource.utf8)
@@ -775,7 +776,8 @@ final class OutboxTests: XCTestCase {
                 "appId": .string(state.appId),
                 "appUuid": .string(state.appUuid),
                 "capability": .string(cap),
-                "decision": .string(decision)
+                "decision": .string(decision),
+                "expiresAt": .string("2026-01-01T00:00:00Z")
             ])
         }
 
@@ -819,7 +821,7 @@ final class OutboxTests: XCTestCase {
         ))
 
         let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
-        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch)
+        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch, nowProvider: { Date(timeIntervalSince1970: Double(clock.now()) / 1000) })
         let sharedInstance = AppInstance(broker: broker)
         let deviceKey = DeviceKey.ephemeralForTesting()
 
@@ -839,7 +841,8 @@ final class OutboxTests: XCTestCase {
                     apiClient: apiClient,
                     configuration: config
                 )
-            }
+            },
+            nowProvider: { Date(timeIntervalSince1970: Double(clock.now()) / 1000) }
         )
 
         // 1. Initial sync installs gen 1 and populates pairing on the broker.
@@ -857,6 +860,25 @@ final class OutboxTests: XCTestCase {
             serverId: state.serverId,
             appUuid: state.appUuid
         )
+
+        // Queue while the grants are live, then flush after they expire without changing the sync payload.
+        let expiring = await broker.handle(
+            BridgeRequest(requestId: "expiry", method: "outbox.enqueue", args: [
+                "operation": "jobs.submit", "payload": ["type": "test", "input": [:]],
+                "idempotencyKey": "sync-key-expiry"
+            ]), context: appCtx
+        )
+        XCTAssertTrue(expiring.ok)
+        let expiredId = try XCTUnwrap(expiring.result?["id"]?.stringValue)
+        clock.set(1_767_225_610_000)
+        _ = try await syncService.syncAll(instanceProvider: { _ in sharedInstance }, activeAppId: { nil })
+        XCTAssertEqual(state.withLock { $0.jobSubmissions.count }, 0)
+        let box = try await broker.configuredOutbox()
+        let expiredItem = try await box.items(appId: state.appId).first { $0.id == expiredId }
+        XCTAssertEqual(expiredItem?.status, .failed)
+        XCTAssertEqual(expiredItem?.lastError, "DENIED")
+        clock.set(1_767_225_590_000)
+        _ = try await syncService.syncAll(instanceProvider: { _ in sharedInstance }, activeAppId: { nil })
 
         // 2. Enqueue an outbox item and sync -> delivered over DPoP HTTP replay.
         let enq1 = await broker.handle(
