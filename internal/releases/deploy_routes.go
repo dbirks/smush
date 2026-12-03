@@ -58,10 +58,11 @@ func (h *deployHandler) handleDeploy(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	var body struct {
-		DeviceID   string `json:"deviceId"`
-		Generation int64  `json:"generation"`
-		Rollback   bool   `json:"rollback"`
-		Confirm    bool   `json:"confirm"`
+		DeviceID         string `json:"deviceId"`
+		Generation       int64  `json:"generation"`
+		Rollback         bool   `json:"rollback"`
+		Confirm          bool   `json:"confirm"`
+		ApproveMigration bool   `json:"approveMigration"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		return err
@@ -77,7 +78,10 @@ func (h *deployHandler) handleDeploy(w http.ResponseWriter, r *http.Request) err
 	}
 	actor := httpx.ActorFrom(r.Context())
 	dep, err := h.deployer.Deploy(r.Context(), body.DeviceID, r.PathValue("id"), body.Generation,
-		deployerLabel(actor), body.Rollback)
+		deployerLabel(actor), body.Rollback, body.ApproveMigration)
+	if p, ok := err.(*httpx.Problem); ok && p.Code == "MIGRATION_APPROVAL_REQUIRED" {
+		return httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": p, "requestId": httpx.RequestID(r.Context())})
+	}
 	if err != nil {
 		return err
 	}

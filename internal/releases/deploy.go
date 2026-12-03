@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 )
 
@@ -85,7 +86,7 @@ func NewDeployer(db *sql.DB, gens *Store, now func() time.Time) *Deployer {
 // Deploy stages generation to deviceID for app appID (id, appId or slug) and
 // returns the new queued deployment. rollback marks an explicit rollback to an
 // older generation (G-01); it still allocates the next sequence.
-func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generation int64, createdBy string, rollback bool) (*Deployment, error) {
+func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generation int64, createdBy string, rollback bool, approveMigration ...bool) (*Deployment, error) {
 	if strings.TrimSpace(deviceID) == "" {
 		return nil, invalid("deviceId", "deviceId is required")
 	}
@@ -155,25 +156,31 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: %v", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: %v", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		}
-	}()
+	defer tx.Rollback()
+	// Acquire the SQLite write lock before reading the current deployment.
+	if _, err := tx.ExecContext(ctx, `UPDATE apps SET updated_at = updated_at WHERE id = ?`, app.uuid); err != nil {
+		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: lock: %v", err)
+	}
 
 	var maxSeq int64
-	if err := conn.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(sequence), 0) FROM deployments WHERE device_id = ? AND app_id = ?`,
 		deviceID, app.uuid).Scan(&maxSeq); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: sequence: %v", err)
 	}
+	var want int64
+	if maxSeq > 0 {
+		err := tx.QueryRowContext(ctx, `SELECT desired_generation FROM deployments WHERE device_id = ? AND app_id = ? ORDER BY sequence DESC LIMIT 1`, deviceID, app.uuid).Scan(&want)
+		if err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "deployment: current state: %v", err)
+		}
+	}
 	if rollback {
-		var want int64
-		err := conn.QueryRowContext(ctx,
+		err := tx.QueryRowContext(ctx,
 			`SELECT desired_generation FROM deployments WHERE device_id = ? AND app_id = ?
 			   ORDER BY sequence DESC LIMIT 1`, deviceID, app.uuid).Scan(&want)
 		switch {
@@ -187,12 +194,33 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 		}
 	}
 
+	if maxSeq > 0 {
+		var previousJSON string
+		if err := tx.QueryRowContext(ctx, `SELECT manifest_json FROM generations WHERE app_id = ? AND generation = ?`, app.uuid, want).Scan(&previousJSON); err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "deployment: previous manifest: %v", err)
+		}
+		var previous Manifest
+		if err := json.Unmarshal([]byte(previousJSON), &previous); err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "deployment: stored manifest is corrupt: %v", err)
+		}
+		if m.StorageSchemaVersion < previous.StorageSchemaVersion {
+			details := map[string]any{"from": want, "to": generation, "migrations": map[string]int{"fromSchemaVersion": previous.StorageSchemaVersion, "toSchemaVersion": m.StorageSchemaVersion}}
+			if len(approveMigration) == 0 || !approveMigration[0] {
+				return nil, &httpx.Problem{Code: "MIGRATION_APPROVAL_REQUIRED", Message: "migration approval is required", Details: details}
+			}
+			event := audit.Event{ActorKind: string(httpx.ActorAdmin), ActorID: createdBy, Action: "deployment.migration_approved", Target: app.uuid, Outcome: audit.OK, Context: details}
+			if err := audit.New(d.db, d.now).RecordTx(ctx, tx, event); err != nil {
+				return nil, httpx.Errorf(httpx.CodeInternal, "deployment: audit: %v", err)
+			}
+		}
+	}
+
 	id, err := newID()
 	if err != nil {
 		return nil, err
 	}
 	stamp := formatTime(d.now())
-	if _, err := conn.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO deployments (id, device_id, app_id, sequence, desired_generation, observed_generation,
 		   status, detail, is_rollback, created_by, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?)`,
@@ -201,13 +229,12 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 	}
 	// apps is the registry's table; touching updated_at is the single write
 	// releases makes to it, inside this transaction.
-	if _, err := conn.ExecContext(ctx, `UPDATE apps SET updated_at = ? WHERE id = ?`, stamp, app.uuid); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE apps SET updated_at = ? WHERE id = ?`, stamp, app.uuid); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: touch app: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment commit: %v", err)
 	}
-	committed = true
 	return d.GetBySequence(ctx, deviceID, app.uuid, maxSeq+1)
 }
 
