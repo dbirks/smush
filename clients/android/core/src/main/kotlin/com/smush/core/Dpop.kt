@@ -17,7 +17,7 @@ object Dpop {
         val url = java.net.URI(uri); require(url.scheme == "https" && url.host != null)
         val htu = java.net.URI(url.scheme, null, url.host, url.port, url.path.ifEmpty { "/" }, null, null).toASCIIString()
         val header = buildJsonObject { put("typ", "dpop+jwt"); put("alg", "ES256"); put("jwk", jwk(pair.public as ECPublicKey)) }
-        val claims = buildJsonObject { put("jti", UUID.randomUUID().toString()); put("htm", method.uppercase()); put("htu", htu); put("iat", now); if (accessToken != null) put("ath", b64(MessageDigest.getInstance("SHA-256").digest(accessToken.toByteArray()))); if (nonce != null) put("nonce", nonce) }
+        val claims = buildJsonObject { put("jti", UUID.randomUUID().toString()); put("htm", method.uppercase()); put("htu", htu); put("iat", now); if (accessToken != null) put("ath", b64(MessageDigest.getInstance("SHA-256").digest(accessToken.toByteArray()))); if (!nonce.isNullOrBlank()) put("nonce", nonce) }
         val input = b64(header.toString().toByteArray()) + "." + b64(claims.toString().toByteArray())
         val sig = Signature.getInstance("SHA256withECDSA"); sig.initSign(pair.private); sig.update(input.toByteArray())
         return input + "." + b64(derToRaw(sig.sign()))

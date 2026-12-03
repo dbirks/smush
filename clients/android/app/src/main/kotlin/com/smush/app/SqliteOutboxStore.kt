@@ -6,11 +6,74 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.smush.core.*
 
-class SqliteOutboxStore(context: Context, name: String = "outbox.db") : SQLiteOpenHelper(context, name, null, 1), OutboxStore {
-    override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE outbox (id TEXT PRIMARY KEY, appId TEXT NOT NULL, serverId TEXT NOT NULL, accountId TEXT NOT NULL, generation INTEGER NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL, idem TEXT NOT NULL, target TEXT, createdAt INTEGER NOT NULL, attempts INTEGER NOT NULL, nextAttemptAt INTEGER NOT NULL, status TEXT NOT NULL, lastError TEXT)")
+class SqliteOutboxStore(context: Context, name: String = "outbox.db") : SQLiteOpenHelper(context, name, null, SCHEMA_VERSION), OutboxStore {
+    internal interface SqliteExecutor {
+        fun exec(sql: String)
+        fun queryScalar(sql: String): String?
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Unsupported outbox upgrade")
+
+    companion object {
+        internal const val SCHEMA_VERSION = 2
+        internal const val CREATE_TABLE_SQL =
+            "CREATE TABLE outbox (id TEXT PRIMARY KEY, appId TEXT NOT NULL, serverId TEXT NOT NULL, accountId TEXT NOT NULL, generation INTEGER NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL, idem TEXT NOT NULL, target TEXT, createdAt INTEGER NOT NULL, attempts INTEGER NOT NULL, nextAttemptAt INTEGER NOT NULL, status TEXT NOT NULL, lastError TEXT)"
+        internal const val DEDUP_APP_IDEM_SQL =
+            "DELETE FROM outbox WHERE rowid NOT IN (SELECT MIN(rowid) FROM outbox GROUP BY appId, idem)"
+        internal const val CREATE_UNIQUE_INDEX_SQL =
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_app_idem ON outbox(appId, idem)"
+
+        internal fun configurePragmas(exec: SqliteExecutor): Pair<String?, String?> {
+            val journalMode = exec.queryScalar("PRAGMA journal_mode=WAL")
+            exec.exec("PRAGMA synchronous=FULL")
+            val syncMode = exec.queryScalar("PRAGMA synchronous")
+            return journalMode to syncMode
+        }
+
+        internal fun createSchema(exec: SqliteExecutor) {
+            exec.exec(CREATE_TABLE_SQL)
+            exec.exec(CREATE_UNIQUE_INDEX_SQL)
+        }
+
+        internal fun upgradeSchema(exec: SqliteExecutor, oldVersion: Int, newVersion: Int) {
+            if (oldVersion > newVersion || newVersion > SCHEMA_VERSION) {
+                error("Unsupported outbox upgrade from $oldVersion to $newVersion")
+            }
+            if (oldVersion < 2) {
+                exec.exec(DEDUP_APP_IDEM_SQL)
+                exec.exec(CREATE_UNIQUE_INDEX_SQL)
+            }
+        }
+    }
+
+    private fun executor(db: SQLiteDatabase) = object : SqliteExecutor {
+        override fun exec(sql: String) { db.execSQL(sql) }
+        override fun queryScalar(sql: String): String? = db.rawQuery(sql, null).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        if (!db.isReadOnly) {
+            db.enableWriteAheadLogging()
+            configurePragmas(executor(db))
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            configurePragmas(executor(db))
+        }
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        createSchema(executor(db))
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        upgradeSchema(executor(db), oldVersion, newVersion)
+    }
+
     @Synchronized override fun <T> transaction(block: OutboxTransaction.() -> T): T {
         val db = writableDatabase
         db.beginTransaction()
@@ -27,6 +90,9 @@ class SqliteOutboxStore(context: Context, name: String = "outbox.db") : SQLiteOp
                         put("status", item.status); put("lastError", item.lastError)
                     }
                     check(db.insertWithOnConflict("outbox", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+                }
+                override fun delete(id: String) {
+                    db.delete("outbox", "id = ?", arrayOf(id))
                 }
             }
             val result = tx.block()
