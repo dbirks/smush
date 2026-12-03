@@ -236,6 +236,9 @@ public actor ReleaseCache {
 
     private struct AppGrantsState: Codable, Sendable, Equatable {
         var grantedCapabilities: [String]
+        var policy: [JSONValue]? = nil
+        var appUuid: String? = nil
+        var deviceId: String? = nil
     }
 
     private let baseDirectory: URL
@@ -326,6 +329,24 @@ public actor ReleaseCache {
     public func grants(for appId: String) throws -> [String] {
         let appDir = try validatedAppDirectory(appId)
         return try loadGrants(in: appDir)
+    }
+
+    public func setGrantPolicy(_ policy: [JSONValue], appId: String, appUuid: String, deviceId: String, now: Date) throws {
+        let appDir = try validatedAppDirectory(appId)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        let capabilities = SyncService.parseGrants(from: policy, appId: appId, appUuid: appUuid, deviceId: deviceId, now: now)
+        let value = AppGrantsState(grantedCapabilities: capabilities, policy: policy, appUuid: appUuid, deviceId: deviceId)
+        try JSONEncoder().encode(value).write(to: appDir.appendingPathComponent("grants.json"), options: .atomic)
+    }
+
+    public func policyGrants(for appId: String, deviceId: String, now: Date) throws -> Set<String>? {
+        let appDir = try validatedAppDirectory(appId)
+        let url = appDir.appendingPathComponent("grants.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let state = try JSONDecoder().decode(AppGrantsState.self, from: Data(contentsOf: url))
+        guard let policy = state.policy else { return nil }
+        guard state.deviceId == deviceId else { return [] }
+        return Set(SyncService.parseGrants(from: policy, appId: appId, appUuid: state.appUuid ?? "", deviceId: deviceId, now: now))
     }
 
     public func listQuarantinedGenerations(for appId: String) throws -> [String] {
@@ -570,6 +591,37 @@ public actor ReleaseCache {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
 
+        // A quarantined journal contains no trustworthy generation pointers. Rebuild them only
+        // after checking each signed envelope and every object against the pinned keys.
+        let stateURL = appDir.appendingPathComponent("state.json")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: appDir.path)) ?? []
+        if !FileManager.default.fileExists(atPath: stateURL.path),
+           files.contains(where: { $0.hasPrefix("state.json.corrupt-") }) {
+            let keys = try resolveTrustedKeys(trustedKeys)
+            let generationsDir = appDir.appendingPathComponent("generations", isDirectory: true)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: generationsDir.path)) ?? []
+            let generations = names.compactMap { name -> Int? in
+                guard let value = Int(name), value > 0, String(value) == name else { return nil }
+                return value
+            }.sorted(by: >)
+            for generation in generations {
+                guard let release = try? verifyAndLoadRelease(
+                    appDir: appDir, appId: appId, generation: generation, state: nil,
+                    trustedKeys: keys, expectedTarget: expectedTarget
+                ) else { continue }
+                if state.currentGeneration == nil {
+                    state.currentGeneration = generation
+                    state.highestSeenGeneration = generation
+                    state.appUuid = release.manifest.appUuid
+                    state.displayName = release.manifest.displayName
+                } else if state.previousGeneration == nil,
+                          release.manifest.appUuid.caseInsensitiveCompare(state.appUuid ?? "") == .orderedSame {
+                    state.previousGeneration = generation
+                }
+            }
+            try saveState(state, in: appDir)
+        }
+
         if let attempt = state.bootAttempt, attempt.status == .pending {
             state.failedGenerations[attempt.generation] = "Previous boot did not reach healthy ui.commit"
             if let fp = storedReleaseFingerprint(appDir: appDir, generation: attempt.generation) {
@@ -753,6 +805,7 @@ public actor ReleaseCache {
         let generation = candidate.manifest.generation
         let granted = resolvedCapabilities(for: candidate)
         let broker = await MainActor.run { instance.broker }
+        await broker.setReleaseCache(self)
         await broker.setGrants(granted, for: appId)
         let context = CapabilityBroker.AppContext(
             appId: appId,
@@ -960,6 +1013,7 @@ public actor ReleaseCache {
 
         let granted = resolvedCapabilities(for: activeRelease)
         let broker = await MainActor.run { instance.broker }
+        await broker.setReleaseCache(self)
         await broker.setGrants(granted, for: appId)
 
         let isAlreadyRunning = await MainActor.run {
@@ -1146,7 +1200,10 @@ public actor ReleaseCache {
 
     private func saveGrants(_ capabilities: [String], in appDir: URL) throws {
         let url = appDir.appendingPathComponent("grants.json")
-        let data = try JSONEncoder().encode(AppGrantsState(grantedCapabilities: capabilities))
+        var state = (try? JSONDecoder().decode(AppGrantsState.self, from: Data(contentsOf: url)))
+            ?? AppGrantsState(grantedCapabilities: capabilities)
+        state.grantedCapabilities = capabilities
+        let data = try JSONEncoder().encode(state)
         try data.write(to: url, options: .atomic)
     }
 
@@ -1156,7 +1213,14 @@ public actor ReleaseCache {
             return AppReleaseState()
         }
         let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode(AppReleaseState.self, from: data)
+        do {
+            return try JSONDecoder().decode(AppReleaseState.self, from: data)
+        } catch is DecodingError {
+            let suffix = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
+            let quarantined = appDir.appendingPathComponent("state.json.corrupt-\(suffix)")
+            try FileManager.default.moveItem(at: url, to: quarantined)
+            return AppReleaseState()
+        }
     }
 
     private func saveState(_ state: AppReleaseState, in appDir: URL) throws {

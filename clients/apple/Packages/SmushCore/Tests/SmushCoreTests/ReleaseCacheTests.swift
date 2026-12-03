@@ -223,6 +223,41 @@ final class ReleaseCacheTests: XCTestCase {
         await MainActor.run { instance.stop() }
     }
 
+    func testMalformedStateRecoversOnlyVerifiedGenerations() async throws {
+        for valid in [true, false] {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("smush-state-recovery-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let cache = ReleaseCache(baseDirectory: dir)
+            let signer = Curve25519.Signing.PrivateKey()
+            let keys = [ReleaseVerifier.keyId(for: signer.publicKey): signer.publicKey]
+            let appId = "dev.smush.staterecovery"
+            let source = try TestResources.loadString(name: "hello", ext: "js")
+            for generation in 1...2 {
+                let (release, objects) = try makeSignedRelease(
+                    appId: appId, generation: generation, entrySource: source, signer: signer
+                )
+                try await cache.stageAndActivate(
+                    signedRelease: release, objects: objects, trustedKeys: keys, expectedTarget: "watchos"
+                )
+            }
+            let appDir = dir.appendingPathComponent("apps/\(appId)", isDirectory: true)
+            try Data("tampered".utf8).write(to: appDir.appendingPathComponent("generations/2/entry.js"))
+            if !valid {
+                try Data("tampered".utf8).write(to: appDir.appendingPathComponent("generations/1/entry.js"))
+            }
+            try Data("{".utf8).write(to: appDir.appendingPathComponent("state.json"))
+
+            let restarted = ReleaseCache(baseDirectory: dir)
+            let recovered = try await restarted.beginBoot(appId: appId, trustedKeys: keys, expectedTarget: "watchos")
+            XCTAssertEqual(recovered?.manifest.generation, valid ? 1 : nil)
+            let files = try FileManager.default.contentsOfDirectory(atPath: appDir.path)
+            XCTAssertTrue(files.contains { $0.hasPrefix("state.json.corrupt-") })
+            let state = try await restarted.state(for: appId)
+            XCTAssertEqual(state.currentGeneration, valid ? 1 : nil)
+        }
+    }
+
     func testCorruptCurrentBundleManifestAndAssetQuarantineAndFallback() async throws {
         let scenarios: [String] = ["bundle", "manifest", "signature", "asset"]
         for scenario in scenarios {

@@ -81,12 +81,14 @@ public actor CapabilityBroker {
     private var outboxInstance: Outbox?
     private var currentPairing: OutboxPairing?
     private var releaseCache: ReleaseCache?
+    private let nowProvider: @Sendable () -> Date
 
     public init(
         baseDirectory: URL? = nil,
         profile: TreeProfile = .watch,
         maxStorageBytes: Int? = nil,
-        outbox: Outbox? = nil
+        outbox: Outbox? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         if let baseDirectory {
             self.baseDirectory = baseDirectory
@@ -97,6 +99,7 @@ public actor CapabilityBroker {
         }
         self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
         self.outboxInstance = outbox
+        self.nowProvider = nowProvider
     }
 
     public func setReleaseCache(_ cache: ReleaseCache) {
@@ -185,6 +188,17 @@ public actor CapabilityBroker {
     }
 
     public func handle(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
+        let grants: Set<String>
+        if let releaseCache {
+            do {
+                grants = try await releaseCache.policyGrants(for: context.appId, deviceId: context.deviceId, now: nowProvider())
+                    ?? effectiveGrants(for: context)
+            } catch {
+                grants = []
+            }
+        } else {
+            grants = effectiveGrants(for: context)
+        }
         switch request.method {
         case "log.debug", "log.info", "log.warn", "log.error":
             return handleLog(request, context: context)
@@ -227,7 +241,7 @@ public actor CapabilityBroker {
             }
 
         case "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction":
-            guard isStorageGranted(context: context) else {
+            guard grants.contains("storage.local") else {
                 return denied(request.requestId, grant: "storage.local")
             }
             return handleStorage(request, context: context)
@@ -236,7 +250,7 @@ public actor CapabilityBroker {
             return await handleHaptics(request)
 
         case "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry":
-            guard isGranted(method: request.method, grants: ["outbox"], context: context) else {
+            guard grants.contains(request.method) || grants.contains("outbox") else {
                 return denied(request.requestId, grant: "outbox")
             }
             return await handleOutbox(request, context: context)

@@ -173,6 +173,46 @@ final class SecurityHardeningTests: XCTestCase {
 
     // MARK: - NATIVE-001: Grants Default Deny, Decision Filtering, Unchanged-Deployment Revocation, Rollback
 
+    func testGrantExpirySurvivesReloadAndGrantReset() async throws {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Date(timeIntervalSince1970: 1_767_225_590)
+            func now() -> Date { lock.lock(); defer { lock.unlock() }; return value }
+            func advance() { lock.lock(); defer { lock.unlock() }; value.addTimeInterval(20) }
+        }
+        let clock = Clock()
+        let dir = makeTempDir("grant-expiry")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ReleaseCache(baseDirectory: dir)
+        let appId = "dev.smush.expiry"
+        let appUuid = "11111111-2222-4333-8444-111111111111"
+        let policy: [JSONValue] = [
+            .object(["appId": .string(appUuid), "capability": .string("storage.local"),
+                     "decision": .string("allow"), "deviceId": .string("device-1"),
+                     "expiresAt": .string("2026-01-01T00:00:00Z")]),
+            .object(["appId": .string(appUuid), "capability": .string("outbox"),
+                     "decision": .string("allow"), "deviceId": .string("other-device")])
+        ]
+        try await cache.setGrantPolicy(policy, appId: appId, appUuid: appUuid, deviceId: "device-1", now: clock.now())
+        let broker = CapabilityBroker(baseDirectory: dir, nowProvider: { clock.now() })
+        await broker.setReleaseCache(cache)
+        let context = CapabilityBroker.AppContext(appId: appId, deviceId: "device-1")
+        let request = BridgeRequest(requestId: "expiry", method: "storage.get", args: ["key": "k"])
+        let before = await broker.handle(request, context: context)
+        XCTAssertTrue(before.ok)
+        let scoped = try await cache.policyGrants(for: appId, deviceId: "device-1", now: clock.now())
+        XCTAssertFalse(scoped?.contains("outbox") ?? true)
+        clock.advance()
+        let after = await broker.handle(request, context: context)
+        XCTAssertEqual(after.error?.code, .DENIED)
+        let restarted = ReleaseCache(baseDirectory: dir)
+        await broker.setReleaseCache(restarted)
+        // Boot and rollback refresh the legacy capability set; the persisted policy still governs dispatch.
+        await broker.setGrants(["storage.local"], for: appId)
+        let afterReload = await broker.handle(request, context: context)
+        XCTAssertEqual(afterReload.error?.code, .DENIED)
+    }
+
     @MainActor
     func testGrantsEmptyAndDeniedDecisionsDenyRequestedCapabilities() async throws {
         let appId = "dev.smush.grants.denied"

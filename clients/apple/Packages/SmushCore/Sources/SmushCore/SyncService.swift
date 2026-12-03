@@ -117,7 +117,6 @@ public actor SyncService {
         var outcomes: [SyncAppOutcome] = []
         var syncedAppIds: Set<String> = []
         var seenBrokers: [ObjectIdentifier: CapabilityBroker] = [:]
-        var reconciledGrants: [String: Set<String>] = [:]
         var appUuidsByAppId: [String: String] = [:]
 
         for app in sync.apps {
@@ -132,10 +131,9 @@ public actor SyncService {
                 deviceId: deviceId,
                 now: currentNow
             )
-            try await releaseCache.setGrants(granted, for: app.appId)
+            try await releaseCache.setGrantPolicy(sync.grants, appId: app.appId, appUuid: app.appUuid, deviceId: deviceId, now: currentNow)
             let appInstance = await instanceProvider(app.appId)
             let grantedSet = Set(granted)
-            reconciledGrants[app.appId] = grantedSet
             let broker = await MainActor.run {
                 appInstance.updateGrantedCapabilities(grantedSet)
                 return appInstance.broker
@@ -475,10 +473,9 @@ public actor SyncService {
                 deviceId: deviceId,
                 now: currentNow
             )
-            try? await releaseCache.setGrants(granted, for: cachedAppId)
+            try? await releaseCache.setGrantPolicy(sync.grants, appId: cachedAppId, appUuid: cachedUuid, deviceId: deviceId, now: currentNow)
             let appInstance = await instanceProvider(cachedAppId)
             let grantedSet = Set(granted)
-            reconciledGrants[cachedAppId] = grantedSet
             let broker = await MainActor.run {
                 appInstance.updateGrantedCapabilities(grantedSet)
                 return appInstance.broker
@@ -503,9 +500,7 @@ public actor SyncService {
             Array(targetOutboxes.values),
             pairing: outboxPairing,
             syncGrants: sync.grants,
-            knownGrants: reconciledGrants,
             appUuidsByAppId: appUuidsByAppId,
-            now: currentNow,
             deviceKey: deviceKey
         )
 
@@ -516,9 +511,7 @@ public actor SyncService {
         _ outboxes: [Outbox],
         pairing: OutboxPairing,
         syncGrants: [JSONValue],
-        knownGrants: [String: Set<String>],
         appUuidsByAppId: [String: String],
-        now: Date,
         deviceKey: DeviceKey
     ) async {
         guard !outboxes.isEmpty else { return }
@@ -527,6 +520,7 @@ public actor SyncService {
         let store = self.serverStore
         let coordinator = self.tokenCoordinator
         let customSender = self.outboxSender
+        let clock = self.nowProvider
 
         for box in outboxes {
             _ = try? await box.flush(
@@ -535,19 +529,12 @@ public actor SyncService {
                     (try? await cache.state(for: appId))?.currentGeneration
                 },
                 allowed: { appId, operation in
-                    let grants: Set<String>
-                    if let known = knownGrants[appId] {
-                        grants = known
-                    } else {
-                        let cachedUuid = (try? await cache.state(for: appId))?.appUuid ?? ""
-                        grants = Set(Self.parseGrants(
-                            from: syncGrants,
-                            appId: appId,
-                            appUuid: cachedUuid,
-                            deviceId: pairing.deviceId,
-                            now: now
-                        ))
-                    }
+                    let cachedState = try? await cache.state(for: appId)
+                    let cachedUuid = appUuidsByAppId[appId] ?? cachedState?.appUuid ?? ""
+                    let grants = Set(Self.parseGrants(
+                        from: syncGrants, appId: appId, appUuid: cachedUuid,
+                        deviceId: pairing.deviceId, now: clock()
+                    ))
                     return Outbox.isOperationAllowed(operation: operation, grants: grants)
                 },
                 send: { item in
@@ -661,7 +648,7 @@ public actor SyncService {
             guard matchesUuid || matchesBundleId else { continue }
 
             if let targetDeviceId = obj["deviceId"]?.stringValue, !targetDeviceId.isEmpty,
-               let deviceId, !deviceId.isEmpty, targetDeviceId != deviceId {
+               targetDeviceId != deviceId {
                 continue
             }
 
