@@ -52,7 +52,7 @@ jobs:
         run: scripts/fetch-quickjs.sh
 
       - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium
+        run: pnpm --filter @smush/web exec playwright install --with-deps chromium
 
       - name: make verify
         run: make verify

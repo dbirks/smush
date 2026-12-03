@@ -133,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/license-audit.mjs --markdown > dist/THIRD-PARTY.md.new
-          diff --exit-code docs/THIRD-PARTY.md dist/THIRD-PARTY.md.new || {
+          diff -u docs/THIRD-PARTY.md dist/THIRD-PARTY.md.new || {
             echo "docs/THIRD-PARTY.md is stale; run: node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md" >&2
             exit 1
           }

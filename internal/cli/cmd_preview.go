@@ -138,7 +138,7 @@ func launchPreviewDriver(home, node, repo, origin, id, token string) error {
 	}
 	cmd := exec.Command(node, filepath.Join(repo, "scripts", "preview-driver.mjs"), origin, id, token, pidfile)
 	cmd.Dir = repo
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachProcess(cmd)
 	if err = cmd.Start(); err != nil {
 		return httpx.Errorf(httpx.CodeUnavailable, "cannot start preview driver: %v", err)
 	}
