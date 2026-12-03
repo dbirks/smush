@@ -77,7 +77,7 @@ on a self-hosted server binary we distribute as a single Go executable.
 | @testing-library/react | 16.3.3 | MIT | Simple and complete React DOM testing utilities that encourage good testing practices. | web/package.json (devDependencies) |
 | @types/jsdom | 30.0.0 | MIT | TypeScript definitions for jsdom | packages/preview/package.json (devDependencies) |
 | @types/node | 24.19.4 | MIT | TypeScript definitions for node | package.json (devDependencies) |
-| @types/react | 19.3.3 | MIT | TypeScript definitions for react | packages/react/package.json (devDependencies)<br>web/package.json (devDependencies) |
+| @types/react | 19.3.3 | MIT | TypeScript definitions for react | examples/counter-react/package.json (devDependencies)<br>examples/idea-inbox/package.json (devDependencies)<br>examples/launcher/package.json (devDependencies)<br>examples/research/package.json (devDependencies)<br>packages/react/package.json (devDependencies)<br>web/package.json (devDependencies) |
 | @types/react-dom | 19.3.0 | MIT | TypeScript definitions for react-dom | web/package.json (devDependencies) |
 | @types/react-reconciler | 0.34.0 | MIT | TypeScript definitions for react-reconciler | packages/react/package.json (devDependencies) |
 | @vitejs/plugin-react | 6.3.1 | MIT | The default Vite plugin for React projects | web/package.json (devDependencies) |
@@ -86,7 +86,7 @@ on a self-hosted server binary we distribute as a single Go executable.
 | jsdom | 31.0.1 | MIT | A JavaScript implementation of many web standards | packages/preview/package.json (devDependencies)<br>web/package.json (devDependencies) |
 | json-schema-to-typescript | 16.0.0 | MIT | compile json schema to typescript typings | tooling/package.json (dependencies) |
 | quickjs-emscripten-core | 0.32.0 | MIT | — | packages/preview/package.json (dependencies) |
-| react | 19.3.1 | MIT | React is a JavaScript library for building user interfaces. | packages/react/package.json (devDependencies)<br>packages/react/package.json (peerDependencies)<br>web/package.json (dependencies) |
+| react | 19.3.1 | MIT | React is a JavaScript library for building user interfaces. | examples/counter-react/package.json (dependencies)<br>examples/idea-inbox/package.json (dependencies)<br>examples/launcher/package.json (dependencies)<br>examples/research/package.json (dependencies)<br>packages/react/package.json (devDependencies)<br>packages/react/package.json (peerDependencies)<br>web/package.json (dependencies) |
 | react-dom | 19.3.1 | MIT | React package for working with the DOM. | web/package.json (dependencies) |
 | react-reconciler | 0.34.0 | MIT | React package for creating custom renderers. | packages/react/package.json (dependencies) |
 | tsx | 4.23.15 | MIT | TypeScript Execute (tsx): Node.js enhanced with esbuild to run TypeScript & ESM files | tooling/package.json (dependencies) |
