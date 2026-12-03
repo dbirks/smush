@@ -24,7 +24,7 @@ final class SmushWatchUITests: XCTestCase {
         XCTAssertTrue(waitForLabel("1", on: countLabel, timeout: 10), "Count label should update to 1")
         attachScreenshot(named: "watch-counter-incremented")
 
-        let menuButton = app.buttons["smush-trusted-menu-button"]
+        let menuButton = app.buttons.matching(identifier: "smush-trusted-menu-button").firstMatch
         XCTAssertTrue(menuButton.waitForExistence(timeout: 5), "Trusted native menu button should persist")
         menuButton.tap()
 
