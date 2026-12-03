@@ -12,10 +12,10 @@ import java.nio.file.StandardOpenOption
 /** Immutable release directories and atomically replaced pointer files. */
 class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null) {
     init { Files.createDirectories(root) }
-    private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let(Files::readString)
+    private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let { String(Files.readAllBytes(it), Charsets.UTF_8) }
     private fun setPointer(name: String, value: String) {
         val temp = Files.createTempFile(root, ".pointer-", ".tmp")
-        Files.writeString(temp, value)
+        Files.write(temp, value.toByteArray(Charsets.UTF_8))
         Files.move(temp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
     fun stage(release: SignedRelease, bundle: ByteArray, assets: Map<String, ByteArray> = emptyMap()): Manifest {
@@ -43,7 +43,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
                 Files.createDirectories(path.parent)
                 Files.write(path, assets.getValue(asset.path))
             }
-            Files.writeString(temp.resolve("release.json"), releaseJson)
+            Files.write(temp.resolve("release.json"), releaseJson.toByteArray(Charsets.UTF_8))
             Files.move(temp, dir, StandardCopyOption.ATOMIC_MOVE)
         }
         setPointer("staged", releaseId)
@@ -55,10 +55,10 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
     }
     private fun journal(): Journal {
         val legacyState = root.resolve("state.json")
-        if (Files.exists(legacyState) && runCatching { Json.parseToJsonElement(Files.readString(legacyState)) }.isFailure) quarantine(legacyState)
+        if (Files.exists(legacyState) && runCatching { Json.parseToJsonElement(String(Files.readAllBytes(legacyState), Charsets.UTF_8)) }.isFailure) quarantine(legacyState)
         val file = root.resolve("journal.json")
         if (!Files.exists(file)) return Journal(pointer("current"), pointer("last-good"))
-        return try { Json.decodeFromString<Journal>(Files.readString(file)) } catch (_: Exception) {
+        return try { Json.decodeFromString<Journal>(String(Files.readAllBytes(file), Charsets.UTF_8)) } catch (_: Exception) {
             quarantine(file)
             Journal().also { writeJournal(it) }
         }
@@ -103,7 +103,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
     private fun verifyCached(id: String): Path {
         require(id.matches(Regex("[0-9a-f]{64}")))
         val dir = root.resolve(id)
-        val releaseText = Files.readString(dir.resolve("release.json"))
+        val releaseText = String(Files.readAllBytes(dir.resolve("release.json")), Charsets.UTF_8)
         val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseText.toByteArray()).joinToString("") { "%02x".format(it) }
         require(id == releaseId)
         val manifest = verifier.verify(Json.decodeFromString<SignedRelease>(releaseText))
@@ -133,7 +133,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         }
         if (selected != state.current) {
             val name = selected?.let {
-                val release = Json.decodeFromString<SignedRelease>(Files.readString(root.resolve(it).resolve("release.json")))
+                val release = Json.decodeFromString<SignedRelease>(String(Files.readAllBytes(root.resolve(it).resolve("release.json")), Charsets.UTF_8))
                 verifier.verify(release).let { manifest -> manifest.displayName ?: manifest.appId }
             }
             writeJournal(state.copy(current = selected, previous = null, name = name))
