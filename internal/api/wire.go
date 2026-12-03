@@ -10,6 +10,9 @@ import (
 
 	"github.com/dbirks/smush/internal/appconfig"
 	"github.com/dbirks/smush/internal/audit"
+	"github.com/dbirks/smush/internal/backend"
+	"github.com/dbirks/smush/internal/backend/oci"
+	"github.com/dbirks/smush/internal/backend/wasm"
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/debugsess"
 	"github.com/dbirks/smush/internal/devices"
@@ -51,6 +54,38 @@ func (s *Server) routeGroups() []routeGroup {
 		}
 		return dep.Status == releases.DeployHealthy, nil
 	}
+	wasmDriver := wasm.New(wasm.Options{})
+	ociDriver := oci.New(oci.Config{})
+	backendMgr := backend.NewManager(backend.ManagerOptions{
+		DB:      s.db,
+		Objects: s.objects,
+		AppData: s.appData,
+		Obs:     &obs.Service{DB: s.db, Now: s.now},
+		Drivers: map[string]backend.Driver{
+			wasmDriver.Kind(): wasmDriver,
+			ociDriver.Kind():  ociDriver,
+		},
+		Log: s.log,
+		Now: s.now,
+	})
+	deviceGeneration := func(ctx context.Context, deviceID, appUUID string) (int64, bool, error) {
+		dep, err := deployer.PreviousHealthy(ctx, deviceID, appUUID)
+		var problem *httpx.Problem
+		if errors.As(err, &problem) && problem.Code == httpx.CodeNotFound {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		return dep.DesiredGeneration, true, nil
+	}
+	devicePlatform := func(ctx context.Context, deviceID string) (string, error) {
+		d, err := deviceSvc.Get(ctx, deviceID)
+		if err != nil {
+			return "", err
+		}
+		return d.Platform, nil
+	}
 	syncer := releases.NewSync(s.db, gens, signer, deployer, s.objects, s.now)
 	syncer.UseExtender(func(ctx context.Context, deviceID string, resp map[string]any) error {
 		grants, err := s.permissions.DeviceGrants(ctx, deviceID)
@@ -86,7 +121,13 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "registry", routes: registry.Routes(registry.New(s.db, s.now))},
 		{owner: "releases", routes: releases.DeployRoutes(deployer, gens, s.objects)},
 		{owner: "releases", routes: releases.SyncRoutes(syncer)},
-		// TODO(backend): wire internal/backend routes and job handlers once HTTP routes exist.
+		{owner: "backend", routes: backend.Routes(backendMgr, backend.RouteDeps{
+			Authorizer:       s.permissions,
+			DeviceGeneration: deviceGeneration,
+			DevicePlatform:   devicePlatform,
+			IdempotencyDB:    s.db,
+			Now:              s.now,
+		})},
 		{owner: "preview", routes: previewSvc.Routes()},
 		{owner: "debugsess", routes: debugsess.Routes(deps)},
 		{owner: "audit", routes: audit.Routes(deps)},

@@ -421,9 +421,28 @@ func (g *guest) buildGuestContext(bctx backend.Context, requestID string) *qjs.V
 	c := g.ctx
 	obj := c.NewObject()
 	obj.SetPropertyStr("appID", c.NewString(bctx.AppID))
+	obj.SetPropertyStr("appId", c.NewString(bctx.AppID))
 	obj.SetPropertyStr("deviceID", c.NewString(bctx.DeviceID))
+	obj.SetPropertyStr("deviceId", c.NewString(bctx.DeviceID))
 	obj.SetPropertyStr("generation", c.NewInt64(bctx.Generation))
 	obj.SetPropertyStr("requestId", c.NewString(requestID))
+	// Also expose db and log directly on context so @smush/server handlers
+	// (ctx.db, ctx.log) work out of the box with BundleBackend.
+	if smushVal := c.Global().GetPropertyStr("smush"); smushVal != nil {
+		if !smushVal.IsUndefined() && !smushVal.IsNull() {
+			if dbVal := smushVal.GetPropertyStr("db"); dbVal != nil && !dbVal.IsUndefined() {
+				obj.SetPropertyStr("db", dbVal)
+			} else {
+				g.freeSafe(dbVal)
+			}
+			if logVal := smushVal.GetPropertyStr("log"); logVal != nil && !logVal.IsUndefined() {
+				obj.SetPropertyStr("log", logVal)
+			} else {
+				g.freeSafe(logVal)
+			}
+		}
+		g.freeSafe(smushVal)
+	}
 	return obj
 }
 
