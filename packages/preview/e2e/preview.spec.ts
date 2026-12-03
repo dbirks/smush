@@ -1,50 +1,16 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import * as esbuild from "esbuild";
 
 const PREVIEW_ORIGIN = "http://127.0.0.1:9641";
 
-const RAW_COUNTER_BUNDLE = `
-(function () {
-  var count = 0;
-  function render() {
-    __smushHost.post(JSON.stringify({
-      type: "ui.commit",
-      protocol: 1,
-      instanceId: "raw-counter-1",
-      revision: count,
-      root: {
-        id: "scr",
-        type: "Screen",
-        props: { title: "Counter" },
-        children: [
-          {
-            id: "stack",
-            type: "VStack",
-            props: { spacing: 10, alignment: "center" },
-            children: [
-              { id: "count-txt", type: "Text", props: { text: String(count), testId: "count-value", style: { fontSize: "largeTitle", fontWeight: "bold" } }, children: [] },
-              { id: "inc-btn", type: "Button", props: { label: "Increment", role: "primary", onPress: "h1", testId: "increment" }, children: [] }
-            ]
-          }
-        ]
-      }
-    }));
-  }
-  globalThis.__smushGuest = {
-    receive: function (raw) {
-      var msg = JSON.parse(raw);
-      if (msg.type === "ui.event" && msg.handlerId === "h1") {
-        count += 1;
-        render();
-      }
-    }
-  };
-  render();
-})();
-`;
+const RAW_COUNTER_BUNDLE = fs.readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../protocol/fixtures/bundles/counter/bundle.js"),
+  "utf8",
+);
 
 const OFFLINE_BACKEND_BUNDLE = `
 (function () {

@@ -127,6 +127,7 @@ public actor ReleaseCache {
         public var previousGeneration: Int?
         public var highestSeenGeneration: Int
         public var failedGenerations: [Int: String]
+        public var failedReleaseHashes: [Int: String]
         public var bootAttempt: BootAttempt?
 
         enum CodingKeys: String, CodingKey {
@@ -140,6 +141,7 @@ public actor ReleaseCache {
             case previousGeneration
             case highestSeenGeneration
             case failedGenerations
+            case failedReleaseHashes
             case bootAttempt
         }
 
@@ -154,6 +156,7 @@ public actor ReleaseCache {
             previousGeneration: Int? = nil,
             highestSeenGeneration: Int = 0,
             failedGenerations: [Int: String] = [:],
+            failedReleaseHashes: [Int: String] = [:],
             bootAttempt: BootAttempt? = nil
         ) {
             self.appUuid = appUuid
@@ -166,6 +169,7 @@ public actor ReleaseCache {
             self.previousGeneration = previousGeneration
             self.highestSeenGeneration = highestSeenGeneration
             self.failedGenerations = failedGenerations
+            self.failedReleaseHashes = failedReleaseHashes
             self.bootAttempt = bootAttempt
         }
 
@@ -181,6 +185,7 @@ public actor ReleaseCache {
             self.previousGeneration = try c.decodeIfPresent(Int.self, forKey: .previousGeneration)
             self.highestSeenGeneration = try c.decodeIfPresent(Int.self, forKey: .highestSeenGeneration) ?? 0
             self.failedGenerations = try c.decodeIfPresent([Int: String].self, forKey: .failedGenerations) ?? [:]
+            self.failedReleaseHashes = try c.decodeIfPresent([Int: String].self, forKey: .failedReleaseHashes) ?? [:]
             self.bootAttempt = try c.decodeIfPresent(BootAttempt.self, forKey: .bootAttempt)
         }
     }
@@ -235,6 +240,10 @@ public actor ReleaseCache {
                 ?? FileManager.default.temporaryDirectory
             self.baseDirectory = support.appendingPathComponent("Smush/releases", isDirectory: true)
         }
+    }
+
+    public static func releaseFingerprint(for signedRelease: SignedRelease) -> String {
+        "sha256:" + Data((signedRelease.manifest + "|" + signedRelease.signature + "|" + signedRelease.keyId).utf8).sha256Hex()
     }
 
     public func state(for appId: String) throws -> AppReleaseState {
@@ -364,11 +373,17 @@ public actor ReleaseCache {
         try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
 
         var state = try loadState(in: appDir)
+        let currentReleaseHash = Self.releaseFingerprint(for: signedRelease)
         if let sequence, sequence < state.highestSeenSequence {
             throw ReleaseCacheError.staleSequence(candidate: sequence, highestSeen: state.highestSeenSequence)
         }
-        if !isRollback, state.failedGenerations[manifest.generation] != nil {
-            throw ReleaseCacheError.generationAlreadyFailed(manifest.generation)
+        if state.failedGenerations[manifest.generation] != nil {
+            let failedHash = state.failedReleaseHashes[manifest.generation]
+            if !isRollback && (failedHash == nil || failedHash == currentReleaseHash) {
+                throw ReleaseCacheError.generationAlreadyFailed(manifest.generation)
+            }
+            state.failedGenerations.removeValue(forKey: manifest.generation)
+            state.failedReleaseHashes.removeValue(forKey: manifest.generation)
         }
         if !allowSameOrLowerGeneration && !isRollback && manifest.generation < state.highestSeenGeneration {
             throw ReleaseCacheError.downgradeRejected(
@@ -481,6 +496,9 @@ public actor ReleaseCache {
 
         if let attempt = state.bootAttempt, attempt.status == .pending {
             state.failedGenerations[attempt.generation] = "Previous boot did not reach healthy ui.commit"
+            if let fp = storedReleaseFingerprint(appDir: appDir, generation: attempt.generation) {
+                state.failedReleaseHashes[attempt.generation] = fp
+            }
             if state.currentGeneration == attempt.generation {
                 state.currentGeneration = state.previousGeneration
                 state.previousGeneration = nil
@@ -523,6 +541,8 @@ public actor ReleaseCache {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
         if state.currentGeneration == generation {
+            state.failedGenerations.removeValue(forKey: generation)
+            state.failedReleaseHashes.removeValue(forKey: generation)
             state.bootAttempt = BootAttempt(
                 generation: generation,
                 startedAt: state.bootAttempt?.startedAt ?? Date(),
@@ -543,6 +563,9 @@ public actor ReleaseCache {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
         state.failedGenerations[generation] = reason
+        if let fp = storedReleaseFingerprint(appDir: appDir, generation: generation) {
+            state.failedReleaseHashes[generation] = fp
+        }
 
         if state.currentGeneration == generation {
             state.currentGeneration = state.previousGeneration
@@ -767,6 +790,7 @@ public actor ReleaseCache {
         failedGeneration: Int,
         failureReason: String,
         sequence: Int? = nil,
+        releaseHash: String? = nil,
         appUuid: String? = nil,
         displayName: String? = nil,
         isLauncher: Bool? = nil
@@ -784,6 +808,11 @@ public actor ReleaseCache {
             state.isLauncher = isLauncher
         }
         state.failedGenerations[failedGeneration] = failureReason
+        if let releaseHash {
+            state.failedReleaseHashes[failedGeneration] = releaseHash
+        } else {
+            state.failedReleaseHashes.removeValue(forKey: failedGeneration)
+        }
         if let sequence {
             state.highestSeenSequence = max(state.highestSeenSequence, sequence)
         }
@@ -802,6 +831,7 @@ public actor ReleaseCache {
         failedGeneration: Int,
         failureReason: String,
         sequence: Int? = nil,
+        releaseHash: String? = nil,
         recordFailure: Bool = true,
         into instance: AppInstance,
         profile: TreeProfile,
@@ -818,6 +848,11 @@ public actor ReleaseCache {
         }
         if recordFailure {
             state.failedGenerations[failedGeneration] = failureReason
+            if let releaseHash {
+                state.failedReleaseHashes[failedGeneration] = releaseHash
+            } else {
+                state.failedReleaseHashes.removeValue(forKey: failedGeneration)
+            }
             if let sequence {
                 state.highestSeenSequence = max(state.highestSeenSequence, sequence)
             }
@@ -981,12 +1016,25 @@ public actor ReleaseCache {
         )
     }
 
+    private func storedReleaseFingerprint(appDir: URL, generation: Int) -> String? {
+        let signedURL = appDir
+            .appendingPathComponent("generations", isDirectory: true)
+            .appendingPathComponent("\(generation)", isDirectory: true)
+            .appendingPathComponent("signed-release.json")
+        guard let data = try? Data(contentsOf: signedURL),
+              let signed = try? JSONDecoder().decode(SignedRelease.self, from: data) else {
+            return nil
+        }
+        return Self.releaseFingerprint(for: signed)
+    }
+
     private func quarantineGeneration(
         appDir: URL,
         generation: Int,
         reason: String,
         state: inout AppReleaseState
     ) throws {
+        let fp = storedReleaseFingerprint(appDir: appDir, generation: generation)
         let genDir = appDir
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
@@ -998,6 +1046,9 @@ public actor ReleaseCache {
         }
 
         state.failedGenerations[generation] = reason
+        if let fp {
+            state.failedReleaseHashes[generation] = fp
+        }
         if state.currentGeneration == generation {
             state.currentGeneration = state.previousGeneration
             state.previousGeneration = nil

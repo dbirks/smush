@@ -168,32 +168,37 @@ public actor SyncService {
                 }
                 if app.deployment.sequence == existingState.highestSeenSequence,
                    let priorFailure = existingState.failedGenerations[app.deployment.desiredGeneration] {
-                    if let activeGen = existingState.currentGeneration {
-                        outcomes.append(SyncAppOutcome(
-                            appId: app.appId,
-                            appUuid: app.appUuid,
-                            sequence: app.deployment.sequence,
-                            status: .rolledBack(
-                                failedGeneration: app.deployment.desiredGeneration,
-                                activeGeneration: activeGen,
-                                reason: priorFailure
-                            )
-                        ))
-                    } else {
-                        outcomes.append(SyncAppOutcome(
-                            appId: app.appId,
-                            appUuid: app.appUuid,
-                            sequence: app.deployment.sequence,
-                            status: .failed(reason: priorFailure)
-                        ))
+                    let incomingReleaseHash = app.release.map { ReleaseCache.releaseFingerprint(for: $0) }
+                    let failedHash = existingState.failedReleaseHashes[app.deployment.desiredGeneration]
+                    if failedHash == nil || incomingReleaseHash == nil || failedHash == incomingReleaseHash {
+                        if let activeGen = existingState.currentGeneration {
+                            outcomes.append(SyncAppOutcome(
+                                appId: app.appId,
+                                appUuid: app.appUuid,
+                                sequence: app.deployment.sequence,
+                                status: .rolledBack(
+                                    failedGeneration: app.deployment.desiredGeneration,
+                                    activeGeneration: activeGen,
+                                    reason: priorFailure
+                                )
+                            ))
+                        } else {
+                            outcomes.append(SyncAppOutcome(
+                                appId: app.appId,
+                                appUuid: app.appUuid,
+                                sequence: app.deployment.sequence,
+                                status: .failed(reason: priorFailure)
+                            ))
+                        }
+                        continue
                     }
-                    continue
                 }
             }
 
             guard let release = app.release else {
                 continue
             }
+            let releaseHash = ReleaseCache.releaseFingerprint(for: release)
 
             var ackMachine = AckStateMachine(appUuid: app.appUuid, sequence: app.deployment.sequence)
             let observedBefore = existingState?.currentGeneration
@@ -303,6 +308,7 @@ public actor SyncService {
                        failedGeneration: app.deployment.desiredGeneration,
                        failureReason: reason,
                        sequence: app.deployment.sequence,
+                       releaseHash: releaseHash,
                        recordFailure: isPermanentFailure,
                        into: appInstance,
                        profile: profile,
@@ -349,6 +355,7 @@ public actor SyncService {
                         failedGeneration: app.deployment.desiredGeneration,
                         failureReason: reason,
                         sequence: app.deployment.sequence,
+                        releaseHash: releaseHash,
                         appUuid: app.appUuid,
                         displayName: app.name,
                         isLauncher: app.isLauncher

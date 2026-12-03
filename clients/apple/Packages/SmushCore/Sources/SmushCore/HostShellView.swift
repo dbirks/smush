@@ -236,17 +236,112 @@ public final class SmushHostController: ObservableObject {
         installedApps = await releaseCache.listAppSummaries()
     }
 
+    /// TEST-ONLY Ed25519 trust key matching `protocol/fixtures/releases/test-signing-key.txt`
+    /// (derived from public label "smush:test-signing-key:v1:TEST ONLY"; not a secret).
+    nonisolated public static let demoTestOnlyTrustKey = TrustKey(
+        keyId: "SOf2RF7Qf0uxhi0DAzDVzQ",
+        publicKey: "4Ry0YfM0Mbq/epICGG9BkHZdHiO0RYKpjdwyVvwYnRM=",
+        status: "active"
+    )
+
+    static func loadVerifiedCounterDemo(
+        from bundle: Bundle,
+        expectedTarget: String
+    ) throws -> (source: String, manifest: ReleaseManifest) {
+        let subdirs: [String?] = [
+            nil,
+            "Resources",
+            "counter",
+            "bundles/counter",
+            "fixtures/bundles/counter",
+            "Resources/fixtures/bundles/counter"
+        ]
+        guard let bundleData = resourceData(name: "bundle", ext: "js", subdirectories: subdirs, in: bundle) else {
+            throw NSError(
+                domain: "SmushDemo",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Missing demo bundle 'bundle.js'"]
+            )
+        }
+        guard let releaseData = resourceData(name: "release.signed", ext: "json", subdirectories: subdirs, in: bundle) else {
+            throw NSError(
+                domain: "SmushDemo",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Missing signed release 'release.signed.json'"]
+            )
+        }
+        let signedRelease = try JSONDecoder().decode(SignedRelease.self, from: releaseData)
+        let trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: [demoTestOnlyTrustKey])
+        let manifest = try ReleaseVerifier.verify(
+            signedRelease: signedRelease,
+            trustedKeys: trustedKeys,
+            expectedTarget: expectedTarget
+        )
+        try ReleaseVerifier.verifyObject(
+            data: bundleData,
+            expectedHash: manifest.entryObject,
+            expectedBytes: manifest.entryBytes
+        )
+        return (String(decoding: bundleData, as: UTF8.self), manifest)
+    }
+
+    private static func resourceData(
+        name: String,
+        ext: String,
+        subdirectories: [String?],
+        in bundle: Bundle
+    ) -> Data? {
+        for sub in subdirectories {
+            let url: URL?
+            if let sub {
+                url = bundle.url(forResource: name, withExtension: ext, subdirectory: sub)
+            } else {
+                url = bundle.url(forResource: name, withExtension: ext)
+            }
+            if let url, let data = try? Data(contentsOf: url) {
+                return data
+            }
+        }
+        return nil
+    }
+
     public func launchDemo(name: String, from bundle: Bundle = .main) {
         guard !isSafeMode else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = bundle.url(forResource: trimmed, withExtension: "js")
-            ?? bundle.url(forResource: trimmed, withExtension: "js", subdirectory: "Resources"),
-              let data = try? Data(contentsOf: url) else {
-            syncStatus = "Missing demo bundle '\(trimmed).js'"
-            return
+
+        let source: String
+        let filename: String
+        let appId: String
+        let generation: Int
+        let appUuid: String?
+
+        if trimmed == "counter" {
+            let expectedTarget = profile == .watch ? "watchos" : "ios"
+            do {
+                let verified = try Self.loadVerifiedCounterDemo(from: bundle, expectedTarget: expectedTarget)
+                source = verified.source
+                filename = "bundle.js"
+                appId = verified.manifest.appId
+                generation = verified.manifest.generation
+                appUuid = verified.manifest.appUuid
+            } catch {
+                syncStatus = "Demo verification failed: \(error.localizedDescription)"
+                return
+            }
+        } else {
+            guard let url = bundle.url(forResource: trimmed, withExtension: "js")
+                ?? bundle.url(forResource: trimmed, withExtension: "js", subdirectory: "Resources"),
+                  let data = try? Data(contentsOf: url) else {
+                syncStatus = "Missing demo bundle '\(trimmed).js'"
+                return
+            }
+            source = String(decoding: data, as: UTF8.self)
+            filename = "\(trimmed).js"
+            appId = "dev.smush.demo.\(trimmed)"
+            generation = 1
+            appUuid = nil
         }
-        let source = String(decoding: data, as: UTF8.self)
-        let appId = "dev.smush.demo.\(trimmed)"
+
         if let prevId = activeAppId, prevId != appId {
             instances[prevId]?.sendLifecycle(.suspend)
         }
@@ -258,12 +353,13 @@ public final class SmushHostController: ObservableObject {
         let context = CapabilityBroker.AppContext(
             appId: appId,
             deviceId: "demo-device",
-            generation: 1,
-            grantedCapabilities: ["storage.local", "storage", "haptics", "log", "device"]
+            generation: generation,
+            grantedCapabilities: ["storage.local", "storage", "haptics", "log", "device"],
+            appUuid: appUuid
         )
         targetInstance.load(
             bundleSource: source,
-            filename: "\(trimmed).js",
+            filename: filename,
             context: context,
             profile: profile
         )

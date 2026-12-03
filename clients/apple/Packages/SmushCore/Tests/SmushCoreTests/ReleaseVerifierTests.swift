@@ -87,6 +87,121 @@ final class ReleaseVerifierTests: XCTestCase {
         }
     }
 
+    func testCounterBundleFixtureSignatureAndEntryHash() throws {
+        let bundleData: Data
+        let signedData: Data
+        do {
+            bundleData = try TestResources.loadResource(
+                name: "bundle",
+                ext: "js",
+                subdirectory: "fixtures/bundles/counter"
+            )
+            signedData = try TestResources.loadResource(
+                name: "release.signed",
+                ext: "json",
+                subdirectory: "fixtures/bundles/counter"
+            )
+        } catch {
+            throw XCTSkip("Shared counter bundle fixture not present in test resources yet: \(error.localizedDescription)")
+        }
+
+        let seedHex = try TestResources.loadString(name: "test-signing-key", ext: "txt", subdirectory: "fixtures/releases")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let seedData = try XCTUnwrap(Data(hexString: seedHex))
+        let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seedData)
+        let pubKey = signingKey.publicKey
+        XCTAssertEqual(ReleaseVerifier.keyId(for: pubKey), SmushHostController.demoTestOnlyTrustKey.keyId)
+        XCTAssertEqual(pubKey.rawRepresentation.base64EncodedString(), SmushHostController.demoTestOnlyTrustKey.publicKey)
+
+        let trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: [SmushHostController.demoTestOnlyTrustKey])
+        let signedRelease = try JSONDecoder().decode(SignedRelease.self, from: signedData)
+        let manifest = try ReleaseVerifier.verify(
+            signedRelease: signedRelease,
+            trustedKeys: trustedKeys,
+            expectedTarget: "watchos"
+        )
+        _ = try ReleaseVerifier.verify(
+            signedRelease: signedRelease,
+            trustedKeys: trustedKeys,
+            expectedTarget: "ios"
+        )
+        XCTAssertEqual(manifest.appId, "dev.smush.demo.counter")
+        XCTAssertEqual(manifest.generation, 1)
+        XCTAssertEqual(manifest.entryKind, "script")
+
+        try ReleaseVerifier.verifyObject(
+            data: bundleData,
+            expectedHash: manifest.entryObject,
+            expectedBytes: manifest.entryBytes
+        )
+
+        var tampered = bundleData
+        tampered.append(0x20)
+        XCTAssertThrowsError(
+            try ReleaseVerifier.verifyObject(
+                data: tampered,
+                expectedHash: manifest.entryObject,
+                expectedBytes: manifest.entryBytes
+            )
+        )
+    }
+
+    @MainActor
+    func testCounterDemoLaunchVerifiesAndCounts() async throws {
+        do {
+            _ = try SmushHostController.loadVerifiedCounterDemo(
+                from: TestResources.bundle,
+                expectedTarget: "watchos"
+            )
+        } catch {
+            throw XCTSkip("Shared counter bundle fixture not present in test resources yet: \(error.localizedDescription)")
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-counter-demo-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let controller = SmushHostController(
+            profile: .watch,
+            broker: CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch),
+            releaseCache: ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true)),
+            serverStore: ServerStore(inMemoryOnly: true),
+            deviceKey: DeviceKey.ephemeralForTesting()
+        )
+        controller.launchDemo(name: "counter", from: TestResources.bundle)
+
+        let instance = try XCTUnwrap(controller.activeInstance)
+        let firstTree = try await waitForCounterTree(instance: instance, expectedCount: "0")
+        XCTAssertEqual(firstTree.revision, 0)
+
+        instance.dispatch(
+            UiEvent(
+                instanceId: firstTree.instanceId,
+                revision: firstTree.revision,
+                nodeId: "inc-btn",
+                eventType: .press,
+                handlerId: "h1"
+            )
+        )
+        let secondTree = try await waitForCounterTree(instance: instance, expectedCount: "1")
+        XCTAssertEqual(secondTree.revision, 1)
+        instance.stop()
+    }
+
+    @MainActor
+    private func waitForCounterTree(instance: AppInstance, expectedCount: String) async throws -> UiTree {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let tree = instance.tree,
+               tree.root.children.first?.children.first?.props["text"]?.stringValue == expectedCount {
+                return tree
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for counter text '\(expectedCount)'")
+        throw CancellationError()
+    }
+
     func testRotationChainVerifiesAndPinsNewKeys() throws {
         let key1 = Curve25519.Signing.PrivateKey()
         let key2 = Curve25519.Signing.PrivateKey()

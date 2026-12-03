@@ -1,0 +1,6 @@
+{
+  "manifest": "{\"appId\":\"dev.smush.demo.counter\",\"appUuid\":\"0a1b2c3d-0e0f-4114-8114-0d1e2f304152\",\"assets\":[],\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Counter\",\"entryBytes\":1177,\"entryKind\":\"script\",\"entryObject\":\"sha256:f23ee7d3993eb540116f9b5881ec63ed179b89035a1fc7b769ca556b0d554b4b\",\"generation\":1,\"parentGeneration\":null,\"requestedCapabilities\":[],\"runtimeRange\":\"\u003e=1.0.0 \u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"storageSchemaVersion\":0,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
+  "signature": "taEMJwFVF54w9usrBDcRyjl9P/YyU00STDAnlQQnYdzJviNWikQL3RFvTPb9hccaBXypLL/LwKR9LZIFfPlYBg==",
+  "keyId": "SOf2RF7Qf0uxhi0DAzDVzQ",
+  "alg": "Ed25519"
+}

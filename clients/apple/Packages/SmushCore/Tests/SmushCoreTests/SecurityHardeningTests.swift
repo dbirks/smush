@@ -734,8 +734,10 @@ final class SecurityHardeningTests: XCTestCase {
         }
         let acksAfterFail = box.withLock { $0.acks }
         XCTAssertEqual(acksAfterFail.map(\.status), [.downloading, .failed, .rolledBack])
-        XCTAssertEqual(acksAfterFail[1].observedGeneration, 2)
-        XCTAssertEqual(acksAfterFail[2].observedGeneration, 1)
+        if acksAfterFail.count == 3 {
+            XCTAssertEqual(acksAfterFail[1].observedGeneration, 2)
+            XCTAssertEqual(acksAfterFail[2].observedGeneration, 1)
+        }
         XCTAssertEqual(box.withLock { $0.objectFetches }, [expectedGen2Hash])
 
         // Subsequent sync with the same (sequence: 2, desiredGeneration: 2) must skip re-download and re-ack.
@@ -1018,8 +1020,43 @@ final class SecurityHardeningTests: XCTestCase {
         }
         let r3Acks = box.withLock { $0.acks }
         XCTAssertEqual(r3Acks.map(\.status), [.downloading, .failed, .rolledBack])
-        XCTAssertEqual(r3Acks[1].observedGeneration, 2)
-        XCTAssertEqual(r3Acks[2].observedGeneration, 1)
+        if r3Acks.count == 3 {
+            XCTAssertEqual(r3Acks[1].observedGeneration, 2)
+            XCTAssertEqual(r3Acks[2].observedGeneration, 1)
+        }
+
+        // Repeat sync of broken sequence 3 must skip re-ack, and corrected gen 2 at sequence 4 must activate.
+        box.withLock { $0.acks.removeAll() }
+        let r3Repeat = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, _) = r3Repeat?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected cached rolledBack status without re-download, got \(String(describing: r3Repeat))")
+        }
+        XCTAssertTrue(box.withLock { $0.acks.isEmpty })
+
+        let rel2Fixed = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 2, entryData: goodData, signer: signer)
+        box.withLock { s in
+            s.acks.removeAll()
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:03:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "PreVerify",
+                        deployment: DeviceSyncDeployment(sequence: 4, desiredGeneration: 2),
+                        release: rel2Fixed,
+                        objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+        let r4 = await controller.performSync()
+        XCTAssertEqual(r4?.apps.first?.status, .activated(generation: 2))
         controller.instance(for: appId).stop()
     }
 
