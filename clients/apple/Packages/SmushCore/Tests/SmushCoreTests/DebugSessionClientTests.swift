@@ -52,7 +52,9 @@ private final class DebugMockURLProtocol: URLProtocol {
 private final class DebugMockServerState: @unchecked Sendable {
     private let lock = NSLock()
     let signer = Curve25519.Signing.PrivateKey()
-    let baseURL = URL(string: "https://mock-debug.smush.invalid:8443")!
+    // Unique host per test: a polling loop left over from an earlier test keeps its own host and is
+    // rejected by this test's router instead of being counted against this test's state.
+    let baseURL = URL(string: "https://mock-debug-\(UUID().uuidString.lowercased()).smush.invalid:8443")!
     let appUuid = "11111111-2222-4333-8444-555555555555"
     let appId = "dev.smush.counter"
 
@@ -723,6 +725,7 @@ final class DebugSessionClientTests: XCTestCase {
     private func installMockRouter(state: DebugMockServerState) {
         MockServerRouter.shared.setHandler { request in
             let url = try XCTUnwrap(request.url)
+            guard url.host == state.baseURL.host else { throw URLError(.cannotConnectToHost) }
             let method = request.httpMethod ?? "GET"
             let path = url.path
             let bodyData = Self.readBody(from: request)

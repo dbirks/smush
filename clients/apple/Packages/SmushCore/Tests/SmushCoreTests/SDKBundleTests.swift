@@ -22,7 +22,8 @@ final class SDKBundleTests: XCTestCase {
         engine.setSliceMs(0)
         func reply(_ method: String, result: [String: Any]) throws {
             let objects = try messages.snapshot().map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-            let request = try XCTUnwrap(objects.compactMap { $0?["request"] as? [String: Any] }.last { $0["method"] as? String == method })
+            let request = try XCTUnwrap(objects.compactMap { $0?["request"] as? [String: Any] }.last { $0["method"] as? String == method },
+                                        "no \(method) request; guest posted: \(messages.snapshot().map { String($0.prefix(300)) })")
             let response: [String: Any] = ["type": "bridge.response", "response": ["v": 1, "requestId": try XCTUnwrap(request["requestId"]), "ok": true, "result": result]]
             let data = try JSONSerialization.data(withJSONObject: response)
             try engine.deliverSync(json: String(decoding: data, as: UTF8.self))
