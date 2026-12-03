@@ -1,0 +1,160 @@
+name: Apple Simulator CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'clients/apple/**'
+      - 'engines/**'
+      - 'protocol/**'
+      - '.github/workflows/apple-simulator.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apple-simulators:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Select pinned Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcodebuild -version
+          swift --version
+
+      - name: Fetch QuickJS-NG and sync Apple engine sources
+        run: |
+          ./scripts/fetch-quickjs.sh
+          ./clients/apple/scripts/sync-engine.sh
+
+      - name: Install pinned XcodeGen 2.49.0
+        run: |
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$tmp/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
+          unzip -q "$tmp/xcodegen.zip" -d "$tmp/xcodegen"
+          xg_bin="$(find "$tmp/xcodegen" -path '*/bin/xcodegen' -type f | head -n 1)"
+          if [ -z "$xg_bin" ]; then
+            echo "xcodegen binary not found inside release archive" >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.local/xcodegen"
+          cp -R "$(dirname "$xg_bin")/.." "$HOME/.local/xcodegen/"
+          echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/xcodegen/bin/xcodegen" --version
+
+      - name: Generate Xcode project
+        working-directory: clients/apple
+        run: xcodegen generate
+
+      - name: Discover available iOS and watchOS simulators
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          devices_by_runtime = data.get("devices", {})
+
+          def pick_device(platform_token, preferred_names):
+              candidates = []
+              for runtime, devs in devices_by_runtime.items():
+                  if platform_token not in runtime:
+                      continue
+                  for dev in devs:
+                      if dev.get("isAvailable"):
+                          candidates.append((runtime, dev))
+              if not candidates:
+                  return None
+              # Prefer newest runtime string, then preferred device model names.
+              candidates.sort(key=lambda item: item[0], reverse=True)
+              top_runtime = candidates[0][0]
+              top_devs = [d for rt, d in candidates if rt == top_runtime]
+              for pref in preferred_names:
+                  for d in top_devs:
+                      if pref in d.get("name", ""):
+                          return (top_runtime, d)
+              return (top_runtime, top_devs[0])
+
+          watch = pick_device("watchOS", ["Series 11", "Series 10", "SE 3", "Ultra", "Apple Watch"])
+          if not watch:
+              print("BLOCKED: no watchOS simulator runtime on runner", file=sys.stderr)
+              sys.exit(1)
+
+          ios = pick_device("iOS", ["iPhone 17", "iPhone 16", "iPhone"])
+          if not ios:
+              print("BLOCKED: no iOS simulator runtime on runner", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Selected watchOS simulator: {watch[1]['name']} ({watch[1]['udid']}) [{watch[0]}]")
+          print(f"Selected iOS simulator: {ios[1]['name']} ({ios[1]['udid']}) [{ios[0]}]")
+
+          env_path = os.environ["GITHUB_ENV"]
+          with open(env_path, "a", encoding="utf-8") as fh:
+              fh.write(f"WATCH_SIM_UDID={watch[1]['udid']}\n")
+              fh.write(f"IOS_SIM_UDID={ios[1]['udid']}\n")
+          PY
+
+      - name: Run SmushCoreTests on iOS Simulator
+        working-directory: clients/apple
+        run: |
+          mkdir -p build
+          xcodebuild test \
+            -project Smush.xcodeproj \
+            -scheme SmushCoreTests \
+            -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
+            -resultBundlePath build/SmushCoreTests.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Run SmushWatchUITests on watchOS Simulator
+        working-directory: clients/apple
+        run: |
+          mkdir -p build
+          xcodebuild test \
+            -project Smush.xcodeproj \
+            -scheme SmushWatchUITests \
+            -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
+            -resultBundlePath build/SmushWatchUITests.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Run SmushPhoneUITests on iOS Simulator
+        working-directory: clients/apple
+        run: |
+          mkdir -p build
+          xcodebuild test \
+            -project Smush.xcodeproj \
+            -scheme SmushPhoneUITests \
+            -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
+            -resultBundlePath build/SmushPhoneUITests.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Export simulator screenshots from xcresult bundles
+        if: always()
+        working-directory: clients/apple
+        run: |
+          mkdir -p build/screenshots
+          for bundle in build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+            if [ -d "$bundle" ]; then
+              name="$(basename "$bundle" .xcresult)"
+              mkdir -p "build/screenshots/$name"
+              xcrun xcresulttool export attachments --path "$bundle" --output-path "build/screenshots/$name" || true
+            fi
+          done
+
+      - name: Upload test results and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apple-simulator-results
+          path: |
+            clients/apple/build/*.xcresult
+            clients/apple/build/screenshots
+          if-no-files-found: warn

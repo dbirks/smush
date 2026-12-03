@@ -1,0 +1,210 @@
+import Combine
+import Foundation
+
+@MainActor
+public final class AppInstance: ObservableObject {
+    public enum State: Sendable, Equatable {
+        case idle
+        case loading
+        case running
+        case failed(String)
+        case stopped
+    }
+
+    @Published public private(set) var tree: UiTree?
+    @Published public private(set) var state: State = .idle
+    @Published public private(set) var logs: [CapabilityBroker.LogEntry] = []
+    @Published public private(set) var lastError: String?
+    @Published public private(set) var memoryUsedBytes: Int = 0
+    @Published public private(set) var firstCommitAt: Date?
+
+    public let broker: CapabilityBroker
+    private var engine: Engine?
+    private var currentContext: CapabilityBroker.AppContext?
+    private var currentProfile: TreeProfile = .watch
+    private var runId = UUID()
+    private var onFirstHealthyCommit: (@MainActor @Sendable () -> Void)?
+    private var onFatalError: (@MainActor @Sendable (String) -> Void)?
+    private let maxLogEntries = 200
+
+    public init(broker: CapabilityBroker = CapabilityBroker()) {
+        self.broker = broker
+    }
+
+    public func load(
+        bundleSource: String,
+        filename: String = "bundle.js",
+        context: CapabilityBroker.AppContext,
+        profile: TreeProfile,
+        limits: EngineLimits? = nil,
+        onFirstHealthyCommit: (@MainActor @Sendable () -> Void)? = nil,
+        onFatalError: (@MainActor @Sendable (String) -> Void)? = nil
+    ) {
+        stop()
+
+        let activeRunId = UUID()
+        self.runId = activeRunId
+        self.currentContext = context
+        self.currentProfile = profile
+        self.tree = nil
+        self.lastError = nil
+        self.firstCommitAt = nil
+        self.state = .loading
+        self.onFirstHealthyCommit = onFirstHealthyCommit
+        self.onFatalError = onFatalError
+
+        let effectiveLimits = limits ?? EngineLimits.defaults(for: profile)
+
+        do {
+            let createdEngine = try Engine(limits: effectiveLimits) { [weak self] json in
+                Task { @MainActor [weak self] in
+                    guard let self, self.runId == activeRunId else { return }
+                    self.handleGuestMessage(json, runId: activeRunId)
+                }
+            }
+            self.engine = createdEngine
+
+            Task { [weak self] in
+                do {
+                    try await createdEngine.eval(source: bundleSource, filename: filename)
+                    try await createdEngine.start()
+                    await MainActor.run {
+                        guard let self, self.runId == activeRunId else { return }
+                        self.memoryUsedBytes = createdEngine.memoryUsed()
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard let self, self.runId == activeRunId else { return }
+                        let message = error.localizedDescription
+                        self.recordFailure(message)
+                    }
+                }
+            }
+        } catch {
+            recordFailure(error.localizedDescription)
+        }
+    }
+
+    public func dispatch(_ event: UiEvent) {
+        guard let engine else { return }
+        let activeRunId = runId
+        do {
+            let json = try HostMessage.encodeUiEvent(event)
+            Task { [weak self] in
+                do {
+                    try await engine.deliver(json: json)
+                    await MainActor.run {
+                        guard let self, self.runId == activeRunId else { return }
+                        self.memoryUsedBytes = engine.memoryUsed()
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard let self, self.runId == activeRunId else { return }
+                        self.recordFailure(error.localizedDescription)
+                    }
+                }
+            }
+        } catch {
+            recordFailure("Failed to encode UI event: \(error.localizedDescription)")
+        }
+    }
+
+    public func sendLifecycle(_ phase: LifecyclePhase) {
+        guard let engine else { return }
+        guard let json = try? HostMessage.encodeLifecycle(phase) else { return }
+        Task {
+            try? await engine.deliver(json: json)
+        }
+    }
+
+    public func stop() {
+        runId = UUID()
+        if let engine {
+            if let stopJSON = try? HostMessage.encodeLifecycle(.stop) {
+                try? engine.deliverSync(json: stopJSON)
+            }
+            engine.dispose()
+        }
+        engine = nil
+        currentContext = nil
+        onFirstHealthyCommit = nil
+        onFatalError = nil
+        if case .idle = state {
+            return
+        }
+        state = .stopped
+    }
+
+    private func handleGuestMessage(_ json: String, runId activeRunId: UUID) {
+        guard self.runId == activeRunId else { return }
+        do {
+            let msg = try GuestMessage.decode(from: json)
+            switch msg {
+            case .uiCommit(let committedTree):
+                try TreeValidator.validate(
+                    committedTree,
+                    profile: currentProfile,
+                    rawByteCount: json.utf8.count
+                )
+                self.tree = committedTree
+                self.state = .running
+                if self.firstCommitAt == nil {
+                    self.firstCommitAt = Date()
+                    self.onFirstHealthyCommit?()
+                    self.onFirstHealthyCommit = nil
+                }
+                if let engine {
+                    self.memoryUsedBytes = engine.memoryUsed()
+                }
+
+            case .bridgeRequest(let request):
+                guard let context = currentContext, let engine else { return }
+                let broker = self.broker
+                Task { [weak self] in
+                    let response = await broker.handle(request, context: context)
+                    guard let encoded = try? HostMessage.encodeBridgeResponse(response) else { return }
+                    try? await engine.deliver(json: encoded)
+                    await MainActor.run {
+                        guard let self, self.runId == activeRunId else { return }
+                        self.memoryUsedBytes = engine.memoryUsed()
+                    }
+                }
+
+            case .log(let level, let message):
+                let appId = currentContext?.appId ?? "unknown"
+                appendLog(appId: appId, level: level, message: message)
+
+            case .ready(let entryKind):
+                let appId = currentContext?.appId ?? "unknown"
+                appendLog(appId: appId, level: "info", message: "guest ready (\(entryKind))")
+
+            case .fatal(let message, let stack):
+                let detail = stack.map { "\(message)\n\($0)" } ?? message
+                recordFailure(detail)
+            }
+        } catch {
+            let msg = "Protocol/validation error: \(error.localizedDescription)"
+            appendLog(appId: currentContext?.appId ?? "unknown", level: "error", message: msg)
+            if tree == nil {
+                recordFailure(msg)
+            } else {
+                lastError = msg
+            }
+        }
+    }
+
+    private func appendLog(appId: String, level: String, message: String) {
+        logs.append(CapabilityBroker.LogEntry(appId: appId, level: level, message: message))
+        if logs.count > maxLogEntries {
+            logs.removeFirst(logs.count - maxLogEntries)
+        }
+    }
+
+    private func recordFailure(_ message: String) {
+        lastError = message
+        state = .failed(message)
+        appendLog(appId: currentContext?.appId ?? "unknown", level: "error", message: message)
+        onFatalError?(message)
+        onFatalError = nil
+    }
+}

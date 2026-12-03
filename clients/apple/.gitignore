@@ -1,0 +1,16 @@
+# Synced QuickJS-NG & C shim files (copied by scripts/sync-engine.sh)
+Packages/SmushCore/Sources/CQuickJS/quickjs-amalgam.c
+Packages/SmushCore/Sources/CQuickJS/quickjs.h
+Packages/SmushCore/Sources/CQuickJS/quickjs-libc.h
+Packages/SmushCore/Sources/CQuickJS/smush_engine.c
+Packages/SmushCore/Sources/CQuickJS/include/smush_engine.h
+
+# Synced protocol fixtures (copied by scripts/sync-engine.sh)
+Packages/SmushCore/Tests/SmushCoreTests/Resources/fixtures/
+
+# Generated Xcode project and build artifacts
+Smush.xcodeproj/
+build/
+.build/
+DerivedData/
+*.xcresult
