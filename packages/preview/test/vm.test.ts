@@ -74,11 +74,13 @@ describe("SmushVm (QuickJS-NG)", () => {
 
   it("enforces watch 16 MiB memory limit", async () => {
     const fatals: string[] = [];
+    // This case asserts the heap cap, not the time slice: a generous eval slice keeps a loaded CI machine from
+    // tripping the 2 s interrupt before the 16 MiB watch limit (the slice has its own test above).
     const vm = await SmushVm.create("watch", {
       onPost: () => {},
       onLog: () => {},
       onFatal: (m) => fatals.push(m),
-    });
+    }, { limits: { evalSliceMs: 30_000 } });
 
     const ok = vm.evalBundle(`
       var arr = [];
