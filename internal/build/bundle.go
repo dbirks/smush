@@ -191,13 +191,15 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 			fmt.Sprintf("dependency policy: %s", diags[0].Text),
 			map[string]any{"diagnostics": diags})
 	}
-	// Optional content verification: no-op unless SMUSH_BUILD_FROZEN_INSTALL=1
-	// (M2-002; the identity check above is what always runs).
+	// Compare installed package contents against an offline frozen install.
 	if err := VerifyFrozenInstallWithOptions(ctx, p.Dir, FrozenInstallOptions{}); err != nil {
 		return nil, err
 	}
 
 	warnings := diagnosticsFromMessages(res.Warnings, p.Dir, "warning")
+	if os.Getenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL") == "1" {
+		warnings = append(warnings, Diagnostic{Kind: "warning", Text: "installed package content verification disabled by SMUSH_BUILD_SKIP_FROZEN_INSTALL=1"})
+	}
 	warnings = append(warnings, evalWarnings(p.Dir, mf)...)
 
 	var bundleBytes []byte

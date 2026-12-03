@@ -224,6 +224,21 @@ func lockedPackageCheck(projectDir string, mf *metafile) []Diagnostic {
 			diags = append(diags, Diagnostic{File: dir, Kind: "error", Text: deniedPackages[name]})
 			continue
 		}
+		localKit := false
+		if strings.HasPrefix(id.Name, "@smush/") {
+			for _, entry := range lock.localEntries() {
+				if entry.name == id.Name || entry.name == dirName {
+					localKit = true
+					break
+				}
+			}
+		}
+		if localKit {
+			if !authorizedByLocalSpec(projectDir, lock, dirName, id) || !kitTreeMatches(projectDir, lock, id) {
+				diags = append(diags, Diagnostic{File: dir, Kind: "error", Text: fmt.Sprintf("installed package %s contents differ from the authenticated SDK kit tarball (PKG-04)", id.Name)})
+			}
+			continue
+		}
 		if lock.pinsIdentity(dirName, id) {
 			continue
 		}

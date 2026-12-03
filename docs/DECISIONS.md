@@ -47,8 +47,14 @@ pose as first-party by directory name alone because the package name is checked,
 Amendment: the trusted-workspace-symlink root was not implemented. Containment trusts only the project directory and
 `vendor/smush-sdk`; pnpm workspace links that resolve to `packages/*` are rejected. Apps (including the examples, for end-to-end checks)
 are built the supported way: `smush sdk pack` → `smush sdk install --kit` → `pnpm install --ignore-workspace` → build, which keeps
-every input inside the project (verified on 7d4430a with Hello/Counter/Idea Inbox). Content integrity of installed packages remains
-M2-002/RR-003.
+every input inside the project (verified on 7d4430a with Hello/Counter/Idea Inbox).
+Amendment (RR-003): builds compare installed package trees by default with an isolated, offline,
+frozen, script-less pnpm install from the local store; the store and metadata must already be populated.
+SDK kit targets must match the kit manifest and its SHA-512, and installed kit trees must match the
+archive. Symlinked package directories are resolved within the project. Owners may explicitly set
+`SMUSH_BUILD_SKIP_FROZEN_INSTALL=1` to skip the frozen comparison, which emits a warning; kit
+archive checks still apply. These checks establish consistency with the lockfile and local kit, not
+that dependency code is safe.
 
 ## ADR-0010 Secret reflection by an upstream service is a bounded, accepted residual risk
 Status: accepted. Context: M7-002 — an approved upstream that echoes request headers could return an injected vault secret to app JS.

@@ -189,7 +189,7 @@ func installedPackageID(projectDir, relDir string) (packageID, error) {
 }
 
 // treeDigest hashes the regular files below dir (relative path + content), plus
-// symlinks as their target text. It is used to compare two installs of the same
+// rejecting symlinks within the tree. It is used to compare two installs of the same
 // package, so it must not silently skip anything.
 func treeDigest(dir string) (string, error) {
 	type entry struct{ rel, sum string }
@@ -215,11 +215,7 @@ func treeDigest(dir string) (string, error) {
 		rel = filepath.ToSlash(rel)
 		switch {
 		case st.Mode()&os.ModeSymlink != 0:
-			target, lerr := os.Readlink(path)
-			if lerr != nil {
-				return lerr
-			}
-			entries = append(entries, entry{rel, "symlink:" + filepath.ToSlash(target)})
+			return fmt.Errorf("symlink within package tree cannot be verified: %s", rel)
 		case st.IsDir():
 		case st.Mode().IsRegular():
 			sum, oerr := digestFile(path)

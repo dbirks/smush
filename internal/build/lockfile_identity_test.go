@@ -301,9 +301,9 @@ snapshots:
 
   '@smush/sdk@file:vendor/smush-sdk/sdk-0.4.0.tgz': {}
 `)
-	res := bundleOK(t, proj, Options{Target: "preview"})
-	if !strings.Contains(string(res.Bundle), "0.4.0") {
-		t.Fatalf("bundle: %s", res.Bundle)
+	p := bundleFails(t, proj)
+	if !strings.Contains(p.Message, "contents differ") {
+		t.Fatalf("message: %s", p.Message)
 	}
 }
 

@@ -307,6 +307,25 @@ func InstallDeps(ctx context.Context, dir string, o DepsOptions) (*DepsReport, e
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 	}
+	// Preserve access to the local pnpm content store without exposing home credentials.
+	dataHome := os.Getenv("XDG_DATA_HOME")
+	if dataHome == "" {
+		if userHome, err := os.UserHomeDir(); err == nil {
+			dataHome = filepath.Join(userHome, ".local", "share")
+		}
+	}
+	if dataHome != "" {
+		cmd.Env = append(cmd.Env, "XDG_DATA_HOME="+dataHome)
+	}
+	cacheHome := os.Getenv("XDG_CACHE_HOME")
+	if cacheHome == "" {
+		if userHome, err := os.UserHomeDir(); err == nil {
+			cacheHome = filepath.Join(userHome, ".cache")
+		}
+	}
+	if cacheHome != "" {
+		cmd.Env = append(cmd.Env, "XDG_CACHE_HOME="+cacheHome)
+	}
 	var buf bytes.Buffer
 	cmd.Stdout = &limitWriter{buf: &buf}
 	cmd.Stderr = &limitWriter{buf: &buf}

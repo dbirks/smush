@@ -247,6 +247,7 @@ func TestBundleRejectsPackageNotInLockfile(t *testing.T) {
 }
 
 func TestBundleAllowsLockedPackage(t *testing.T) {
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "1")
 	dir := filepath.Join(t.TempDir(), "proj")
 	copyTree(t, fixture(t, "fake-pkg-locked"), dir)
 	writeNodeModules(t, dir)

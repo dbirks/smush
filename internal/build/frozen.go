@@ -14,25 +14,8 @@ import (
 	"github.com/dbirks/smush/internal/httpx"
 )
 
-// Frozen install verification (M2-002, PKG-04).
-//
-// What lockedPackageCheck proves is *identity*: for every package the bundle
-// contains, the installed package.json name+version is pinned by
-// pnpm-lock.yaml, and the lockfile keys are only taken from the
-// packages:/snapshots: sections. That does not prove the *contents* of the
-// installed directory match the registry tarball that integrity hash names —
-// `pnpm install` trusts its content-addressed store, and a writable
-// node_modules can be edited in place.
-//
-// Verifying contents requires re-resolving the lockfile from the registry in a
-// directory the caller does not control, which is exactly what the isolated
-// build job does for untrusted apps (InstallDeps runs
-// `pnpm install --frozen-lockfile --ignore-scripts` in a minimal environment).
-// VerifyFrozenInstall performs that step for a local copy of the project and
-// compares the freshly installed package trees with the ones the build read, so
-// a modified or substituted package directory is reported. It is opt-in:
-// `SMUSH_BUILD_FROZEN_INSTALL=1` (it needs pnpm, the store/registry and seconds
-// per package), and the server build path keeps using the isolated job.
+// Frozen install verification compares installed content with an offline,
+// script-less frozen install. The pnpm store must already contain dependencies.
 
 // FrozenInstallOptions controls VerifyFrozenInstall.
 type FrozenInstallOptions struct {
@@ -49,8 +32,7 @@ type FrozenInstallOptions struct {
 // already in the project directory. A package whose contents differ, or which
 // the frozen install cannot produce, is an error.
 //
-// It returns nil without doing anything unless SMUSH_BUILD_FROZEN_INSTALL=1, so
-// it is safe to call from every build path; bundle() calls it for that reason.
+// SMUSH_BUILD_SKIP_FROZEN_INSTALL=1 explicitly disables this check.
 func VerifyFrozenInstall(projectDir string) error {
 	return VerifyFrozenInstallWithOptions(context.Background(), projectDir, FrozenInstallOptions{})
 }
@@ -58,7 +40,7 @@ func VerifyFrozenInstall(projectDir string) error {
 // VerifyFrozenInstallWithOptions is VerifyFrozenInstall with a context and
 // options; it is the form bundle() calls.
 func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o FrozenInstallOptions) error {
-	if os.Getenv("SMUSH_BUILD_FROZEN_INSTALL") != "1" {
+	if os.Getenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL") == "1" {
 		return nil
 	}
 	// Only projects that carry both a dependency manifest and installed content
@@ -66,7 +48,10 @@ func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o Fr
 	// without node_modules there is nothing to compare against.
 	for _, need := range []string{"node_modules", "package.json"} {
 		if _, err := os.Stat(filepath.Join(projectDir, need)); err != nil {
-			return nil
+			if need == "node_modules" && os.IsNotExist(err) {
+				return nil
+			}
+			return problem(httpx.CodeInvalidArgument, fmt.Sprintf("frozen install verification requires %s: %v", need, err), nil)
 		}
 	}
 	pnpm := o.PnpmPath
@@ -176,8 +161,8 @@ func frozenInstallCompare(projectDir, copiedDir string) []Diagnostic {
 				Text: fmt.Sprintf("%s: a frozen install of pnpm-lock.yaml does not produce this package directory (PKG-04)", rel)})
 			continue
 		}
-		a, aerr := treeDigest(filepath.Join(projectDir, filepath.FromSlash(rel)))
-		b, berr := treeDigest(want)
+		a, aerr := digestResolvedPackage(projectDir, filepath.Join(projectDir, filepath.FromSlash(rel)))
+		b, berr := digestResolvedPackage(copiedDir, want)
 		if aerr != nil || berr != nil {
 			msg := append([]string{}, "cannot read the installed package tree")
 			if aerr != nil {
@@ -202,30 +187,73 @@ func frozenInstallCompare(projectDir, copiedDir string) []Diagnostic {
 // project-relative form used by the metafile ("node_modules/pkg",
 // "node_modules/@scope/pkg").
 func packageDirsUnder(root string) ([]string, error) {
+	project, err := filepath.EvalSymlinks(filepath.Dir(root))
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	var walk func(string, map[string]bool) error
+	walk = func(path string, parents map[string]bool) error {
+		real, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if !inside(project, real) {
+			return fmt.Errorf("package directory escapes project: %s", path)
+		}
+		if parents[real] {
+			return fmt.Errorf("symlink cycle in %s", path)
+		}
+		st, err := os.Stat(real)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
 			return nil
 		}
-		if filepath.Base(path) != "package.json" {
-			return nil
+		if _, err := os.Stat(filepath.Join(real, "package.json")); err == nil {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			out = append(out, "node_modules/"+filepath.ToSlash(rel))
 		}
-		rel, rerr := filepath.Rel(root, filepath.Dir(path))
-		if rerr != nil {
-			return rerr
+		parents[real] = true
+		defer delete(parents, real)
+		entries, err := os.ReadDir(real)
+		if err != nil {
+			return err
 		}
-		out = append(out, "node_modules/"+filepath.ToSlash(rel))
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				if err := walk(filepath.Join(path, e.Name()), parents); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
-	})
-	if os.IsNotExist(err) {
+	}
+	if _, err := os.Lstat(root); os.IsNotExist(err) {
 		return nil, nil
 	}
-	if err != nil {
+	if err := walk(root, map[string]bool{}); err != nil {
 		return nil, err
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func digestResolvedPackage(root, path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	if !inside(root, real) {
+		return "", fmt.Errorf("package escapes project: %s", path)
+	}
+	return treeDigest(real)
 }

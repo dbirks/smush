@@ -16,6 +16,7 @@ import (
 // npmProject writes a script-kind app project whose entry imports imp.
 func npmProject(t *testing.T, dir, imp string) string {
 	t.Helper()
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "1")
 	write(t, dir, "smush.toml", `schema = 1
 id = "com.example.npm"
 name = "Npm"

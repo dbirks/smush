@@ -12,18 +12,14 @@ import (
 	"github.com/dbirks/smush/internal/httpx"
 )
 
-// M2-002, second half: package identity is provable from the lockfile and the
-// installed manifest; package *contents* are only provable by re-resolving the
-// lockfile in a directory the caller does not control. That is what the isolated
-// build job does (InstallDeps), and VerifyFrozenInstall brings the same check to
-// a local build — opt-in, because it needs pnpm and the store.
+// Verify the offline install comparison and explicit opt-out.
 
-func TestVerifyFrozenInstallDisabledByDefault(t *testing.T) {
+func TestVerifyFrozenInstallExplicitOptOut(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake pnpm")
 	}
 	dir := t.TempDir()
-	t.Setenv("SMUSH_BUILD_FROZEN_INSTALL", "")
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "1")
 	write(t, dir, "package.json", `{"dependencies":{"dep":"1.0.0"}}`)
 	write(t, dir, "pnpm-lock.yaml", lockWith("dep", "1.0.0"))
 	write(t, dir, "node_modules/dep/index.js", "export default 1;")
@@ -35,14 +31,14 @@ func TestVerifyFrozenInstallDisabledByDefault(t *testing.T) {
 	}
 	t.Setenv("SMUSH_BUILD_PNPM", fake)
 	if err := VerifyFrozenInstall(dir); err != nil {
-		t.Fatalf("disabled by default must be a no-op: %v", err)
+		t.Fatalf("explicit opt-out must be a no-op: %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "out.txt")); err == nil && strings.Contains(string(b), "CALLED") {
-		t.Fatal("pnpm was invoked although SMUSH_BUILD_FROZEN_INSTALL is unset")
+		t.Fatal("pnpm was invoked despite opt-out")
 	}
 	// The context form behaves the same.
 	if err := VerifyFrozenInstallWithOptions(context.Background(), dir, FrozenInstallOptions{}); err != nil {
-		t.Fatalf("disabled by default must be a no-op: %v", err)
+		t.Fatalf("explicit opt-out must be a no-op: %v", err)
 	}
 }
 
@@ -77,7 +73,7 @@ func TestVerifyFrozenInstallComparesAgainstCleanInstall(t *testing.T) {
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SMUSH_BUILD_FROZEN_INSTALL", "1")
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -134,12 +130,56 @@ func TestVerifyFrozenInstallReportsFailedInstall(t *testing.T) {
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SMUSH_BUILD_FROZEN_INSTALL", "1")
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "")
 	err := VerifyFrozenInstallWithOptions(context.Background(), proj, FrozenInstallOptions{PnpmPath: fake, Timeout: 30 * time.Second})
 	if err == nil {
 		t.Fatal("a failing frozen install must be reported")
 	}
 	if !strings.Contains(err.Error(), "lockfile not up to date") {
 		t.Fatalf("error: %v", err)
+	}
+}
+
+func TestBundleRejectsTamperedRegistryPackageByDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake pnpm")
+	}
+	stage := t.TempDir()
+	installPkg(t, stage, "dep", "dep", "1.0.0", "export default 'clean';")
+	proj := npmProject(t, t.TempDir(), "import x from 'dep'; export default x;")
+	t.Setenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL", "")
+	write(t, proj, "package.json", `{"dependencies":{"dep":"1.0.0"}}`)
+	write(t, proj, "pnpm-lock.yaml", lockWith("dep", "1.0.0"))
+	installPkg(t, proj, "dep", "dep", "1.0.0", "export default 'tampered';")
+	fake := filepath.Join(t.TempDir(), "pnpm")
+	script := "#!/bin/sh\nmkdir -p node_modules/dep\ncp '" + filepath.Join(stage, "node_modules/dep") + "/" + "'* node_modules/dep/\n"
+	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SMUSH_BUILD_PNPM", fake)
+	p := bundleFails(t, proj)
+	if !strings.Contains(p.Message, "installed contents differ") {
+		t.Fatal(p.Message)
+	}
+}
+
+func TestFrozenCompareFollowsPackageSymlink(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	for _, root := range []string{a, b} {
+		write(t, root, "packages/dep/package.json", `{"name":"dep","version":"1.0.0"}`)
+		write(t, root, "packages/dep/index.js", "clean")
+		if err := os.MkdirAll(filepath.Join(root, "node_modules"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../packages/dep", filepath.Join(root, "node_modules/dep")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := frozenInstallCompare(a, b); len(d) != 0 {
+		t.Fatalf("identical: %+v", d)
+	}
+	write(t, a, "packages/dep/index.js", "tampered")
+	if d := frozenInstallCompare(a, b); len(d) == 0 {
+		t.Fatal("symlinked package tampering not detected")
 	}
 }
