@@ -48,7 +48,9 @@ export function installGuest(): GuestController {
   if (installed !== undefined) return installed;
   patchConsole();
   const g = globals();
-  g.__smushGuest = { receive };
+  // Every host (preview VM, Apple, Android) calls __smushGuest.start() once after evaluating the
+  // bundle (docs/ARCHITECTURE.md §6.1); start() runs the app entry exactly once.
+  g.__smushGuest = { receive, start: () => installed?.start() };
   stopped = false;
   // A first commit implies the app is alive: `ready` may precede main() resolving.
   setFirstCommitListener(() => postReady(entryKindRef));

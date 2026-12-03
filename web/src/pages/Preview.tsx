@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
-import { createPreview, type DebugCommand, type PreviewController, type PreviewManifest, type PreviewProfile, type SimSettings } from '../../../packages/preview/src/embed';
+import { buildPreviewUrl, createPreview, type DebugCommand, type PreviewController, type PreviewManifest, type PreviewProfile, type SimSettings } from '../../../packages/preview/src/embed';
 
 type Command = { id: string; command: string; args?: Record<string, unknown> };
-type Bundle = { bundle: string; manifest: PreviewManifest };
+type Bundle = { bundle: string; manifest: PreviewManifest & { requestedCapabilities?: string[] } };
+// W-02 preview profiles (approximate CSS px, not a simulator).
+const SIZES: Record<PreviewProfile, { width: number; height: number }> = { watch: { width: 184, height: 224 }, iphone: { width: 390, height: 844 }, android: { width: 412, height: 915 } };
+// Preview runs against fake providers (SEC-03), so the signed requested capabilities start granted;
+// the simulate controls can still deny them.
+const withPreviewGrants = (b: Bundle): Bundle => ({ ...b, manifest: { ...b.manifest, grants: b.manifest.grants ?? b.manifest.requestedCapabilities ?? [] } });
 
 export function Preview({ id }: { id: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -20,7 +25,7 @@ export function Preview({ id }: { id: string }) {
   useEffect(() => {
     let stopped = false;
     void Promise.all([api.get<{profile: PreviewProfile}>(base), api.get<Bundle>(`${base}/bundle`), api.get<{previewOrigin:string}>('/info')]).then(([session, bundle, info]) => {
-      if (!stopped) { setProfile(session.profile); setData(bundle); setOrigin(info.previewOrigin); }
+      if (!stopped) { setProfile(session.profile); setData(withPreviewGrants(bundle)); setOrigin(info.previewOrigin); }
     }).catch(e => { if (!stopped) setError(String(e)); });
     return () => { stopped = true; };
   }, [base]);
@@ -56,5 +61,5 @@ export function Preview({ id }: { id: string }) {
     return () => { stopped = true; ready.current = false; controller.current = null; c.dispose(); };
   }, [base, origin, data]);
   useEffect(() => { if (ready.current && controller.current && data) controller.current.load({ ...data, profile }); }, [profile, data]);
-  return <section><h1>Preview</h1>{error && <p role="alert">{error}</p>}<label>Device <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select></label> <button onClick={() => controller.current?.reset()}>Reset</button><div style={{ margin: '1rem 0', width: profile === 'watch' ? 240 : 390, maxWidth: '100%', height: profile === 'watch' ? 300 : 700, border: '12px solid #222', borderRadius: 28, overflow: 'hidden' }}>{origin && <iframe ref={frame} title="App preview" sandbox="allow-scripts" src={origin} style={{ width:'100%', height:'100%', border:0 }}/>}</div><h2>Logs</h2><pre style={{ fontFamily:'monospace', fontSize:12, maxHeight:240, overflow:'auto' }}>{logs.join('\n')}</pre></section>;
+  return <section><h1>Preview</h1>{error && <p role="alert">{error}</p>}<label>Device <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select></label> <button onClick={() => controller.current?.reset()}>Reset</button><div style={{ margin: '1rem 0', width: SIZES[profile].width, height: SIZES[profile].height, boxSizing: 'content-box', border: '12px solid #222', borderRadius: 28, overflow: 'hidden' }}>{origin && <iframe ref={frame} title="App preview" sandbox="allow-scripts" src={buildPreviewUrl(origin)} style={{ width:'100%', height:'100%', border:0 }}/>}</div><h2>Logs</h2><pre style={{ fontFamily:'monospace', fontSize:12, maxHeight:240, overflow:'auto' }}>{logs.join('\n')}</pre></section>;
 }

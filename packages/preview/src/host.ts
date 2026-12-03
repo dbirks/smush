@@ -59,11 +59,26 @@ export class PreviewHost {
   }): void {
     this.instanceId = "";
     this.profile = opts.profile;
-    this.manifest = opts.manifest ?? {};
+    this.manifest = this.normalizeGrants(opts.manifest ?? {});
     this.fixtures = opts.fixtures ?? {};
     this.currentTree = null;
     this.permissionOverrides.clear();
     this.providers.reset();
+  }
+
+  /**
+   * A manifest may request a capability by grant name or by method id (the server accepts both);
+   * permission checks use the registry grant, so add each method id's grant to the grant list.
+   */
+  private normalizeGrants(manifest: PreviewManifest): PreviewManifest {
+    if (!Array.isArray(manifest.grants)) return manifest;
+    const byId = new Map(this.providers.listMethods().map((m) => [m.id, m.grant] as const));
+    const grants = new Set(manifest.grants);
+    for (const g of manifest.grants) {
+      const grant = byId.get(g);
+      if (grant) grants.add(grant);
+    }
+    return { ...manifest, grants: Array.from(grants) };
   }
 
   resetSession(): void {

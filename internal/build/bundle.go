@@ -60,8 +60,15 @@ func sizeLimit(target string) int {
 // Bundle builds the app entry with esbuild exactly as docs/ARCHITECTURE.md §8.
 func Bundle(ctx context.Context, p *Project, o Options) (*Result, error) {
 	entryKind := p.Manifest.EntryKind
+	// The wrapper registers the entry and, for a project that depends on
+	// @smush/runtime (every starter and SDK-kit app), installs the runtime
+	// guest, which exposes __smushGuest.{receive,start} to the host
+	// (ARCHITECTURE §6.1, §8).
 	stdin := fmt.Sprintf("import * as m from %q; globalThis.__smushApp = {kind: %q, default: m.default};",
 		"./"+p.Manifest.Entry, entryKind)
+	if declaresDependency(p.Dir, "@smush/runtime") {
+		stdin = "import { installGuest } from \"@smush/runtime\"; " + stdin + " installGuest();"
+	}
 	return bundle(ctx, p, o, stdin, "__smush_entry.ts")
 }
 
@@ -389,3 +396,22 @@ func cleanText(s string) string {
 
 // Sha256 is a helper for deterministic output reporting.
 func Sha256(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+// declaresDependency reports whether package.json lists name in dependencies
+// or devDependencies.
+func declaresDependency(dir, name string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return false
+	}
+	var pj struct {
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if json.Unmarshal(data, &pj) != nil {
+		return false
+	}
+	_, a := pj.Dependencies[name]
+	_, b := pj.DevDependencies[name]
+	return a || b
+}

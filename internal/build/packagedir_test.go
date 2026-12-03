@@ -21,3 +21,14 @@ func TestPackageDirOfKeepsPnpmPrefix(t *testing.T) {
 		t.Error("dot-dot component accepted")
 	}
 }
+
+func TestDeclaresDependency(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"dependencies":{"@smush/ui":"1.0.0"},"devDependencies":{"@smush/runtime":"1.0.0"}}`)
+	if !declaresDependency(dir, "@smush/runtime") || !declaresDependency(dir, "@smush/ui") {
+		t.Fatal("declared dependency not found")
+	}
+	if declaresDependency(dir, "@smush/testing") || declaresDependency(t.TempDir(), "@smush/runtime") {
+		t.Fatal("undeclared dependency reported")
+	}
+}

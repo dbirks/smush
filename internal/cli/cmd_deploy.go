@@ -25,8 +25,8 @@ func addDeploy(root *cobra.Command, app *App) {
 	var device string
 	var all bool
 	cmd := &cobra.Command{Use: "deploy [path]", Short: "Build and deploy an app", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if (device == "") == !all {
-			return httpx.Errorf(httpx.CodeInvalidArgument, "specify exactly one of --device or --all")
+		if device != "" && all {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "specify at most one of --device or --all")
 		}
 		path := "."
 		if len(args) != 0 {
@@ -51,7 +51,12 @@ func addDeploy(root *cobra.Command, app *App) {
 		if err != nil {
 			return err
 		}
-		ids := []string{device}
+		// With neither --device nor --all, deploy uploads a generation only
+		// (enough for `smush preview start`) and targets no device.
+		var ids []string
+		if device != "" {
+			ids = []string{device}
+		}
 		if all {
 			var devices struct {
 				Items []struct {
@@ -89,6 +94,10 @@ func addDeploy(root *cobra.Command, app *App) {
 		}
 		result := map[string]any{"generation": gen.Generation, "deployments": deployments}
 		app.Print(result, func(w io.Writer) {
+			if len(ids) == 0 {
+				fmt.Fprintf(w, "uploaded generation %d (no device targeted; use --device or --all)\n", gen.Generation)
+				return
+			}
 			fmt.Fprintf(w, "deployed generation %d to %d device(s)\n", gen.Generation, len(ids))
 		})
 		return nil

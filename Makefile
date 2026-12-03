@@ -46,6 +46,12 @@ web:
 	  cp -a web/dist/. internal/web/dist/; \
 	  touch internal/web/dist/.keep; \
 	  echo "staged web/dist -> internal/web/dist"; \
+	  pnpm --filter @smush/preview build; \
+	  rm -rf internal/web/preview; \
+	  mkdir -p internal/web/preview; \
+	  cp -a packages/preview/dist/index.html packages/preview/dist/assets internal/web/preview/; \
+	  touch internal/web/preview/.keep; \
+	  echo "staged packages/preview/dist -> internal/web/preview"; \
 	else \
 	  echo "internal/web not present yet; skipped staging"; \
 	fi

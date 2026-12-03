@@ -148,7 +148,9 @@ console.log/info/warn/error                   // routed to app log ring, bounded
 ```
 
 The host delivers messages to the guest by calling `globalThis.__smushGuest.receive(json: string)` and then
-draining pending jobs with a deadline. `@smush/runtime` installs `__smushGuest` and owns the event pump.
+draining pending jobs with a deadline. `@smush/runtime` installs `__smushGuest = {receive, start}` and owns the event pump.
+After evaluating the bundle the host calls `__smushGuest.start()` once (it runs the app entry); a bundle with no `start` is
+a raw fixture that rendered during evaluation.
 
 Guest → host message union (`type` field): `bridge.request` (bridge-request.v1), `ui.commit` (ui-tree.v1),
 `log` `{level,message}`, `ready` `{entryKind}`, `fatal` `{message,stack?}`.
@@ -181,7 +183,9 @@ No DOM lib in protocol/runtime/ui/sdk/react/server (tsconfig `lib: ["ES2022"]`).
 `smush build --project DIR` → read `smush.toml` → validate → esbuild Go API: `Bundle:true, Format:IIFE,
 Platform:neutral, Target:ES2020, MainFields:["module","main"], Conditions:["smush","import"], Write:false,
 Metafile:true, LegalComments:none, Charset:UTF8, JSX: automatic, JSXImportSource:"react"`. A synthetic entry wraps the user entry:
-`import * as m from "<entry>"; globalThis.__smushApp = {kind: "<entry_kind>", default: m.default};`.
+`import { installGuest } from "@smush/runtime"; import * as m from "<entry>"; globalThis.__smushApp = {kind: "<entry_kind>", default: m.default}; installGuest();`.
+The `installGuest` part is emitted when package.json declares `@smush/runtime` (every starter and `smush sdk install` add it);
+without it the bundle never starts in a host.
 Resolution: `@smush/*` resolves to the SDK kit (`node_modules/@smush/*` in the project). Import policy rejects
 Node builtins (`fs`, `node:*`, …), dynamic `import()` of non-literal, `.node` files, and packages outside the
 lockfile. Output: bundle bytes (deterministic), metafile report, dependency report. Then `releases` turns it into

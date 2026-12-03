@@ -258,3 +258,12 @@ describe("capability providers", () => {
     });
   });
 });
+
+describe("manifest grants", () => {
+  it("treats a requested method id as its registry grant", () => {
+    const { host } = makeHost();
+    host.configure({ profile: "watch", manifest: { grants: ["voice.dictate", "storage.db"] } });
+    expect(host.invokeProvider("voice.dictate", { mode: "capture" })).not.toMatchObject({ ok: false, error: { code: "DENIED" } });
+    expect(host.invokeProvider("storage.get", { key: "k" })).toMatchObject({ ok: false, error: { code: "DENIED" } });
+  });
+});

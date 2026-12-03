@@ -28,7 +28,7 @@ export type TimerHandle = unknown;
 
 interface GuestGlobals {
   __smushHost?: HostGlobals;
-  __smushGuest?: { receive(json: string): void };
+  __smushGuest?: { receive(json: string): void; start?(): Promise<void> | undefined };
   __smushApp?: { kind: string; default: unknown };
   setTimeout?: (fn: () => void, ms: number) => TimerHandle;
   clearTimeout?: (handle: TimerHandle) => void;
