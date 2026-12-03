@@ -151,11 +151,16 @@ func prepKey(appID string, generation int64) string {
 
 // Validate parses the bundle without executing it (compile-only), so an
 // untrusted bundle cannot run during validation.
+// compileBudget bounds Validate and Prepare. They parse and compile only (no guest code runs, heap
+// capped at 4 MiB), so the deadline is a backstop against a pathological parse, not a request
+// budget; 10 s timed out on loaded -race CI runners. Invoke keeps Limits.WallTime (5 s).
+const compileBudget = 30 * time.Second
+
 func (d *Driver) Validate(ctx context.Context, bundle []byte) error {
 	if len(bundle) == 0 {
 		return httpx.Errorf(httpx.CodeInvalidArgument, "empty backend bundle")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, compileBudget)
 	defer cancel()
 	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
@@ -176,7 +181,7 @@ func (d *Driver) Prepare(ctx context.Context, appID string, generation int64, bu
 	}
 	// Compile in a short-lived guest so Invoke never pays the parse cost
 	// again. Compile is compile-only (no execution).
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, compileBudget)
 	defer cancel()
 	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 
 	"github.com/dbirks/smush/internal/backend"
 	"github.com/dbirks/smush/internal/httpx"
@@ -48,6 +49,7 @@ type guestConfig struct {
 // fastschema/qjs caches the wazero runtime config on first use; every call
 // site here passes true.
 func newGuest(ctx context.Context, cfg guestConfig) (*guest, error) {
+	warmEngine(cfg)
 	g, err := newGuestUnreported(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -56,6 +58,24 @@ func newGuest(ctx context.Context, cfg guestConfig) (*guest, error) {
 	// (engine.go). Non-blocking on every later call (sync.Once).
 	reportEngine(cfg.log, cfg)
 	return g, nil
+}
+
+var warmOnce sync.Once
+
+// warmEngine compiles the QuickJS wasm module once per process with no
+// deadline. fastschema/qjs compiles lazily inside the first qjs.New, so
+// without this the one-off compile (seconds under -race or on a slow CI
+// runner) is charged to whichever request happens to run first and can blow
+// its validate/invoke wall-time budget. Per-invocation budgets then cover only
+// instantiation and guest execution. CloseOnContextDone stays true here: qjs
+// caches the runtime config from this first call (see newGuest).
+func warmEngine(cfg guestConfig) {
+	warmOnce.Do(func() {
+		g, err := newGuestUnreported(context.Background(), guestConfig{denyDir: cfg.denyDir, memoryBytes: 4 << 20})
+		if err == nil {
+			g.close()
+		}
+	})
 }
 
 // newGuestUnreported is newGuest without the one-off engine identity report,

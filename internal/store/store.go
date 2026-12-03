@@ -33,7 +33,13 @@ func dsn(path string) string {
 	const pragmas = "?_pragma=busy_timeout(5000)" +
 		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=foreign_keys(1)" +
-		"&_pragma=synchronous(NORMAL)"
+		"&_pragma=synchronous(NORMAL)" +
+		// Transactions begin IMMEDIATE: a DEFERRED read-then-write transaction that loses the race
+		// to another writer fails at its first write with SQLITE_BUSY_SNAPSHOT straight away, and
+		// busy_timeout cannot help because the snapshot is already stale. Taking the write lock at
+		// BEGIN makes the busy handler wait instead (seen as a flaky 503 on approve-phrase while
+		// the job runner polled).
+		"&_txlock=immediate"
 	return "file:" + escapePath(path) + pragmas
 }
 
