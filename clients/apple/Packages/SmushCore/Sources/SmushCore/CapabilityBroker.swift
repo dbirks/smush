@@ -13,6 +13,7 @@ public actor CapabilityBroker {
         public let platform: String
         public let screenClass: String
         public let grantedCapabilities: Set<String>
+        public let serverId: String?
 
         public init(
             appId: String,
@@ -20,7 +21,8 @@ public actor CapabilityBroker {
             generation: Int = 1,
             platform: String = Self.defaultPlatform,
             screenClass: String = Self.defaultScreenClass,
-            grantedCapabilities: Set<String> = ["storage.local", "haptics", "log", "device"]
+            grantedCapabilities: Set<String> = ["storage.local", "haptics", "log", "device"],
+            serverId: String? = nil
         ) {
             self.appId = appId
             self.deviceId = deviceId
@@ -28,6 +30,7 @@ public actor CapabilityBroker {
             self.platform = platform
             self.screenClass = screenClass
             self.grantedCapabilities = grantedCapabilities
+            self.serverId = serverId
         }
 
         public static var defaultPlatform: String {
@@ -71,11 +74,15 @@ public actor CapabilityBroker {
     private var liveGrants: [String: Set<String>] = [:]
     private var logRing: [LogEntry] = []
     private let maxLogEntries = 200
+    private var outboxStore: (any OutboxStore)?
+    private var outboxInstance: Outbox?
+    private var currentPairing: OutboxPairing?
 
     public init(
         baseDirectory: URL? = nil,
         profile: TreeProfile = .watch,
-        maxStorageBytes: Int? = nil
+        maxStorageBytes: Int? = nil,
+        outbox: Outbox? = nil
     ) {
         if let baseDirectory {
             self.baseDirectory = baseDirectory
@@ -85,6 +92,19 @@ public actor CapabilityBroker {
             self.baseDirectory = support.appendingPathComponent("Smush", isDirectory: true)
         }
         self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
+        self.outboxInstance = outbox
+    }
+
+    public func setPairing(_ pairing: OutboxPairing?) {
+        currentPairing = pairing
+    }
+
+    public func currentOutboxPairing() -> OutboxPairing? {
+        currentPairing
+    }
+
+    public func configuredOutbox() throws -> Outbox {
+        try resolveOutbox()
     }
 
     public func recentLogs() -> [LogEntry] {
@@ -138,9 +158,21 @@ public actor CapabilityBroker {
             db.close()
         }
         databases.removeAll()
+        if let store = outboxStore {
+            store.close()
+            outboxStore = nil
+        }
+        outboxInstance = nil
         let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
         if FileManager.default.fileExists(atPath: appsRoot.path) {
             try FileManager.default.removeItem(at: appsRoot)
+        }
+        let outboxDB = baseDirectory.appendingPathComponent("outbox.sqlite", isDirectory: false)
+        for suffix in ["", "-wal", "-shm"] {
+            let fileURL = URL(fileURLWithPath: outboxDB.path + suffix)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
         }
     }
 
@@ -184,6 +216,12 @@ public actor CapabilityBroker {
                 return denied(request.requestId, grant: "haptics")
             }
             return await handleHaptics(request)
+
+        case "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry":
+            guard isGranted(method: request.method, grants: ["outbox"], context: context) else {
+                return denied(request.requestId, grant: "outbox")
+            }
+            return await handleOutbox(request, context: context)
 
         default:
             return .failure(
@@ -362,6 +400,162 @@ public actor CapabilityBroker {
             return .failure(
                 requestId: request.requestId,
                 error: SmushError(code: .INTERNAL, message: "Storage error: \(error.localizedDescription)")
+            )
+        }
+    }
+
+    private func resolveOutbox() throws -> Outbox {
+        if let existing = outboxInstance {
+            return existing
+        }
+        let dbURL = baseDirectory.appendingPathComponent("outbox.sqlite", isDirectory: false)
+        let store = try SQLiteOutboxStore(dbURL: dbURL)
+        let created = Outbox(store: store)
+        self.outboxStore = store
+        self.outboxInstance = created
+        return created
+    }
+
+    private func handleOutbox(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
+        guard isSafeAppId(context.appId) else {
+            return invalidArg(request.requestId, "Invalid appId for outbox")
+        }
+
+        do {
+            let outbox = try resolveOutbox()
+
+            switch request.method {
+            case "outbox.enqueue":
+                let allowedKeys: Set<String> = ["operation", "payload", "idempotencyKey", "target"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in outbox.enqueue")
+                }
+                guard let operation = request.args["operation"]?.stringValue,
+                      let payloadValue = request.args["payload"],
+                      let idempotencyKey = request.args["idempotencyKey"]?.stringValue else {
+                    return invalidArg(request.requestId, "Missing required outbox.enqueue arguments")
+                }
+                let target: String?
+                if let rawTarget = request.args["target"], rawTarget != .null {
+                    guard let t = rawTarget.stringValue else {
+                        return invalidArg(request.requestId, "target must be a string")
+                    }
+                    target = t
+                } else {
+                    target = nil
+                }
+
+                let encodedPayload = try Outbox.encodePayloadJSON(payloadValue)
+                let resolvedServerId = context.serverId ?? currentPairing?.serverId ?? "local-server"
+                let resolvedDeviceId = context.deviceId != "local-device"
+                    ? context.deviceId
+                    : (currentPairing?.deviceId ?? context.deviceId)
+                let pairing = OutboxPairing(serverId: resolvedServerId, deviceId: resolvedDeviceId)
+
+                let item = try await outbox.enqueue(
+                    appId: context.appId,
+                    pairing: pairing,
+                    generation: context.generation,
+                    operation: operation,
+                    payload: encodedPayload,
+                    idempotencyKey: idempotencyKey,
+                    target: target
+                )
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(item.id),
+                        "status": .string(item.bridgeStatus)
+                    ])
+                )
+
+            case "outbox.status":
+                let allowedKeys: Set<String> = ["id"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in outbox.status")
+                }
+                let filterId: String?
+                if let rawId = request.args["id"], rawId != .null {
+                    guard let idStr = rawId.stringValue, Outbox.isValidUUID(idStr) else {
+                        return invalidArg(request.requestId, "Invalid outbox item id")
+                    }
+                    filterId = idStr
+                } else {
+                    filterId = nil
+                }
+
+                let snapshot = try await outbox.status(appId: context.appId, id: filterId)
+                let encodedItems: [JSONValue] = snapshot.items.map { item in
+                    var obj: [String: JSONValue] = [
+                        "id": .string(item.id),
+                        "operation": .string(item.operation),
+                        "status": .string(item.bridgeStatus),
+                        "attempts": .number(Double(item.attempts)),
+                        "capturedAt": .string(Outbox.formatRFC3339(milliseconds: item.createdAtMs))
+                    ]
+                    if let target = item.target {
+                        obj["target"] = .string(target)
+                    }
+                    if item.nextAttemptAtMs > 0 {
+                        obj["nextAttemptAt"] = .string(Outbox.formatRFC3339(milliseconds: item.nextAttemptAtMs))
+                    }
+                    if let lastError = item.lastError {
+                        obj["error"] = .string(lastError)
+                    }
+                    return .object(obj)
+                }
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "items": .array(encodedItems),
+                        "pending": .number(Double(snapshot.pending))
+                    ])
+                )
+
+            case "outbox.retry":
+                let allowedKeys: Set<String> = ["id"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys),
+                      let id = request.args["id"]?.stringValue,
+                      Outbox.isValidUUID(id) else {
+                    return invalidArg(request.requestId, "Missing or invalid outbox item id")
+                }
+                let item = try await outbox.retry(appId: context.appId, id: id)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(item.id),
+                        "status": .string(item.bridgeStatus)
+                    ])
+                )
+
+            case "outbox.cancel":
+                let allowedKeys: Set<String> = ["id"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys),
+                      let id = request.args["id"]?.stringValue,
+                      Outbox.isValidUUID(id) else {
+                    return invalidArg(request.requestId, "Missing or invalid outbox item id")
+                }
+                let item = try await outbox.cancel(appId: context.appId, id: id)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(item.id),
+                        "status": .string(item.bridgeStatus)
+                    ])
+                )
+
+            default:
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(code: .UNAVAILABLE, message: "Unknown outbox method")
+                )
+            }
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(code: .INTERNAL, message: "Outbox error: \(error.localizedDescription)")
             )
         }
     }

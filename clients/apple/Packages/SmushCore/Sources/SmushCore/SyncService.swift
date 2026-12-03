@@ -43,6 +43,8 @@ public actor SyncService {
     private let tokenCoordinator: TokenRefreshCoordinator
     private let profile: TreeProfile
     private let bootTimeout: Duration
+    private let outbox: Outbox?
+    private let outboxSender: OutboxReplaySender?
 
     public init(
         apiClient: APIClient,
@@ -51,7 +53,9 @@ public actor SyncService {
         deviceKey: DeviceKey?,
         tokenCoordinator: TokenRefreshCoordinator = TokenRefreshCoordinator(),
         profile: TreeProfile,
-        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
+        outbox: Outbox? = nil,
+        outboxSender: OutboxReplaySender? = nil
     ) {
         self.apiClient = apiClient
         self.serverStore = serverStore
@@ -60,6 +64,8 @@ public actor SyncService {
         self.tokenCoordinator = tokenCoordinator
         self.profile = profile
         self.bootTimeout = bootTimeout
+        self.outbox = outbox
+        self.outboxSender = outboxSender
     }
 
     public func syncAll(
@@ -97,22 +103,28 @@ public actor SyncService {
 
         let targetName = profile == .watch ? "watchos" : "ios"
         let deviceId = session.deviceId ?? "local-device"
+        let outboxPairing = OutboxPairing(serverId: sync.serverId, deviceId: deviceId)
         var outcomes: [SyncAppOutcome] = []
         var syncedAppIds: Set<String> = []
+        var seenBrokers: [ObjectIdentifier: CapabilityBroker] = [:]
+        var reconciledGrants: [String: Set<String>] = [:]
 
         for app in sync.apps {
             syncedAppIds.insert(app.appId)
 
             // Always process and persist grants independently of deployment state (NATIVE-001).
-            let granted = parseGrants(from: sync.grants, appId: app.appId, appUuid: app.appUuid)
+            let granted = Self.parseGrants(from: sync.grants, appId: app.appId, appUuid: app.appUuid)
             try await releaseCache.setGrants(granted, for: app.appId)
             let appInstance = await instanceProvider(app.appId)
             let grantedSet = Set(granted)
+            reconciledGrants[app.appId] = grantedSet
             let broker = await MainActor.run {
                 appInstance.updateGrantedCapabilities(grantedSet)
                 return appInstance.broker
             }
+            seenBrokers[ObjectIdentifier(broker)] = broker
             await broker.setGrants(grantedSet, for: app.appId)
+            await broker.setPairing(outboxPairing)
 
             let existingState = try? await releaseCache.state(for: app.appId)
             if let existingState {
@@ -325,18 +337,92 @@ public actor SyncService {
         // Ensure cached apps omitted from sync.apps also have their grants reconciled (default deny).
         for cachedAppId in await releaseCache.listCachedApps() where !syncedAppIds.contains(cachedAppId) {
             let cachedUuid = (try? await releaseCache.state(for: cachedAppId))?.appUuid ?? ""
-            let granted = parseGrants(from: sync.grants, appId: cachedAppId, appUuid: cachedUuid)
+            let granted = Self.parseGrants(from: sync.grants, appId: cachedAppId, appUuid: cachedUuid)
             try? await releaseCache.setGrants(granted, for: cachedAppId)
             let appInstance = await instanceProvider(cachedAppId)
             let grantedSet = Set(granted)
+            reconciledGrants[cachedAppId] = grantedSet
             let broker = await MainActor.run {
                 appInstance.updateGrantedCapabilities(grantedSet)
                 return appInstance.broker
             }
+            seenBrokers[ObjectIdentifier(broker)] = broker
             await broker.setGrants(grantedSet, for: cachedAppId)
+            await broker.setPairing(outboxPairing)
         }
 
+        // Flush durable outbox entries after releases and grants are reconciled (J-02, NATIVE-007).
+        var targetOutboxes: [ObjectIdentifier: Outbox] = [:]
+        if let outbox {
+            targetOutboxes[ObjectIdentifier(outbox)] = outbox
+        }
+        for broker in seenBrokers.values {
+            if let brokerOutbox = try? await broker.configuredOutbox() {
+                targetOutboxes[ObjectIdentifier(brokerOutbox)] = brokerOutbox
+            }
+        }
+        await flushOutboxes(
+            Array(targetOutboxes.values),
+            pairing: outboxPairing,
+            syncGrants: sync.grants,
+            knownGrants: reconciledGrants,
+            deviceKey: deviceKey
+        )
+
         return SyncReport(serverId: sync.serverId, serverTime: sync.serverTime, apps: outcomes)
+    }
+
+    private func flushOutboxes(
+        _ outboxes: [Outbox],
+        pairing: OutboxPairing,
+        syncGrants: [JSONValue],
+        knownGrants: [String: Set<String>],
+        deviceKey: DeviceKey
+    ) async {
+        guard !outboxes.isEmpty else { return }
+        let cache = self.releaseCache
+        let api = self.apiClient
+        let store = self.serverStore
+        let coordinator = self.tokenCoordinator
+        let customSender = self.outboxSender
+
+        for box in outboxes {
+            _ = try? await box.flush(
+                pairing: pairing,
+                generation: { appId in
+                    (try? await cache.state(for: appId))?.currentGeneration
+                },
+                allowed: { appId, operation in
+                    let grants: Set<String>
+                    if let known = knownGrants[appId] {
+                        grants = known
+                    } else {
+                        let cachedUuid = (try? await cache.state(for: appId))?.appUuid ?? ""
+                        grants = Set(Self.parseGrants(from: syncGrants, appId: appId, appUuid: cachedUuid))
+                    }
+                    return Outbox.isOperationAllowed(operation: operation, grants: grants)
+                },
+                send: { item in
+                    try await coordinator.executeWithRefresh(
+                        apiClient: api,
+                        serverStore: store,
+                        key: deviceKey
+                    ) { baseURL, accessToken in
+                        if let customSender {
+                            try await customSender(item, baseURL, accessToken, deviceKey)
+                        } else {
+                            try await OutboxReplayHTTP.send(
+                                item: item,
+                                baseURL: baseURL,
+                                accessToken: accessToken,
+                                deviceKey: deviceKey,
+                                apiClient: api
+                            )
+                        }
+                    }
+                }
+            )
+        }
     }
 
     private func sendAck(_ ack: DeviceAckRequest, deviceKey: DeviceKey) async throws {
@@ -354,7 +440,7 @@ public actor SyncService {
         }
     }
 
-    private func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String] {
+    private static func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String] {
         guard !grants.isEmpty else { return [] }
         var granted: Set<String> = []
         var denied: Set<String> = []
