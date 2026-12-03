@@ -169,6 +169,10 @@ public final class SmushHostController: ObservableObject {
                 if let pin = session.serverSPKIPin, let url = URL(string: session.serverURL) {
                     try? apiClient.pinServerSPKI(pin, for: url)
                 }
+                if let serverId = session.serverId, !serverId.isEmpty,
+                   let deviceId = session.deviceId, !deviceId.isEmpty {
+                    await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
+                }
             }
             if let demo = options.demoName {
                 self.launchDemo(name: demo, from: bundle)
@@ -275,21 +279,6 @@ public final class SmushHostController: ObservableObject {
         activeInstance = targetInstance
         activeSheet = nil
 
-        if case .running = targetInstance.state,
-           targetInstance.currentAppId == appId,
-           targetInstance.tree != nil {
-            let latestGen = (try? await releaseCache.state(for: appId))?.currentGeneration
-            if latestGen == targetInstance.currentGeneration {
-                if let currentGrants = try? await releaseCache.grants(for: appId) {
-                    let grantedSet = Set(currentGrants)
-                    targetInstance.updateGrantedCapabilities(grantedSet)
-                    await broker.setGrants(grantedSet, for: appId)
-                }
-                targetInstance.sendLifecycle(.resume)
-                return
-            }
-        }
-
         let session: ServerSession?
         let trustedKeys: [String: Curve25519.Signing.PublicKey]?
         do {
@@ -301,6 +290,32 @@ public final class SmushHostController: ObservableObject {
             activeInstance = nil
             return
         }
+        if let serverId = session?.serverId, !serverId.isEmpty,
+           let deviceId = session?.deviceId, !deviceId.isEmpty {
+            await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
+        }
+
+        if case .running = targetInstance.state,
+           targetInstance.currentAppId == appId,
+           targetInstance.tree != nil {
+            let appState = try? await releaseCache.state(for: appId)
+            let latestGen = appState?.currentGeneration
+            if latestGen == targetInstance.currentGeneration {
+                if let currentGrants = try? await releaseCache.grants(for: appId) {
+                    let grantedSet = Set(currentGrants)
+                    targetInstance.updateGrantedCapabilities(grantedSet)
+                    await broker.setGrants(grantedSet, for: appId)
+                }
+                targetInstance.updatePairing(
+                    serverId: session?.serverId,
+                    deviceId: session?.deviceId,
+                    appUuid: appState?.appUuid
+                )
+                targetInstance.sendLifecycle(.resume)
+                return
+            }
+        }
+
         let deviceId = session?.deviceId ?? "local-device"
         do {
             let report = try await releaseCache.bootWithWatchdogReport(
@@ -308,6 +323,7 @@ public final class SmushHostController: ObservableObject {
                 into: targetInstance,
                 profile: profile,
                 deviceId: deviceId,
+                serverId: session?.serverId,
                 trustedKeys: trustedKeys
             )
             await refreshCachedApps()
@@ -408,6 +424,10 @@ public final class SmushHostController: ObservableObject {
                         serverSPKIPin: self.observedServerSPKIPin
                     )
                     try await serverStore.save(session)
+                    if let serverId = session.serverId, !serverId.isEmpty,
+                       let deviceId = session.deviceId, !deviceId.isEmpty {
+                        await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
+                    }
                     self.pairedServerURL = baseURL.absoluteString
                     self.pairingStatus = "Paired as \(approved.deviceId)"
                     self.isPairing = false
@@ -554,6 +574,7 @@ public final class SmushHostController: ObservableObject {
         lastSyncAt = nil
 
         apiClient.clearPinnedServerSPKI()
+        await broker.setPairing(nil)
         try? await broker.wipeAllStorage()
         try? await releaseCache.wipeAll()
         try? await serverStore.wipeCredentials()
@@ -968,6 +989,13 @@ private struct PairingView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                }
+            } else if let spki = controller.observedServerSPKIPin {
+                Section("Server Certificate") {
+                    Text("Server Cert SPKI: \(spki)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("pair-server-spki")
                 }
             }
 

@@ -14,6 +14,7 @@ public actor CapabilityBroker {
         public let screenClass: String
         public let grantedCapabilities: Set<String>
         public let serverId: String?
+        public let appUuid: String?
 
         public init(
             appId: String,
@@ -21,8 +22,9 @@ public actor CapabilityBroker {
             generation: Int = 1,
             platform: String = Self.defaultPlatform,
             screenClass: String = Self.defaultScreenClass,
-            grantedCapabilities: Set<String> = ["storage.local", "haptics", "log", "device"],
-            serverId: String? = nil
+            grantedCapabilities: Set<String> = [],
+            serverId: String? = nil,
+            appUuid: String? = nil
         ) {
             self.appId = appId
             self.deviceId = deviceId
@@ -31,6 +33,7 @@ public actor CapabilityBroker {
             self.screenClass = screenClass
             self.grantedCapabilities = grantedCapabilities
             self.serverId = serverId
+            self.appUuid = appUuid
         }
 
         public static var defaultPlatform: String {
@@ -454,6 +457,7 @@ public actor CapabilityBroker {
 
                 let item = try await outbox.enqueue(
                     appId: context.appId,
+                    appUuid: context.appUuid,
                     pairing: pairing,
                     generation: context.generation,
                     operation: operation,

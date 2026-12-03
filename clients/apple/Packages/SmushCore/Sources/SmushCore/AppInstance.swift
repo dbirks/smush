@@ -24,6 +24,8 @@ public final class AppInstance: ObservableObject {
     private var currentContext: CapabilityBroker.AppContext?
     private var currentProfile: TreeProfile = .watch
     private var runId = UUID()
+    private var startupTask: Task<Void, Never>?
+    private var lifecycleTask: Task<Void, Never>?
     private var onFirstHealthyCommit: (@MainActor @Sendable () -> Void)?
     private var onFatalError: (@MainActor @Sendable (String) -> Void)?
     private let maxLogEntries = 200
@@ -44,7 +46,23 @@ public final class AppInstance: ObservableObject {
             generation: existing.generation,
             platform: existing.platform,
             screenClass: existing.screenClass,
-            grantedCapabilities: capabilities
+            grantedCapabilities: capabilities,
+            serverId: existing.serverId,
+            appUuid: existing.appUuid
+        )
+    }
+
+    public func updatePairing(serverId: String?, deviceId: String?, appUuid: String? = nil) {
+        guard let existing = currentContext else { return }
+        currentContext = CapabilityBroker.AppContext(
+            appId: existing.appId,
+            deviceId: deviceId ?? existing.deviceId,
+            generation: existing.generation,
+            platform: existing.platform,
+            screenClass: existing.screenClass,
+            grantedCapabilities: existing.grantedCapabilities,
+            serverId: serverId ?? existing.serverId,
+            appUuid: appUuid ?? existing.appUuid
         )
     }
 
@@ -87,7 +105,7 @@ public final class AppInstance: ObservableObject {
                 createdEngine.setSliceMs(2000)
             }
 
-            Task { [weak self] in
+            self.startupTask = Task { [weak self] in
                 do {
                     try await createdEngine.eval(source: bundleSource, filename: filename)
                     try await createdEngine.start()
@@ -141,13 +159,27 @@ public final class AppInstance: ObservableObject {
     public func sendLifecycle(_ phase: LifecyclePhase) {
         guard let engine else { return }
         guard let json = try? HostMessage.encodeLifecycle(phase) else { return }
-        Task {
+        let activeRunId = runId
+        let pendingStartup = startupTask
+        let previousLifecycle = lifecycleTask
+        lifecycleTask = Task { @MainActor [weak self] in
+            if let pendingStartup {
+                await pendingStartup.value
+            }
+            if let previousLifecycle {
+                await previousLifecycle.value
+            }
+            guard let self, self.runId == activeRunId, self.engine === engine else { return }
             try? await engine.deliver(json: json)
         }
     }
 
     public func stop() {
         runId = UUID()
+        startupTask?.cancel()
+        startupTask = nil
+        lifecycleTask?.cancel()
+        lifecycleTask = nil
         if let engine {
             if let stopJSON = try? HostMessage.encodeLifecycle(.stop) {
                 try? engine.deliverSync(json: stopJSON)

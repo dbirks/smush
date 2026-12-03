@@ -585,11 +585,7 @@ public struct RotationStatement: Codable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        if let value = try? JSONDecoder().decode(JSONValue.self, from: statementBytes) {
-            try c.encode(value, forKey: .statement)
-        } else {
-            try c.encode(String(decoding: statementBytes, as: UTF8.self), forKey: .statement)
-        }
+        try c.encode(String(decoding: statementBytes, as: UTF8.self), forKey: .statement)
         try c.encode(signature, forKey: .signature)
     }
 }

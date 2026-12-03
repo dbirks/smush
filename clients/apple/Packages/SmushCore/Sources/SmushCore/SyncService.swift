@@ -45,6 +45,7 @@ public actor SyncService {
     private let bootTimeout: Duration
     private let outbox: Outbox?
     private let outboxSender: OutboxReplaySender?
+    private let nowProvider: @Sendable () -> Date
 
     public init(
         apiClient: APIClient,
@@ -55,7 +56,8 @@ public actor SyncService {
         profile: TreeProfile,
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
         outbox: Outbox? = nil,
-        outboxSender: OutboxReplaySender? = nil
+        outboxSender: OutboxReplaySender? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.apiClient = apiClient
         self.serverStore = serverStore
@@ -66,6 +68,7 @@ public actor SyncService {
         self.bootTimeout = bootTimeout
         self.outbox = outbox
         self.outboxSender = outboxSender
+        self.nowProvider = nowProvider
     }
 
     public func syncAll(
@@ -91,8 +94,13 @@ public actor SyncService {
         }
 
         // Apply any authenticated signing-key rotation chain before trusting new keys (A-03, NATIVE-007).
+        let currentNow = nowProvider()
         if !sync.rotations.isEmpty {
-            let rotatedTrustKeys = try ReleaseVerifier.applyRotationChain(sync.rotations, to: session.trustKeys)
+            let rotatedTrustKeys = try ReleaseVerifier.applyRotationChain(
+                sync.rotations,
+                to: session.trustKeys,
+                now: currentNow
+            )
             session.trustKeys = rotatedTrustKeys
             try await serverStore.save(session)
         }
@@ -110,12 +118,20 @@ public actor SyncService {
         var syncedAppIds: Set<String> = []
         var seenBrokers: [ObjectIdentifier: CapabilityBroker] = [:]
         var reconciledGrants: [String: Set<String>] = [:]
+        var appUuidsByAppId: [String: String] = [:]
 
         for app in sync.apps {
             syncedAppIds.insert(app.appId)
+            appUuidsByAppId[app.appId] = app.appUuid
 
             // Always process and persist grants independently of deployment state (NATIVE-001).
-            let granted = Self.parseGrants(from: sync.grants, appId: app.appId, appUuid: app.appUuid)
+            let granted = Self.parseGrants(
+                from: sync.grants,
+                appId: app.appId,
+                appUuid: app.appUuid,
+                deviceId: deviceId,
+                now: currentNow
+            )
             try await releaseCache.setGrants(granted, for: app.appId)
             let appInstance = await instanceProvider(app.appId)
             let grantedSet = Set(granted)
@@ -150,6 +166,29 @@ public actor SyncService {
                     ))
                     continue
                 }
+                if app.deployment.sequence == existingState.highestSeenSequence,
+                   let priorFailure = existingState.failedGenerations[app.deployment.desiredGeneration] {
+                    if let activeGen = existingState.currentGeneration {
+                        outcomes.append(SyncAppOutcome(
+                            appId: app.appId,
+                            appUuid: app.appUuid,
+                            sequence: app.deployment.sequence,
+                            status: .rolledBack(
+                                failedGeneration: app.deployment.desiredGeneration,
+                                activeGeneration: activeGen,
+                                reason: priorFailure
+                            )
+                        ))
+                    } else {
+                        outcomes.append(SyncAppOutcome(
+                            appId: app.appId,
+                            appUuid: app.appUuid,
+                            sequence: app.deployment.sequence,
+                            status: .failed(reason: priorFailure)
+                        ))
+                    }
+                    continue
+                }
             }
 
             guard let release = app.release else {
@@ -158,8 +197,8 @@ public actor SyncService {
 
             var ackMachine = AckStateMachine(appUuid: app.appUuid, sequence: app.deployment.sequence)
             let observedBefore = existingState?.currentGeneration
-            var didVerifyManifest = false
             var didStartActivating = false
+            var bootReport: ReleaseCache.BootReport?
 
             do {
                 let downloadingAck = try ackMachine.transition(
@@ -190,7 +229,6 @@ public actor SyncService {
                         "manifest generation \(manifest.generation) does not match desiredGeneration \(app.deployment.desiredGeneration)"
                     )
                 }
-                didVerifyManifest = true
 
                 // Download entry + verified asset objects only (skip backend objects).
                 var requiredHashes: [(hash: String, maxBytes: Int)] = [
@@ -240,96 +278,21 @@ public actor SyncService {
                     grantedCapabilities: granted
                 )
 
-                let report = try await releaseCache.bootWithWatchdogReport(
+                bootReport = try await releaseCache.bootWithWatchdogReport(
                     appId: app.appId,
                     into: appInstance,
                     profile: profile,
                     deviceId: deviceId,
+                    serverId: sync.serverId,
                     bootTimeout: effectiveBootTimeout,
                     trustedKeys: trustedKeys
                 )
-
-                let currentlyActive = await activeAppId()
-                if currentlyActive != nil && currentlyActive != app.appId {
-                    await MainActor.run {
-                        appInstance.sendLifecycle(.suspend)
-                    }
-                }
-
-                switch report.outcome {
-                case .healthy(let cached):
-                    let healthyAck = try ackMachine.transition(
-                        to: .healthy,
-                        observedGeneration: cached.manifest.generation,
-                        detail: "Healthy on generation \(cached.manifest.generation)"
-                    )
-                    try await sendAck(healthyAck, deviceKey: deviceKey)
-                    outcomes.append(SyncAppOutcome(
-                        appId: app.appId,
-                        appUuid: app.appUuid,
-                        sequence: app.deployment.sequence,
-                        status: .activated(generation: cached.manifest.generation)
-                    ))
-
-                case .rolledBack(let failedGen, let reason, let fallback):
-                    let failedAck = try ackMachine.transition(
-                        to: .failed,
-                        observedGeneration: failedGen,
-                        detail: reason
-                    )
-                    try await sendAck(failedAck, deviceKey: deviceKey)
-                    let rolledBackAck = try ackMachine.transition(
-                        to: .rolledBack,
-                        observedGeneration: fallback.manifest.generation,
-                        detail: "Rolled back locally to generation \(fallback.manifest.generation): \(reason)"
-                    )
-                    try await sendAck(rolledBackAck, deviceKey: deviceKey)
-                    outcomes.append(SyncAppOutcome(
-                        appId: app.appId,
-                        appUuid: app.appUuid,
-                        sequence: app.deployment.sequence,
-                        status: .rolledBack(
-                            failedGeneration: failedGen,
-                            activeGeneration: fallback.manifest.generation,
-                            reason: reason
-                        )
-                    ))
-
-                case .failed(let failedGen, let reason):
-                    let failedAck = try ackMachine.transition(
-                        to: .failed,
-                        observedGeneration: failedGen,
-                        detail: reason
-                    )
-                    try await sendAck(failedAck, deviceKey: deviceKey)
-                    outcomes.append(SyncAppOutcome(
-                        appId: app.appId,
-                        appUuid: app.appUuid,
-                        sequence: app.deployment.sequence,
-                        status: .failed(reason: reason)
-                    ))
-
-                case .none:
-                    let failedAck = try ackMachine.transition(
-                        to: .failed,
-                        observedGeneration: nil,
-                        detail: "No runnable release after activation"
-                    )
-                    try await sendAck(failedAck, deviceKey: deviceKey)
-                    outcomes.append(SyncAppOutcome(
-                        appId: app.appId,
-                        appUuid: app.appUuid,
-                        sequence: app.deployment.sequence,
-                        status: .failed(reason: "No runnable release after activation")
-                    ))
-                }
             } catch {
                 let reason = error.localizedDescription
                 let isAuthOrCancel = (error is CancellationError)
                     || ((error as? APIClientError)?.isUnauthenticated == true)
                 let isPermanentFailure = Self.isPermanentActivationFailure(error)
-                let canRollbackToPrevious = didVerifyManifest
-                    && !isAuthOrCancel
+                let canRollbackToPrevious = !isAuthOrCancel
                     && (didStartActivating || isPermanentFailure)
                     && observedBefore != nil
                     && observedBefore != app.deployment.desiredGeneration
@@ -344,6 +307,7 @@ public actor SyncService {
                        into: appInstance,
                        profile: profile,
                        deviceId: deviceId,
+                       serverId: sync.serverId,
                        trustedKeys: trustedKeys
                    ) {
                     let currentlyActive = await activeAppId()
@@ -354,7 +318,7 @@ public actor SyncService {
                     }
                     if let failedAck = try? ackMachine.transition(
                         to: .failed,
-                        observedGeneration: observedBefore,
+                        observedGeneration: app.deployment.desiredGeneration,
                         detail: reason
                     ) {
                         try? await sendAck(failedAck, deviceKey: deviceKey)
@@ -379,9 +343,21 @@ public actor SyncService {
                     continue
                 }
 
+                if isPermanentFailure && !isAuthOrCancel {
+                    try? await releaseCache.recordPermanentFailure(
+                        appId: app.appId,
+                        failedGeneration: app.deployment.desiredGeneration,
+                        failureReason: reason,
+                        sequence: app.deployment.sequence,
+                        appUuid: app.appUuid,
+                        displayName: app.name,
+                        isLauncher: app.isLauncher
+                    )
+                }
+
                 if let failedAck = try? ackMachine.transition(
                     to: .failed,
-                    observedGeneration: observedBefore,
+                    observedGeneration: app.deployment.desiredGeneration,
                     detail: reason
                 ) {
                     try? await sendAck(failedAck, deviceKey: deviceKey)
@@ -392,13 +368,105 @@ public actor SyncService {
                     sequence: app.deployment.sequence,
                     status: .failed(reason: reason)
                 ))
+                continue
+            }
+
+            guard let report = bootReport else { continue }
+
+            let currentlyActive = await activeAppId()
+            if currentlyActive != nil && currentlyActive != app.appId {
+                await MainActor.run {
+                    appInstance.sendLifecycle(.suspend)
+                }
+            }
+
+            switch report.outcome {
+            case .healthy(let cached):
+                if let healthyAck = try? ackMachine.transition(
+                    to: .healthy,
+                    observedGeneration: cached.manifest.generation,
+                    detail: "Healthy on generation \(cached.manifest.generation)"
+                ) {
+                    try? await sendAck(healthyAck, deviceKey: deviceKey)
+                }
+                outcomes.append(SyncAppOutcome(
+                    appId: app.appId,
+                    appUuid: app.appUuid,
+                    sequence: app.deployment.sequence,
+                    status: .activated(generation: cached.manifest.generation)
+                ))
+
+            case .rolledBack(let failedGen, let reason, let fallback):
+                if let failedAck = try? ackMachine.transition(
+                    to: .failed,
+                    observedGeneration: failedGen,
+                    detail: reason
+                ) {
+                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                }
+                if let rolledBackAck = try? ackMachine.transition(
+                    to: .rolledBack,
+                    observedGeneration: fallback.manifest.generation,
+                    detail: "Rolled back locally to generation \(fallback.manifest.generation): \(reason)"
+                ) {
+                    try? await sendAck(rolledBackAck, deviceKey: deviceKey)
+                }
+                outcomes.append(SyncAppOutcome(
+                    appId: app.appId,
+                    appUuid: app.appUuid,
+                    sequence: app.deployment.sequence,
+                    status: .rolledBack(
+                        failedGeneration: failedGen,
+                        activeGeneration: fallback.manifest.generation,
+                        reason: reason
+                    )
+                ))
+
+            case .failed(let failedGen, let reason):
+                if let failedAck = try? ackMachine.transition(
+                    to: .failed,
+                    observedGeneration: failedGen,
+                    detail: reason
+                ) {
+                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                }
+                outcomes.append(SyncAppOutcome(
+                    appId: app.appId,
+                    appUuid: app.appUuid,
+                    sequence: app.deployment.sequence,
+                    status: .failed(reason: reason)
+                ))
+
+            case .none:
+                if let failedAck = try? ackMachine.transition(
+                    to: .failed,
+                    observedGeneration: app.deployment.desiredGeneration,
+                    detail: "No runnable release after activation"
+                ) {
+                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                }
+                outcomes.append(SyncAppOutcome(
+                    appId: app.appId,
+                    appUuid: app.appUuid,
+                    sequence: app.deployment.sequence,
+                    status: .failed(reason: "No runnable release after activation")
+                ))
             }
         }
 
         // Ensure cached apps omitted from sync.apps also have their grants reconciled (default deny).
         for cachedAppId in await releaseCache.listCachedApps() where !syncedAppIds.contains(cachedAppId) {
             let cachedUuid = (try? await releaseCache.state(for: cachedAppId))?.appUuid ?? ""
-            let granted = Self.parseGrants(from: sync.grants, appId: cachedAppId, appUuid: cachedUuid)
+            if !cachedUuid.isEmpty {
+                appUuidsByAppId[cachedAppId] = cachedUuid
+            }
+            let granted = Self.parseGrants(
+                from: sync.grants,
+                appId: cachedAppId,
+                appUuid: cachedUuid,
+                deviceId: deviceId,
+                now: currentNow
+            )
             try? await releaseCache.setGrants(granted, for: cachedAppId)
             let appInstance = await instanceProvider(cachedAppId)
             let grantedSet = Set(granted)
@@ -427,6 +495,8 @@ public actor SyncService {
             pairing: outboxPairing,
             syncGrants: sync.grants,
             knownGrants: reconciledGrants,
+            appUuidsByAppId: appUuidsByAppId,
+            now: currentNow,
             deviceKey: deviceKey
         )
 
@@ -438,6 +508,8 @@ public actor SyncService {
         pairing: OutboxPairing,
         syncGrants: [JSONValue],
         knownGrants: [String: Set<String>],
+        appUuidsByAppId: [String: String],
+        now: Date,
         deviceKey: DeviceKey
     ) async {
         guard !outboxes.isEmpty else { return }
@@ -459,21 +531,59 @@ public actor SyncService {
                         grants = known
                     } else {
                         let cachedUuid = (try? await cache.state(for: appId))?.appUuid ?? ""
-                        grants = Set(Self.parseGrants(from: syncGrants, appId: appId, appUuid: cachedUuid))
+                        grants = Set(Self.parseGrants(
+                            from: syncGrants,
+                            appId: appId,
+                            appUuid: cachedUuid,
+                            deviceId: pairing.deviceId,
+                            now: now
+                        ))
                     }
                     return Outbox.isOperationAllowed(operation: operation, grants: grants)
                 },
                 send: { item in
+                    let resolvedAppUuid: String?
+                    if let knownUuid = appUuidsByAppId[item.appId], !knownUuid.isEmpty {
+                        resolvedAppUuid = knownUuid
+                    } else if let itemUuid = item.appUuid, !itemUuid.isEmpty {
+                        resolvedAppUuid = itemUuid
+                    } else {
+                        resolvedAppUuid = (try? await cache.state(for: item.appId))?.appUuid
+                    }
+
                     try await coordinator.executeWithRefresh(
                         apiClient: api,
                         serverStore: store,
                         key: deviceKey
                     ) { baseURL, accessToken in
                         if let customSender {
-                            try await customSender(item, baseURL, accessToken, deviceKey)
+                            let effectiveItem: OutboxItem
+                            if item.appUuid == nil, let resolvedAppUuid {
+                                effectiveItem = OutboxItem(
+                                    id: item.id,
+                                    appId: item.appId,
+                                    appUuid: resolvedAppUuid,
+                                    serverId: item.serverId,
+                                    deviceId: item.deviceId,
+                                    targetGeneration: item.targetGeneration,
+                                    operation: item.operation,
+                                    payload: item.payload,
+                                    idempotencyKey: item.idempotencyKey,
+                                    target: item.target,
+                                    createdAtMs: item.createdAtMs,
+                                    attempts: item.attempts,
+                                    nextAttemptAtMs: item.nextAttemptAtMs,
+                                    status: item.status,
+                                    lastError: item.lastError
+                                )
+                            } else {
+                                effectiveItem = item
+                            }
+                            try await customSender(effectiveItem, baseURL, accessToken, deviceKey)
                         } else {
                             try await OutboxReplayHTTP.send(
                                 item: item,
+                                appUuid: resolvedAppUuid,
                                 baseURL: baseURL,
                                 accessToken: accessToken,
                                 deviceKey: deviceKey,
@@ -519,7 +629,13 @@ public actor SyncService {
         return false
     }
 
-    private static func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String] {
+    static func parseGrants(
+        from grants: [JSONValue],
+        appId: String,
+        appUuid: String,
+        deviceId: String? = nil,
+        now: Date = Date()
+    ) -> [String] {
         guard !grants.isEmpty else { return [] }
         var granted: Set<String> = []
         var denied: Set<String> = []
@@ -528,9 +644,17 @@ public actor SyncService {
             guard let obj = item.objectValue else { continue }
             let targetAppId = obj["appId"]?.stringValue
             let targetAppUuid = obj["appUuid"]?.stringValue
-            let matchesApp = (targetAppId == appId)
-                || (!appUuid.isEmpty && targetAppUuid?.caseInsensitiveCompare(appUuid) == .orderedSame)
-            guard matchesApp else { continue }
+            let matchesUuid = !appUuid.isEmpty && (
+                targetAppId?.caseInsensitiveCompare(appUuid) == .orderedSame
+                    || targetAppUuid?.caseInsensitiveCompare(appUuid) == .orderedSame
+            )
+            let matchesBundleId = !appId.isEmpty && targetAppId == appId
+            guard matchesUuid || matchesBundleId else { continue }
+
+            if let targetDeviceId = obj["deviceId"]?.stringValue, !targetDeviceId.isEmpty,
+               let deviceId, !deviceId.isEmpty, targetDeviceId != deviceId {
+                continue
+            }
 
             if let revokedAt = obj["revokedAt"]?.stringValue, !revokedAt.isEmpty {
                 continue
@@ -538,14 +662,21 @@ public actor SyncService {
             guard let cap = obj["capability"]?.stringValue ?? obj["grant"]?.stringValue, !cap.isEmpty else {
                 continue
             }
+            if let expVal = obj["expiresAt"], expVal != .null {
+                guard let expStr = expVal.stringValue,
+                      let expDate = parseRFC3339Date(expStr),
+                      expDate > now else {
+                    continue
+                }
+            }
             guard let decision = obj["decision"]?.stringValue else {
                 continue
             }
 
             switch decision {
-            case "granted":
+            case "allow":
                 granted.insert(cap)
-            case "denied", "deny", "revoked":
+            case "deny", "denied", "revoked":
                 denied.insert(cap)
             default:
                 continue
@@ -553,5 +684,16 @@ public actor SyncService {
         }
 
         return Array(granted.subtracting(denied)).sorted()
+    }
+
+    private static func parseRFC3339Date(_ value: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFrac.date(from: value) {
+            return date
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: value)
     }
 }

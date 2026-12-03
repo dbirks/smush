@@ -40,12 +40,22 @@ public enum OutboxStatus: String, Codable, Sendable, Equatable, CaseIterable {
             return "blocked"
         }
     }
+
+    public var isTerminal: Bool {
+        switch self {
+        case .sent, .failed, .cancelled:
+            return true
+        case .pending, .sending, .conflict:
+            return false
+        }
+    }
 }
 
 /// Durable outbox entry persisted before acknowledging enqueue (J-02).
 public struct OutboxItem: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let appId: String
+    public let appUuid: String?
     public let serverId: String
     public let deviceId: String
     public let targetGeneration: Int
@@ -65,6 +75,7 @@ public struct OutboxItem: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: String,
         appId: String,
+        appUuid: String? = nil,
         serverId: String,
         deviceId: String,
         targetGeneration: Int,
@@ -80,6 +91,7 @@ public struct OutboxItem: Codable, Sendable, Equatable, Identifiable {
     ) {
         self.id = id
         self.appId = appId
+        self.appUuid = appUuid
         self.serverId = serverId
         self.deviceId = deviceId
         self.targetGeneration = targetGeneration
@@ -99,6 +111,7 @@ public struct OutboxItem: Codable, Sendable, Equatable, Identifiable {
 public protocol OutboxTransaction {
     func all() throws -> [OutboxItem]
     func put(_ item: OutboxItem) throws
+    func delete(id: String) throws
     func deleteApp(_ appId: String) throws
 }
 
@@ -135,6 +148,9 @@ public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
             writeItem: { item in
                 staged[item.id] = item
             },
+            removeItem: { id in
+                staged.removeValue(forKey: id)
+            },
             removeApp: { appId in
                 staged = staged.filter { $0.value.appId != appId }
             }
@@ -147,15 +163,18 @@ public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
     private final class MemoryTransaction: OutboxTransaction {
         private let readAll: () -> [OutboxItem]
         private let writeItem: (OutboxItem) -> Void
+        private let removeItem: (String) -> Void
         private let removeApp: (String) -> Void
 
         init(
             readAll: @escaping () -> [OutboxItem],
             writeItem: @escaping (OutboxItem) -> Void,
+            removeItem: @escaping (String) -> Void,
             removeApp: @escaping (String) -> Void
         ) {
             self.readAll = readAll
             self.writeItem = writeItem
+            self.removeItem = removeItem
             self.removeApp = removeApp
         }
 
@@ -165,6 +184,10 @@ public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
 
         func put(_ item: OutboxItem) throws {
             writeItem(item)
+        }
+
+        func delete(id: String) throws {
+            removeItem(id)
         }
 
         func deleteApp(_ appId: String) throws {
@@ -243,6 +266,7 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
         CREATE TABLE IF NOT EXISTS outbox (
             id TEXT PRIMARY KEY NOT NULL,
             app_id TEXT NOT NULL,
+            app_uuid TEXT,
             server_id TEXT NOT NULL,
             device_id TEXT NOT NULL,
             generation INTEGER NOT NULL,
@@ -258,6 +282,27 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
         );
         CREATE INDEX IF NOT EXISTS idx_outbox_app_created ON outbox(app_id, created_at_ms, id);
         """)
+        try Self.ensureColumn(db: handle, table: "outbox", column: "app_uuid", definition: "TEXT")
+        try Self.exec(db: handle, sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_app_idemp ON outbox(app_id, idempotency_key);")
+    }
+
+    private static func ensureColumn(db: OpaquePointer, table: String, column: String, definition: String) throws {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw sqliteError(db)
+        }
+        defer { sqlite3_finalize(stmt) }
+        var found = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cName = sqlite3_column_text(stmt, 1), String(cString: cName) == column {
+                found = true
+                break
+            }
+        }
+        if !found {
+            try exec(db: db, sql: "ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        }
     }
 
     private final class SQLiteTransaction: OutboxTransaction {
@@ -271,7 +316,7 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
             let sql = """
             SELECT id, app_id, server_id, device_id, generation, operation, payload,
                    idempotency_key, target, created_at_ms, attempts, next_attempt_at_ms,
-                   status, last_error
+                   status, last_error, app_uuid
             FROM outbox
             ORDER BY created_at_ms ASC, id ASC;
             """
@@ -302,10 +347,12 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
                         throw SmushError(code: .INTERNAL, message: "Invalid stored outbox status: \(statusRaw)")
                     }
                     let lastError = optionalText(stmt, index: 13)
+                    let appUuid = optionalText(stmt, index: 14)
 
                     items.append(OutboxItem(
                         id: id,
                         appId: appId,
+                        appUuid: appUuid,
                         serverId: serverId,
                         deviceId: deviceId,
                         targetGeneration: generation,
@@ -333,8 +380,8 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
             INSERT INTO outbox (
                 id, app_id, server_id, device_id, generation, operation, payload,
                 idempotency_key, target, created_at_ms, attempts, next_attempt_at_ms,
-                status, last_error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                status, last_error, app_uuid
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 app_id = excluded.app_id,
                 server_id = excluded.server_id,
@@ -348,7 +395,8 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
                 attempts = excluded.attempts,
                 next_attempt_at_ms = excluded.next_attempt_at_ms,
                 status = excluded.status,
-                last_error = excluded.last_error;
+                last_error = excluded.last_error,
+                app_uuid = excluded.app_uuid;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -370,7 +418,21 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
             sqlite3_bind_int64(stmt, 12, item.nextAttemptAtMs)
             bindText(stmt, index: 13, value: item.status.rawValue)
             bindOptionalText(stmt, index: 14, value: item.lastError)
+            bindOptionalText(stmt, index: 15, value: item.appUuid)
 
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw SQLiteOutboxStore.sqliteError(db)
+            }
+        }
+
+        func delete(id: String) throws {
+            let sql = "DELETE FROM outbox WHERE id = ?1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw SQLiteOutboxStore.sqliteError(db)
+            }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw SQLiteOutboxStore.sqliteError(db)
             }

@@ -117,6 +117,8 @@ private final class OutboxMockServerState: @unchecked Sendable {
     var syncPayload: DeviceSyncResponse?
     var objects: [String: Data] = [:]
     var jobSubmissions: [(path: String, idempotencyHeader: String?, authHeader: String?, dpopHeader: String?, body: JSONValue)] = []
+    var recordedRequests: [(method: String, path: String, query: String?, idempotencyHeader: String?, authHeader: String?, dpopHeader: String?, body: Data)] = []
+    var replayChallengeNonceOnce: String?
 
     func withLock<T>(_ body: (OutboxMockServerState) throws -> T) rethrows -> T {
         lock.lock()
@@ -502,10 +504,12 @@ final class OutboxTests: XCTestCase {
     }
 
     func testQuotasRowsAndBytesPerApp() async throws {
-        let rowBox = Outbox(store: InMemoryOutboxStore(), nowMs: { 1_000 }, jitter: { 1.0 })
-        for i in 0..<1000 {
+        let clock = TestClock(1_000_000_000)
+        let rowBox = Outbox(store: InMemoryOutboxStore(), nowMs: { clock.now() }, jitter: { 1.0 })
+        for i in 0..<512 {
             _ = try await rowBox.enqueue(
                 appId: "app-rows",
+                appUuid: "11111111-2222-4333-8444-111111111111",
                 pairing: defaultPair,
                 generation: 1,
                 operation: "jobs.submit",
@@ -516,6 +520,7 @@ final class OutboxTests: XCTestCase {
         await assertSmushError(.QUOTA) {
             _ = try await rowBox.enqueue(
                 appId: "app-rows",
+                appUuid: "11111111-2222-4333-8444-111111111111",
                 pairing: defaultPair,
                 generation: 1,
                 operation: "jobs.submit",
@@ -526,11 +531,59 @@ final class OutboxTests: XCTestCase {
         // Separate app has its own quota.
         _ = try await rowBox.enqueue(
             appId: "app-other",
+            appUuid: "11111111-2222-4333-8444-222222222222",
             pairing: defaultPair,
             generation: 1,
             operation: "jobs.submit",
             payload: "{}",
             idempotencyKey: "fake-key-other-app"
+        )
+
+        // Terminal (delivered / cancelled / failed) rows do not count toward the 512 active quota.
+        let allRows = try await rowBox.items(appId: "app-rows")
+        _ = try await rowBox.cancel(appId: "app-rows", id: try XCTUnwrap(allRows.first?.id))
+        _ = try await rowBox.enqueue(
+            appId: "app-rows",
+            appUuid: "11111111-2222-4333-8444-111111111111",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-after-cancel"
+        )
+
+        // Flush remaining pending rows to delivered; quota frees up and terminal rows > 7 days are pruned.
+        _ = try await rowBox.flush(
+            pairing: defaultPair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { _ in }
+        )
+        _ = try await rowBox.enqueue(
+            appId: "app-rows",
+            appUuid: "11111111-2222-4333-8444-111111111111",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-after-sent"
+        )
+
+        // Advance clock by > 7 days: terminal rows older than 7 days are pruned, while non-terminal rows stay.
+        clock.set(1_000_000_000 + Outbox.terminalRetentionMs + 1)
+        _ = try await rowBox.enqueue(
+            appId: "app-rows",
+            appUuid: "11111111-2222-4333-8444-111111111111",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-after-prune"
+        )
+        let remainingAfterPrune = try await rowBox.items(appId: "app-rows")
+        XCTAssertEqual(
+            Set(remainingAfterPrune.map(\.idempotencyKey)),
+            ["fake-key-after-sent", "fake-key-after-prune"]
         )
 
         let byteBox = Outbox(store: InMemoryOutboxStore(), nowMs: { 1_000 }, jitter: { 1.0 })
@@ -707,8 +760,8 @@ final class OutboxTests: XCTestCase {
                 )
             ],
             grants: [
-                grantEntry("outbox", decision: "granted"),
-                grantEntry("jobs.submit", decision: "granted")
+                grantEntry("outbox", decision: "allow"),
+                grantEntry("jobs.submit", decision: "allow")
             ]
         )
 
@@ -764,7 +817,8 @@ final class OutboxTests: XCTestCase {
             deviceId: state.deviceId,
             generation: 1,
             grantedCapabilities: ["outbox", "jobs.submit"],
-            serverId: state.serverId
+            serverId: state.serverId,
+            appUuid: state.appUuid
         )
 
         // 2. Enqueue an outbox item and sync -> delivered over DPoP HTTP replay.
@@ -789,7 +843,7 @@ final class OutboxTests: XCTestCase {
         )
         let submissions = state.withLock { $0.jobSubmissions }
         XCTAssertEqual(submissions.count, 1)
-        XCTAssertEqual(submissions[0].path, "/api/v1/apps/\(state.appId)/jobs")
+        XCTAssertEqual(submissions[0].path, "/api/v1/apps/\(state.appUuid)/jobs")
         XCTAssertEqual(submissions[0].idempotencyHeader, "sync-key-0001")
         XCTAssertTrue(submissions[0].authHeader?.hasPrefix("DPoP ") == true)
         XCTAssertNotNil(submissions[0].dpopHeader)
@@ -824,8 +878,8 @@ final class OutboxTests: XCTestCase {
                 trustRoot: [trustKey],
                 apps: $0.syncPayload?.apps ?? [],
                 grants: [
-                    grantEntry("outbox", decision: "granted"),
-                    grantEntry("jobs.submit", decision: "revoked")
+                    grantEntry("outbox", decision: "allow"),
+                    grantEntry("jobs.submit", decision: "deny")
                 ]
             )
         }
@@ -874,8 +928,8 @@ final class OutboxTests: XCTestCase {
                     )
                 ],
                 grants: [
-                    grantEntry("outbox", decision: "granted"),
-                    grantEntry("jobs.submit", decision: "granted")
+                    grantEntry("outbox", decision: "allow"),
+                    grantEntry("jobs.submit", decision: "allow")
                 ]
             )
         }
@@ -893,6 +947,310 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(status3.result?["items"]?.arrayValue?.first?["error"]?.stringValue, "generation mismatch")
 
         sharedInstance.stop()
+    }
+
+    func testOutboxReplayContractRoutesIdempotencyKeyAndDPoPNonceRetry() async throws {
+        let state = OutboxMockServerState()
+        state.replayChallengeNonceOnce = "replay-nonce-1"
+        installMockRouter(state: state)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OutboxMockURLProtocol.self]
+        let apiClient = APIClient(configuration: config)
+        let deviceKey = DeviceKey.ephemeralForTesting()
+
+        let items: [OutboxItem] = [
+            OutboxItem(
+                id: "10000000-0000-4000-8000-000000000001",
+                appId: state.appId,
+                appUuid: state.appUuid,
+                serverId: state.serverId,
+                deviceId: state.deviceId,
+                targetGeneration: 1,
+                operation: "jobs.submit",
+                payload: #"{"type":"sync","input":{"x":1}}"#,
+                idempotencyKey: "idem-jobs-0001",
+                createdAtMs: 1_000
+            ),
+            OutboxItem(
+                id: "10000000-0000-4000-8000-000000000002",
+                appId: state.appId,
+                appUuid: state.appUuid,
+                serverId: state.serverId,
+                deviceId: state.deviceId,
+                targetGeneration: 1,
+                operation: "connections.request",
+                payload: #"{"alias":"gh","method":"GET","path":"/user"}"#,
+                idempotencyKey: "idem-conn-0002",
+                createdAtMs: 2_000
+            ),
+            OutboxItem(
+                id: "10000000-0000-4000-8000-000000000003",
+                appId: state.appId,
+                appUuid: state.appUuid,
+                serverId: state.serverId,
+                deviceId: state.deviceId,
+                targetGeneration: 1,
+                operation: "ai.chat",
+                payload: #"{"provider":"openai","messages":[{"role":"user","content":"hi"}]}"#,
+                idempotencyKey: "idem-chat-0003",
+                createdAtMs: 3_000
+            ),
+            OutboxItem(
+                id: "10000000-0000-4000-8000-000000000004",
+                appId: state.appId,
+                appUuid: state.appUuid,
+                serverId: state.serverId,
+                deviceId: state.deviceId,
+                targetGeneration: 1,
+                operation: "backend.request",
+                payload: #"{"method":"PUT","path":"/v1/notes","body":{"title":"hello"}}"#,
+                idempotencyKey: "idem-back-0004",
+                createdAtMs: 4_000
+            )
+        ]
+
+        for item in items {
+            try await OutboxReplayHTTP.send(
+                item: item,
+                baseURL: state.baseURL,
+                accessToken: "smush_dat_test",
+                deviceKey: deviceKey,
+                apiClient: apiClient
+            )
+        }
+
+        let recorded = state.withLock { $0.recordedRequests }
+        // First item triggers 401 use_dpop_nonce + 1 retry -> 5 total HTTP requests.
+        XCTAssertEqual(recorded.count, 5)
+        let firstProof = try DPoP.verifyProof(try XCTUnwrap(recorded[0].dpopHeader))
+        XCTAssertNil(firstProof.claims.nonce)
+        let retriedProof = try DPoP.verifyProof(try XCTUnwrap(recorded[1].dpopHeader))
+        XCTAssertEqual(retriedProof.claims.nonce, "replay-nonce-1")
+
+        // Cached nonce is reused on subsequent requests.
+        let chatProof = try DPoP.verifyProof(try XCTUnwrap(recorded[3].dpopHeader))
+        XCTAssertEqual(chatProof.claims.nonce, "replay-nonce-1")
+        XCTAssertEqual(chatProof.claims.htu, "https://outbox-mock.smush.invalid:8443/api/v1/providers/openai/chat")
+
+        XCTAssertEqual(recorded[1].path, "/api/v1/apps/\(state.appUuid)/jobs")
+        XCTAssertEqual(recorded[1].idempotencyHeader, "idem-jobs-0001")
+        XCTAssertEqual(recorded[2].path, "/api/v1/apps/\(state.appUuid)/connections/gh/request")
+        XCTAssertEqual(recorded[2].idempotencyHeader, "idem-conn-0002")
+        XCTAssertEqual(recorded[3].path, "/api/v1/providers/openai/chat")
+        XCTAssertEqual(recorded[3].query, "app=\(state.appUuid)")
+        XCTAssertEqual(recorded[3].idempotencyHeader, "idem-chat-0003")
+        XCTAssertEqual(recorded[4].method, "PUT")
+        XCTAssertEqual(recorded[4].path, "/api/v1/apps/\(state.appUuid)/backend/v1/notes")
+        XCTAssertEqual(recorded[4].idempotencyHeader, "idem-back-0004")
+
+        // Missing appUuid must fail fast without hitting bundle-id URLs.
+        let missingUuidItem = OutboxItem(
+            id: "10000000-0000-4000-8000-000000000005",
+            appId: state.appId,
+            appUuid: nil,
+            serverId: state.serverId,
+            deviceId: state.deviceId,
+            targetGeneration: 1,
+            operation: "jobs.submit",
+            payload: #"{"type":"sync","input":{}}"#,
+            idempotencyKey: "idem-missing-uuid",
+            createdAtMs: 5_000
+        )
+        do {
+            try await OutboxReplayHTTP.send(
+                item: missingUuidItem,
+                baseURL: state.baseURL,
+                accessToken: "smush_dat_test",
+                deviceKey: deviceKey,
+                apiClient: apiClient
+            )
+            XCTFail("Expected missing appUuid error")
+        } catch let err as SmushError {
+            XCTAssertEqual(err.code, .INVALID_ARGUMENT)
+        }
+    }
+
+    func testNonRetryable4xxMarksTerminalFailedWithServerCodeWhile5xxRetries() async throws {
+        let clock = TestClock(1_000)
+        let box = Outbox(store: InMemoryOutboxStore(), nowMs: { clock.now() }, jitter: { 1.0 })
+        let perm = try await box.enqueue(
+            appId: "app",
+            appUuid: "11111111-2222-4333-8444-111111111111",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-400"
+        )
+        let temp = try await box.enqueue(
+            appId: "app",
+            appUuid: "11111111-2222-4333-8444-111111111111",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-429"
+        )
+
+        let sendLog = SendLog()
+        _ = try await box.flush(
+            pairing: defaultPair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { item in
+                sendLog.record(item)
+                if item.id == perm.id {
+                    throw APIClientError.httpError(
+                        statusCode: 400,
+                        problem: SmushError(code: .INVALID_ARGUMENT, message: "bad payload", retryable: false)
+                    )
+                }
+                throw APIClientError.httpError(
+                    statusCode: 429,
+                    problem: SmushError(code: .QUOTA, message: "rate limited", retryable: false)
+                )
+            }
+        )
+
+        let permState = try await box.status(appId: "app", id: perm.id).items.first
+        XCTAssertEqual(permState?.status, .failed)
+        XCTAssertEqual(permState?.attempts, 1)
+        XCTAssertEqual(permState?.lastError, "INVALID_ARGUMENT")
+
+        let tempState = try await box.status(appId: "app", id: temp.id).items.first
+        XCTAssertEqual(tempState?.status, .pending)
+        XCTAssertEqual(tempState?.attempts, 1)
+        XCTAssertEqual(tempState?.lastError, "delivery failed")
+
+        // Next flush after backoff retries 429 item, never 400 item.
+        clock.set((tempState?.nextAttemptAtMs ?? 0) + 1)
+        _ = try await box.flush(
+            pairing: defaultPair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { item in sendLog.record(item) }
+        )
+        XCTAssertEqual(sendLog.keys, ["fake-key-400", "fake-key-429", "fake-key-429"])
+    }
+
+    @MainActor
+    func testLaunchCachedAppHydratesPairingBeforeFirstSync() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-cached-launch-pair-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = OutboxMockServerState()
+        let entrySource = try TestResources.loadString(name: "hello", ext: "js")
+        let entryData = Data(entrySource.utf8)
+        let entryHash = "sha256:" + entryData.sha256Hex()
+        state.objects[entryHash] = entryData
+
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        let rel1 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 1,
+            entryData: entryData,
+            signer: state.signer
+        )
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: state.serverId,
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: state.appUuid,
+                    appId: state.appId,
+                    name: "Inbox",
+                    isLauncher: false,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: entryHash, bytes: Int64(entryData.count), kind: "entry")]
+                )
+            ],
+            grants: [
+                .object(["appId": .string(state.appUuid), "capability": .string("outbox"), "decision": .string("allow")]),
+                .object(["appId": .string(state.appUuid), "capability": .string("jobs.submit"), "decision": .string("allow")])
+            ]
+        )
+
+        installMockRouter(state: state)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OutboxMockURLProtocol.self]
+        let apiClient = APIClient(configuration: config)
+        let serverStore = ServerStore(inMemoryOnly: true)
+        try await serverStore.save(ServerSession(
+            serverURL: state.baseURL.absoluteString,
+            serverId: state.serverId,
+            deviceId: state.deviceId,
+            accessToken: "smush_dat_test",
+            refreshToken: "smush_drt_test",
+            accessTokenExpiresAt: Date().addingTimeInterval(3600),
+            trustKeys: [trustKey]
+        ))
+
+        let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
+        try await releaseCache.stageAndActivate(
+            signedRelease: rel1,
+            objects: [entryHash: entryData],
+            trustedKeys: [trustKey.keyId: state.signer.publicKey],
+            expectedTarget: "watchos",
+            sequence: 1,
+            appUuid: state.appUuid,
+            displayName: "Inbox",
+            grantedCapabilities: ["outbox", "jobs.submit"]
+        )
+
+        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch)
+        let controller = SmushHostController(
+            profile: .watch,
+            broker: broker,
+            releaseCache: releaseCache,
+            serverStore: serverStore,
+            apiClient: apiClient,
+            deviceKey: DeviceKey.ephemeralForTesting()
+        )
+
+        // Launch cached app BEFORE calling performSync() in this process.
+        await controller.launchCachedApp(appId: state.appId)
+        let hydratedPairing = await broker.currentOutboxPairing()
+        XCTAssertEqual(hydratedPairing, OutboxPairing(serverId: state.serverId, deviceId: state.deviceId))
+
+        // Enqueue offline using an app context without explicit serverId (relies on broker.currentOutboxPairing()).
+        let offlineResp = await broker.handle(
+            BridgeRequest(
+                requestId: "offline-1",
+                method: "outbox.enqueue",
+                args: [
+                    "operation": "jobs.submit",
+                    "payload": ["type": "research", "input": ["text": "offline item"]],
+                    "idempotencyKey": "offline-key-0001"
+                ]
+            ),
+            context: CapabilityBroker.AppContext(
+                appId: state.appId,
+                deviceId: state.deviceId,
+                generation: 1,
+                grantedCapabilities: ["outbox", "jobs.submit"]
+            )
+        )
+        XCTAssertTrue(offlineResp.ok)
+
+        let box = try await broker.configuredOutbox()
+        let savedItem = try await box.items(appId: state.appId).first
+        XCTAssertEqual(savedItem?.serverId, state.serverId)
+        XCTAssertEqual(savedItem?.deviceId, state.deviceId)
+
+        _ = await controller.performSync()
+        XCTAssertEqual(state.withLock { $0.jobSubmissions.count }, 1)
+        XCTAssertEqual(state.withLock { $0.jobSubmissions.first?.path }, "/api/v1/apps/\(state.appUuid)/jobs")
+        controller.activeInstance?.stop()
     }
 
     // MARK: - Helpers
@@ -948,7 +1306,40 @@ final class OutboxTests: XCTestCase {
                 return try jsonResponse(404, ["error": ["code": "NOT_FOUND", "message": "missing object", "retryable": false]])
             }
 
-            if method == "POST", path == "/api/v1/apps/\(state.appId)/jobs" {
+            let replayNonce = state.withLock { s -> String? in
+                let isReplay = path.hasPrefix("/api/v1/apps/") || path.hasPrefix("/api/v1/providers/")
+                guard isReplay else { return nil }
+                let n = s.replayChallengeNonceOnce
+                s.replayChallengeNonceOnce = nil
+                return n
+            }
+
+            if path.hasPrefix("/api/v1/apps/") || path.hasPrefix("/api/v1/providers/") {
+                let idemp = request.value(forHTTPHeaderField: "Idempotency-Key")
+                let auth = request.value(forHTTPHeaderField: "Authorization")
+                let dpop = request.value(forHTTPHeaderField: "DPoP")
+                state.withLock {
+                    $0.recordedRequests.append((method, path, url.query, idemp, auth, dpop, bodyData))
+                }
+                if let replayNonce {
+                    let data = try JSONEncoder().encode(JSONValue.object([
+                        "error": ["code": "UNAUTHENTICATED", "message": "nonce required", "retryable": false]
+                    ]))
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 401,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/json",
+                            "DPoP-Nonce": replayNonce,
+                            "WWW-Authenticate": "DPoP error=\"use_dpop_nonce\""
+                        ]
+                    )!
+                    return (resp, data)
+                }
+            }
+
+            if method == "POST", path == "/api/v1/apps/\(state.appUuid)/jobs" {
                 let decodedBody = try JSONDecoder().decode(JSONValue.self, from: bodyData)
                 let idemp = request.value(forHTTPHeaderField: "Idempotency-Key")
                 let auth = request.value(forHTTPHeaderField: "Authorization")
@@ -957,6 +1348,18 @@ final class OutboxTests: XCTestCase {
                     $0.jobSubmissions.append((path, idemp, auth, dpop, decodedBody))
                 }
                 return try jsonResponse(201, ["id": "job-1", "state": "queued"])
+            }
+
+            if method == "POST", path == "/api/v1/apps/\(state.appUuid)/connections/gh/request" {
+                return try jsonResponse(200, ["status": 200])
+            }
+
+            if method == "POST", path == "/api/v1/providers/openai/chat", url.query == "app=\(state.appUuid)" {
+                return try jsonResponse(200, ["content": "ok"])
+            }
+
+            if path == "/api/v1/apps/\(state.appUuid)/backend/v1/notes" {
+                return try jsonResponse(200, ["ok": true])
             }
 
             return try jsonResponse(404, ["error": ["code": "NOT_FOUND", "message": "unknown route", "retryable": false]])

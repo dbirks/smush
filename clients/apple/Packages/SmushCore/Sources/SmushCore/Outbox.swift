@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 /// Outcome counts from a single `Outbox.flush` pass.
 public struct OutboxFlushReport: Sendable, Equatable {
@@ -41,12 +40,13 @@ public actor Outbox {
     public typealias Clock = @Sendable () -> Int64
     public typealias Jitter = @Sendable () -> Double
 
-    public static let maxItemsPerApp = 1000
+    public static let maxItemsPerApp = 512
     public static let maxPayloadBytes = 262_144
     public static let maxTotalBytesPerApp = 5 * 1024 * 1024
     public static let maxAttempts = 8
     public static let maxBackoffMs: Int64 = 900_000
     public static let maxStatusItems = 512
+    public static let terminalRetentionMs: Int64 = 7 * 24 * 60 * 60 * 1000
 
     private let store: any OutboxStore
     private let nowMs: Clock
@@ -66,6 +66,7 @@ public actor Outbox {
 
     public func enqueue(
         appId: String,
+        appUuid: String? = nil,
         pairing: OutboxPairing,
         generation: Int,
         operation: String,
@@ -95,6 +96,7 @@ public actor Outbox {
 
         let createdAt = nowMs()
         return try store.transaction { tx in
+            try Self.pruneExpiredTerminalItems(in: tx, nowMs: createdAt)
             let appItems = try tx.all().filter { $0.appId == appId }
             if let existing = appItems.first(where: { $0.idempotencyKey == idempotencyKey }) {
                 guard existing.serverId == pairing.serverId,
@@ -111,13 +113,14 @@ public actor Outbox {
                 return existing
             }
 
-            if appItems.count >= Self.maxItemsPerApp {
+            let activeItems = appItems.filter { !$0.status.isTerminal }
+            if activeItems.count >= Self.maxItemsPerApp {
                 throw SmushError(
                     code: .QUOTA,
                     message: "Outbox row quota (\(Self.maxItemsPerApp)) exceeded for app \(appId)"
                 )
             }
-            let currentBytes = appItems.reduce(0) { $0 + $1.payload.utf8.count }
+            let currentBytes = activeItems.reduce(0) { $0 + $1.payload.utf8.count }
             if currentBytes + payloadBytes > Self.maxTotalBytesPerApp {
                 throw SmushError(
                     code: .QUOTA,
@@ -128,6 +131,7 @@ public actor Outbox {
             let item = OutboxItem(
                 id: UUID().uuidString.lowercased(),
                 appId: appId,
+                appUuid: appUuid,
                 serverId: pairing.serverId,
                 deviceId: pairing.deviceId,
                 targetGeneration: generation,
@@ -144,6 +148,7 @@ public actor Outbox {
 
     public func enqueue(
         appId: String,
+        appUuid: String? = nil,
         pairing: OutboxPairing,
         generation: Int,
         operation: String,
@@ -154,6 +159,7 @@ public actor Outbox {
         let encoded = try Self.encodePayloadJSON(payloadJSON)
         return try enqueue(
             appId: appId,
+            appUuid: appUuid,
             pairing: pairing,
             generation: generation,
             operation: operation,
@@ -244,8 +250,10 @@ public actor Outbox {
             }
         }
 
+        let initialNow = nowMs()
         let candidateIds = try store.transaction { tx in
-            try tx.all()
+            try Self.pruneExpiredTerminalItems(in: tx, nowMs: initialNow)
+            return try tx.all()
                 .filter { $0.status == .pending || $0.status == .sending }
                 .map(\.id)
         }
@@ -359,17 +367,28 @@ public actor Outbox {
                 }
                 delivered += 1
             } catch {
-                let failureTime = nowMs()
-                let jitterValue = jitter()
-                _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
-                    let attempts = current.attempts + 1
-                    let delayMs = Self.backoffDelayMs(attempt: attempts, jitterFactor: jitterValue)
-                    var updated = current
-                    updated.attempts = attempts
-                    updated.status = attempts >= Self.maxAttempts ? .failed : .pending
-                    updated.nextAttemptAtMs = failureTime + delayMs
-                    updated.lastError = "delivery failed"
-                    return updated
+                if let terminalCode = Self.terminalFailureCode(for: error) {
+                    _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
+                        var updated = current
+                        updated.attempts = current.attempts + 1
+                        updated.status = .failed
+                        updated.nextAttemptAtMs = 0
+                        updated.lastError = terminalCode
+                        return updated
+                    }
+                } else {
+                    let failureTime = nowMs()
+                    let jitterValue = jitter()
+                    _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
+                        let attempts = current.attempts + 1
+                        let delayMs = Self.backoffDelayMs(attempt: attempts, jitterFactor: jitterValue)
+                        var updated = current
+                        updated.attempts = attempts
+                        updated.status = attempts >= Self.maxAttempts ? .failed : .pending
+                        updated.nextAttemptAtMs = failureTime + delayMs
+                        updated.lastError = "delivery failed"
+                        return updated
+                    }
                 }
                 failed += 1
             }
@@ -398,6 +417,37 @@ public actor Outbox {
             try tx.put(updated)
             return updated
         }
+    }
+
+    @discardableResult
+    private static func pruneExpiredTerminalItems(in tx: any OutboxTransaction, nowMs: Int64) throws -> Int {
+        let cutoffMs = nowMs - terminalRetentionMs
+        var pruned = 0
+        for item in try tx.all() where item.status.isTerminal && item.createdAtMs < cutoffMs {
+            try tx.delete(id: item.id)
+            pruned += 1
+        }
+        return pruned
+    }
+
+    private static func terminalFailureCode(for error: Error) -> String? {
+        if let apiError = error as? APIClientError,
+           case .httpError(let statusCode, let problem) = apiError {
+            guard (400...499).contains(statusCode) else {
+                return nil
+            }
+            if problem?.retryable == true {
+                return nil
+            }
+            if statusCode == 401 || statusCode == 408 || statusCode == 425 || statusCode == 429 {
+                return nil
+            }
+            return problem?.code.rawValue ?? "HTTP_\(statusCode)"
+        }
+        if let smushError = error as? SmushError, !smushError.retryable {
+            return smushError.code.rawValue
+        }
+        return nil
     }
 
     // MARK: - Validation, Formatting & Backoff Helpers
@@ -499,66 +549,42 @@ public actor Outbox {
 public enum OutboxReplayHTTP {
     public static func send(
         item: OutboxItem,
+        appUuid: String? = nil,
         baseURL: URL,
         accessToken: String,
         deviceKey: DeviceKey,
         apiClient: APIClient,
         configuration: URLSessionConfiguration = .ephemeral
     ) async throws {
-        let spec = try buildRequestSpec(item: item)
-        let url = try endpointURL(baseURL: baseURL, path: spec.path)
-        let pinnedDigest = apiClient.pinnedServerSPKI(for: baseURL).flatMap(CertificateSPKI.digest(fromPin:))
-        let delegate = OutboxReplayDelegate(expectedBaseURL: url, pinnedDigest: pinnedDigest)
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
-        let issuedAt = Date().addingTimeInterval(apiClient.currentClockOffsetSeconds)
-        let proof = try DPoP.makeProof(
-            key: deviceKey,
+        _ = configuration
+        let spec = try buildRequestSpec(item: item, appUuid: appUuid)
+        try await apiClient.sendAuthenticatedDPoPRequest(
             method: spec.method,
-            url: url,
+            path: spec.path,
+            queryItems: spec.queryItems,
+            baseURL: baseURL,
+            key: deviceKey,
             accessToken: accessToken,
-            issuedAt: issuedAt
+            idempotencyKey: item.idempotencyKey,
+            body: spec.body
         )
-
-        var req = URLRequest(url: url)
-        req.httpMethod = spec.method
-        req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
-        req.setValue(proof, forHTTPHeaderField: "DPoP")
-        req.setValue(item.idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
-        if let body = spec.body {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-        }
-
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            if let trustErr = delegate.takeTrustError() {
-                throw APIClientError.untrustedServerCertificate(trustErr)
-            }
-            throw error
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw APIClientError.httpError(statusCode: -1, problem: nil)
-        }
-        guard (200...299).contains(http.statusCode) else {
-            struct ProblemEnvelope: Decodable { let error: SmushError? }
-            let problem = try? JSONDecoder().decode(ProblemEnvelope.self, from: data).error
-            throw APIClientError.httpError(statusCode: http.statusCode, problem: problem)
-        }
     }
 
     struct RequestSpec {
         let method: String
         let path: String
+        let queryItems: [URLQueryItem]
         let body: Data?
     }
 
-    static func buildRequestSpec(item: OutboxItem) throws -> RequestSpec {
-        let app = try validSegment(item.appId, label: "appId")
+    static func buildRequestSpec(item: OutboxItem, appUuid: String? = nil) throws -> RequestSpec {
+        let rawUuid = appUuid ?? item.appUuid
+        guard let rawUuid,
+              !rawUuid.isEmpty,
+              let parsedUuid = UUID(uuidString: rawUuid) else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Missing or invalid appUuid for outbox replay")
+        }
+        let app = parsedUuid.uuidString.lowercased()
         let payloadData = Data(item.payload.utf8)
         let decoded = try JSONDecoder().decode(JSONValue.self, from: payloadData)
         guard let payloadObj = decoded.objectValue else {
@@ -584,6 +610,7 @@ public enum OutboxReplayHTTP {
             return RequestSpec(
                 method: "POST",
                 path: "/api/v1/apps/\(app)/jobs",
+                queryItems: [],
                 body: try encoder.encode(bodyObj)
             )
 
@@ -597,6 +624,7 @@ public enum OutboxReplayHTTP {
             return RequestSpec(
                 method: "POST",
                 path: "/api/v1/apps/\(app)/connections/\(alias)/request",
+                queryItems: [],
                 body: try encoder.encode(JSONValue.object(forwardObj))
             )
 
@@ -610,6 +638,7 @@ public enum OutboxReplayHTTP {
             return RequestSpec(
                 method: "POST",
                 path: "/api/v1/providers/\(provider)/chat",
+                queryItems: [URLQueryItem(name: "app", value: app)],
                 body: try encoder.encode(JSONValue.object(forwardObj))
             )
 
@@ -633,6 +662,7 @@ public enum OutboxReplayHTTP {
             return RequestSpec(
                 method: method,
                 path: "/api/v1/apps/\(app)/backend\(subPath)",
+                queryItems: [],
                 body: bodyData
             )
 
@@ -650,129 +680,5 @@ public enum OutboxReplayHTTP {
             throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid \(label) segment")
         }
         return value
-    }
-
-    private static func endpointURL(baseURL: URL, path: String) throws -> URL {
-        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let scheme = comps.scheme?.lowercased(),
-              let host = comps.host, !host.isEmpty else {
-            throw APIClientError.invalidBaseURL
-        }
-        guard scheme == "https" else {
-            throw APIClientError.insecureBaseURL("HTTPS is required for all server endpoints (got \(scheme)://)")
-        }
-        guard comps.user == nil && comps.password == nil else {
-            throw APIClientError.invalidBaseURL
-        }
-        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
-        comps.path = basePath + path
-        comps.query = nil
-        comps.fragment = nil
-        guard let url = comps.url else {
-            throw APIClientError.invalidBaseURL
-        }
-        return url
-    }
-}
-
-private final class OutboxReplayDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-    private let expectedBaseURL: URL
-    private let pinnedDigest: Data?
-    private let lock = NSLock()
-    private var trustError: String?
-
-    init(expectedBaseURL: URL, pinnedDigest: Data?) {
-        self.expectedBaseURL = expectedBaseURL
-        self.pinnedDigest = pinnedDigest
-    }
-
-    func takeTrustError() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        let err = trustError
-        trustError = nil
-        return err
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let originalURL = task.originalRequest?.url,
-              let targetURL = request.url,
-              Self.isSameOrigin(originalURL, targetURL) else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        handleChallenge(challenge, completionHandler: completionHandler)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        handleChallenge(challenge, completionHandler: completionHandler)
-    }
-
-    private func handleChallenge(
-        _ challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let serverTrust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        guard let pinnedDigest else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        let chain = (SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate]) ?? []
-        guard let leaf = chain.first,
-              let actualDigest = CertificateSPKI.digest(for: leaf) else {
-            let msg = "Unable to extract server certificate SPKI for \(expectedBaseURL.host ?? "server")"
-            lock.lock()
-            trustError = msg
-            lock.unlock()
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        if actualDigest == pinnedDigest {
-            completionHandler(.useCredential, URLCredential(trust: serverTrust))
-        } else {
-            let msg = "Server certificate SPKI mismatch for \(expectedBaseURL.host ?? "server")"
-            lock.lock()
-            trustError = msg
-            lock.unlock()
-            completionHandler(.cancelAuthenticationChallenge, nil)
-        }
-    }
-
-    private static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
-        guard let ca = URLComponents(url: a, resolvingAgainstBaseURL: false),
-              let cb = URLComponents(url: b, resolvingAgainstBaseURL: false),
-              let sa = ca.scheme?.lowercased(),
-              let sb = cb.scheme?.lowercased(),
-              sa == "https",
-              sb == "https",
-              let ha = ca.host?.lowercased(),
-              let hb = cb.host?.lowercased(),
-              !ha.isEmpty, !hb.isEmpty else {
-            return false
-        }
-        return ha == hb && (ca.port ?? 443) == (cb.port ?? 443)
     }
 }

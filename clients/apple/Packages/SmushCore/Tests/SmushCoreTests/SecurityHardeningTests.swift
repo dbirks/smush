@@ -155,6 +155,8 @@ private final class SyncServerBox: @unchecked Sendable {
     var payload: DeviceSyncResponse?
     var objects: [String: Data] = [:]
     var acks: [DeviceAckRequest] = []
+    var objectFetches: [String] = []
+    var failAckStatuses: Set<DeviceAckStatus> = []
 
     func withLock<T>(_ body: (SyncServerBox) throws -> T) rethrows -> T {
         lock.lock()
@@ -220,7 +222,7 @@ final class SecurityHardeningTests: XCTestCase {
         dispatchProbeTap(instance: instance, tree: tree1)
         _ = try await waitForText(instance: instance, matching: { $0 == "err:DENIED" })
 
-        // Now send denied / allow / missing-decision entries on unchanged deployment; must remain DENIED.
+        // Now send deny / non-schema "granted" / expired "allow" / missing-decision entries; must remain DENIED.
         box.withLock { s in
             guard let existing = s.payload else { return }
             s.payload = DeviceSyncResponse(
@@ -229,9 +231,10 @@ final class SecurityHardeningTests: XCTestCase {
                 trustRoot: existing.trustRoot,
                 apps: existing.apps,
                 grants: [
-                    .object(["appId": .string(appId), "appUuid": .string(appUuid), "capability": .string("storage.local"), "decision": .string("denied")]),
-                    .object(["appId": .string(appId), "appUuid": .string(appUuid), "capability": .string("storage.local"), "decision": .string("allow")]),
-                    .object(["appId": .string(appId), "appUuid": .string(appUuid), "capability": .string("storage.local")])
+                    .object(["appId": .string(appUuid), "capability": .string("storage.local"), "decision": .string("deny")]),
+                    .object(["appId": .string(appUuid), "capability": .string("storage.local"), "decision": .string("granted")]),
+                    .object(["appId": .string(appUuid), "capability": .string("storage.local"), "decision": .string("allow"), "expiresAt": .string("2020-01-01T00:00:00Z")]),
+                    .object(["appId": .string(appUuid), "capability": .string("storage.local")])
                 ]
             )
         }
@@ -240,6 +243,32 @@ final class SecurityHardeningTests: XCTestCase {
         XCTAssertEqual(sync2?.apps.first?.status, .upToDate(generation: 1))
         dispatchProbeTap(instance: instance, tree: try XCTUnwrap(instance.tree))
         _ = try await waitForText(instance: instance, matching: { $0 == "err:DENIED" })
+
+        // Verify CapabilityBroker.AppContext defaults to no grants (fail-closed) and parseGrants enforces allow/deny/expiresAt/appId UUID.
+        let defaultCtx = CapabilityBroker.AppContext(appId: "dev.smush.defaultdeny")
+        XCTAssertTrue(defaultCtx.grantedCapabilities.isEmpty)
+        let defaultBroker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("default-broker", isDirectory: true))
+        let deniedDefault = await defaultBroker.handle(
+            BridgeRequest(requestId: "def-1", method: "storage.get", args: ["key": "k"]),
+            context: defaultCtx
+        )
+        XCTAssertFalse(deniedDefault.ok)
+        XCTAssertEqual(deniedDefault.error?.code, .DENIED)
+
+        let fixedNow = Date(timeIntervalSince1970: 1_764_720_000) // 2025-12-03T00:00:00Z
+        let parsed = SyncService.parseGrants(
+            from: [
+                .object(["appId": .string(appUuid), "capability": .string("storage.local"), "decision": .string("allow"), "expiresAt": .null]),
+                .object(["appId": .string(appUuid), "capability": .string("ai.chat"), "decision": .string("allow"), "expiresAt": .string("2099-01-01T00:00:00Z")]),
+                .object(["appId": .string(appUuid), "capability": .string("haptics"), "decision": .string("allow"), "expiresAt": .string("2025-12-03T00:00:00Z")]),
+                .object(["appId": .string(appUuid), "capability": .string("outbox"), "decision": .string("allow")]),
+                .object(["appId": .string(appUuid), "capability": .string("outbox"), "decision": .string("deny")])
+            ],
+            appId: appId,
+            appUuid: appUuid,
+            now: fixedNow
+        )
+        XCTAssertEqual(parsed, ["ai.chat", "storage.local"])
 
         instance.stop()
     }
@@ -279,10 +308,9 @@ final class SecurityHardeningTests: XCTestCase {
             ],
             grants: [
                 .object([
-                    "appId": .string(appId),
-                    "appUuid": .string(appUuid),
+                    "appId": .string(appUuid),
                     "capability": .string("storage.local"),
-                    "decision": .string("granted")
+                    "decision": .string("allow")
                 ])
             ]
         )
@@ -373,10 +401,9 @@ final class SecurityHardeningTests: XCTestCase {
             ],
             grants: [
                 .object([
-                    "appId": .string(appId),
-                    "appUuid": .string(appUuid),
+                    "appId": .string(appUuid),
                     "capability": .string("storage.local"),
-                    "decision": .string("granted")
+                    "decision": .string("allow")
                 ])
             ]
         )
@@ -483,23 +510,33 @@ final class SecurityHardeningTests: XCTestCase {
         let trustB = try makeSecTrust(certificate: certB, host: "smush.local")
 
         let baseURL = try XCTUnwrap(URL(string: "https://smush.local:8443"))
-        let apiClient = APIClient()
 
-        // Pairing bootstrap captures pinA on first handshake and pins it for the origin.
-        try apiClient.beginPairingBootstrap(for: baseURL, expectedPin: nil)
-        let firstEval = apiClient.evaluateServerTrust(trustA, host: "smush.local", port: 8443)
+        // 1. Pairing without SPKI pin must reject an untrusted self-signed chain via platform trust evaluation.
+        let defaultClient = APIClient()
+        try defaultClient.beginPairingBootstrap(for: baseURL, expectedPin: nil)
+        let untrustedEval = defaultClient.evaluateServerTrust(trustA, host: "smush.local", port: 8443)
+        if case .reject(let reason) = untrustedEval {
+            XCTAssertTrue(reason.contains("platform trust"))
+        } else {
+            XCTFail("Expected untrusted chain rejection without explicit SPKI pin, got \(untrustedEval)")
+        }
+        XCTAssertNil(defaultClient.pinnedServerSPKI(for: baseURL))
+
+        // 2. When platform trust passes, TOFU pins the observed SPKI and rejects subsequent substituted certs.
+        let trustedChainClient = APIClient(platformTrustEvaluator: { _ in nil })
+        try trustedChainClient.beginPairingBootstrap(for: baseURL, expectedPin: nil)
+        let firstEval = trustedChainClient.evaluateServerTrust(trustA, host: "smush.local", port: 8443)
         XCTAssertEqual(firstEval, .allow(observedPin: pinA))
-        XCTAssertEqual(apiClient.pinnedServerSPKI(for: baseURL), pinA)
+        XCTAssertEqual(trustedChainClient.pinnedServerSPKI(for: baseURL), pinA)
 
-        // Subsequent handshake with substituted certificate B must be rejected.
-        let wrongEval = apiClient.evaluateServerTrust(trustB, host: "smush.local", port: 8443)
+        let wrongEval = trustedChainClient.evaluateServerTrust(trustB, host: "smush.local", port: 8443)
         if case .reject(let reason) = wrongEval {
             XCTAssertTrue(reason.contains("mismatch"))
         } else {
             XCTFail("Expected SPKI mismatch rejection, got \(wrongEval)")
         }
 
-        // Explicit pre-pinning also rejects wrong certificate immediately.
+        // 3. Explicit pre-pinning allows a self-signed cert matching the pin and rejects wrong certificates.
         let strictClient = APIClient()
         try strictClient.pinServerSPKI(pinA, for: baseURL)
         XCTAssertEqual(strictClient.evaluateServerTrust(trustA, host: "smush.local", port: 8443), .allow(observedPin: pinA))
@@ -551,8 +588,28 @@ final class SecurityHardeningTests: XCTestCase {
         let r1 = await controller.performSync()
         XCTAssertEqual(r1?.apps.first?.status, .activated(generation: 1))
 
-        // Rotate key1 -> key2 with valid old-key-signed statement and release signed by key2.
+        // Verify schema-compliant trustRotations string-statement wire decoding.
         let rotStmt = try makeRotationStatement(oldKey: key1, newKey: key2, notBefore: "2026-12-03T00:05:00Z")
+        let rotSyncWire: [String: Any] = [
+            "protocol": 1,
+            "serverId": "srv-1",
+            "serverTime": "2026-12-03T00:06:00Z",
+            "trustRoot": [
+                ["keyId": trust1.keyId, "publicKey": trust1.publicKey, "status": "retired"],
+                ["keyId": ReleaseVerifier.keyId(for: key2.publicKey), "publicKey": key2.publicKey.rawRepresentation.base64EncodedString(), "status": "active"]
+            ],
+            "trustRotations": [
+                ["statement": String(decoding: rotStmt.statementBytes, as: UTF8.self), "signature": rotStmt.signature]
+            ],
+            "apps": [],
+            "grants": [],
+            "configVersion": 0
+        ]
+        let wireData = try JSONSerialization.data(withJSONObject: rotSyncWire)
+        let decodedWireSync = try JSONDecoder().decode(DeviceSyncResponse.self, from: wireData)
+        XCTAssertEqual(decodedWireSync.rotations.count, 1)
+
+        // Rotate key1 -> key2 with valid old-key-signed statement and release signed by key2.
         box.withLock { s in
             s.payload = DeviceSyncResponse(
                 serverId: "srv-1",
@@ -574,7 +631,7 @@ final class SecurityHardeningTests: XCTestCase {
         let r2 = await controller.performSync()
         XCTAssertEqual(r2?.apps.first?.status, .activated(generation: 2))
 
-        // Unauthenticated rogue key in trustRoot without rotation statement must be rejected.
+        // Unauthenticated rogue key in trustRoot without rotation statement must fail verification and roll back to gen 2.
         box.withLock { s in
             s.payload = DeviceSyncResponse(
                 serverId: "srv-1",
@@ -593,11 +650,376 @@ final class SecurityHardeningTests: XCTestCase {
             )
         }
         let r3 = await controller.performSync()
-        if case .failed = r3?.apps.first?.status {
-            // Expected untrusted key failure
+        if case .rolledBack(let failedGen, let activeGen, _) = r3?.apps.first?.status {
+            XCTAssertEqual(failedGen, 3)
+            XCTAssertEqual(activeGen, 2)
         } else {
-            XCTFail("Expected rogue key release to fail verification, got \(String(describing: r3))")
+            XCTFail("Expected rogue key release to roll back to gen 2, got \(String(describing: r3))")
         }
+        let cacheState = try await controller.releaseCache.state(for: appId)
+        XCTAssertEqual(cacheState.currentGeneration, 2)
+        XCTAssertNotNil(cacheState.failedGenerations[3])
+        controller.instance(for: appId).stop()
+    }
+
+    // MARK: - NATIVE-012: SyncService Rollback, Pre-Verify / Post-Stage Failures & Lifecycle Ordering
+
+    @MainActor
+    func testPermanentStagingFailureSkipsRepeatedDownloadAndReportsFailedGeneration() async throws {
+        let appId = "dev.smush.sync.skip"
+        let appUuid = "11111111-2222-4333-8444-555555555555"
+        let signer = Curve25519.Signing.PrivateKey()
+        let trustKey = makeTrustKey(for: signer.publicKey)
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+        let expectedGen2 = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} };".utf8)
+        let expectedGen2Hash = "sha256:" + expectedGen2.sha256Hex()
+        let badGen2 = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} }!".utf8)
+
+        let rel1 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 1, entryData: goodData, signer: signer)
+        let rel2 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 2, entryData: expectedGen2, signer: signer)
+
+        let box = SyncServerBox()
+        box.objects[goodHash] = goodData
+        box.objects[expectedGen2Hash] = badGen2
+        box.payload = DeviceSyncResponse(
+            serverId: "srv-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: appUuid,
+                    appId: appId,
+                    name: "Skip",
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        let tempRoot = makeTempDir("sync-skip-perm")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let controller = try await makePairedController(tempRoot: tempRoot, trustKey: trustKey, serverBox: box)
+        let r1 = await controller.performSync()
+        XCTAssertEqual(r1?.apps.first?.status, .activated(generation: 1))
+
+        // Sequence 2, Gen 2 fails object hash verification.
+        box.withLock { s in
+            s.acks.removeAll()
+            s.objectFetches.removeAll()
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "Skip",
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: expectedGen2Hash, bytes: Int64(expectedGen2.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+
+        let r2 = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, _) = r2?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected rollback to gen 1, got \(String(describing: r2))")
+        }
+        let acksAfterFail = box.withLock { $0.acks }
+        XCTAssertEqual(acksAfterFail.map(\.status), [.downloading, .failed, .rolledBack])
+        XCTAssertEqual(acksAfterFail[1].observedGeneration, 2)
+        XCTAssertEqual(acksAfterFail[2].observedGeneration, 1)
+        XCTAssertEqual(box.withLock { $0.objectFetches }, [expectedGen2Hash])
+
+        // Subsequent sync with the same (sequence: 2, desiredGeneration: 2) must skip re-download and re-ack.
+        box.withLock { s in
+            s.acks.removeAll()
+            s.objectFetches.removeAll()
+        }
+        let r3 = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, _) = r3?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected cached rolledBack status without re-download, got \(String(describing: r3))")
+        }
+        XCTAssertTrue(box.withLock { $0.objectFetches.isEmpty })
+        XCTAssertTrue(box.withLock { $0.acks.isEmpty })
+        controller.instance(for: appId).stop()
+    }
+
+    @MainActor
+    func testBootRollbackAckFailureAndPostStageRestorePreserveFailedReason() async throws {
+        let appId = "dev.smush.sync.ackfail"
+        let appUuid = "11111111-2222-4333-8444-666666666666"
+        let signer = Curve25519.Signing.PrivateKey()
+        let trustKey = makeTrustKey(for: signer.publicKey)
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+        let silentData = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} };".utf8)
+        let silentHash = "sha256:" + silentData.sha256Hex()
+
+        let rel1 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 1, entryData: goodData, signer: signer)
+        let rel2 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 2, entryData: silentData, signer: signer)
+
+        let box = SyncServerBox()
+        box.objects[goodHash] = goodData
+        box.objects[silentHash] = silentData
+        box.payload = DeviceSyncResponse(
+            serverId: "srv-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: appUuid,
+                    appId: appId,
+                    name: "AckFail",
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        let tempRoot = makeTempDir("sync-ackfail")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let controller = try await makePairedController(
+            tempRoot: tempRoot,
+            trustKey: trustKey,
+            serverBox: box,
+            bootTimeout: .milliseconds(200)
+        )
+        _ = await controller.performSync()
+
+        // Gen 2 times out during boot, and /device/ack fails with 503 on .rolledBack.
+        box.withLock { s in
+            s.failAckStatuses = [.rolledBack]
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "AckFail",
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: silentHash, bytes: Int64(silentData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+        let report2 = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, let reason) = report2?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+            XCTAssertTrue(reason.contains("timeout") || reason.contains("Boot"))
+        } else {
+            XCTFail("Expected rolledBack outcome despite ack failure, got \(String(describing: report2))")
+        }
+        let stateAfterBootRollback = try await controller.releaseCache.state(for: appId)
+        XCTAssertEqual(stateAfterBootRollback.currentGeneration, 1)
+        let savedReason = try XCTUnwrap(stateAfterBootRollback.failedGenerations[2])
+        XCTAssertFalse(savedReason.contains("503"), "Ack failure must not overwrite failedGenerations[2]")
+
+        // Also verify restoreActiveGenerationAfterStagingFailure rolls back even if stageAndActivate already set currentGeneration = failedGeneration.
+        let rel3 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 3, entryData: goodData, signer: signer)
+        try await controller.releaseCache.stageAndActivate(
+            signedRelease: rel3,
+            objects: [goodHash: goodData],
+            trustedKeys: [trustKey.keyId: signer.publicKey],
+            expectedTarget: "watchos",
+            sequence: 3,
+            appUuid: appUuid
+        )
+        let restored = try await controller.releaseCache.restoreActiveGenerationAfterStagingFailure(
+            appId: appId,
+            failedGeneration: 3,
+            failureReason: "post-stage boot error",
+            sequence: 3,
+            into: controller.instance(for: appId),
+            profile: .watch,
+            serverId: "srv-1",
+            trustedKeys: [trustKey.keyId: signer.publicKey]
+        )
+        XCTAssertEqual(restored?.manifest.generation, 1)
+        let finalState = try await controller.releaseCache.state(for: appId)
+        XCTAssertEqual(finalState.currentGeneration, 1)
+        XCTAssertEqual(finalState.failedGenerations[3], "post-stage boot error")
+        controller.instance(for: appId).stop()
+    }
+
+    @MainActor
+    func testAppInstanceLoadAndSuspendLifecycleDoNotRace() async throws {
+        let js = """
+        (function () {
+          var events = [];
+          function commit() {
+            __smushHost.post(JSON.stringify({
+              type: "ui.commit",
+              protocol: 1,
+              instanceId: "inst-lc",
+              revision: events.length + 1,
+              root: {
+                id: "s1",
+                type: "Screen",
+                props: { title: "LC" },
+                children: [
+                  {
+                    id: "v1",
+                    type: "VStack",
+                    props: {},
+                    children: [
+                      { id: "t1", type: "Text", props: { text: events.join(",") }, children: [] }
+                    ]
+                  }
+                ]
+              }
+            }));
+          }
+          globalThis.__smushGuest = {
+            start: function () {
+              events.push("start");
+              commit();
+            },
+            receive: function (json) {
+              var msg = JSON.parse(json);
+              if (msg.type === "lifecycle") {
+                events.push(msg.phase);
+                commit();
+              }
+            }
+          };
+        })();
+        """
+        let instance = AppInstance()
+        instance.load(
+            bundleSource: js,
+            filename: "lc.js",
+            context: CapabilityBroker.AppContext(appId: "dev.smush.lc"),
+            profile: .watch
+        )
+        // Immediately suspend without sleeping; sendLifecycle must await startup completion.
+        instance.sendLifecycle(.suspend)
+
+        _ = try await waitForText(instance: instance, matching: { $0 == "start,suspend" })
+        instance.stop()
+    }
+
+    @MainActor
+    func testPreVerifyManifestMismatchAndFirstInstallFailureSkipOnRepeatSync() async throws {
+        let appId = "dev.smush.sync.preverify"
+        let appUuid = "11111111-2222-4333-8444-777777777777"
+        let wrongUuid = "11111111-2222-4333-8444-888888888888"
+        let signer = Curve25519.Signing.PrivateKey()
+        let trustKey = makeTrustKey(for: signer.publicKey)
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+
+        // First-ever install with mismatched manifest appUuid must fail and skip re-ack on repeat sync.
+        let relBadUuid = try makeSignedRelease(appId: appId, appUuid: wrongUuid, generation: 1, entryData: goodData, signer: signer)
+        let box = SyncServerBox()
+        box.objects[goodHash] = goodData
+        box.payload = DeviceSyncResponse(
+            serverId: "srv-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: appUuid,
+                    appId: appId,
+                    name: "PreVerify",
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1),
+                    release: relBadUuid,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        let tempRoot = makeTempDir("sync-preverify")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let controller = try await makePairedController(tempRoot: tempRoot, trustKey: trustKey, serverBox: box)
+
+        let r1 = await controller.performSync()
+        if case .failed = r1?.apps.first?.status {
+            // Expected pre-verify appUuid mismatch
+        } else {
+            XCTFail("Expected .failed on first install appUuid mismatch, got \(String(describing: r1))")
+        }
+        XCTAssertEqual(box.withLock { $0.acks.map(\.status) }, [.downloading, .failed])
+        XCTAssertEqual(box.withLock { $0.acks.last?.observedGeneration }, 1)
+
+        // Repeat sync with same (sequence: 1, desiredGeneration: 1) skips re-ack.
+        box.withLock { $0.acks.removeAll() }
+        let r1Repeat = await controller.performSync()
+        if case .failed = r1Repeat?.apps.first?.status {
+            // Expected cached failure
+        } else {
+            XCTFail("Expected cached .failed on repeat sync, got \(String(describing: r1Repeat))")
+        }
+        XCTAssertTrue(box.withLock { $0.acks.isEmpty })
+
+        // Install valid gen 1 at sequence 2, then send gen 2 with mismatched generation at sequence 3 -> must roll back to gen 1.
+        let rel1 = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 1, entryData: goodData, signer: signer)
+        box.withLock { s in
+            s.acks.removeAll()
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "PreVerify",
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 1),
+                        release: rel1,
+                        objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+        let r2 = await controller.performSync()
+        XCTAssertEqual(r2?.apps.first?.status, .activated(generation: 1))
+
+        let relWrongGen = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 99, entryData: goodData, signer: signer)
+        box.withLock { s in
+            s.acks.removeAll()
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:02:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: appUuid,
+                        appId: appId,
+                        name: "PreVerify",
+                        deployment: DeviceSyncDeployment(sequence: 3, desiredGeneration: 2),
+                        release: relWrongGen,
+                        objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+        let r3 = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, _) = r3?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected rollback to gen 1 on pre-verify generation mismatch, got \(String(describing: r3))")
+        }
+        let r3Acks = box.withLock { $0.acks }
+        XCTAssertEqual(r3Acks.map(\.status), [.downloading, .failed, .rolledBack])
+        XCTAssertEqual(r3Acks[1].observedGeneration, 2)
+        XCTAssertEqual(r3Acks[2].observedGeneration, 1)
         controller.instance(for: appId).stop()
     }
 
@@ -940,7 +1362,17 @@ final class SecurityHardeningTests: XCTestCase {
             }
             if method == "POST", path == "/api/v1/device/ack" {
                 let ack = try JSONDecoder().decode(DeviceAckRequest.self, from: Self.readBody(from: request))
-                serverBox.withLock { $0.acks.append(ack) }
+                let shouldFail = serverBox.withLock { s -> Bool in
+                    s.acks.append(ack)
+                    return s.failAckStatuses.contains(ack.status)
+                }
+                if shouldFail {
+                    let errData = try JSONSerialization.data(withJSONObject: [
+                        "error": ["code": "UNAVAILABLE", "message": "ack unavailable", "retryable": true]
+                    ])
+                    let resp = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]))
+                    return (resp, errData)
+                }
                 let data = try JSONSerialization.data(withJSONObject: ["status": ack.status.rawValue])
                 let resp = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]))
                 return (resp, data)
@@ -948,6 +1380,7 @@ final class SecurityHardeningTests: XCTestCase {
             if method == "GET", path.hasPrefix("/api/v1/objects/") {
                 let rawHash = String(path.dropFirst("/api/v1/objects/".count))
                 let hash = rawHash.removingPercentEncoding ?? rawHash
+                serverBox.withLock { $0.objectFetches.append(hash) }
                 if let obj = serverBox.withLock({ $0.objects[hash] }) {
                     let resp = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream"]))
                     return (resp, obj)

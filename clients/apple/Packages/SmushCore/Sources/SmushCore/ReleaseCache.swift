@@ -607,6 +607,7 @@ public actor ReleaseCache {
         into instance: AppInstance,
         profile: TreeProfile,
         deviceId: String = "local-device",
+        serverId: String? = nil,
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
         trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
     ) async throws -> CachedRelease? {
@@ -615,6 +616,7 @@ public actor ReleaseCache {
             into: instance,
             profile: profile,
             deviceId: deviceId,
+            serverId: serverId,
             bootTimeout: bootTimeout,
             trustedKeys: trustedKeys
         )
@@ -629,6 +631,7 @@ public actor ReleaseCache {
         into instance: AppInstance,
         profile: TreeProfile,
         deviceId: String = "local-device",
+        serverId: String? = nil,
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
         trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
     ) async throws -> BootReport {
@@ -656,7 +659,9 @@ public actor ReleaseCache {
             appId: appId,
             deviceId: deviceId,
             generation: generation,
-            grantedCapabilities: granted
+            grantedCapabilities: granted,
+            serverId: serverId,
+            appUuid: candidate.appUuid
         )
 
         let outcome: BootWatchdogOutcome = await withTaskGroup(of: BootWatchdogOutcome.self) { group in
@@ -733,7 +738,9 @@ public actor ReleaseCache {
                     appId: appId,
                     deviceId: deviceId,
                     generation: fallbackGen,
-                    grantedCapabilities: fallbackGranted
+                    grantedCapabilities: fallbackGranted,
+                    serverId: serverId,
+                    appUuid: fallback.appUuid
                 )
                 await MainActor.run {
                     instance.load(
@@ -755,6 +762,39 @@ public actor ReleaseCache {
         }
     }
 
+    public func recordPermanentFailure(
+        appId: String,
+        failedGeneration: Int,
+        failureReason: String,
+        sequence: Int? = nil,
+        appUuid: String? = nil,
+        displayName: String? = nil,
+        isLauncher: Bool? = nil
+    ) throws {
+        let appDir = try validatedAppDirectory(appId)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        var state = try loadState(in: appDir)
+        if let appUuid, !appUuid.isEmpty {
+            state.appUuid = appUuid
+        }
+        if let displayName, !displayName.isEmpty {
+            state.displayName = displayName
+        }
+        if let isLauncher {
+            state.isLauncher = isLauncher
+        }
+        state.failedGenerations[failedGeneration] = failureReason
+        if let sequence {
+            state.highestSeenSequence = max(state.highestSeenSequence, sequence)
+        }
+        if state.currentGeneration == failedGeneration {
+            state.currentGeneration = state.previousGeneration
+            state.previousGeneration = nil
+            state.bootAttempt = nil
+        }
+        try saveState(state, in: appDir)
+    }
+
     /// Restores and verifies the currently cached active generation when staging/download of a newer
     /// generation fails before activation, ensuring the running `AppInstance` stays on the verified release.
     public func restoreActiveGenerationAfterStagingFailure(
@@ -766,10 +806,25 @@ public actor ReleaseCache {
         into instance: AppInstance,
         profile: TreeProfile,
         deviceId: String = "local-device",
+        serverId: String? = nil,
         trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
     ) async throws -> CachedRelease? {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
+        if state.currentGeneration == failedGeneration {
+            state.currentGeneration = state.previousGeneration
+            state.previousGeneration = nil
+            state.bootAttempt = nil
+        }
+        if recordFailure {
+            state.failedGenerations[failedGeneration] = failureReason
+            if let sequence {
+                state.highestSeenSequence = max(state.highestSeenSequence, sequence)
+            }
+        }
+        if state.currentGeneration != nil || recordFailure {
+            try saveState(state, in: appDir)
+        }
         guard let activeGen = state.currentGeneration, activeGen != failedGeneration else {
             return nil
         }
@@ -792,14 +847,6 @@ public actor ReleaseCache {
             return nil
         }
 
-        if recordFailure {
-            state.failedGenerations[failedGeneration] = failureReason
-            if let sequence {
-                state.highestSeenSequence = max(state.highestSeenSequence, sequence)
-            }
-            try saveState(state, in: appDir)
-        }
-
         let granted = resolvedCapabilities(for: activeRelease)
         let broker = await MainActor.run { instance.broker }
         await broker.setGrants(granted, for: appId)
@@ -820,7 +867,9 @@ public actor ReleaseCache {
                 appId: appId,
                 deviceId: deviceId,
                 generation: activeGen,
-                grantedCapabilities: granted
+                grantedCapabilities: granted,
+                serverId: serverId,
+                appUuid: activeRelease.appUuid
             )
             await MainActor.run {
                 instance.load(

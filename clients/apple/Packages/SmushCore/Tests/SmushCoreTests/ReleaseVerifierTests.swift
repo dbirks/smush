@@ -171,6 +171,16 @@ final class ReleaseVerifierTests: XCTestCase {
         let mismatchedSig = try key1.signature(for: mismatchedBytes).base64EncodedString()
         let mismatchedStmt = RotationStatement(statementBytes: mismatchedBytes, signature: mismatchedSig)
         XCTAssertThrowsError(try ReleaseVerifier.applyRotationChain([mismatchedStmt], to: pinnedInitial))
+
+        // Future notBefore timestamp must be rejected.
+        let futureStmt = try makeRotationStatement(oldKey: key1, newKey: key2, notBefore: "2099-01-01T00:00:00Z")
+        XCTAssertThrowsError(try ReleaseVerifier.applyRotationChain([futureStmt], to: pinnedInitial)) { err in
+            if case ReleaseVerificationError.invalidRotationStatement(let msg) = err {
+                XCTAssertTrue(msg.contains("future"))
+            } else {
+                XCTFail("Expected invalidRotationStatement for future notBefore, got \(err)")
+            }
+        }
         _ = id2
     }
 

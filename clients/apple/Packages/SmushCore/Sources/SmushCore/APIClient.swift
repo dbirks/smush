@@ -259,6 +259,7 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         case serverId
         case serverTime
         case trustRoot
+        case trustRotations
         case rotations
         case rotationStatements
         case apps
@@ -292,7 +293,9 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         self.serverId = try c.decode(String.self, forKey: .serverId)
         self.serverTime = try c.decode(String.self, forKey: .serverTime)
         self.trustRoot = try c.decodeIfPresent([TrustKey].self, forKey: .trustRoot) ?? []
-        if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .rotations) {
+        if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .trustRotations) {
+            self.rotations = r
+        } else if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .rotations) {
             self.rotations = r
         } else if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .rotationStatements) {
             self.rotations = r
@@ -311,7 +314,7 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         try c.encode(serverTime, forKey: .serverTime)
         try c.encode(trustRoot, forKey: .trustRoot)
         if !rotations.isEmpty {
-            try c.encode(rotations, forKey: .rotations)
+            try c.encode(rotations, forKey: .trustRotations)
         }
         try c.encode(apps, forKey: .apps)
         try c.encode(grants, forKey: .grants)
@@ -539,11 +542,16 @@ private final class APIClientState: @unchecked Sendable {
     static let maxClockSkewSeconds: TimeInterval = 300
 
     private let lock = NSLock()
+    private let platformTrustEvaluator: @Sendable (SecTrust) -> String?
     private var pinnedDigests: [String: Data] = [:]
     private var bootstrapOrigins: Set<String> = []
     private var lastTrustErrors: [String: String] = [:]
     private var clockOffsetSeconds: TimeInterval = 0
     private var latestNonces: [String: String] = [:]
+
+    init(platformTrustEvaluator: @escaping @Sendable (SecTrust) -> String?) {
+        self.platformTrustEvaluator = platformTrustEvaluator
+    }
 
     func originKey(for url: URL) -> String? {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -657,14 +665,24 @@ private final class APIClientState: @unchecked Sendable {
             }
         }
 
-        if bootstrapOrigins.remove(origin) != nil {
+        let isBootstrapping = bootstrapOrigins.remove(origin) != nil
+        lock.unlock()
+
+        if isBootstrapping {
+            if let trustFailure = platformTrustEvaluator(trust) {
+                let msg = "Server certificate failed platform trust evaluation for \(host): \(trustFailure)"
+                lock.lock()
+                lastTrustErrors[origin] = msg
+                lock.unlock()
+                return .reject(msg)
+            }
+            lock.lock()
             pinnedDigests[origin] = actualDigest
             lastTrustErrors.removeValue(forKey: origin)
             lock.unlock()
             return .allow(observedPin: actualPin)
         }
 
-        lock.unlock()
         return .performDefaultHandling
     }
 
@@ -891,14 +909,23 @@ public final class APIClient: @unchecked Sendable {
 
     public init(
         configuration: URLSessionConfiguration = .ephemeral,
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        platformTrustEvaluator: @escaping @Sendable (SecTrust) -> String? = APIClient.defaultPlatformTrustEvaluator
     ) {
-        let state = APIClientState()
+        let state = APIClientState(platformTrustEvaluator: platformTrustEvaluator)
         let delegate = APIClientDelegate(state: state)
         self.state = state
         self.delegate = delegate
         self.nowProvider = nowProvider
         self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    public static func defaultPlatformTrustEvaluator(_ trust: SecTrust) -> String? {
+        var cfError: CFError?
+        guard SecTrustEvaluateWithError(trust, &cfError) else {
+            return (cfError as Error?)?.localizedDescription ?? "Platform TLS certificate trust evaluation failed"
+        }
+        return nil
     }
 
     deinit {
@@ -1122,6 +1149,39 @@ public final class APIClient: @unchecked Sendable {
         return data
     }
 
+    func sendAuthenticatedDPoPRequest(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        baseURL: URL,
+        key: DeviceKey,
+        accessToken: String,
+        idempotencyKey: String? = nil,
+        body: Data? = nil
+    ) async throws {
+        let url = try endpointURL(baseURL: baseURL, path: path, queryItems: queryItems)
+        let (data, http) = try await executeWithDPoP(
+            method: method,
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            if let idempotencyKey {
+                req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+            }
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = body
+            }
+            return req
+        }
+        try validateHTTP(http, data: data)
+    }
+
     private func executeWithDPoP(
         method: String,
         url: URL,
@@ -1177,7 +1237,7 @@ public final class APIClient: @unchecked Sendable {
         return (data, http)
     }
 
-    private func endpointURL(baseURL: URL, path: String) throws -> URL {
+    private func endpointURL(baseURL: URL, path: String, queryItems: [URLQueryItem] = []) throws -> URL {
         guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               let scheme = comps.scheme?.lowercased(),
               let host = comps.host, !host.isEmpty else {
@@ -1191,7 +1251,7 @@ public final class APIClient: @unchecked Sendable {
         }
         let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
         comps.path = basePath + path
-        comps.query = nil
+        comps.queryItems = queryItems.isEmpty ? nil : queryItems
         comps.fragment = nil
         guard let url = comps.url else {
             throw APIClientError.invalidBaseURL

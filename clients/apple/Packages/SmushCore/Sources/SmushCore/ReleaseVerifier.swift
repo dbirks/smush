@@ -83,7 +83,8 @@ public enum ReleaseVerifier {
     /// Rejects the entire chain if any statement fails signature, key-ID, schema, or timestamp checks.
     public static func applyRotationChain(
         _ statements: [RotationStatement],
-        to pinnedKeys: [TrustKey]
+        to pinnedKeys: [TrustKey],
+        now: Date = Date()
     ) throws -> [TrustKey] {
         guard !statements.isEmpty else {
             return pinnedKeys
@@ -135,8 +136,11 @@ public enum ReleaseVerifier {
             guard payload.newKeyId != payload.previousKeyId else {
                 throw ReleaseVerificationError.invalidRotationStatement("newKeyId must differ from previousKeyId")
             }
-            guard isValidRFC3339Timestamp(payload.notBefore) else {
+            guard let notBeforeDate = parseRFC3339Timestamp(payload.notBefore) else {
                 throw ReleaseVerificationError.invalidRotationStatement("invalid notBefore timestamp '\(payload.notBefore)'")
+            }
+            guard notBeforeDate <= now else {
+                throw ReleaseVerificationError.invalidRotationStatement("rotation notBefore '\(payload.notBefore)' is in the future")
             }
 
             guard let previousPub = publicKeys[payload.previousKeyId] else {
@@ -191,15 +195,15 @@ public enum ReleaseVerifier {
         return orderedIds.compactMap { keysById[$0] }
     }
 
-    private static func isValidRFC3339Timestamp(_ value: String) -> Bool {
+    private static func parseRFC3339Timestamp(_ value: String) -> Date? {
         let withFrac = ISO8601DateFormatter()
         withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if withFrac.date(from: value) != nil {
-            return true
+        if let date = withFrac.date(from: value) {
+            return date
         }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: value) != nil
+        return plain.date(from: value)
     }
 
     /// Verifies the detached Ed25519 signature over the raw UTF-8 bytes of `signedRelease.manifest`
