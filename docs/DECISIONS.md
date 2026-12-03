@@ -36,13 +36,18 @@ implemented with go-jose for JOSE primitives. Labelled "restricted first-party p
 Status: accepted. typescript-eslint 8.74 supports TS < 6.1. Revisit when it supports 7.x.
 
 ## ADR-0009 Build containment trusts only the project, the SDK kit and first-party @smush packages
-Status: accepted. Context: M2-001 requires every bundled file to resolve inside the authorized project, but in the monorepo
+Status: amended (2026-12-03, see the amendment at the end of this ADR). Context: M2-001 requires every bundled file to resolve inside the authorized project, but in the monorepo
 `examples/*/node_modules/@smush/*` are pnpm workspace symlinks to `packages/*`, and outside it the local SDK kit is unpacked into
 `vendor/smush-sdk`. Decision: trusted roots are the project root, the SDK kit dir, and the real path of `node_modules/@smush/<name>` for
 `<name>` in {sdk, ui, react, runtime, protocol} whose `package.json` name matches. Everything else outside the project is rejected;
 `@smush/testing` is never trusted (M2-003). Consequences: examples build in-repo and out-of-repo the same way; a malicious package cannot
 pose as first-party by directory name alone because the package name is checked, but a tampered first-party package on disk is trusted
 (lockfile integrity, M2-002, is the control for that).
+Amendment: the trusted-workspace-symlink root was not implemented. Containment trusts only the project directory and
+`vendor/smush-sdk`; pnpm workspace links that resolve to `packages/*` are rejected. Apps (including the examples, for end-to-end checks)
+are built the supported way: `smush sdk pack` → `smush sdk install --kit` → `pnpm install --ignore-workspace` → build, which keeps
+every input inside the project (verified on 7d4430a with Hello/Counter/Idea Inbox). Content integrity of installed packages remains
+M2-002/RR-003.
 
 ## ADR-0010 Secret reflection by an upstream service is a bounded, accepted residual risk
 Status: accepted. Context: M7-002 — an approved upstream that echoes request headers could return an injected vault secret to app JS.
@@ -51,3 +56,22 @@ credential-bearing response headers (ea7237a). Arbitrary transformations of the 
 re-encoding) cannot be detected generically and are accepted: the administrator chooses which origins receive which secret, and a
 secret should only be attached to origins trusted not to reflect it. Consequences: documented in THREAT-MODEL residual risks; revisit if
 a typed-adapter mechanism (response schema allowlist per connection) is added.
+
+## ADR-0011 Apple signing path: owner-run personal or team signing outside CI; CI never signs
+Status: accepted. Context: P-09/M0 require a decided signing path; the repo is public and CI must hold no signing secrets.
+Decision: GitHub Actions builds and tests the watchOS and iOS targets with `CODE_SIGNING_ALLOWED=NO` on hosted macOS simulators only.
+Device builds are signed by the owner on their own Mac (Xcode automatic signing with their Apple Developer team, bundle ids from
+`clients/apple/project.yml` or local overrides) following docs/RELEASE-CHECKLIST.md §1. No certificates, profiles or App Store Connect
+keys are stored in the repository or in Actions secrets, and nothing is published (P-18). Consequences: physical Apple Watch/iPhone
+evidence (AC-04/05/10/21/22 device halves) stays "blocked: owner hardware + signing" until the owner runs the checklist; simulator
+evidence is recorded separately and never presented as device evidence.
+
+## ADR-0012 Direct LAN test plan: HTTPS with a locally trusted CA and an out-of-band SPKI pin
+Status: accepted. Context: AC-05/M0 need a plan for watch and phone to reach a self-hosted server on a home LAN without a cloud relay.
+Decision: the server listens on a LAN address with TLS (`smush serve --listen <LAN_IP>:8443 --tls-cert … --tls-key …`, `public_url`
+in config); clients keep ATS/cleartext disabled. The owner installs and trusts a local CA root on iPhone and Watch (Android: user CA
+for the debug build only). Pairing uses the phrase or the QR payload `smush://pair?v=1&url=…&spki=…` (AC-22), whose SPKI pin is checked
+on first contact, so a wrong or intercepted LAN host is refused. Watch connectivity is tested both via the paired iPhone and on Watch
+Wi-Fi alone. Consequences: no NAT traversal, relay or public exposure in V1; the procedure is RELEASE-CHECKLIST §2 and its results are
+owner-recorded in docs/STATUS.md.
+
