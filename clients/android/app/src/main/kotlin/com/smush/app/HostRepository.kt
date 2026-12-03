@@ -3,13 +3,69 @@ package com.smush.app
 import android.content.Context
 import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 
+internal interface CredentialStorage {
+    fun read(): String?
+    fun write(value: String)
+}
+
+internal interface HostPrefs {
+    fun allKeys(): Set<String>
+    fun getString(key: String, default: String?): String?
+    fun getStringSet(key: String, default: Set<String>): Set<String>
+    fun getLong(key: String, default: Long): Long
+    fun edit(): Editor
+    interface Editor {
+        fun remove(key: String): Editor
+        fun putStringSet(key: String, values: Set<String>): Editor
+        fun commit(): Boolean
+    }
+}
+
+internal interface HostApi {
+    fun refresh(refreshToken: String): JsonObject
+    fun sync(accessToken: String): JsonObject
+    fun ack(accessToken: String, body: JsonObject): JsonObject
+    fun objectBytes(accessToken: String, hash: String, expectedBytes: Long): ByteArray
+    fun replay(accessToken: String, item: OutboxItem)
+}
+
+internal interface JsEngine : AutoCloseable {
+    fun eval(source: String): CompletableFuture<Unit>
+    fun start(): CompletableFuture<Unit>
+    fun deliver(json: String): CompletableFuture<Unit>
+}
+
+internal interface AppKeyValueStorage : KeyValueStorage, AutoCloseable {
+    fun wipe()
+}
+
+internal data class HostDeps(
+    val credentials: CredentialStorage,
+    val prefs: HostPrefs,
+    val filesDir: () -> Path,
+    val apiFactory: (server: String) -> HostApi,
+    val engineFactory: (onPost: (String) -> Unit) -> JsEngine,
+    val storageFactory: (appId: String) -> AppKeyValueStorage,
+    val outbox: () -> Outbox,
+    val generations: MutableMap<String, Long> = ConcurrentHashMap(),
+    val bootTimeoutMs: Long = 2_000L,
+)
+
 /** The trust root is pinned at enrollment, never replaced by the sync response. */
-class HostRepository(private val context: Context, private val renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) {
+class HostRepository internal constructor(
+    private val deps: HostDeps,
+    private val renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null,
+) {
+    constructor(context: Context, renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) :
+        this(defaultDeps(context), renderCandidate)
     companion object {
         internal fun parseGrants(grants: JsonArray): Map<String, Set<String>> {
             val allowed = mutableMapOf<String, MutableSet<String>>()
@@ -27,9 +83,65 @@ class HostRepository(private val context: Context, private val renderCandidate: 
             return allowed.mapValues { (id, capabilities) -> capabilities - denied[id].orEmpty() }
         }
         @Volatile private var sharedOutbox: Outbox? = null
-        private val generations = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val generations = ConcurrentHashMap<String, Long>()
         private fun outbox(context: Context): Outbox = sharedOutbox ?: synchronized(this) {
             sharedOutbox ?: Outbox(SqliteOutboxStore(context.applicationContext)).also { sharedOutbox = it }
+        }
+        internal fun defaultDeps(context: Context): HostDeps {
+            val prefs = context.getSharedPreferences("installed-apps", Context.MODE_PRIVATE)
+            val credentialStore = CredentialStore(context)
+            return HostDeps(
+                credentials = object : CredentialStorage {
+                    override fun read() = credentialStore.read()
+                    override fun write(value: String) = credentialStore.write(value)
+                },
+                prefs = object : HostPrefs {
+                    override fun allKeys(): Set<String> = prefs.all.keys
+                    override fun getString(key: String, default: String?): String? = prefs.getString(key, default)
+                    override fun getStringSet(key: String, default: Set<String>): Set<String> =
+                        prefs.getStringSet(key, default) ?: default
+                    override fun getLong(key: String, default: Long): Long = prefs.getLong(key, default)
+                    override fun edit(): HostPrefs.Editor {
+                        val editor = prefs.edit()
+                        return object : HostPrefs.Editor {
+                            override fun remove(key: String) = apply { editor.remove(key) }
+                            override fun putStringSet(key: String, values: Set<String>) =
+                                apply { editor.putStringSet(key, values) }
+                            override fun commit(): Boolean = editor.commit()
+                        }
+                    }
+                },
+                filesDir = { context.filesDir.toPath() },
+                apiFactory = { server ->
+                    val client = ApiClient(server, DeviceKey.getOrCreate("smush.device").pair)
+                    object : HostApi {
+                        override fun refresh(refreshToken: String) = client.refresh(refreshToken)
+                        override fun sync(accessToken: String) = client.sync(accessToken)
+                        override fun ack(accessToken: String, body: JsonObject) = client.ack(accessToken, body)
+                        override fun objectBytes(accessToken: String, hash: String, expectedBytes: Long) =
+                            client.objectBytes(accessToken, hash, expectedBytes)
+                        override fun replay(accessToken: String, item: OutboxItem) = client.replay(accessToken, item)
+                    }
+                },
+                engineFactory = { onPost ->
+                    val qjs = QuickJsEngine(onPost)
+                    object : JsEngine {
+                        override fun eval(source: String) = qjs.eval(source)
+                        override fun start() = qjs.start()
+                        override fun deliver(json: String) = qjs.deliver(json)
+                        override fun close() = qjs.close()
+                    }
+                },
+                storageFactory = { id ->
+                    val storage = AppStorage(context, id)
+                    object : AppKeyValueStorage, KeyValueStorage by storage {
+                        override fun wipe() = storage.wipe()
+                        override fun close() = storage.close()
+                    }
+                },
+                outbox = { outbox(context) },
+                generations = generations,
+            )
         }
     }
     private fun pairing(): OutboxPairing {
@@ -43,12 +155,13 @@ class HostRepository(private val context: Context, private val renderCandidate: 
         val signed = Json.decodeFromString<SignedRelease>(release.parent.resolve("release.json").toFile().readText())
         pinnedVerifier().verify(signed).generation.also { generations[id] = it }
     }.getOrNull()
-    fun outboxBridge(id: String) = OutboxBridge(outbox(context), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
-    private val prefs = context.getSharedPreferences("installed-apps", Context.MODE_PRIVATE)
-    private val credentials = CredentialStore(context)
+    fun outboxBridge(id: String) = OutboxBridge(deps.outbox(), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
+    private val prefs = deps.prefs
+    private val credentials = deps.credentials
+    private val generations = deps.generations
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache {
         val name = MessageDigest.getInstance("SHA-256").digest(app.toByteArray()).joinToString("") { "%02x".format(it) }
-        return ReleaseCache(context.filesDir.toPath().resolve("releases").resolve(name), verifier, appId = app)
+        return ReleaseCache(deps.filesDir().resolve("releases").resolve(name), verifier, appId = app)
     }
     private fun pinnedVerifier(): ReleaseVerifier {
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
@@ -61,7 +174,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
     }
     fun installed(): List<Pair<String, String>> {
         val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return emptyList()
-        val root = context.filesDir.toPath().resolve("releases")
+        val root = deps.filesDir().resolve("releases")
         if (!java.nio.file.Files.isDirectory(root)) return emptyList()
         return java.nio.file.Files.list(root).use { dirs ->
             dirs.iterator().asSequence().filter { java.nio.file.Files.isDirectory(it) }.map { dir ->
@@ -75,8 +188,8 @@ class HostRepository(private val context: Context, private val renderCandidate: 
     }
     fun recoverOnStartup() {
         val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return
-        val root = context.filesDir.toPath().resolve("releases")
-        prefs.all.keys.filter { it.endsWith(".name") }.forEach { key ->
+        val root = deps.filesDir().resolve("releases")
+        prefs.allKeys().filter { it.endsWith(".name") }.forEach { key ->
             val id = key.removeSuffix(".name")
             runCatching { cache(id, verifier).migrateMetadata(id, prefs.getString(key, id) ?: id) }
         }
@@ -96,15 +209,15 @@ class HostRepository(private val context: Context, private val renderCandidate: 
         val bundle = runCatching { cache(id, pinnedVerifier()).current() }.getOrNull() ?: return null
         return bundle.parent.resolve("assets").resolve(path).toFile().takeIf { it.isFile }?.readBytes()
     }
-    fun grants(id: String): Set<String> = prefs.getStringSet("$id.grants", emptySet()) ?: emptySet()
-    fun wipe(id: String) { AppStorage(context, id).use { it.wipe() } }
+    fun grants(id: String): Set<String> = prefs.getStringSet("$id.grants", emptySet())
+    fun wipe(id: String) { deps.storageFactory(id).use { it.wipe() } }
 
     @Synchronized fun sync() {
         requireNotNull(renderCandidate) { "Sync requires a candidate renderer" }
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read()) { "Pair a server first" }).jsonObject
         val initial = saved.getValue("credentials").jsonObject
         var tokens = initial
-        val api = ApiClient(saved.getValue("server").jsonPrimitive.content, DeviceKey.getOrCreate("smush.device").pair)
+        val api = deps.apiFactory(saved.getValue("server").jsonPrimitive.content)
         fun access() = tokens.getValue("accessToken").jsonPrimitive.content
         fun <T> authorized(call: (String) -> T): T = try { call(access()) } catch (e: ApiException) {
             if (e.status != 401) throw e
@@ -147,7 +260,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
         val verifier = ReleaseVerifier(rotatedKeys)
         val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()))
         val grantEditor = prefs.edit()
-        prefs.all.keys.filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
+        prefs.allKeys().filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
         for (item in response.getValue("apps").jsonArray) {
             val id = runCatching { item.jsonObject.getValue("appUuid").jsonPrimitive.content }.getOrNull() ?: continue
             grantEditor.putStringSet("$id.grants", grantsByApp[id] ?: emptySet())
@@ -182,9 +295,9 @@ class HostRepository(private val context: Context, private val renderCandidate: 
                 ack("activating")
                 val candidate = releaseCache.beginBoot()
                 val health = BootHealth(renderCandidate)
-                val storage = AppStorage(context, id)
+                val storage = deps.storageFactory(id)
                 lateinit var dispatcher: HostBridge
-                val engine = QuickJsEngine { message ->
+                val engine = deps.engineFactory { message ->
                     try {
                         val obj = Json.parseToJsonElement(message).jsonObject
                         if (obj["type"]?.jsonPrimitive?.content == "bridge.request") dispatcher.post(message)
@@ -196,8 +309,8 @@ class HostRepository(private val context: Context, private val renderCandidate: 
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
                         health.fail(); null
                     }
-                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-                    start.get(2, TimeUnit.SECONDS)
+                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deps.bootTimeoutMs)
+                    start.get(deps.bootTimeoutMs, TimeUnit.MILLISECONDS)
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
                     generations[id] = generation
@@ -212,7 +325,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
             try { ack("healthy") } catch (e: Exception) { errors.add(e) }
           } catch (e: Exception) { errors.add(e) }
         }
-        outbox(context).flush(pairing(), ::generation, { id, operation ->
+        deps.outbox().flush(pairing(), ::generation, { id, operation ->
             val grant = when (operation) { "connections.request" -> "connections"; else -> operation }
             val allowed = grants(id)
             "outbox" in allowed && grant in allowed
