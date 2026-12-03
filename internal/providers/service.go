@@ -118,8 +118,11 @@ func (s *Service) request(ctx context.Context, p Provider, method, path, content
 		return nil, httpx.Errorf(httpx.CodeUnavailable, "provider request rejected")
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 1048577))
-	if e != nil || len(b) > 1048576 {
-		return nil, httpx.Errorf(httpx.CodeUnavailable, "invalid or oversized provider response")
+	if e != nil {
+		return nil, httpx.Errorf(httpx.CodeUnavailable, "invalid provider response")
+	}
+	if len(b) > 1048576 {
+		return nil, httpx.Errorf(httpx.CodeQuota, "provider response too large")
 	}
 	return b, nil
 }
