@@ -219,7 +219,7 @@ func TestRotateSignedByOldKey(t *testing.T) {
 		NewKeyID      string `json:"newKeyId"`
 		NewPublicKey  string `json:"newPublicKey"`
 		PreviousKeyID string `json:"previousKeyId"`
-		At            string `json:"at"`
+		NotBefore     string `json:"notBefore"`
 	}
 	dec := json.NewDecoder(strings.NewReader(string(statement)))
 	dec.DisallowUnknownFields()
@@ -229,8 +229,8 @@ func TestRotateSignedByOldKey(t *testing.T) {
 	if stmt.Type != RotationType || stmt.PreviousKeyID != oldID {
 		t.Errorf("statement = %+v", stmt)
 	}
-	if _, err := time.Parse(time.RFC3339, stmt.At); err != nil {
-		t.Errorf("statement at = %q", stmt.At)
+	if _, err := time.Parse(time.RFC3339, stmt.NotBefore); err != nil {
+		t.Errorf("statement notBefore = %q", stmt.NotBefore)
 	}
 	raw, err := base64.StdEncoding.DecodeString(stmt.NewPublicKey)
 	if err != nil {

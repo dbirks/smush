@@ -33,10 +33,11 @@ const keyFileMode os.FileMode = 0o600
 // signing_keys table. Keys are never generated inside an open transaction, so a
 // Create that needs a key cannot deadlock on the key insert.
 type Signer struct {
-	db      *sql.DB
-	keysDir string
-	now     func() time.Time
-	mu      sync.Mutex // serialises key creation within this process
+	db                  *sql.DB
+	keysDir             string
+	now                 func() time.Time
+	mu                  sync.Mutex   // serialises key creation within this process
+	afterRotationCommit func() error // test hook
 }
 
 // NewSigner returns a Signer storing key files under keysDir.
@@ -86,7 +87,7 @@ func (s *Signer) ensure(ctx context.Context) (keyHandle, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return keyHandle{}, err
 	}
-	if _, err := s.create(ctx, ""); err != nil {
+	if _, _, err := s.create(ctx, nil); err != nil {
 		return keyHandle{}, err
 	}
 	return s.active(ctx)
@@ -140,9 +141,68 @@ func (s *Signer) TrustRoot(ctx context.Context) ([]TrustKey, error) {
 	return out, nil
 }
 
-// Rotate creates a new active key, retires the previous one, and returns the
-// rotation statement (canonical bytes) signed by the OLD key. Devices holding
-// the old pin accept the new key; everyone else must re-enroll (A-03).
+// RotationStatement contains the exact canonical bytes signed by the previous key.
+type RotationStatement struct {
+	Statement json.RawMessage `json:"statement"`
+	Signature string          `json:"signature"`
+}
+
+// RotationStatements returns the committed rotation chain in chronological order.
+// Orphaned files from interrupted transactions are ignored.
+func (s *Signer) RotationStatements(ctx context.Context) ([]RotationStatement, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key_id, rotated_from, status FROM signing_keys`)
+	if err != nil {
+		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+	}
+	defer rows.Close()
+	previous := make(map[string]string)
+	active := ""
+	for rows.Next() {
+		var id, status string
+		var from sql.NullString
+		if err := rows.Scan(&id, &from, &status); err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+		}
+		previous[id] = from.String
+		if status == "active" {
+			if active != "" {
+				return nil, httpx.Errorf(httpx.CodeInternal, "multiple active signing keys")
+			}
+			active = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+	}
+	var chain []RotationStatement
+	seen := make(map[string]bool)
+	for active != "" {
+		from, ok := previous[active]
+		if !ok || seen[active] {
+			return nil, httpx.Errorf(httpx.CodeInternal, "broken signing key chain")
+		}
+		seen[active] = true
+		if from == "" {
+			break
+		}
+		data, err := os.ReadFile(filepath.Join(s.keysDir, "rotations", active+".json"))
+		if err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: %v", active, err)
+		}
+		var statement RotationStatement
+		if err := json.Unmarshal(data, &statement); err != nil || len(statement.Statement) == 0 || statement.Signature == "" {
+			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: corrupt", active)
+		}
+		chain = append(chain, statement)
+		active = from
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain, nil
+}
+
+// Rotate activates a new key and returns the old-key-signed rotation statement.
 func (s *Signer) Rotate(ctx context.Context) ([]byte, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,28 +213,17 @@ func (s *Signer) Rotate(ctx context.Context) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	neu, err := s.create(ctx, old.id)
+	_, statement, err := s.create(ctx, &old)
 	if err != nil {
 		return nil, "", err
 	}
-	statement, err := canonicalValue(map[string]any{
-		"type":          RotationType,
-		"newKeyId":      neu.id,
-		"newPublicKey":  base64.StdEncoding.EncodeToString(neu.pub),
-		"previousKeyId": old.id,
-		"at":            formatTime(s.now()),
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	return statement, old.sign(statement), nil
+	return statement.Statement, statement.Signature, nil
 }
 
-// create inserts a fresh key pair and returns it. rotatedFrom is the ID of the
-// key being retired when rotating, "" on first use.
-func (s *Signer) create(ctx context.Context, rotatedFrom string) (keyHandle, error) {
-	failed := func(format string, args ...any) (keyHandle, error) {
-		return keyHandle{}, httpx.Errorf(httpx.CodeInternal, format, args...)
+// create writes the key and rotation proof before committing key activation.
+func (s *Signer) create(ctx context.Context, old *keyHandle) (keyHandle, RotationStatement, error) {
+	failed := func(format string, args ...any) (keyHandle, RotationStatement, error) {
+		return keyHandle{}, RotationStatement{}, httpx.Errorf(httpx.CodeInternal, format, args...)
 	}
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := rand.Read(seed); err != nil {
@@ -184,28 +233,102 @@ func (s *Signer) create(ctx context.Context, rotatedFrom string) (keyHandle, err
 	pub := priv.Public().(ed25519.PublicKey)
 	keyID := KeyID(pub)
 	if err := s.writeKeyFile(keyID, priv); err != nil {
-		return keyHandle{}, err
+		return keyHandle{}, RotationStatement{}, err
+	}
+	createdAt := formatTime(s.now())
+	var statement RotationStatement
+	rotatedFrom := ""
+	if old != nil {
+		rotatedFrom = old.id
+		canonical, err := canonicalValue(map[string]any{
+			"type": RotationType, "newKeyId": keyID,
+			"newPublicKey":  base64.StdEncoding.EncodeToString(pub),
+			"previousKeyId": old.id, "notBefore": createdAt,
+		})
+		if err != nil {
+			return keyHandle{}, RotationStatement{}, err
+		}
+		statement = RotationStatement{Statement: canonical, Signature: old.sign(canonical)}
+		data, err := json.Marshal(statement)
+		if err != nil {
+			return failed("rotation statement: %v", err)
+		}
+		if err := writeDurableFile(filepath.Join(s.keysDir, "rotations"), keyID+".json", data); err != nil {
+			return failed("rotation statement: %v", err)
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return failed("signing keys: %v", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if rotatedFrom != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status = 'retired' WHERE key_id = ?`, rotatedFrom); err != nil {
+	if old != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status = 'retired' WHERE key_id = ? AND status = 'active'`, rotatedFrom)
+		if err != nil {
 			return failed("signing keys: %v", err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n != 1 {
+			return failed("signing key is no longer active")
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO signing_keys (key_id, public_key, private_ref, status, created_at, rotated_from)
 		 VALUES (?, ?, ?, 'active', ?, NULLIF(?, ''))`,
-		keyID, base64.StdEncoding.EncodeToString(pub), s.privateRef(keyID), formatTime(s.now()), rotatedFrom); err != nil {
+		keyID, base64.StdEncoding.EncodeToString(pub), s.privateRef(keyID), createdAt, rotatedFrom); err != nil {
 		return failed("signing keys: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return failed("signing keys: %v", err)
 	}
-	return s.activeByID(ctx, keyID)
+	if old != nil && s.afterRotationCommit != nil {
+		if err := s.afterRotationCommit(); err != nil {
+			return keyHandle{}, RotationStatement{}, err
+		}
+	}
+	return keyHandle{id: keyID, pub: pub, priv: priv}, statement, nil
+}
+
+// writeDurableFile syncs the file and its directory before the database commit.
+func writeDurableFile(dir, name string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Persist creation of the directory itself as well as its contents.
+	parent, err := os.Open(filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	err = parent.Sync()
+	if closeErr := parent.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, keyFileMode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if closeErr := d.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // active returns the newest active key with its private half loaded.
@@ -263,15 +386,11 @@ func (s *Signer) privateRef(keyID string) string {
 }
 
 func (s *Signer) writeKeyFile(keyID string, priv ed25519.PrivateKey) error {
-	if err := os.MkdirAll(s.keysDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.keysDir), 0o700); err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "keys dir: %v", err)
 	}
-	path := s.keyPath(keyID)
-	if err := os.WriteFile(path, append([]byte(base64.StdEncoding.EncodeToString(priv)), '\n'), keyFileMode); err != nil {
+	if err := writeDurableFile(s.keysDir, keyID+KeyFileSuffix, append([]byte(base64.StdEncoding.EncodeToString(priv)), '\n')); err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "signing key file: %v", err)
-	}
-	if err := os.Chmod(path, keyFileMode); err != nil { // WriteFile keeps an existing file's mode
-		return httpx.Errorf(httpx.CodeInternal, "signing key file mode: %v", err)
 	}
 	return nil
 }
