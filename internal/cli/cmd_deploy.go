@@ -1,0 +1,233 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dbirks/smush/internal/build"
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/spf13/cobra"
+)
+
+func init() { Register(addDeploy) }
+
+func addDeploy(root *cobra.Command, app *App) {
+	var device string
+	var all bool
+	cmd := &cobra.Command{Use: "deploy [path]", Short: "Build and deploy an app", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		if (device == "") == !all {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "specify exactly one of --device or --all")
+		}
+		path := "."
+		if len(args) != 0 {
+			path = args[0]
+		}
+		p, err := build.LoadProject(path)
+		if err != nil {
+			return err
+		}
+		target := "preview"
+		for _, t := range p.Manifest.Targets {
+			if t == "watchos" {
+				target = t
+				break
+			}
+		}
+		b, err := build.Bundle(cmd.Context(), p, build.Options{Target: target})
+		if err != nil {
+			return err
+		}
+		c, err := app.Client()
+		if err != nil {
+			return err
+		}
+		ids := []string{device}
+		if all {
+			var devices struct {
+				Items []struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+				} `json:"items"`
+			}
+			if err = c.Do(cmd.Context(), "GET", "/devices", nil, &devices); err != nil {
+				return err
+			}
+			ids = nil
+			for _, d := range devices.Items {
+				if d.Status == "active" {
+					ids = append(ids, d.ID)
+				}
+			}
+			if len(ids) == 0 {
+				return httpx.Errorf(httpx.CodeNotFound, "no active devices")
+			}
+		}
+		var gen struct {
+			Generation int64 `json:"generation"`
+		}
+		if err = uploadGeneration(cmd.Context(), c, p, b.Bundle, &gen); err != nil {
+			return err
+		}
+		deployments := make([]map[string]any, 0, len(ids))
+		for _, id := range ids {
+			var dep map[string]any
+			err = c.Do(cmd.Context(), "POST", "/apps/"+url.PathEscape(p.Manifest.ID)+"/deployments", map[string]any{"deviceId": id, "generation": gen.Generation}, &dep)
+			if err != nil {
+				return fmt.Errorf("generation %d created; deployment to %s failed: %w", gen.Generation, id, err)
+			}
+			deployments = append(deployments, dep)
+		}
+		result := map[string]any{"generation": gen.Generation, "deployments": deployments}
+		app.Print(result, func(w io.Writer) {
+			fmt.Fprintf(w, "deployed generation %d to %d device(s)\n", gen.Generation, len(ids))
+		})
+		return nil
+	}}
+	cmd.Flags().StringVar(&device, "device", "", "Device ID")
+	cmd.Flags().BoolVar(&all, "all", false, "Deploy to all active devices")
+	root.AddCommand(cmd)
+}
+
+func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle []byte, out any) error {
+	runtime := p.Manifest.MinimumRuntime
+	if runtime == "" {
+		runtime = "1.0.0"
+	}
+	storage := 0
+	if p.Manifest.Storage != nil {
+		storage = p.Manifest.Storage.SchemaVersion
+	}
+	draft := map[string]any{"appId": p.Manifest.ID, "displayName": p.Manifest.Name, "runtimeRange": ">=" + runtime, "sdkVersion": "1.0.0", "targets": p.Manifest.Targets, "entryKind": p.Manifest.EntryKind, "requestedCapabilities": p.Manifest.Capabilities, "storageSchemaVersion": storage}
+	if len(p.ConfigSchema) != 0 {
+		draft["configSchema"] = p.ConfigSchema
+	}
+	var backend []byte
+	if p.Manifest.Backend != nil {
+		draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
+		if p.Manifest.Backend.Entry != "" {
+			result, err := build.BundleBackend(ctx, p, build.Options{Target: "preview"})
+			if err != nil {
+				return err
+			}
+			backend = result.Bundle
+		}
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	raw, err := json.Marshal(draft)
+	if err != nil {
+		return err
+	}
+	if err = mw.WriteField("manifestDraft", string(raw)); err != nil {
+		return err
+	}
+	part, err := mw.CreateFormFile("bundle", "entry.js")
+	if err != nil {
+		return err
+	}
+	if _, err = part.Write(bundle); err != nil {
+		return err
+	}
+	if len(backend) > 0 {
+		part, err = mw.CreateFormFile("backend", "backend.js")
+		if err != nil {
+			return err
+		}
+		if _, err = part.Write(backend); err != nil {
+			return err
+		}
+	}
+	assetsDir := p.Manifest.Assets
+	if assetsDir == "" {
+		assetsDir = "assets"
+	}
+	root := filepath.Join(p.Dir, assetsDir)
+	relRoot, err := filepath.Rel(p.Dir, root)
+	if err != nil || relRoot == ".." || strings.HasPrefix(relRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(assetsDir) {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "assets directory must be inside the project")
+	}
+	if _, err = os.Lstat(root); err == nil {
+		realRoot, resolveErr := filepath.EvalSymlinks(root)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if realRoot != root {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "asset directory symlinks are not supported")
+		}
+		err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "asset symlinks are not supported")
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			if filepath.Base(rel) != rel {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "nested asset paths are not supported by the server")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			part, err := mw.CreateFormFile("asset", rel)
+			if err != nil {
+				return err
+			}
+			_, err = part.Write(data)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if p.Manifest.Assets != "" {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "assets directory does not exist")
+	}
+	if err = mw.Close(); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/api/v1/apps/"+url.PathEscape(p.Manifest.ID)+"/generations", &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return httpx.Errorf(httpx.CodeUnavailable, "generation upload failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var envelope struct {
+			Error *httpx.Problem `json:"error"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&envelope) == nil && envelope.Error != nil {
+			return envelope.Error
+		}
+		return httpx.Errorf(httpx.CodeInternal, "server returned HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
+}
