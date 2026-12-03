@@ -1,0 +1,22 @@
+{
+  "name": "@smush/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Guest bootstrap, bridge RPC and event pump for Smush app runtimes (R-01, R-04, SDK-04).",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}
