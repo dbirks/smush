@@ -1,8 +1,10 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "smush_engine.h"
+#include "smush_engine_extra.h"
 
 typedef struct {
     JavaVM *vm;
@@ -69,6 +71,20 @@ static jint input(JNIEnv *env, jlong ptr, jbyteArray data, int eval) {
 JNIEXPORT jint JNICALL JNI(nativeEval)(JNIEnv *env, jobject owner, jlong p, jbyteArray data) { (void)owner; return input(env, p, data, 1); }
 JNIEXPORT jint JNICALL JNI(nativeDeliver)(JNIEnv *env, jobject owner, jlong p, jbyteArray data) { (void)owner; return input(env, p, data, 0); }
 JNIEXPORT jint JNICALL JNI(nativeStart)(JNIEnv *env, jobject owner, jlong p) { (void)env; (void)owner; Bridge *b = (Bridge *)(intptr_t)p; return b ? smush_engine_start(b->engine) : SMUSH_ERR_INVALID; }
+JNIEXPORT void JNICALL JNI(nativeSetSliceMs)(JNIEnv *env, jobject owner, jlong p, jint ms) { (void)env; (void)owner; Bridge *b = (Bridge *)(intptr_t)p; if (b && ms >= 0) smush_engine_set_slice_ms(b->engine, (uint32_t)ms); }
 JNIEXPORT jint JNICALL JNI(nativeFire)(JNIEnv *env, jobject owner, jlong p, jint id) { (void)env; (void)owner; Bridge *b = (Bridge *)(intptr_t)p; return b ? smush_engine_fire_timer(b->engine, (uint32_t)id) : SMUSH_ERR_INVALID; }
-JNIEXPORT jstring JNICALL JNI(nativeError)(JNIEnv *env, jobject owner, jlong p) { (void)owner; Bridge *b = (Bridge *)(intptr_t)p; return (*env)->NewStringUTF(env, b ? smush_engine_last_error(b->engine) : "Engine closed"); }
+/* Last error as raw UTF-8 bytes: NewStringUTF would mangle 4-byte supplementary chars (CheckJNI aborts). */
+JNIEXPORT jbyteArray JNICALL JNI(nativeError)(JNIEnv *env, jobject owner, jlong p) {
+    (void)owner;
+    Bridge *b = (Bridge *)(intptr_t)p;
+    const char *fallback = "Engine closed";
+    const char *msg = b ? smush_engine_last_error(b->engine) : fallback;
+    if (!msg) msg = fallback;
+    size_t len = strlen(msg);
+    if (len > INT32_MAX) len = INT32_MAX;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+    if (!bytes) return NULL;
+    (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)msg);
+    return bytes;
+}
 JNIEXPORT void JNICALL JNI(nativeFree)(JNIEnv *env, jobject owner, jlong p) { (void)owner; Bridge *b = (Bridge *)(intptr_t)p; if (!b) return; smush_engine_free(b->engine); (*env)->DeleteGlobalRef(env, b->owner); free(b); }
