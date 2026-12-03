@@ -1,30 +1,196 @@
 package com.smush.app
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.hintText
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import android.graphics.BitmapFactory
 import com.smush.core.UiNode
 import com.smush.core.UiTree
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.serialization.json.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val RootHorizontalPadding = 16.dp
 private val DefaultStackSpacing = 8.dp
+
+/** Resolve a schema Color token (or #RRGGBB[AA] literal) against the active theme. */
+@Composable
+fun uiColor(token: String?): Color? {
+    val normalized = UiStyle.normalizeColor(token) ?: return null
+    return when (normalized) {
+        "primary" -> MaterialTheme.colorScheme.primary
+        "danger" -> MaterialTheme.colorScheme.error
+        "success", "warning", "accent" -> MaterialTheme.colorScheme.primary
+        "secondary", "textSecondary", "muted" -> MaterialTheme.colorScheme.onSurfaceVariant
+        "text" -> MaterialTheme.colorScheme.onSurface
+        "background" -> MaterialTheme.colorScheme.background
+        "surface" -> MaterialTheme.colorScheme.surface
+        else -> argbColor(UiStyle.parseHexColor(normalized) ?: return null)
+    }
+}
+
+private fun argbColor(argb: Int): Color = Color(
+    (argb shr 24 and 0xFF) / 255f, (argb shr 16 and 0xFF) / 255f,
+    (argb shr 8 and 0xFF) / 255f, (argb and 0xFF) / 255f
+)
+
+private fun fontWeightOf(name: String?): FontWeight? = when (name) {
+    "regular" -> FontWeight.Normal
+    "medium" -> FontWeight.Medium
+    "semibold" -> FontWeight.SemiBold
+    "bold" -> FontWeight.Bold
+    else -> null
+}
+
+private fun textAlignOf(name: String?): TextAlign? = when (name) {
+    "leading" -> TextAlign.Start
+    "center" -> TextAlign.Center
+    "trailing" -> TextAlign.End
+    else -> null
+}
+
+/** Combine the mapped style enums into a Compose text style. */
+@Composable
+fun TextStyle.withUiStyle(style: UiStyle, color: Color? = uiColor(style.colorToken)): TextStyle {
+    var t = this
+    if (style.fontSize != null) t = t.copy(fontSize = fontSizeSp(style.fontSize).sp)
+    fontWeightOf(style.fontWeight)?.let { t = t.copy(fontWeight = it) }
+    textAlignOf(style.textAlign)?.let { t = t.copy(textAlign = it) }
+    if (color != null) t = t.copy(color = color)
+    return t
+}
+
+/** Non-layout style props (background, corner radius, padding, opacity). */
+@Composable
+private fun applyStyleModifier(base: Modifier, style: UiStyle): Modifier {
+    var m = base
+    val shape = if (style.cornerRadiusDp > 0f) RoundedCornerShape(style.cornerRadiusDp.dp) else null
+    if (shape != null) m = m.clip(shape)
+    uiColor(style.backgroundToken)?.let { background ->
+        m = if (shape != null) m.background(background, shape) else m.background(background)
+    }
+    if (style.paddingDp > 0f) m = m.padding(style.paddingDp.dp)
+    if (style.paddingHorizontalDp > 0f) m = m.padding(horizontal = style.paddingHorizontalDp.dp)
+    if (style.paddingVerticalDp > 0f) m = m.padding(vertical = style.paddingVerticalDp.dp)
+    if (style.opacity < 1f) m = m.alpha(style.opacity)
+    return m
+}
+
+private fun flexOf(node: UiNode): Float = UiStyle.parse(node.props).flex
+private fun alignOf(node: UiNode): String? = UiStyle.parse(node.props).align
+
+@Composable
+private fun ColumnScope.ColumnChildren(
+    node: UiNode,
+    asset: (String) -> ByteArray?,
+    event: (UiNode, String, String, JsonObject?) -> Unit,
+    inVerticalScroll: Boolean
+) {
+    node.children.forEach { child ->
+        val modifier = when (alignOf(child)) {
+            "center" -> Modifier.align(Alignment.CenterHorizontally)
+            "trailing", "stretch" -> Modifier.align(Alignment.End)
+            else -> Modifier
+        }.let { base ->
+            val f = flexOf(child)
+            if (f > 0f) base.weight(f) else base
+        }
+        RenderNode(child, asset, event, modifier, inVerticalScroll, isRoot = false)
+    }
+}
+
+@Composable
+private fun RowScope.RowChildren(
+    node: UiNode,
+    asset: (String) -> ByteArray?,
+    event: (UiNode, String, String, JsonObject?) -> Unit,
+    inVerticalScroll: Boolean
+) {
+    node.children.forEach { child ->
+        val modifier = when (alignOf(child)) {
+            "center" -> Modifier.align(Alignment.CenterVertically)
+            "trailing" -> Modifier.align(Alignment.Bottom)
+            "leading" -> Modifier.align(Alignment.Top)
+            "stretch" -> Modifier.fillMaxHeight()
+            else -> Modifier
+        }.let { base ->
+            val f = flexOf(child)
+            if (f > 0f) base.weight(f) else base
+        }
+        RenderNode(child, asset, event, modifier, inVerticalScroll, isRoot = false)
+    }
+}
+
+@Composable
+private fun PlainChildren(
+    node: UiNode,
+    asset: (String) -> ByteArray?,
+    event: (UiNode, String, String, JsonObject?) -> Unit,
+    inVerticalScroll: Boolean
+) {
+    node.children.forEach { RenderNode(it, asset, event, Modifier, inVerticalScroll, isRoot = false) }
+}
+
+/**
+ * Fatal boot/runtime error screen (NATIVE-014): shows the message the guest
+ * reported and offers Retry (when the host can relaunch) and Back.
+ */
+@Composable
+fun FatalErrorView(
+    message: String,
+    onRetry: (() -> Unit)? = null,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Failed to launch", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            message.ifEmpty { "No healthy release" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (onRetry != null) {
+                Button(onClick = onRetry, modifier = Modifier.testTag("smush.retry")) { Text("Retry") }
+            }
+            Button(onClick = onBack, modifier = Modifier.testTag("smush.back")) { Text("Back") }
+        }
+    }
+}
 
 @Composable
 private fun RootScrollContainer(
@@ -39,6 +205,17 @@ private fun RootScrollContainer(
         verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing, Alignment.Top),
         horizontalAlignment = Alignment.Start,
         content = content
+    )
+}
+
+/** Screen title bar, mirroring the iOS large title. */
+@Composable
+fun ScreenTitle(title: String, modifier: Modifier = Modifier) {
+    Text(
+        title,
+        style = MaterialTheme.typography.headlineMedium,
+        maxLines = 2,
+        modifier = modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp)
     )
 }
 
@@ -100,151 +277,317 @@ private fun RenderNode(
     isRoot: Boolean
 ) {
     val p = node.props
-    fun text(key: String) = (p[key] as? JsonPrimitive)?.contentOrNull
-    fun spacingDp() = (p["spacing"] as? JsonPrimitive)?.floatOrNull?.coerceAtLeast(0f)?.dp ?: DefaultStackSpacing
-    fun send(prop: String, type: String, value: JsonElement? = null) { text(prop)?.let { event(node, type, it, value?.let { v -> buildJsonObject { put("value", v) } }) } }
-    if (text("hidden") == "true") return
+    val style = UiStyle.parse(p)
+    fun text(key: String) = RenderMaps.stringProp(p, key)
+    fun spacingDp() = RenderMaps.floatProp(node, "spacing", 0f, 64f)?.dp ?: DefaultStackSpacing
+    fun send(prop: String, type: String, value: JsonElement? = null) {
+        val token = RenderMaps.handlerToken(node, prop) ?: return
+        event(node, type, token, value?.let { v -> buildJsonObject { put("value", v) } })
+    }
+    if (RenderMaps.bool(node, "hidden")) return
     var nodeModifier: Modifier = modifier
     text("testId")?.let { nodeModifier = nodeModifier.testTag(it) }
     text("accessibilityLabel")?.let { label -> nodeModifier = nodeModifier.semantics { contentDescription = label } }
-    @Composable fun children(childInVerticalScroll: Boolean = inVerticalScroll) {
-        node.children.forEach { RenderNode(it, asset, event, Modifier, childInVerticalScroll, isRoot = false) }
-    }
+    text("accessibilityHint")?.let { hint -> nodeModifier = nodeModifier.semantics { hintText = hint } }
+    val styled = applyStyleModifier(nodeModifier, style)
     when (node.type) {
-        "Screen" -> RootScrollContainer(modifier = nodeModifier) {
-            text("title")?.takeIf { it.isNotEmpty() }?.let {
-                Text(it, style = MaterialTheme.typography.headlineMedium)
-            }
-            children(childInVerticalScroll = true)
+        "Screen" -> Column(modifier = styled) {
+            text("title")?.takeIf { it.isNotEmpty() }?.let { ScreenTitle(it) }
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing, Alignment.Top),
+                horizontalAlignment = Alignment.Start
+            ) { ColumnChildren(node, asset, event, inVerticalScroll = true) }
         }
-        "VStack" -> {
-            val horizontalAlignment = when (text("alignment")) {
+        "VStack" -> Column(
+            modifier = styled,
+            verticalArrangement = Arrangement.spacedBy(spacingDp(), Alignment.Top),
+            horizontalAlignment = when (RenderMaps.columnAlignment(text("alignment"))) {
                 "center" -> Alignment.CenterHorizontally
                 "trailing" -> Alignment.End
                 else -> Alignment.Start
             }
-            Column(
-                modifier = nodeModifier,
-                verticalArrangement = Arrangement.spacedBy(spacingDp(), Alignment.Top),
-                horizontalAlignment = horizontalAlignment
-            ) { children() }
-        }
-        "List" -> LazyColumn(
-            modifier = if (inVerticalScroll) nodeModifier.heightIn(max = 2000.dp) else nodeModifier,
-            contentPadding = if (isRoot) PaddingValues(horizontal = RootHorizontalPadding) else PaddingValues(0.dp),
-            verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing)
-        ) {
-            items(node.children, key = { it.id }) {
-                RenderNode(it, asset, event, Modifier, inVerticalScroll = true, isRoot = false)
+        ) { ColumnChildren(node, asset, event, inVerticalScroll) }
+        "List" -> {
+            val listState = rememberLazyListState()
+            val endHandler = RenderMaps.handlerToken(node, "onEndReached")
+            val endFired = remember(node.id) { AtomicBoolean(false) }
+            if (endHandler != null) {
+                LaunchedEffect(node.id) {
+                    snapshotFlow {
+                        val info = listState.layoutInfo
+                        (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to (info.totalItemsCount - 1)
+                    }
+                        .distinctUntilChanged()
+                        .filter { (last, total) ->
+                            if (last in 0 until total) {
+                                endFired.set(false); false
+                            } else {
+                                last >= total && total > 0 && !endFired.getAndSet(true)
+                            }
+                        }
+                        .collect { event(node, "endReached", endHandler, null) }
+                }
+            }
+            LazyColumn(
+                state = listState,
+                modifier = if (inVerticalScroll) styled.heightIn(max = 2000.dp) else styled,
+                contentPadding = if (isRoot) PaddingValues(horizontal = RootHorizontalPadding) else PaddingValues(0.dp),
+                verticalArrangement = Arrangement.spacedBy(spacingDp())
+            ) {
+                items(node.children, key = { it.id }) {
+                    RenderNode(it, asset, event, Modifier, inVerticalScroll = true, isRoot = false)
+                }
             }
         }
-        "HStack" -> {
-            val verticalAlignment = when (text("alignment")) {
+        "HStack" -> Row(
+            modifier = styled,
+            horizontalArrangement = Arrangement.spacedBy(spacingDp()),
+            verticalAlignment = when (RenderMaps.rowAlignment(text("alignment"))) {
                 "top" -> Alignment.Top
                 "bottom" -> Alignment.Bottom
                 else -> Alignment.CenterVertically
             }
-            Row(
-                modifier = nodeModifier,
-                horizontalArrangement = Arrangement.spacedBy(spacingDp()),
-                verticalAlignment = verticalAlignment
-            ) { children() }
-        }
+        ) { RowChildren(node, asset, event, inVerticalScroll) }
         "ZStack" -> {
             val boxAlignment = when (text("alignment")) {
                 "leading" -> Alignment.CenterStart
                 "trailing" -> Alignment.CenterEnd
                 "top" -> Alignment.TopCenter
                 "bottom" -> Alignment.BottomCenter
+                "stretch" -> Alignment.Center
                 else -> Alignment.Center
             }
-            Box(modifier = nodeModifier, contentAlignment = boxAlignment) { children() }
+            Box(modifier = styled, contentAlignment = boxAlignment) {
+                PlainChildren(node, asset, event, inVerticalScroll)
+            }
         }
         "ScrollView" -> if (text("axis") == "horizontal") {
             Row(
-                modifier = nodeModifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(DefaultStackSpacing),
+                modifier = styled.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(spacingDp()),
                 verticalAlignment = Alignment.CenterVertically
-            ) { children() }
+            ) { RowChildren(node, asset, event, inVerticalScroll) }
         } else {
             Column(
-                modifier = nodeModifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing, Alignment.Top),
+                modifier = styled.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(spacingDp(), Alignment.Top),
                 horizontalAlignment = Alignment.Start
-            ) { children(childInVerticalScroll = true) }
+            ) { ColumnChildren(node, asset, event, inVerticalScroll = true) }
         }
-        "Text" -> Text(text("text") ?: "", nodeModifier)
-        "Button" -> Button(onClick = { send("onPress", "press") }, enabled = text("disabled") != "true", modifier = nodeModifier) {
-            text("label")?.takeIf { it.isNotEmpty() || node.children.isEmpty() }?.let { Text(it) }
-            children(childInVerticalScroll = false)
+        "Text" -> Text(
+            text("text") ?: "",
+            style = (textStyleForFontSize(style.fontSize) ?: LocalTextStyle.current)
+                .withUiStyle(style),
+            maxLines = RenderMaps.lineLimit(RenderMaps.intProp(node, "lineLimit")) ?: Int.MAX_VALUE,
+            modifier = styled
+        )
+        "Button" -> {
+            val disabled = RenderMaps.bool(node, "disabled") ||
+                RenderMaps.handlerToken(node, "onPress") == null
+            val role = RenderMaps.buttonRole(text("role"))
+            val label = text("label")
+            val icon = buttonIcon(text("icon"))
+            val content: @Composable RowScope.() -> Unit = {
+                if (icon != null) {
+                    Icon(icon, contentDescription = label, modifier = Modifier.size(18.dp))
+                    if (!label.isNullOrEmpty()) Spacer(Modifier.width(8.dp))
+                }
+                if (!label.isNullOrEmpty()) Text(label)
+                if (node.children.isNotEmpty())
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        RowChildren(node, asset, event, inVerticalScroll = false)
+                    }
+            }
+            when (role) {
+                "destructive" -> OutlinedButton(
+                    onClick = { send("onPress", "press") }, enabled = !disabled, modifier = styled
+                ) {
+                    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.error) { content() }
+                }
+                "primary" -> FilledTonalButton(
+                    onClick = { send("onPress", "press") }, enabled = !disabled, modifier = styled, content = content
+                )
+                else -> Button(
+                    onClick = { send("onPress", "press") }, enabled = !disabled, modifier = styled, content = content
+                )
+            }
         }
         "Toggle" -> Row(
-            modifier = nodeModifier,
+            modifier = styled,
             horizontalArrangement = Arrangement.spacedBy(DefaultStackSpacing),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(text("label") ?: "")
-            Switch(checked = text("value") == "true", onCheckedChange = { send("onToggle", "toggle", JsonPrimitive(it)) }, enabled = text("disabled") != "true")
+            Switch(
+                checked = RenderMaps.bool(node, "value"),
+                onCheckedChange = { send("onToggle", "toggle", JsonPrimitive(it)) },
+                enabled = !RenderMaps.bool(node, "disabled")
+            )
         }
-        "TextInput" -> OutlinedTextField(value = text("value") ?: "", onValueChange = { send("onChange", "change", JsonPrimitive(it)) }, modifier = nodeModifier, placeholder = { Text(text("placeholder") ?: "") })
-        "NavigationLink" -> Button(onClick = { send("onPress", "press") }, modifier = nodeModifier) {
+        "TextInput" -> {
+            val spec = RenderMaps.textInputSpec(p)
+            var draft by remember(node.id) { mutableStateOf(text("value") ?: "") }
+            val external = text("value") ?: ""
+            LaunchedEffect(external) { draft = external }
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { input ->
+                    val next = spec.maxLength?.let { input.take(it) } ?: input
+                    if (next != draft) {
+                        draft = next
+                        send("onChange", "change", JsonPrimitive(next))
+                    }
+                },
+                modifier = styled,
+                placeholder = { Text(text("placeholder") ?: "") },
+                minLines = if (spec.multiline) 3 else 1,
+                maxLines = if (spec.multiline) 8 else 1,
+                singleLine = !spec.multiline,
+                enabled = RenderMaps.handlerToken(node, "onChange") != null ||
+                    RenderMaps.handlerToken(node, "onSubmit") != null,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Text, imeAction = imeActionOf(spec.imeAction)
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { send("onSubmit", "submit", JsonPrimitive(draft)) }
+                )
+            )
+        }
+        "NavigationLink" -> Button(
+            onClick = { send("onPress", "press") },
+            enabled = RenderMaps.handlerToken(node, "onPress") != null,
+            modifier = styled
+        ) {
             text("label")?.takeIf { it.isNotEmpty() || node.children.isEmpty() }?.let { Text(it) }
-            children(childInVerticalScroll = false)
+            RowChildren(node, asset, event, inVerticalScroll = false)
         }
-        "Modal" -> if (text("open") == "true") Dialog(onDismissRequest = { send("onDismiss", "dismiss") }) {
+        "Modal" -> if (RenderMaps.bool(node, "open")) Dialog(onDismissRequest = { send("onDismiss", "dismiss") }) {
             Surface {
                 Column(
                     modifier = Modifier.padding(RootHorizontalPadding),
                     verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing)
                 ) {
                     text("title")?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                    children(childInVerticalScroll = false)
+                    PlainChildren(node, asset, event, inVerticalScroll = false)
                 }
             }
         }
         "Picker" -> {
             var expanded by remember(node.id) { mutableStateOf(false) }
-            Box(nodeModifier) {
-                Button(onClick = { expanded = true }) { Text(text("label") ?: text("value") ?: "Choose") }
+            val options = (p["options"] as? JsonArray) ?: JsonArray(emptyList())
+            val items = options.mapNotNull { RenderMaps.pickerOption(it) }
+            val selected = text("value")
+            Box(styled) {
+                Button(onClick = { expanded = true }) {
+                    Text(items.firstOrNull { it.value == selected }?.label
+                        ?: text("label") ?: selected?.takeIf { it.isNotEmpty() } ?: "Choose")
+                }
                 DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    (p["options"] as? JsonArray)?.forEach { option ->
-                        val item = option.jsonObject
-                        DropdownMenuItem(text = { Text(item["label"]?.jsonPrimitive?.content ?: "") }, onClick = { expanded = false; item["value"]?.let { send("onChange", "change", it) } })
+                    items.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text(item.label) },
+                            onClick = { expanded = false; send("onChange", "change", JsonPrimitive(item.value)) }
+                        )
                     }
                 }
             }
         }
         "Slider" -> {
-            val min = text("min")?.toFloatOrNull() ?: 0f
-            val max = text("max")?.toFloatOrNull() ?: 1f
-            if (min < max) Column(nodeModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val min = (p["min"] as? JsonPrimitive)?.floatOrNull ?: 0f
+            val max = (p["max"] as? JsonPrimitive)?.floatOrNull ?: 1f
+            if (min < max) Column(styled, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 text("label")?.let { Text(it) }
-                Slider(value = (text("value")?.toFloatOrNull() ?: min).coerceIn(min, max), valueRange = min..max, onValueChange = { value ->
-                    val step = text("step")?.toFloatOrNull()?.takeIf { it > 0 }
-                    val v = if (step == null) value else (min + kotlin.math.round((value - min) / step) * step).coerceIn(min, max)
-                    send("onChange", "change", JsonPrimitive(v))
-                })
+                Slider(
+                    value = (RenderMaps.floatProp(node, "value", min, max) ?: min).coerceIn(min, max),
+                    valueRange = min..max,
+                    enabled = RenderMaps.handlerToken(node, "onChange") != null,
+                    onValueChange = { value ->
+                        val step = RenderMaps.floatProp(node, "step", 0.000001f, Float.MAX_VALUE)
+                        val v = if (step == null) value else
+                            (min + kotlin.math.round((value - min) / step) * step).coerceIn(min, max)
+                        send("onChange", "change", JsonPrimitive(v))
+                    }
+                )
             }
         }
-        "Progress" -> text("value")?.toFloatOrNull()?.let { value -> LinearProgressIndicator(progress = { value.coerceIn(0f, 1f) }, modifier = nodeModifier) } ?: LinearProgressIndicator(modifier = nodeModifier)
-        "Divider" -> HorizontalDivider(nodeModifier)
-        "Spacer" -> Spacer(nodeModifier.size(DefaultStackSpacing))
+        "Progress" -> {
+            val label = text("label")
+            val bar: @Composable (Modifier) -> Unit = { m ->
+                val value = RenderMaps.floatProp(node, "value", 0f, 1f)
+                if (value != null) LinearProgressIndicator(progress = { value }, modifier = m)
+                else LinearProgressIndicator(modifier = m)
+            }
+            if (label.isNullOrEmpty()) bar(styled)
+            else Column(styled, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(label)
+                bar(Modifier.fillMaxWidth())
+            }
+        }
+        "Divider" -> HorizontalDivider(styled)
+        "Spacer" -> Spacer(styled.size(DefaultStackSpacing))
         "EmptyState" -> Column(
-            modifier = nodeModifier.fillMaxWidth().padding(DefaultStackSpacing),
+            modifier = styled.fillMaxWidth().padding(DefaultStackSpacing),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
-        ) { Text(text("title") ?: ""); text("message")?.let { Text(it) } }
+        ) {
+            emptyStateIcon(text("icon"))?.let { Text(it, style = MaterialTheme.typography.titleLarge) }
+            Text(text("title") ?: "", style = MaterialTheme.typography.titleMedium)
+            text("message")?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        }
         "Image" -> {
             val path = text("asset") ?: ""
             val bytes = remember(path) { asset(path) }
             val bitmap = remember(bytes) { bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } }
-            if (bitmap == null) Text("Image unavailable", nodeModifier) else {
-                val width = text("width")?.toFloatOrNull()?.coerceIn(1f, 2048f) ?: 128f
-                val height = text("height")?.toFloatOrNull()?.coerceIn(1f, 2048f) ?: 128f
-                Image(bitmap.asImageBitmap(), contentDescription = text("accessibilityLabel"), modifier = nodeModifier.size(width.dp, height.dp), contentScale = if (text("fit") == "cover") ContentScale.Crop else ContentScale.Fit)
+            if (bitmap == null) Text("Image unavailable", styled) else {
+                val width = RenderMaps.floatProp(node, "width", 1f, 2048f) ?: 128f
+                val height = RenderMaps.floatProp(node, "height", 1f, 2048f) ?: 128f
+                Image(
+                    bitmap.asImageBitmap(),
+                    contentDescription = text("accessibilityLabel"),
+                    modifier = styled.size(width.dp, height.dp),
+                    contentScale = if (text("fit") == "cover") ContentScale.Crop else ContentScale.Fit
+                )
             }
         }
-        "Icon" -> Text(text("name") ?: "Icon", nodeModifier)
-        else -> Text("Unsupported: ${node.type}", nodeModifier)
+        "Icon" -> {
+            val name = text("name")
+            val size = (RenderMaps.floatProp(node, "size", 8f, 96f) ?: 24f).dp
+            val color = uiColor(style.colorToken)
+            val vector = UiIcons.vector(name)
+            if (vector != null) {
+                Icon(
+                    vector,
+                    contentDescription = text("accessibilityLabel") ?: name,
+                    tint = color ?: LocalContentColor.current,
+                    modifier = styled.size(size)
+                )
+            } else {
+                Text(
+                    UiIcons.glyph(name),
+                    style = (textStyleForFontSize(style.fontSize) ?: LocalTextStyle.current)
+                        .withUiStyle(style)
+                        .copy(fontSize = size.value.sp),
+                    modifier = styled
+                )
+            }
+        }
+        else -> Text("Unsupported: ${node.type}", styled)
     }
+}
+
+@Composable
+private fun textStyleForFontSize(name: String?): TextStyle? = when (name) {
+    "caption" -> MaterialTheme.typography.bodySmall
+    "footnote" -> MaterialTheme.typography.labelMedium
+    "body" -> MaterialTheme.typography.bodyLarge
+    "headline" -> MaterialTheme.typography.titleMedium
+    "title" -> MaterialTheme.typography.titleLarge
+    "largeTitle" -> MaterialTheme.typography.headlineMedium
+    else -> null
+}
+
+private fun imeActionOf(name: String) = when (name) {
+    "Done" -> ImeAction.Done
+    else -> ImeAction.Default
 }
