@@ -429,7 +429,7 @@ func TestAuthScopeCSRFBootstrapAndLogsRedaction(t *testing.T) {
 	if err := srv.auth.SetPassword(context.Background(), auth.AdminUsername, pw); err != nil {
 		t.Fatal(err)
 	}
-	resp, err = http.Post(adminURL+"/auth/login", "application/json",
+	resp, err = http.Post(adminURL+"/api/v1/auth/login", "application/json",
 		strings.NewReader(`{"username":"admin","password":"`+pw+`"}`))
 	if err != nil {
 		t.Fatal(err)
