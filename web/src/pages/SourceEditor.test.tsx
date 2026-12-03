@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { api } from '../api/client';
 import {
   DRAFT_BANNER,
   SourceEditor,
   buildPatch,
   clearDraft,
   draftKey,
+  patchFileName,
   readDraft,
 } from './SourceEditor';
 
@@ -230,5 +232,183 @@ describe('SourceEditor (AC-31)', () => {
     expect(a).toBe(b);
     expect(a).toContain('@@ -0,0 +1,1 @@\n+new');
     expect(a.indexOf('a.txt')).toBeLessThan(a.indexOf('b.txt'));
+  });
+});
+
+/*
+ * Write-path safety (AC-31). The editor must stay a read-only client: opening a file,
+ * typing, tabbing, discarding and exporting drafts may only ever read. There is no save
+ * endpoint and no build endpoint wired to this page, so "explicit save" here means the
+ * local patch export, which performs no request at all; build and deploy stay in the CLI.
+ * The spies below wrap every method of the shared api module (so a future api.save() or
+ * api.build() is covered without editing this file) and every fetch call.
+ */
+
+type ApiFn = (path: string, body?: unknown) => Promise<unknown>;
+
+interface ApiCall {
+  kind: string;
+  path: string;
+  hasBody: boolean;
+}
+
+const READ_METHODS = ['get', 'getText'];
+
+/** Endpoints the editor is allowed to read; anything else is a regression. */
+const ALLOWED_GET_PATHS = [
+  '/apps/a1',
+  '/apps/a1/generations',
+  '/apps/a1/generations/2/files',
+  '/apps/a1/generations/2/files?path=src%2Findex.tsx',
+];
+
+function spyApiModule(server: { calls: FetchCall[]; fetcher: ReturnType<typeof vi.fn> }) {
+  const spies: string[] = [];
+  const calls: ApiCall[] = [];
+  const record = api as unknown as Record<string, ApiFn>;
+  for (const key of Object.keys(record).sort()) {
+    const original = record[key];
+    if (typeof original !== 'function') continue;
+    spies.push(key);
+    vi.spyOn(record, key).mockImplementation(((path: string, body?: unknown) => {
+      calls.push({ kind: key, path, hasBody: body !== undefined });
+      return original(path, body);
+    }) as ApiFn);
+  }
+  const writeCalls = () => calls.filter((call) => !READ_METHODS.includes(call.kind));
+  const requestPaths = () => [...new Set(calls.map((call) => call.path))].sort();
+  const nonGetFetch = () =>
+    server.fetcher.mock.calls.filter(([url, init]) => {
+      void url;
+      return String((init as RequestInit | undefined)?.method ?? 'GET') !== 'GET';
+    });
+  return { spies, calls, writeCalls, requestPaths, nonGetFetch };
+}
+
+describe('SourceEditor write-path safety (AC-31)', () => {
+  it('spies on every mutating api method so the guard below cannot silently go stale', () => {
+    const server = mockServer();
+    const { spies } = spyApiModule(server);
+    expect(spies).toEqual(['delete', 'get', 'getText', 'patch', 'post', 'put']);
+  });
+
+  it('opening, editing, tabbing and discarding only ever issue reads', async () => {
+    const server = mockServer();
+    const guard = spyApiModule(server);
+    render(<SourceEditor id="a1" />);
+
+    const editor = (await screen.findByLabelText('Source editor for src/index.tsx')) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: 'alpha\n  edited\nbeta' } });
+    editor.setSelectionRange(5, 5);
+    fireEvent.keyDown(editor, { key: 'Tab', shiftKey: false });
+    await waitFor(() => expect(editor.value).toBe('alpha  \n  edited\nbeta'));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    fireEvent.change(screen.getByLabelText('Open path'), { target: { value: 'src/index.tsx' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    expect(guard.writeCalls()).toEqual([]);
+    expect(guard.nonGetFetch()).toEqual([]);
+    expect(guard.requestPaths()).toStrictEqual(ALLOWED_GET_PATHS);
+    for (const call of guard.calls) {
+      expect(call.hasBody).toBe(false);
+      expect(READ_METHODS).toContain(call.kind);
+      // No deploy, build, preview-start or any other mutating verb in a URL.
+      expect(call.path).not.toMatch(/deploy|build|release|preview|activat|rollback|restart/i);
+    }
+    expect(readDraft('a1', 2, 'src/index.tsx')).toBeUndefined();
+  });
+
+  it('renders no Save, Build, Deploy or Preview control', async () => {
+    mockServer();
+    render(<SourceEditor id="a1" />);
+    await screen.findByLabelText('Source editor for src/index.tsx');
+
+    const names = screen
+      .getAllByRole('button')
+      .map((el) => (el.textContent ?? '').trim())
+      .sort();
+    // File rows are buttons too; the whole page control set must stay exactly this.
+    expect(names).toStrictEqual([
+      'Discard draft',
+      'Download changes',
+      'Open',
+      'smush.json',
+      'src/index.tsx',
+    ]);
+    const toolbar = Array.from(document.querySelectorAll('.editor-toolbar button')).map(
+      (el) => (el.textContent ?? '').trim(),
+    );
+    expect(toolbar).toEqual(['Discard draft', 'Download changes']);
+    expect(screen.queryByRole('button', { name: /save|build|deploy|publish|preview|activate/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: /deploy|build|preview/i })).toBeNull();
+    // The page points at the CLI for the build/deploy half of the acceptance text.
+    expect(screen.getByText(DRAFT_BANNER)).toBeTruthy();
+    expect(DRAFT_BANNER).toContain('smush deploy');
+  });
+
+  it('the only explicit save gesture is a local patch export that performs no request at all', async () => {
+    const server = mockServer();
+    const guard = spyApiModule(server);
+    render(<SourceEditor id="a1" />);
+    const editor = (await screen.findByLabelText('Source editor for src/index.tsx')) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: 'alpha\n  edited\nbeta' } });
+
+    const requestsBefore = guard.calls.length;
+    const fetchBefore = server.fetcher.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Download changes' }));
+
+    expect(capturedBlobs.length).toBe(1);
+    expect(await capturedBlobs[0].text()).toContain(`+++ b/src/index.tsx`);
+    expect(guard.calls.length).toBe(requestsBefore);
+    expect(server.fetcher.mock.calls.length).toBe(fetchBefore);
+    expect(guard.writeCalls()).toEqual([]);
+    expect(guard.nonGetFetch()).toEqual([]);
+    // The export name is derived locally, never from a server-issued upload target.
+    expect(patchFileName('a1', 2)).toBe('smush-drafts-a1-v2.patch');
+  });
+
+  it('never calls a build endpoint when the user re-opens files after a read failure', async () => {
+    const server = mockServer();
+    const guard = spyApiModule(server);
+    render(<SourceEditor id="a1" />);
+    await screen.findByLabelText('Source editor for src/index.tsx');
+
+    const list = screen.getByRole('list', { name: 'Source files' });
+    fireEvent.click(within(list).getByText('smush.json'));
+    expect(await screen.findByText(/no source file smush\.json/i)).toBeTruthy();
+    fireEvent.click(within(list).getByText('src/index.tsx'));
+    await waitFor(() =>
+      expect((screen.getByLabelText('Source editor for src/index.tsx') as HTMLTextAreaElement).value).toBe(
+        INDEX_TEXT,
+      ),
+    );
+
+    expect(guard.writeCalls()).toEqual([]);
+    expect(guard.nonGetFetch()).toEqual([]);
+    expect(guard.requestPaths()).toStrictEqual([
+      '/apps/a1',
+      '/apps/a1/generations',
+      '/apps/a1/generations/2/files',
+      '/apps/a1/generations/2/files?path=smush.json',
+      '/apps/a1/generations/2/files?path=src%2Findex.tsx',
+    ]);
+  });
+
+  it('a failed file read reports the error instead of retrying with a write', async () => {
+    const server = mockServer();
+    const guard = spyApiModule(server);
+    render(<SourceEditor id="a1" />);
+    await screen.findByLabelText('Source editor for src/index.tsx');
+
+    fireEvent.change(screen.getByLabelText('Open path'), { target: { value: 'src/missing.tsx' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    expect(await screen.findByText(/no source file src\/missing\.tsx/i)).toBeTruthy();
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(guard.writeCalls()).toEqual([]);
+    expect(guard.nonGetFetch()).toEqual([]);
+    // The unreadable path was asked for exactly once, and only as a text read.
+    const failed = guard.calls.filter((call) => call.path.endsWith('src%2Fmissing.tsx'));
+    expect(failed.map((call) => call.kind)).toStrictEqual(['getText']);
   });
 });

@@ -188,3 +188,128 @@ test('console flow: login -> overview -> apps -> app detail -> secrets set -> lo
   await page.getByRole('link', { name: 'Logs & audit', exact: true }).click();
   await expect(page.getByText('Unhandled rejection')).toBeVisible();
 });
+
+test('source editor types local drafts and sends only GETs (AC-31)', async ({ page }) => {
+  const SOURCE = 'export const app = {\n  name: "Notes",\n};\n';
+  const FILES_TEXT_URL = '/api/v1/apps/app-1/generations/2/files?path=src%2Findex.tsx';
+  const DRAFT_KEY = 'smush.editor.draft.v1.app-1.2.src/index.tsx';
+  const TYPED = '// typed in the console editor';
+  let logged = false;
+  let recording = false;
+  const apiRequests: Array<{ method: string; path: string; search: string }> = [];
+
+  // Only API traffic originating from the editor page is recorded: the login POST that
+  // precedes it is a separate concern (and the console cannot be used unauthenticated).
+  page.on('request', (request) => {
+    if (!recording) return;
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/')) {
+      apiRequests.push({ method: request.method(), path: url.pathname, search: url.search });
+    }
+  });
+
+  await page.route('**/api/v1/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+
+    if (path.endsWith('/auth/me')) {
+      return logged
+        ? route.fulfill({ json: { username: 'admin' } })
+        : route.fulfill({ status: 401, json: { error: { code: 'UNAUTHENTICATED', message: 'Sign in' } } });
+    }
+    if (path.endsWith('/auth/login')) {
+      logged = true;
+      return route.fulfill({ json: { csrfToken: 'fake-csrf' } });
+    }
+    if (path.endsWith('/info')) {
+      return route.fulfill({
+        json: { serverId: 'srv-editor-e2e', protocolVersion: 1, version: '0.1.0', uptimeSeconds: 60 },
+      });
+    }
+    if (path.endsWith('/apps/app-1/generations')) {
+      return route.fulfill({
+        json: {
+          items: [
+            { generation: 2, entryObject: 'sha256:abcdef1234567890', pinned: false, createdAt: '2026-01-02T00:00:00Z' },
+            { generation: 1, entryObject: 'sha256:1234567890abcdef', pinned: true, createdAt: '2026-01-01T00:00:00Z' },
+          ],
+        },
+      });
+    }
+    if (
+      path.endsWith('/generations/2/files') &&
+      url.searchParams.get('path') === 'src/index.tsx'
+    ) {
+      return route.fulfill({ contentType: 'text/plain', body: SOURCE });
+    }
+    if (path.endsWith('/generations/2/files')) {
+      return route.fulfill({ json: { files: ['src/index.tsx', 'smush.json'] } });
+    }
+    if (path.endsWith('/apps/app-1')) {
+      return route.fulfill({
+        json: {
+          id: 'app-1',
+          appId: 'org.smush.notes',
+          slug: 'notes',
+          name: 'Notes',
+          latestGeneration: 2,
+          status: 'active',
+          updatedAt: '2026-01-02T00:00:00Z',
+        },
+      });
+    }
+    return route.fulfill({ json: { items: [], nextCursor: null } });
+  });
+
+  const writes = () => apiRequests.filter((entry) => entry.method !== 'GET');
+  const reads = () =>
+    [...new Set(apiRequests.map((entry) => `${entry.path}${entry.search}`))].sort();
+
+  await page.goto('/');
+  await page.getByLabel('Username').fill('admin');
+  await page.getByLabel('Password').fill('password');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByText('srv-editor-e2e')).toBeVisible();
+
+  recording = true;
+  await page.goto('/#/apps/app-1/edit');
+  const editor = page.getByRole('textbox', { name: 'Source editor for src/index.tsx' });
+  await expect(editor).toHaveValue(SOURCE);
+  await expect(page.getByText('0 files modified locally')).toBeVisible();
+
+  // There is no save / build / deploy / privileged-execution control on the page.
+  await expect(page.getByRole('button', { name: /save|build|deploy|publish|preview|activate/i })).toHaveCount(0);
+
+  // Opening the editor produced reads only.
+  expect(writes()).toEqual([]);
+
+  // Typing writes a browser-local draft, not a server write.
+  await editor.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(`${TYPED}\n`);
+  await expect(page.getByText('1 file modified locally')).toBeVisible();
+  await expect
+    .poll(async () => page.evaluate((key) => localStorage.getItem(key), DRAFT_KEY), { timeout: 5_000 })
+    .toContain(TYPED);
+  expect(writes()).toEqual([]);
+
+  // The editor's explicit "save" gesture is the local patch export; it sends nothing at all.
+  const requestsBeforeSave = apiRequests.length;
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download changes' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('smush-drafts-app-1-v2.patch');
+  expect(apiRequests.length).toBe(requestsBeforeSave);
+  expect(writes()).toEqual([]);
+
+  // Every request the editor page made is a GET of a read-only endpoint (the hash-only
+  // navigation does not re-authenticate, so these four are the complete set).
+  expect(reads()).toEqual([
+    '/api/v1/apps/app-1',
+    '/api/v1/apps/app-1/generations',
+    '/api/v1/apps/app-1/generations/2/files',
+    FILES_TEXT_URL,
+  ]);
+});
