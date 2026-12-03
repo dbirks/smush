@@ -62,6 +62,8 @@ test-go:
 	@if command -v cc >/dev/null 2>&1; then CGO_ENABLED=1 go test -race ./...; else echo "test-go: no C compiler, skipping -race"; fi
 
 test-ts:
+	# Workspace packages resolve each other through dist/ type declarations, so build (topologically) first.
+	pnpm build
 	pnpm typecheck
 	pnpm lint
 	pnpm test

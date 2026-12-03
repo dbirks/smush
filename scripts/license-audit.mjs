@@ -127,10 +127,6 @@ const GO_PURPOSES = {
 
 const goModCache = run('go', ['env', 'GOMODCACHE']).trim();
 
-function escapePath(p) {
-  return p.replace(/[A-Z]/g, (c) => `!${c.toLowerCase()}`);
-}
-
 function goModuleLicense(dir) {
   const files = licenseCandidates(dir);
   for (const f of files) {
