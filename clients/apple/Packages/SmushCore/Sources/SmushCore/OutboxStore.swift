@@ -59,6 +59,9 @@ public struct OutboxItem: Codable, Sendable, Equatable, Identifiable {
     public var status: OutboxStatus
     public var lastError: String?
 
+    /// Capability-bridge status string for this item's lifecycle state.
+    public var bridgeStatus: String { status.bridgeStatus }
+
     public init(
         id: String,
         appId: String,
