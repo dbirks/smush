@@ -67,6 +67,20 @@ class ApiClient internal constructor(private val base: String, private val key: 
     fun refresh(refreshToken: String): JsonObject = request("/auth/refresh", buildJsonObject { put("refreshToken", refreshToken) })
     fun sync(accessToken: String): JsonObject = request("/device/sync", token = accessToken)
     fun ack(accessToken: String, body: JsonObject): JsonObject = request("/device/ack", body, accessToken)
+    fun replay(accessToken: String, item: OutboxItem) {
+        val payload = Json.parseToJsonElement(item.payload).jsonObject
+        fun segment(value: String): String { require(value.matches(Regex("[A-Za-z0-9_-]{1,128}"))); return value }
+        val app = segment(item.appId)
+        val (path, body) = when (item.operation) {
+            "jobs.submit" -> "/apps/$app/jobs" to buildJsonObject {
+                put("type", payload.getValue("type")); put("payload", payload.getValue("input")); put("idempotencyKey", item.idempotencyKey)
+            }
+            "connections.request" -> "/apps/$app/connections/${segment(payload.getValue("alias").jsonPrimitive.content)}/request" to JsonObject(payload - "alias")
+            "ai.chat" -> "/providers/${segment(payload["provider"]?.jsonPrimitive?.contentOrNull ?: item.target ?: throw IllegalArgumentException("provider required"))}/chat" to JsonObject(payload - "provider")
+            else -> throw IllegalArgumentException("Unsupported outbox operation")
+        }
+        request(path, body, accessToken)
+    }
     fun objectBytes(accessToken: String, hash: String, expectedBytes: Long): ByteArray {
         require(hash.matches(Regex("sha256:[0-9a-f]{64}")))
         require(expectedBytes in 0..100L * 1024 * 1024)

@@ -10,6 +10,22 @@ import kotlinx.serialization.json.*
 
 /** The trust root is pinned at enrollment, never replaced by the sync response. */
 class HostRepository(private val context: Context, private val renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) {
+    companion object {
+        @Volatile private var sharedOutbox: Outbox? = null
+        private fun outbox(context: Context): Outbox = sharedOutbox ?: synchronized(this) {
+            sharedOutbox ?: Outbox(SqliteOutboxStore(context.applicationContext)).also { sharedOutbox = it }
+        }
+    }
+    private fun pairing(): OutboxPairing {
+        val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject.getValue("credentials").jsonObject
+        return OutboxPairing(saved.getValue("serverId").jsonPrimitive.content, saved.getValue("deviceId").jsonPrimitive.content)
+    }
+    private fun generation(id: String): Long? = runCatching {
+        val release = cache(id, pinnedVerifier()).current() ?: return null
+        val signed = Json.decodeFromString<SignedRelease>(release.parent.resolve("release.json").toFile().readText())
+        pinnedVerifier().verify(signed).generation
+    }.getOrNull()
+    fun outboxBridge(id: String) = OutboxBridge(outbox(context), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
     private val prefs = context.getSharedPreferences("installed-apps", Context.MODE_PRIVATE)
     private val credentials = CredentialStore(context)
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache {
@@ -90,6 +106,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
             }
         }
         val grantEditor = prefs.edit()
+        prefs.all.keys.filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
         for (item in response.getValue("apps").jsonArray) {
             val id = item.jsonObject.getValue("appUuid").jsonPrimitive.content
             grantEditor.putStringSet("$id.grants", (grantsByApp[id] ?: emptySet()) - (deniedByApp[id] ?: emptySet()))
@@ -130,7 +147,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
                         else health.message(message)
                     } catch (_: Exception) { /* Invalid guest messages never count as health. */ }
                 }
-                dispatcher = HostBridge(storage, { grants(id) }) { response -> runCatching { engine.deliver(response) } }
+                dispatcher = HostBridge(storage, { grants(id) }, outboxBridge(id)) { response -> runCatching { engine.deliver(response) } }
                 try {
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
                         health.fail(); null
@@ -149,5 +166,9 @@ class HostRepository(private val context: Context, private val renderCandidate: 
             }
             ack("healthy")
         }
+        outbox(context).flush(pairing(), ::generation, { id, operation ->
+            val grant = when (operation) { "connections.request" -> "connections"; else -> operation }
+            grant in grants(id)
+        }) { item -> authorized { api.replay(it, item) } }
     }
 }

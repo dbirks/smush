@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) { activity.runOnUiThread { error = e.message } }
         } }
-        dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }) { response -> runCatching { engine.deliver(response) } } }
+        dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId)) { response -> runCatching { engine.deliver(response) } } }
         DisposableEffect(engine) {
             engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
             onDispose { dispatcher.close(); engine.close(); storage.close() }
