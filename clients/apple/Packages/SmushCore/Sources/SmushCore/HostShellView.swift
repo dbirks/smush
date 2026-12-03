@@ -65,6 +65,8 @@ public final class SmushHostController: ObservableObject {
     // Pairing state
     @Published public var serverURLString: String = "https://smush.local:8443"
     @Published public var expectedServerSPKIPin: String = ""
+    @Published public var pairingLinkInput: String = ""
+    @Published public var pairingLinkError: String?
     @Published public private(set) var observedServerSPKIPin: String?
     @Published public var pairingPhrase: String?
     @Published public var pairingHint: String?
@@ -514,6 +516,28 @@ public final class SmushHostController: ObservableObject {
         }
     }
 
+    public func applyPairingQROrThrow(_ text: String) throws {
+        let parsed = try PairingQR.parse(text)
+        serverURLString = parsed.url.absoluteString
+        expectedServerSPKIPin = parsed.spkiPin
+        pairingLinkError = nil
+        pairingPhrase = nil
+        pairingHint = nil
+        observedServerSPKIPin = nil
+        pairingStatus = "Pairing details loaded from QR. Tap Start Pairing to continue."
+    }
+
+    @discardableResult
+    public func applyPairingQR(_ text: String) -> Bool {
+        do {
+            try applyPairingQROrThrow(text)
+            return true
+        } catch {
+            pairingLinkError = error.localizedDescription
+            return false
+        }
+    }
+
     public func startPairing() {
         pairingTask?.cancel()
         pairingTask = Task { [weak self] in
@@ -741,6 +765,8 @@ public final class SmushHostController: ObservableObject {
         pairingPhrase = nil
         pairingHint = nil
         observedServerSPKIPin = nil
+        pairingLinkInput = ""
+        pairingLinkError = nil
         lastSyncAt = nil
 
         apiClient.clearPinnedServerSPKI()
@@ -1124,6 +1150,9 @@ private struct NativeAppsListView: View {
 
 private struct PairingView: View {
     @ObservedObject var controller: SmushHostController
+    #if os(iOS)
+    @State private var showQRScanner = false
+    #endif
 
     var body: some View {
         Form {
@@ -1135,6 +1164,45 @@ private struct PairingView: View {
                         .accessibilityIdentifier("pair-key-error")
                 }
             }
+
+            #if os(iOS)
+            if controller.profile == .phone {
+                Section("QR Pairing") {
+                    Button("Scan QR") {
+                        showQRScanner = true
+                    }
+                    .disabled(controller.isPairing)
+                    .accessibilityIdentifier("pair-scan-qr-button")
+
+                    TextField("Paste pairing link", text: $controller.pairingLinkInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: controller.pairingLinkInput) { _, _ in
+                            controller.pairingLinkError = nil
+                        }
+                        .onSubmit {
+                            controller.applyPairingQR(controller.pairingLinkInput)
+                        }
+                        .accessibilityIdentifier("pair-link-input")
+
+                    Button("Apply Pairing Link") {
+                        controller.applyPairingQR(controller.pairingLinkInput)
+                    }
+                    .disabled(
+                        controller.isPairing
+                            || controller.pairingLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .accessibilityIdentifier("pair-link-apply-button")
+
+                    if let linkError = controller.pairingLinkError {
+                        Text(linkError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("pair-link-error")
+                    }
+                }
+            }
+            #endif
 
             Section("Server") {
                 TextField("https://smush.local:8443", text: $controller.serverURLString)
@@ -1218,6 +1286,19 @@ private struct PairingView: View {
             }
         }
         .navigationTitle("Pair Server")
+        #if os(iOS)
+        .sheet(isPresented: $showQRScanner) {
+            PairingQRScannerSheet(
+                onCode: { code in
+                    try controller.applyPairingQROrThrow(code)
+                    showQRScanner = false
+                },
+                onCancel: {
+                    showQRScanner = false
+                }
+            )
+        }
+        #endif
     }
 }
 

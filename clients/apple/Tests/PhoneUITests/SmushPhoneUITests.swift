@@ -49,6 +49,95 @@ final class SmushPhoneUITests: XCTestCase {
     }
 
     @MainActor
+    func testPairingPasteFallbackValidLinkPrefillsURLAndSPKIPin() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        openPairingSheet(in: app)
+
+        let scanQRButton = app.buttons["pair-scan-qr-button"]
+        XCTAssertTrue(scanQRButton.waitForExistence(timeout: 5), "Scan QR button should be visible on iPhone")
+
+        let linkInput = app.textFields["pair-link-input"]
+        XCTAssertTrue(linkInput.waitForExistence(timeout: 5), "Paste pairing link field should exist")
+        linkInput.tap()
+        linkInput.typeText(
+            "smush://pair?v=1&url=https%3A%2F%2Fqr.smush.example%3A8443&spki=IGJOwrOKvWsf8kICgLkSjZEec3-t_3BLlnchB1sX9Bk"
+        )
+
+        let applyButton = app.buttons["pair-link-apply-button"]
+        XCTAssertTrue(applyButton.waitForExistence(timeout: 5), "Apply Pairing Link button should exist")
+        applyButton.tap()
+
+        XCTAssertFalse(app.staticTexts["pair-link-error"].exists, "Valid link must not show an error")
+
+        let urlField = app.textFields["pair-server-url"]
+        XCTAssertTrue(urlField.waitForExistence(timeout: 5), "Server URL field should exist")
+        XCTAssertTrue(
+            waitForValue("https://qr.smush.example:8443", on: urlField, timeout: 5),
+            "Server URL field should be prefilled from pairing link"
+        )
+
+        let spkiField = app.textFields["pair-expected-spki"]
+        XCTAssertTrue(spkiField.waitForExistence(timeout: 5), "SPKI pin field should exist")
+        XCTAssertTrue(
+            waitForValue("sha256:IGJOwrOKvWsf8kICgLkSjZEec3+t/3BLlnchB1sX9Bk=", on: spkiField, timeout: 5),
+            "SPKI pin field should be prefilled from pairing link"
+        )
+        attachScreenshot(named: "phone-pairing-qr-prefilled")
+    }
+
+    @MainActor
+    func testPairingPasteFallbackInvalidLinkShowsErrorText() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        openPairingSheet(in: app)
+
+        let linkInput = app.textFields["pair-link-input"]
+        XCTAssertTrue(linkInput.waitForExistence(timeout: 5), "Paste pairing link field should exist")
+        linkInput.tap()
+        linkInput.typeText(
+            "smush://pair?v=1&url=http%3A%2F%2Finsecure.local%3A8080&spki=IGJOwrOKvWsf8kICgLkSjZEec3-t_3BLlnchB1sX9Bk"
+        )
+
+        let applyButton = app.buttons["pair-link-apply-button"]
+        XCTAssertTrue(applyButton.waitForExistence(timeout: 5), "Apply Pairing Link button should exist")
+        applyButton.tap()
+
+        let errorText = app.staticTexts["pair-link-error"]
+        XCTAssertTrue(errorText.waitForExistence(timeout: 5), "Invalid link should show error text")
+        XCTAssertTrue(
+            errorText.label.localizedCaseInsensitiveContains("https"),
+            "Error text should explain why the link was rejected"
+        )
+        attachScreenshot(named: "phone-pairing-qr-invalid")
+    }
+
+    @MainActor
+    private func openPairingSheet(in app: XCUIApplication) {
+        let menuButton = app.buttons.matching(identifier: "smush-trusted-menu-button").firstMatch
+        XCTAssertTrue(menuButton.waitForExistence(timeout: 15), "Trusted native menu button should exist")
+        menuButton.tap()
+
+        let pairServerItem = app.buttons["menu-pair-server"]
+        XCTAssertTrue(pairServerItem.waitForExistence(timeout: 5), "Pair Server menu item should exist")
+        pairServerItem.tap()
+    }
+
+    @MainActor
+    private func waitForValue(_ expected: String, on element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if (element.value as? String) == expected {
+                return true
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        return (element.value as? String) == expected
+    }
+
+    @MainActor
     private func waitForLabel(_ expected: String, on element: XCUIElement, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

@@ -28,6 +28,8 @@
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan the pairing code shown in your Smush console.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Smush uses the microphone for voice capture and dictation when an app requests voice input.</string>
     <key>NSLocalNetworkUsageDescription</key>
