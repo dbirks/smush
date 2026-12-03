@@ -132,12 +132,18 @@ public final class AppInstance: ObservableObject {
         }
     }
 
+    private var eventDeliveryTail: Task<Void, Never>?
+
     public func dispatch(_ event: UiEvent) {
         guard let engine else { return }
         let activeRunId = runId
         do {
             let json = try HostMessage.encodeUiEvent(event)
-            Task { [weak self] in
+            // Events must reach the guest in dispatch order (e.g. change before submit, rapid taps),
+            // so each delivery waits for the previous one instead of racing as an independent Task.
+            let previous = eventDeliveryTail
+            eventDeliveryTail = Task { [weak self] in
+                await previous?.value
                 do {
                     try await engine.deliver(json: json)
                     await MainActor.run {

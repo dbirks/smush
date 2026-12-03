@@ -8,9 +8,8 @@
 # token: all captured output goes through redact().
 #
 # Usage: scripts/e2e-preview.sh          (or: make e2e-preview)
-#   E2E_INBOX_CAPTURE=0  skip the idea-inbox capture flow with a simulated
-#                        dictation transcript (needs the preview voice/outbox simulation;
-#                        passed on 2026-12-03, kept opt-in per the task).
+#   E2E_INBOX_CAPTURE=0  skip the idea-inbox capture flow (simulated dictation transcript
+#                        through the preview voice/outbox providers; on by default).
 #   E2E_OUT=DIR          screenshot directory (default .work-e2e-preview).
 set -euo pipefail
 

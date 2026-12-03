@@ -15,8 +15,11 @@ final class SDKBundleTests: XCTestCase {
         let messages = SDKMessages()
         let engine = try Engine(limits: .defaults(for: .watch)) { messages.append($0) }
         defer { engine.disposeSync() }
+        // Same startup budget AppInstance uses for eval + start (the SDK bundle is ~230 KB).
+        engine.setSliceMs(2000)
         try engine.evalSync(source: source, filename: "sdk-counter.js")
         try engine.startSync()
+        engine.setSliceMs(0)
         func reply(_ method: String, result: [String: Any]) throws {
             let objects = try messages.snapshot().map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             let request = try XCTUnwrap(objects.compactMap { $0?["request"] as? [String: Any] }.last { $0["method"] as? String == method })
