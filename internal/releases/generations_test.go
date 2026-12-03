@@ -58,6 +58,16 @@ func TestGenerationNumberingAndParents(t *testing.T) {
 		if g.ID == "" || g.KeyID == "" || g.Signature == "" || g.BundleObject == "" {
 			t.Errorf("incomplete row: %+v", g)
 		}
+		// Object columns carry the manifest's own hashes, not the manifest digest.
+		if g.BundleObject != m.EntryObject || g.BundleObject == g.ManifestHash {
+			t.Errorf("bundle_object = %q, want entry object %q", g.BundleObject, m.EntryObject)
+		}
+		if g.SourceObject != m.SourceObject {
+			t.Errorf("source_object = %q, want %q", g.SourceObject, m.SourceObject)
+		}
+		if g.BackendObject != "" {
+			t.Errorf("backend_object = %q for a backend-less manifest", g.BackendObject)
+		}
 		if g.Pinned {
 			t.Error("new generations start unpinned")
 		}
@@ -161,8 +171,19 @@ func TestGenerationSignedRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.BackendObject == "" {
-		t.Error("backend object hash must be recorded")
+	// An OCI backend is pinned by image digest, so it records no object hash.
+	if g.BackendObject != "" {
+		t.Errorf("backend_object = %q for an OCI backend", g.BackendObject)
+	}
+	// A content-addressed backend records its object hash.
+	m2 := testManifest(testAppUUID(), 2)
+	m2.Backend = &Backend{Kind: "wasm-js", Object: fakeHash("backend.js")}
+	g2, err := st.Create(ctx, testAppUUID(), m2, "cli:qwen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g2.BackendObject != m2.Backend.Object {
+		t.Errorf("backend_object = %q, want %q", g2.BackendObject, m2.Backend.Object)
 	}
 	sr := g.Signed()
 	if sr.Alg != Alg || sr.KeyID != g.KeyID || sr.Manifest != g.ManifestJSON {

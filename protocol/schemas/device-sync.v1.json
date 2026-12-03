@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/device-sync.v1.json",
+  "title": "DeviceSync",
+  "description": "Response of GET /device/sync: everything an enrolled device needs in one round trip (B-04). apps lists the device's latest deployment per app; archived apps are absent. trustRoot is the pinned-key set (A-03). grants is filled by the permissions package through a SyncExtender and is always an array.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "serverId", "serverTime", "trustRoot", "apps", "grants", "configVersion"],
+  "properties": {
+    "protocol": {
+      "const": 1,
+      "description": "Wire protocol version of this response (API-01)"
+    },
+    "serverId": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Stable id of this server instance (opaque to devices); empty before the servers row exists"
+    },
+    "serverTime": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+      "description": "Server clock, RFC 3339 UTC; devices use it to spot clock drift, never to authorise"
+    },
+    "trustRoot": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/TrustKey" }
+    },
+    "apps": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": { "$ref": "#/$defs/App" }
+    },
+    "grants": {
+      "type": "array",
+      "maxItems": 512,
+      "description": "Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.",
+      "items": {
+        "type": "object",
+        "required": ["appId", "capability", "decision"]
+      }
+    },
+    "configVersion": {
+      "const": 0,
+      "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
+    }
+  },
+  "$defs": {
+    "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "TrustKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keyId", "publicKey", "status"],
+      "properties": {
+        "keyId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "publicKey": { "type": "string", "minLength": 44, "maxLength": 64 },
+        "status": { "enum": ["active", "retired"] }
+      }
+    },
+    "Deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sequence", "desiredGeneration", "isRollback"],
+      "properties": {
+        "sequence": {
+          "type": "integer", "minimum": 1,
+          "description": "Monotonic deployment sequence; ack this exact value (A-03)"
+        },
+        "desiredGeneration": { "type": "integer", "minimum": 1 },
+        "isRollback": {
+          "type": "boolean",
+          "description": "True when this sequence deliberately re-publishes an older generation (G-01)"
+        }
+      }
+    },
+    "Release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest", "signature", "keyId", "alg"],
+      "description": "SignedRelease envelope (protocol/schemas/signed-release.v1.json): verify over the manifest bytes before parsing",
+      "properties": {
+        "manifest": { "type": "string", "minLength": 1, "maxLength": 262144 },
+        "signature": { "type": "string", "minLength": 88, "maxLength": 88 },
+        "keyId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "alg": { "const": "Ed25519" }
+      }
+    },
+    "Object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hash", "bytes", "kind"],
+      "properties": {
+        "hash": { "$ref": "#/$defs/Hash" },
+        "bytes": { "type": "integer", "minimum": 0, "maximum": 67108864 },
+        "kind": { "enum": ["entry", "asset", "backend"] }
+      }
+    },
+    "App": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["appUuid", "appId", "name", "isLauncher", "deployment", "release", "objects"],
+      "properties": {
+        "appUuid": { "type": "string", "format": "uuid" },
+        "appId": { "type": "string", "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 64 },
+        "isLauncher": { "type": "boolean" },
+        "deployment": { "$ref": "#/$defs/Deployment" },
+        "release": { "$ref": "#/$defs/Release" },
+        "objects": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 258,
+          "description": "Exactly the objects GET /objects/{hash} will serve for this release (B-04)",
+          "items": { "$ref": "#/$defs/Object" }
+        }
+      }
+    }
+  }
+}

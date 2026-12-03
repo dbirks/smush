@@ -129,14 +129,17 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 	sig := key.sign(canonical)
 	id, err := newID()
 
-	// The bundle object is the canonical manifest itself until the deploy
-	// workstream uploads a separate bundle; the column is NOT NULL.
+	// The object columns are the manifest's own content hashes (B-03): the entry
+	// bundle is NOT NULL and required by the manifest, backend and source objects
+	// are stored only when the manifest declares them. The deploy pipeline has to
+	// upload those objects before calling Create, so a row never points at a hash
+	// that was not uploaded.
 	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO generations (id, app_id, generation, parent_generation, manifest_json, manifest_hash,
 		   signature, key_id, source_object, bundle_object, backend_object, created_by, pinned, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 		id, appUUID, next.Generation, nullInt64(parent), string(canonical), hash, sig, key.id,
-		nullStr(next.SourceObject), hash, nullStr(backendObject(next.Backend)), createdBy, next.CreatedAt); err != nil {
+		nullStr(next.SourceObject), next.EntryObject, nullStr(backendObject(next.Backend)), createdBy, next.CreatedAt); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation insert: %v", err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -147,7 +150,7 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 	return &Generation{
 		ID: id, AppID: appUUID, Generation: next.Generation, Parent: parent,
 		ManifestJSON: string(canonical), ManifestHash: hash, Signature: sig, KeyID: key.id,
-		BundleObject: hash, BackendObject: backendObject(next.Backend), SourceObject: next.SourceObject,
+		BundleObject: next.EntryObject, BackendObject: backendObject(next.Backend), SourceObject: next.SourceObject,
 		CreatedBy: createdBy, Pinned: false, CreatedAt: parseTime(next.CreatedAt),
 	}, nil
 }
@@ -264,14 +267,14 @@ func nullStr(v string) any {
 	return v
 }
 
+// backendObject is the object hash for a declared backend: only content-addressed
+// backends (wasm-js) have one; an OCI backend is pinned by image digest and
+// records no object.
 func backendObject(b *Backend) string {
 	if b == nil {
 		return ""
 	}
-	if b.Object != "" {
-		return b.Object
-	}
-	return b.Image
+	return b.Object
 }
 
 func boolInt(b bool) int {

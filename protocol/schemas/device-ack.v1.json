@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/device-ack.v1.json",
+  "title": "DeviceAck",
+  "description": "Request body of POST /device/ack: one device reporting what it did about one deployment (B-04). The server never marks a deployment healthy on its own; only a healthy ack here does. sequence must be the device's current sequence for that app — an older one is answered STALE_REVISION (A-03).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["appUuid", "sequence", "status"],
+  "properties": {
+    "appUuid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "appUuid exactly as it appeared in /device/sync"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "The deployment sequence being acknowledged"
+    },
+    "status": {
+      "enum": ["downloading", "blocked", "activating", "healthy", "failed", "rolled_back"],
+      "description": "Device-reported state; queued is server-owned and never accepted here"
+    },
+    "observedGeneration": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "Generation actually running. Required with status healthy, and must equal the staged generation; carried with failed/rolled_back so the server records what is live"
+    },
+    "detail": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "Short human-readable reason. Required with status rolled_back: it must explain the local fallback (G-02)"
+    }
+  }
+}
