@@ -54,10 +54,13 @@ func addDeploy(root *cobra.Command, app *App) {
 				break
 			}
 		}
-		b, err := build.Bundle(cmd.Context(), p, build.Options{Target: target})
+		// Release path: minify by default for every target
+		// (docs/research/bundle-size.md §5.1). Property mangling stays off.
+		b, err := build.Bundle(cmd.Context(), p, build.Options{Target: target, Minify: true})
 		if err != nil {
 			return err
 		}
+		reportBuild(app, b)
 		c, err := app.Client()
 		if err != nil {
 			return err
@@ -113,13 +116,14 @@ func addDeploy(root *cobra.Command, app *App) {
 			}
 			deployments = append(deployments, dep)
 		}
-		result := map[string]any{"generation": gen.Generation, "deployments": deployments}
+		result := map[string]any{"generation": gen.Generation, "deployments": deployments, "size": b.Size}
 		app.Print(result, func(w io.Writer) {
+			size := fmt.Sprintf("bundle %d bytes, %d%% of the %s limit", b.Size.Bytes, b.Size.Percent, b.Size.Target)
 			if len(ids) == 0 {
-				fmt.Fprintf(w, "uploaded generation %d (no device targeted; use --device or --all)\n", gen.Generation)
+				fmt.Fprintf(w, "uploaded generation %d (%s; no device targeted; use --device or --all)\n", gen.Generation, size)
 				return
 			}
-			fmt.Fprintf(w, "deployed generation %d to %d device(s)\n", gen.Generation, len(ids))
+			fmt.Fprintf(w, "deployed generation %d to %d device(s) (%s)\n", gen.Generation, len(ids), size)
 		})
 		return nil
 	}}
@@ -137,6 +141,22 @@ func addDeploy(root *cobra.Command, app *App) {
 	cmd.Flags().StringVar(&device, "device", "", "Device ID")
 	cmd.Flags().BoolVar(&all, "all", false, "Deploy to all active devices")
 	root.AddCommand(cmd)
+}
+
+// reportBuild echoes the build warnings on stderr (so --json stdout stays
+// parseable) — the size report itself is part of the command result.
+func reportBuild(app *App, b *build.Result) {
+	for _, w := range b.Warnings {
+		loc := ""
+		if w.File != "" {
+			loc = w.File
+			if w.Line > 0 {
+				loc = fmt.Sprintf("%s:%d:%d", w.File, w.Line, w.Column)
+			}
+			loc += ": "
+		}
+		fmt.Fprintf(app.Err, "warning: %s%s\n", loc, w.Text)
+	}
 }
 
 func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle []byte, out any) error {
@@ -164,7 +184,8 @@ func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle [
 	if p.Manifest.Backend != nil {
 		draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
 		if p.Manifest.Backend.Entry != "" {
-			result, err := build.BundleBackend(ctx, p, build.Options{Target: "preview"})
+			// Release path too: the backend bundle is minified as well (§5.1).
+			result, err := build.BundleBackend(ctx, p, build.Options{Target: "preview", Minify: true})
 			if err != nil {
 				return err
 			}

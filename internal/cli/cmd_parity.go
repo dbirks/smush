@@ -70,58 +70,68 @@ func addParity(root *cobra.Command, app *App) {
 	dev.Flags().StringVar(&devDir, "project", ".", "Project directory")
 	root.AddCommand(dev)
 	var project string
-	buildCmd := &cobra.Command{Use: "build", Short: "Build a project", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		p, err := build.LoadProject(project)
-		if err != nil {
-			return err
-		}
-		result, err := build.Bundle(cmd.Context(), p, build.Options{Target: "preview"})
-		if err != nil {
-			return err
-		}
-		output, err := cmd.Flags().GetString("output")
-		if err != nil {
-			return err
-		}
-		if output == "" {
-			output = filepath.Join(p.Dir, ".smush", "build", "bundle.js")
-		}
-		manifestPath := filepath.Join(filepath.Dir(output), "manifest.json")
-		if filepath.Clean(output) == filepath.Clean(manifestPath) {
-			return fmt.Errorf("bundle output cannot be manifest.json")
-		}
-		runtime := p.Manifest.MinimumRuntime
-		if runtime == "" {
-			runtime = "1.0.0"
-		}
-		storage := 0
-		if p.Manifest.Storage != nil {
-			storage = p.Manifest.Storage.SchemaVersion
-		}
-		draft := map[string]any{"appId": p.Manifest.ID, "displayName": p.Manifest.Name, "runtimeRange": ">=" + runtime, "sdkVersion": "1.0.0", "targets": p.Manifest.Targets, "entryKind": p.Manifest.EntryKind, "requestedCapabilities": p.Manifest.Capabilities, "storageSchemaVersion": storage}
-		if len(p.ConfigSchema) != 0 {
-			draft["configSchema"] = p.ConfigSchema
-		}
-		if p.Manifest.Backend != nil {
-			draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
-		}
-		manifest, err := json.MarshalIndent(draft, "", "  ")
-		if err != nil {
-			return err
-		}
-		if err = os.MkdirAll(filepath.Dir(output), 0755); err != nil {
-			return err
-		}
-		if err = os.WriteFile(output, result.Bundle, 0644); err != nil {
-			return err
-		}
-		if err = os.WriteFile(manifestPath, append(manifest, '\n'), 0644); err != nil {
-			return err
-		}
-		printData(app, map[string]any{"appId": p.Manifest.ID, "bytes": result.Bytes, "inputs": result.Inputs, "warnings": result.Warnings, "bundlePath": output, "manifestPath": manifestPath})
-		return nil
-	}}
+	var buildTarget string
+	var buildMinify bool
+	buildCmd := &cobra.Command{Use: "build", Short: "Build a project",
+		Long: "Build a project bundle with esbuild. Local builds stay unminified by default so stack traces " +
+			"read well; `smush deploy` always minifies. The build is size-checked against the target budget " +
+			"(2 MiB for watchos, 10 MiB for ios, android and preview) and warns once it passes 50 % of that limit.",
+		Example: "  smush build --project .\n  smush build --minify --target watchos",
+		Args:    cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+			p, err := build.LoadProject(project)
+			if err != nil {
+				return err
+			}
+			result, err := build.Bundle(cmd.Context(), p, build.Options{Target: buildTarget, Minify: buildMinify})
+			if err != nil {
+				return err
+			}
+			reportBuild(app, result)
+			output, err := cmd.Flags().GetString("output")
+			if err != nil {
+				return err
+			}
+			if output == "" {
+				output = filepath.Join(p.Dir, ".smush", "build", "bundle.js")
+			}
+			manifestPath := filepath.Join(filepath.Dir(output), "manifest.json")
+			if filepath.Clean(output) == filepath.Clean(manifestPath) {
+				return fmt.Errorf("bundle output cannot be manifest.json")
+			}
+			runtime := p.Manifest.MinimumRuntime
+			if runtime == "" {
+				runtime = "1.0.0"
+			}
+			storage := 0
+			if p.Manifest.Storage != nil {
+				storage = p.Manifest.Storage.SchemaVersion
+			}
+			draft := map[string]any{"appId": p.Manifest.ID, "displayName": p.Manifest.Name, "runtimeRange": ">=" + runtime, "sdkVersion": "1.0.0", "targets": p.Manifest.Targets, "entryKind": p.Manifest.EntryKind, "requestedCapabilities": p.Manifest.Capabilities, "storageSchemaVersion": storage}
+			if len(p.ConfigSchema) != 0 {
+				draft["configSchema"] = p.ConfigSchema
+			}
+			if p.Manifest.Backend != nil {
+				draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
+			}
+			manifest, err := json.MarshalIndent(draft, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err = os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+				return err
+			}
+			if err = os.WriteFile(output, result.Bundle, 0644); err != nil {
+				return err
+			}
+			if err = os.WriteFile(manifestPath, append(manifest, '\n'), 0644); err != nil {
+				return err
+			}
+			printData(app, map[string]any{"appId": p.Manifest.ID, "bytes": result.Bytes, "size": result.Size, "inputs": result.Inputs, "warnings": result.Warnings, "bundlePath": output, "manifestPath": manifestPath})
+			return nil
+		}}
 	buildCmd.Flags().StringVar(&project, "project", ".", "Project directory")
+	buildCmd.Flags().BoolVar(&buildMinify, "minify", false, "Minify the bundle (the release path `smush deploy` always does)")
+	buildCmd.Flags().StringVar(&buildTarget, "target", "preview", "Size budget to build against: watchos|ios|android|preview")
 	root.AddCommand(buildCmd)
 	apps, _, _ := root.Find([]string{"apps"})
 	if apps != nil && apps.Name() == "apps" {

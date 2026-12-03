@@ -31,7 +31,34 @@ type Result struct {
 	Inputs    []Input
 	Warnings  []Diagnostic
 	Bytes     int
+	// Size is the build-time size report (docs/research/bundle-size.md §5.2).
+	Size SizeReport
 }
+
+// SizeReport is the build-time size report emitted for every bundle: total
+// output bytes, whether the output is minified, and the input bytes grouped by
+// package (docs/research/bundle-size.md §5.2).
+type SizeReport struct {
+	Target     string         `json:"target"`
+	Bytes      int            `json:"bytes"`
+	LimitBytes int            `json:"limitBytes"`
+	Percent    int            `json:"percentOfLimit"` // rounded, 0-100+ of the limit
+	Minified   bool           `json:"minified"`
+	InputBytes int            `json:"inputBytes"`
+	Packages   []PackageBytes `json:"packages"`
+}
+
+// PackageBytes is one row of SizeReport.Packages: the input bytes a single npm
+// package or the project sources contributed to the bundle.
+type PackageBytes struct {
+	Package string `json:"package"` // npm package name; ProjectInputs for project files
+	Bytes   int    `json:"bytes"`
+	Files   int    `json:"files"`
+}
+
+// ProjectInputs is the Package label used for project-owned (non node_modules)
+// inputs in the size report.
+const ProjectInputs = "(project)"
 
 // Input is one metafile input.
 type Input struct {
@@ -105,6 +132,19 @@ type metaOutput struct {
 
 var evalRE = regexp.MustCompile(`\beval\s*\(`)
 var newFunctionRE = regexp.MustCompile(`\bnew\s+Function\s*\(`)
+
+// developmentReactRE matches the development builds React and react-reconciler
+// ship next to the production ones. Bundling one is a size and behaviour bug
+// (docs/research/bundle-size.md §5.4), so it fails the build.
+var developmentReactRE = regexp.MustCompile(`\.development\.js$`)
+
+// nodeEnvAssignRE matches app code that assigns to process.env.NODE_ENV, which
+// would override the build's `"production"` define.
+var nodeEnvAssignRE = regexp.MustCompile(`process\.env\.NODE_ENV\s*=[^=]`)
+
+// sizeWarnPercent warns once the bundle is over this share of its target limit
+// (§5.2); the check is strict, so exactly 50 % is still quiet.
+const sizeWarnPercent = 50
 
 func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string) (*Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -216,6 +256,12 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 		return nil, problem(httpx.CodeInternal, "esbuild produced no output", nil)
 	}
 
+	// Production React must be in the bundle (docs/research/bundle-size.md §5.4):
+	// a development build costs ~2× minified and 77 % of the watch budget here.
+	if err := developmentInputProblem(mf, sourcefile); err != nil {
+		return nil, err
+	}
+
 	limit := sizeLimit(o.Target)
 	if len(bundleBytes) > limit {
 		return nil, problem(httpx.CodeQuota,
@@ -240,6 +286,12 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 	}
 	sort.Slice(inputs, func(i, j int) bool { return inputs[i].Path < inputs[j].Path })
 
+	size := newSizeReport(o.Target, o.Minify, len(bundleBytes), limit, inputs)
+	warnings = append(warnings, nodeEnvOverrideWarnings(p.Dir, mf)...)
+	if int64(size.Bytes)*100 > int64(size.LimitBytes)*sizeWarnPercent {
+		warnings = append(warnings, Diagnostic{Kind: "warning", Text: sizeWarningText(size)})
+	}
+
 	return &Result{
 		Bundle:    bundleBytes,
 		SourceMap: sourceMap,
@@ -247,7 +299,115 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 		Inputs:    inputs,
 		Warnings:  warnings,
 		Bytes:     len(bundleBytes),
+		Size:      size,
 	}, nil
+}
+
+// newSizeReport groups the metafile inputs by package and relates the finished
+// bundle to the target's size limit (§5.2).
+func newSizeReport(target string, minified bool, outBytes, limit int, inputs []Input) SizeReport {
+	byPackage := map[string]*PackageBytes{}
+	total := 0
+	for _, in := range inputs {
+		name := in.Package
+		if name == "" {
+			name = ProjectInputs
+		}
+		row := byPackage[name]
+		if row == nil {
+			row = &PackageBytes{Package: name}
+			byPackage[name] = row
+		}
+		row.Bytes += in.Bytes
+		row.Files++
+		total += in.Bytes
+	}
+	rows := make([]PackageBytes, 0, len(byPackage))
+	for _, row := range byPackage {
+		rows = append(rows, *row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Bytes != rows[j].Bytes {
+			return rows[i].Bytes > rows[j].Bytes
+		}
+		return rows[i].Package < rows[j].Package
+	})
+	return SizeReport{
+		Target:     target,
+		Bytes:      outBytes,
+		LimitBytes: limit,
+		Percent:    percentOfLimit(outBytes, limit),
+		Minified:   minified,
+		InputBytes: total,
+		Packages:   rows,
+	}
+}
+
+// percentOfLimit rounds half up; a bundle over the limit reports >100.
+func percentOfLimit(outBytes, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	return (outBytes*100 + limit/2) / limit
+}
+
+// sizeWarningText is the §5.2 warning; it is emitted once the bundle passes
+// half of the target limit, so a growing bundle is visible before the hard wall.
+func sizeWarningText(r SizeReport) string {
+	return fmt.Sprintf("bundle is %d%% of the %s limit (%d of %d bytes)", r.Percent, r.Target, r.Bytes, r.LimitBytes)
+}
+
+// developmentInputProblem fails the build when the metafile names a React
+// development build (§5.4).
+func developmentInputProblem(mf *metafile, sourcefile string) error {
+	var paths []string
+	for path := range mf.Inputs {
+		if path == sourcefile {
+			continue
+		}
+		if developmentReactRE.MatchString(path) {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	diags := make([]Diagnostic, 0, len(paths))
+	for _, path := range paths {
+		diags = append(diags, Diagnostic{File: path, Kind: "error",
+			Text: "development React build must not be bundled"})
+	}
+	return problem(httpx.CodeInvalidArgument, fmt.Sprintf("bundle input %s is a development build; release bundles must contain the production React build (process.env.NODE_ENV is defined as \"production\")", paths[0]),
+		map[string]any{"file": paths[0], "field": "bundle", "diagnostics": diags})
+}
+
+// nodeEnvOverrideWarnings warns when project (non node_modules) sources assign
+// to process.env.NODE_ENV, which would undo the build's production define.
+func nodeEnvOverrideWarnings(dir string, mf *metafile) []Diagnostic {
+	var diags []Diagnostic
+	var paths []string
+	for path := range mf.Inputs {
+		if path != "" && path[0] != '<' && !isNodeModulesInput(path) {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		data, err := os.ReadFile(dir + "/" + path)
+		if err != nil {
+			continue
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			if loc := nodeEnvAssignRE.FindStringIndex(line); loc != nil {
+				diags = append(diags, Diagnostic{
+					File: path, Line: i + 1, Column: loc[0] + 1, Kind: "warning",
+					Text: "app code assigns to process.env.NODE_ENV; the build defines it as \"production\" and overriding it can pull in the development React build",
+				})
+			}
+		}
+	}
+	return diags
 }
 
 // normalizeMetafile re-serializes the metafile with sorted keys so two equal
