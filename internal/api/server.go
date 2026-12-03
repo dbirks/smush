@@ -17,13 +17,18 @@ import (
 	"time"
 
 	"github.com/dbirks/smush/internal/appconfig"
+	"github.com/dbirks/smush/internal/appdata"
 	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/auth"
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/jobs"
 	"github.com/dbirks/smush/internal/objects"
+	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/providers"
+	"github.com/dbirks/smush/internal/releases"
+	"github.com/dbirks/smush/internal/snapshots"
 	"github.com/dbirks/smush/internal/store"
 	"github.com/dbirks/smush/internal/vault"
 	"github.com/dbirks/smush/internal/version"
@@ -65,10 +70,15 @@ type Server struct {
 	vault             *vault.Vault
 	connectionsReg    *connections.Registry
 	connectionsBroker *connections.Broker
-	// TODO(jobs): restore jobsQueue and jobRunner fields once internal/jobs compiles cleanly.
-	providersReg *providers.Registry
-	providers    *providers.Service
-	appConfig    *appconfig.Service
+	jobsQueue         *jobs.Queue
+	jobRunner         *jobs.Runner
+	permissions       *permissions.Service
+	snapshots         *snapshots.Service
+	appData           *appdata.Manager
+	generations       *releases.Store
+	providersReg      *providers.Registry
+	providers         *providers.Service
+	appConfig         *appconfig.Service
 
 	deviceAuth DeviceAuthenticator
 
@@ -137,7 +147,34 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	auditLog := audit.New(db, o.Now)
 	connReg := connections.NewRegistry(db, o.Now)
 	connBroker := connections.NewBroker(connReg, vaultSvc, o.Log)
-	// TODO(jobs): construct jobs.NewQueue and jobs.Runner once internal/jobs compiles cleanly.
+	capabilities, err := permissions.LoadEmbedded()
+	if err != nil {
+		_ = db.Close()
+		_ = release()
+		return nil, err
+	}
+	apps, err := appdata.NewManager(o.Paths.Data, o.Now)
+	if err != nil {
+		_ = db.Close()
+		_ = release()
+		return nil, err
+	}
+	keys, err := snapshots.NewVaultKeySource(o.Paths.Data)
+	if err != nil {
+		_ = apps.Close()
+		_ = db.Close()
+		_ = release()
+		return nil, err
+	}
+	gens := releases.NewStore(db, nil, o.Now)
+	snapshotSvc, err := snapshots.New(snapshots.Options{DB: db, Objects: objStore, Apps: apps, Keys: keys, Generations: gens, Audit: auditLog, Now: o.Now})
+	if err != nil {
+		_ = apps.Close()
+		_ = db.Close()
+		_ = release()
+		return nil, err
+	}
+	queue := jobs.NewQueue(db, o.Now)
 	provReg := providers.NewRegistry(db, o.Now)
 	provSvc := &providers.Service{Reg: provReg, Secrets: vaultSvc, Log: o.Log}
 	appCfgSvc := appconfig.New(db, o.Now)
@@ -157,6 +194,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		vault:             vaultSvc,
 		connectionsReg:    connReg,
 		connectionsBroker: connBroker,
+		jobsQueue:         queue,
+		jobRunner:         &jobs.Runner{Queue: queue, Log: o.Log},
+		permissions:       permissions.New(db, capabilities, auditLog, o.Now),
+		snapshots:         snapshotSvc,
+		appData:           apps,
+		generations:       gens,
 		providersReg:      provReg,
 		providers:         provSvc,
 		appConfig:         appCfgSvc,
@@ -245,6 +288,11 @@ func (s *Server) Bootstrap(ctx context.Context) (token string, created bool, err
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		var errs []error
+		if s.appData != nil {
+			if err := s.appData.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if s.db != nil {
 			if err := s.db.Close(); err != nil {
 				errs = append(errs, err)
@@ -311,7 +359,13 @@ func (s *Server) Run(ctx context.Context) error {
 	errCh := make(chan error, 3)
 	var bgWG sync.WaitGroup
 
-	// TODO(jobs): run s.jobRunner.Run(bgCtx) once internal/jobs compiles cleanly.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		if err := s.jobRunner.Run(bgCtx); err != nil && bgCtx.Err() == nil {
+			errCh <- fmt.Errorf("api: job runner: %w", err)
+		}
+	}()
 
 	bgWG.Add(1)
 	go func() {

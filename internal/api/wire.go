@@ -11,7 +11,9 @@ import (
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/debugsess"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/jobs"
 	"github.com/dbirks/smush/internal/obs"
+	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/preview"
 	"github.com/dbirks/smush/internal/providers"
 	"github.com/dbirks/smush/internal/releases"
@@ -33,15 +35,15 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "auth", routes: s.auth.Routes()},
 		{owner: "vault", routes: s.vault.Routes()},
 		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker)},
-		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers)},
+		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested})},
 		{owner: "appconfig", routes: appconfig.Routes(s.appConfig, s.lookupAppSchema)},
-		// TODO(jobs): wire jobs.Routes(s.jobsQueue) once internal/jobs compiles cleanly.
+		{owner: "jobs", routes: jobs.Routes(s.jobsQueue)},
+		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
+		{owner: "snapshots", routes: s.snapshots.Routes()},
 		// TODO(pairing): wire internal/pairing routes once package has Go files.
 		// TODO(devices): wire internal/devices routes and DeviceAuthenticator once package has Go files.
 		// TODO(registry): wire internal/registry routes once package exists.
 		// TODO(releases): wire internal/releases routes once internal/releases builds cleanly.
-		// TODO(permissions): wire internal/permissions routes once package exists.
-		// TODO(snapshots): wire internal/snapshots routes once package exists.
 		// TODO(backend): wire internal/backend routes and job handlers once HTTP routes exist.
 		{owner: "preview", routes: previewSvc.Routes()},
 		{owner: "debugsess", routes: debugsess.Routes(deps)},
@@ -50,9 +52,35 @@ func (s *Server) routeGroups() []routeGroup {
 	}
 }
 
-// TODO(releases): replace with manifest config schema lookup from internal/releases once it builds.
-func (s *Server) lookupAppSchema(_ context.Context, appID string) (json.RawMessage, error) {
-	return nil, httpx.Errorf(httpx.CodeNotFound, "no config schema available for app %q", appID)
+func (s *Server) latestManifest(ctx context.Context, appID string) (*releases.Manifest, error) {
+	g, err := s.generations.Latest(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	var m releases.Manifest
+	if err := json.Unmarshal([]byte(g.ManifestJSON), &m); err != nil {
+		return nil, fmt.Errorf("api: decode manifest: %w", err)
+	}
+	return &m, nil
+}
+
+func (s *Server) lookupAppSchema(ctx context.Context, appID string) (json.RawMessage, error) {
+	m, err := s.latestManifest(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if len(m.ConfigSchema) == 0 {
+		return nil, httpx.Errorf(httpx.CodeNotFound, "no config schema available for app %q", appID)
+	}
+	return m.ConfigSchema, nil
+}
+
+func (s *Server) lookupRequested(ctx context.Context, appID string) ([]string, string, error) {
+	m, err := s.latestManifest(ctx, appID)
+	if err != nil {
+		return nil, "", err
+	}
+	return m.RequestedCapabilities, "", nil
 }
 
 func (s *Server) buildAdminHandler() http.Handler {
