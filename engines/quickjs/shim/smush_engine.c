@@ -284,8 +284,17 @@ SmushStatus smush_engine_eval(SmushEngine *e, const char *source, size_t len, co
         sm_set_err(e, "Error: bundle is not valid UTF-8 or contains an embedded NUL");
         return SMUSH_ERR_INVALID;
     }
-    st = check_result(e, JS_Eval(e->ctx, source, len, filename ? filename : "smush-bundle",
+    /* JS_Eval requires source[len] == '\0'; callers (JNI byte arrays, Swift Data) do not guarantee it. */
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        sm_set_err(e, "InternalError: out of memory copying bundle");
+        return SMUSH_ERR_OOM;
+    }
+    memcpy(copy, source, len);
+    copy[len] = '\0';
+    st = check_result(e, JS_Eval(e->ctx, copy, len, filename ? filename : "smush-bundle",
                                  JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_BACKTRACE_BARRIER));
+    free(copy);
     if (st != SMUSH_OK)
         return st;
     return drain_jobs(e, 1); /* the header: eval then drains pending jobs */

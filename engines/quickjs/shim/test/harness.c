@@ -444,6 +444,27 @@ static void case_limits(void)
 }
 
 /* A timer callback that throws: posted as an error log, engine stays usable (AC-30). */
+/* Callers (JNI byte arrays, Swift Data) pass buffers that are not NUL-terminated; eval must honour len. */
+static void case_unterminated(void)
+{
+    SmushLimits lim = limits_for("watch");
+    static const char src[] = "globalThis.__smushGuest = { start() { __smushHost.post('{\"type\":\"ready\"}'); } };"
+                              ".garbage(";
+    size_t len = sizeof(src) - 1 - strlen(".garbage(");
+    SmushEngine *e = smush_engine_new(&lim, &host_callbacks, &host);
+    SmushStatus st;
+
+    EXPECT(e != NULL, "smush_engine_new returned NULL");
+    if (!e)
+        return;
+    st = smush_engine_eval(e, src, len, "unterminated.js");
+    EXPECT(st == SMUSH_OK, "eval of length-bounded source: %s (%s)", status_name(st), smush_engine_last_error(e));
+    st = smush_engine_start(e);
+    EXPECT(st == SMUSH_OK, "start: %s (%s)", status_name(st), smush_engine_last_error(e));
+    EXPECT(msg_count_starting(&host, "{\"type\":\"ready\"") == 1, "expected ready: %s", last_msg(&host));
+    smush_engine_free(e);
+}
+
 static void case_timer_error(void)
 {
     SmushLimits lim = limits_for("watch");
@@ -504,6 +525,7 @@ int main(int argc, char **argv)
     RUN("bigmsg", case_bigmsg);
     RUN("stack", case_stack);
     RUN("bad_input", case_bad_input);
+    RUN("unterminated", case_unterminated);
     RUN("console", case_console);
     RUN("protocol_ui_fixtures", case_protocol_fixtures);
 
