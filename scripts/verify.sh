@@ -4,6 +4,19 @@
 # SKIP_SMOKE=1 scripts/verify.sh   -> skip the release-binary smoke test (serve not implemented yet).
 # ONLY_STEPS=<step,step>          -> run only the named steps (debugging aid).
 set -uo pipefail
+
+# M9-002: the smoke test captures `smush serve` output, and a first-run server prints
+# its one-time bootstrap token there. Diagnostic lines are never printed raw. The
+# filter is part of verify.sh's contract: scripts/test-verify-redaction.sh drives it
+# through --redact-stdin so the test exercises the shipped filter, not a copy.
+REDACT_SED='s/smush_[a-z]+_[A-Za-z0-9_-]+/[redacted]/g; s/[Tt]oken:.*/Token: [redacted]/g'
+redact() { sed -E -e "$REDACT_SED"; }
+
+if [ "${1:-}" = "--redact-stdin" ]; then
+  redact
+  exit $?
+fi
+
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
 export CGO_ENABLED=0
@@ -46,6 +59,12 @@ free_port() { # echo an unused loopback TCP port in 9000-9999
   return 1
 }
 
+# show_log prints the first 40 captured smoke-log lines to stderr with credential
+# material removed (M9-002).
+show_log() {
+  sed -n '1,40p' "$1" | redact >&2
+}
+
 smoke() { # start the built binary from an empty data dir and check it serves the console
   local home admin preview log pid i body admin_port preview_port
   home=$(mktemp -d)
@@ -64,7 +83,7 @@ smoke() { # start the built binary from an empty data dir and check it serves th
   for ((i = 0; i < 60; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "smoke: server exited early:" >&2
-      sed -n '1,40p' "$log" >&2
+      show_log "$log"
       return 1
     fi
     if [ "$(curl -fsS -o /dev/null -w '%{http_code}' "http://$admin/healthz" 2>/dev/null)" = "200" ]; then
@@ -74,7 +93,7 @@ smoke() { # start the built binary from an empty data dir and check it serves th
   done
   if [ "$i" -ge 60 ]; then
     echo "smoke: /healthz did not return 200 within 30 s on $admin" >&2
-    sed -n '1,40p' "$log" >&2
+    show_log "$log"
     return 1
   fi
   echo "smoke: /healthz ok on $admin"
@@ -85,7 +104,7 @@ smoke() { # start the built binary from an empty data dir and check it serves th
   fi
   if [[ "$body" != *'<div id="root">'* ]]; then
     echo "smoke: GET / did not return the console HTML containing <div id=\"root\">" >&2
-    printf 'body starts: %.200s\n' "$body" >&2
+    printf 'body starts: %.200s\n' "$body" | redact >&2
     return 1
   fi
   echo "smoke: GET / returned console HTML"
@@ -102,6 +121,7 @@ third_party_fresh() { # docs/THIRD-PARTY.md must match the dependency tree (same
 }
 
 step fmt           check_gofmt
+step test-redaction bash scripts/test-verify-redaction.sh
 step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts

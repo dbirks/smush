@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/dbirks/smush/internal/build"
 	"github.com/dbirks/smush/internal/httpx"
@@ -99,6 +99,14 @@ func addDeploy(root *cobra.Command, app *App) {
 }
 
 func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle []byte, out any) error {
+	// M8-001: apply the credential URL policy before the multipart body is built or
+	// any file is read, so a cleartext remote never receives the bundle or the token.
+	uploadURL := strings.TrimRight(c.BaseURL, "/") + "/api/v1/apps/" + url.PathEscape(p.Manifest.ID) + "/generations"
+	if u, err := url.Parse(uploadURL); err != nil {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "invalid server URL: %v", err)
+	} else if err := checkServerURL(u); err != nil {
+		return err
+	}
 	runtime := p.Manifest.MinimumRuntime
 	if runtime == "" {
 		runtime = "1.0.0"
@@ -203,7 +211,7 @@ func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle [
 	if err = mw.Close(); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/api/v1/apps/"+url.PathEscape(p.Manifest.ID)+"/generations", &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &body)
 	if err != nil {
 		return err
 	}
@@ -211,12 +219,12 @@ func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle [
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
-	resp, err := client.Do(req)
+	resp, err := credentialSafeClient(c.HTTP).Do(req)
 	if err != nil {
+		var p *httpx.Problem
+		if errors.As(err, &p) {
+			return p
+		}
 		return httpx.Errorf(httpx.CodeUnavailable, "generation upload failed: %v", err)
 	}
 	defer resp.Body.Close()

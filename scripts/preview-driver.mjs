@@ -2,8 +2,16 @@ import { createRequire } from 'node:module';
 const { chromium } = createRequire(new URL('../web/package.json', import.meta.url))('@playwright/test');
 import { writeFile, unlink } from 'node:fs/promises';
 
-const [origin, id, token, pidFile] = process.argv.slice(2);
-if (!origin || !id || !token || !pidFile) throw new Error('usage: preview-driver.mjs <origin> <session> <token> <pid-file>');
+const [origin, id, pidFile] = process.argv.slice(2);
+if (!origin || !id || !pidFile) throw new Error('usage: preview-driver.mjs <origin> <session> <pid-file> (driver token on stdin)');
+// The one-time driver token arrives on stdin (M8-002): command arguments are world
+// readable, so an argument would let a local user race the redemption. The parent
+// writes the token and closes its end before the browser starts, so this read ends
+// at EOF instead of staying open.
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const token = Buffer.concat(chunks).toString('utf8').trim();
+if (!token) throw new Error('driver token missing on stdin');
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext();
 const page = await context.newPage();

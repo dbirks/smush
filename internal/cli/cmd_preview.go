@@ -128,6 +128,31 @@ func previewPIDFile(home, id string) (string, error) {
 	}
 	return filepath.Join(p.Cache, "preview", id+".pid"), nil
 }
+
+// previewDriverCommand builds the driver child. The one-time session token is not
+// an argument (M8-002): it is written to a pipe whose write end is closed before the
+// child starts, so no other local user can read it out of /proc or `ps`. The
+// returned closer releases the parent's read end once the child has been started.
+func previewDriverCommand(node, repo, origin, id, pidfile, token string) (*exec.Cmd, func(), error) {
+	cmd := exec.Command(node, filepath.Join(repo, "scripts", "preview-driver.mjs"), origin, id, pidfile)
+	cmd.Dir = repo
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, func() {}, err
+	}
+	closeAll := func() { pr.Close(); pw.Close() }
+	if _, err := pw.Write([]byte(token + "\n")); err != nil {
+		closeAll()
+		return nil, func() {}, err
+	}
+	if err := pw.Close(); err != nil {
+		pr.Close()
+		return nil, func() {}, err
+	}
+	cmd.Stdin = pr
+	return cmd, func() { pr.Close() }, nil
+}
+
 func launchPreviewDriver(home, node, repo, origin, id, token string) error {
 	pidfile, err := previewPIDFile(home, id)
 	if err != nil {
@@ -136,12 +161,16 @@ func launchPreviewDriver(home, node, repo, origin, id, token string) error {
 	if err = os.MkdirAll(filepath.Dir(pidfile), 0700); err != nil {
 		return err
 	}
-	cmd := exec.Command(node, filepath.Join(repo, "scripts", "preview-driver.mjs"), origin, id, token, pidfile)
-	cmd.Dir = repo
-	detachProcess(cmd)
-	if err = cmd.Start(); err != nil {
+	cmd, closeStdin, err := previewDriverCommand(node, repo, origin, id, pidfile, token)
+	if err != nil {
 		return httpx.Errorf(httpx.CodeUnavailable, "cannot start preview driver: %v", err)
 	}
+	detachProcess(cmd)
+	if err = cmd.Start(); err != nil {
+		closeStdin()
+		return httpx.Errorf(httpx.CodeUnavailable, "cannot start preview driver: %v", err)
+	}
+	closeStdin()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	timer := time.NewTimer(20 * time.Second)

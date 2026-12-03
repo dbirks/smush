@@ -56,10 +56,23 @@ No signing team, certificates, or provisioning profiles exist in this environmen
 
 ### 2. Physical Apple Watch & iPhone LAN Verification (`AC-04`, `AC-05`, `AC-10`, `AC-21`, `AC-22`)
 1. Provision a LAN HTTPS certificate for the Smush host and trust its local CA root on both iPhone and Apple Watch (`Settings -> General -> About -> Certificate Trust Settings`). Both Apple plist files disable arbitrary loads; the first-use pinning issue NATIVE-002 remains open, so supply and verify an out-of-band server SPKI pin when pairing.
-2. Start the server on your LAN host:
-   ```bash
-   smush serve --listen <LAN_IP>:8443 --tls-cert <cert.pem> --tls-key <key.pem> --public-url https://<LAN_HOST>:8443
+2. Start the server on your LAN host. `smush serve` has no `--public-url` flag (`smush serve --help` lists
+   `--listen`, `--preview-listen`, `--tls-cert`, `--tls-key`, `--data-dir`, `--dev-insecure-http`, `--no-open`);
+   the URL devices use is the `public_url` key in `<config>/server.toml` (under `$SMUSH_HOME`, or the platform
+   default when unset). `public_url` must be an https URL with no credentials, and it is validated at startup:
+   ```toml
+   # <home>/config/server.toml
+   listen = "<LAN_IP>:8443"
+   tls_cert = "/etc/smush/host.pem"
+   tls_key = "/etc/smush/host.key"
+   public_url = "https://<LAN_HOST>:8443"
    ```
+   ```bash
+   smush serve --listen <LAN_IP>:8443 --tls-cert /etc/smush/host.pem --tls-key /etc/smush/host.key
+   ```
+   This LAN setup has not been executed by the documentation pass that fixed M9-003; the commands above are the
+   supported form, not recorded evidence. Do not mark this gate satisfied until the owner runs it on a test host
+   and records the observed results in `docs/STATUS.md`.
 3. Pair iPhone and Apple Watch using one-time enrollment phrases, deploy the signed Hello/Counter release (`AC-04`), and verify:
    - Counter increment state matches preview/Android.
    - Watch connectivity works with iPhone nearby and independently over Watch Wi-Fi (`AC-05`; record routing behavior and limitations).

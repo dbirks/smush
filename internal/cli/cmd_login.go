@@ -20,11 +20,16 @@ func addLogin(root *cobra.Command, app *App) {
 		if stdin == bootstrap {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "specify exactly one of --token-stdin or --bootstrap")
 		}
+		u, err := url.Parse(app.Server)
+		if err != nil || u.Hostname() == "" {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid server URL")
+		}
+		// M8-001: login always puts a credential on the wire (an admin token, or a
+		// bootstrap token in the request body), so the URL policy runs first.
+		if err := checkServerURL(u); err != nil {
+			return err
+		}
 		if bootstrap {
-			u, err := url.Parse(app.Server)
-			if err != nil || u.Hostname() == "" {
-				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid server URL")
-			}
 			host := u.Hostname()
 			ip := net.ParseIP(host)
 			if host != "localhost" && (ip == nil || !ip.IsLoopback()) {

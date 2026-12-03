@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -335,5 +336,178 @@ func TestDescribeCapabilities(t *testing.T) {
 	_, err = sdkkit.Describe(sdkkit.DescribeOptions{Target: "invalid-target"})
 	if p := asProblem(err); p == nil || p.Code != httpx.CodeInvalidArgument {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
+	}
+}
+
+// --- M8-004: symlinked destinations must be refused, never followed -------------
+
+// escapeFixture returns a verified kit directory and a fresh project directory, plus
+// an outside directory holding a canary file that no install may touch.
+func escapeFixture(t *testing.T) (kitDir, proj, outside, canary string) {
+	t.Helper()
+	kitDir = makeFakeKit(t, filepath.Join(t.TempDir(), "kit"), "0.1.0", map[string]string{
+		"@smush/sdk": "sdk-0.1.0.tgz",
+	})
+	proj = t.TempDir()
+	outside = t.TempDir()
+	canary = filepath.Join(outside, "canary.txt")
+	if err := os.WriteFile(canary, []byte("do not overwrite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return kitDir, proj, outside, canary
+}
+
+func writeProjectPackageJSON(t *testing.T, proj string) {
+	t.Helper()
+	body := `{"name":"my-counter","version":"0.0.1","private":true,"dependencies":{"@smush/sdk":"0.1.0"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(proj, "package.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCanaryUntouched(t *testing.T, outside, canary string) {
+	t.Helper()
+	b, err := os.ReadFile(canary)
+	if err != nil || string(b) != "do not overwrite" {
+		t.Fatalf("canary changed or vanished outside the project: %q, %v", b, err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("install created %d extra entries outside the project", len(entries)-1)
+	}
+}
+
+func TestInstallRefusesSymlinkedProjectEscapes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlinks")
+	}
+	t.Setenv(sdkkit.EnvKit, "")
+	for _, tc := range []struct {
+		name string
+		link func(t *testing.T, kitDir, proj, outside, canary string)
+	}{
+		{"symlinked vendor directory", func(t *testing.T, _, proj, outside, _ string) {
+			writeProjectPackageJSON(t, proj)
+			mustSymlink(t, outside, filepath.Join(proj, "vendor"))
+		}},
+		{"symlinked vendor/smush-sdk directory", func(t *testing.T, _, proj, outside, _ string) {
+			writeProjectPackageJSON(t, proj)
+			if err := os.Mkdir(filepath.Join(proj, "vendor"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, outside, filepath.Join(proj, "vendor", "smush-sdk"))
+		}},
+		{"symlinked package.json", func(t *testing.T, _, proj, _, canary string) {
+			mustSymlink(t, canary, filepath.Join(proj, "package.json"))
+		}},
+		{"symlinked vendor tarball", func(t *testing.T, _, proj, _, canary string) {
+			writeProjectPackageJSON(t, proj)
+			if err := os.MkdirAll(filepath.Join(proj, "vendor", "smush-sdk"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, canary, filepath.Join(proj, "vendor", "smush-sdk", "sdk-0.1.0.tgz"))
+		}},
+		{"symlinked vendor kit.json", func(t *testing.T, _, proj, _, canary string) {
+			writeProjectPackageJSON(t, proj)
+			if err := os.MkdirAll(filepath.Join(proj, "vendor", "smush-sdk"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, canary, filepath.Join(proj, "vendor", "smush-sdk", "kit.json"))
+		}},
+		{"vendor directory replaced by a symlink after a first install", func(t *testing.T, kitDir, proj, outside, _ string) {
+			writeProjectPackageJSON(t, proj)
+			if _, err := sdkkit.Install(sdkkit.InstallOptions{ProjectDir: proj, KitDir: kitDir}); err != nil {
+				t.Fatalf("first install failed: %v", err)
+			}
+			sdk := filepath.Join(proj, "vendor", "smush-sdk")
+			if err := os.RemoveAll(sdk); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, outside, sdk)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kitDir, proj, outside, canary := escapeFixture(t)
+			tc.link(t, kitDir, proj, outside, canary)
+			_, err := sdkkit.Install(sdkkit.InstallOptions{ProjectDir: proj, KitDir: kitDir, Force: true})
+			if err == nil {
+				t.Fatal("install into a symlinked destination succeeded, want refusal")
+			}
+			if p := asProblem(err); p == nil || p.Code != httpx.CodeForbidden {
+				t.Fatalf("want FORBIDDEN refusal, got %v", err)
+			}
+			assertCanaryUntouched(t, outside, canary)
+		})
+	}
+}
+
+// TestInstallRejectsKitPathEscapes covers the destination half of the same finding:
+// a kit.json that names a path instead of a plain tarball must never be written.
+func TestInstallRejectsKitPathEscapes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlinks")
+	}
+	t.Setenv(sdkkit.EnvKit, "")
+	kitDir, proj, outside, canary := escapeFixture(t)
+	writeProjectPackageJSON(t, proj)
+	kitJSON := filepath.Join(kitDir, "kit.json")
+	good, err := os.ReadFile(kitJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.WriteFile(kitJSON, good, 0o644) }()
+	for _, name := range []string{"../escaped.tgz", "sub/inner.tgz", "/abs.tgz", ".."} {
+		bad := `{"kitVersion":"0.2.0","packages":[{"name":"@smush/sdk","version":"0.2.0","file":"` + name +
+			`","integrity":"sha512-AA==","license":"Apache-2.0","exports":{}}],"capabilitiesCatalog":"catalog.json","reactVersion":"19.3.1"}`
+		if err := os.WriteFile(kitJSON, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := sdkkit.Install(sdkkit.InstallOptions{ProjectDir: proj, KitDir: kitDir, Force: true})
+		if p := asProblem(err); p == nil || p.Code != httpx.CodeInvalidArgument {
+			t.Fatalf("kit file %q: want INVALID_ARGUMENT, got %v", name, err)
+		}
+	}
+	assertCanaryUntouched(t, outside, canary)
+	if _, err := os.Stat(filepath.Join(proj, "vendor")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a kit that fails verification must not create the vendor tree: %v", err)
+	}
+}
+
+// TestInstallReplacesFilesAtomically checks that a second install leaves no temporary
+// litter behind and rewrites the vendor files in place.
+func TestInstallReplacesFilesAtomically(t *testing.T) {
+	t.Setenv(sdkkit.EnvKit, "")
+	kitDir, proj, _, _ := escapeFixture(t)
+	writeProjectPackageJSON(t, proj)
+	if _, err := sdkkit.Install(sdkkit.InstallOptions{ProjectDir: proj, KitDir: kitDir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdkkit.Install(sdkkit.InstallOptions{ProjectDir: proj, KitDir: kitDir, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(proj, "vendor", "smush-sdk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("temporary file left behind: %s", e.Name())
+		}
+	}
+	if len(entries) != 2 {
+		t.Errorf("vendor/smush-sdk holds %d entries, want sdk-0.1.0.tgz and kit.json", len(entries))
+	}
+	if _, err := os.Stat(filepath.Join(proj, "vendor", "smush-sdk", "sdk-0.1.0.tgz")); err != nil {
+		t.Errorf("tarball missing: %v", err)
 	}
 }
