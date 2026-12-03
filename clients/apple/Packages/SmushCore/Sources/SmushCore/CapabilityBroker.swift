@@ -215,9 +215,6 @@ public actor CapabilityBroker {
             return handleStorage(request, context: context)
 
         case "haptics.play":
-            guard isGranted(method: request.method, grants: ["haptics"], context: context) else {
-                return denied(request.requestId, grant: "haptics")
-            }
             return await handleHaptics(request)
 
         case "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry":
@@ -244,7 +241,7 @@ public actor CapabilityBroker {
 
     private func isStorageGranted(context: AppContext) -> Bool {
         let grants = effectiveGrants(for: context)
-        return grants.contains("storage.local") || grants.contains("storage")
+        return grants.contains("storage.local")
     }
 
     private func isGranted(method: String, grants: [String], context: AppContext) -> Bool {

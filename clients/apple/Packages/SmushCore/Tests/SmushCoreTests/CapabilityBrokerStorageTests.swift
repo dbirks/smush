@@ -144,4 +144,23 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         XCTAssertNotNil(info.result?["sdkVersion"]?.stringValue)
         XCTAssertNotNil(info.result?["locale"]?.stringValue)
     }
+
+    func testRegistryGrantParity() async {
+        let (broker, dir) = makeBroker()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let context = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: ["storage"])
+        for method in ["storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction"] {
+            let response = await broker.handle(BridgeRequest(requestId: method, method: method), context: context)
+            XCTAssertFalse(response.ok, method)
+            XCTAssertEqual(response.error?.code, .DENIED, method)
+        }
+
+        let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
+        let haptics = await broker.handle(
+            BridgeRequest(requestId: "haptic", method: "haptics.play", args: ["pattern": "success"]),
+            context: ungranted
+        )
+        XCTAssertTrue(haptics.ok)
+    }
 }
