@@ -43,3 +43,11 @@ Status: accepted. Context: M2-001 requires every bundled file to resolve inside 
 `@smush/testing` is never trusted (M2-003). Consequences: examples build in-repo and out-of-repo the same way; a malicious package cannot
 pose as first-party by directory name alone because the package name is checked, but a tampered first-party package on disk is trusted
 (lockfile integrity, M2-002, is the control for that).
+
+## ADR-0010 Secret reflection by an upstream service is a bounded, accepted residual risk
+Status: accepted. Context: M7-002 — an approved upstream that echoes request headers could return an injected vault secret to app JS.
+Decision: the broker scrubs the exact secret and its base64/base64url/hex/URL-encoded forms from response bodies and headers, and drops
+credential-bearing response headers (ea7237a). Arbitrary transformations of the secret by an upstream (e.g. hashing, splitting,
+re-encoding) cannot be detected generically and are accepted: the administrator chooses which origins receive which secret, and a
+secret should only be attached to origins trusted not to reflect it. Consequences: documented in THREAT-MODEL residual risks; revisit if
+a typed-adapter mechanism (response schema allowlist per connection) is added.

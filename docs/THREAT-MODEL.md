@@ -68,7 +68,7 @@ Every Critical, High and Medium finding in the listed reviews is recorded below.
 | M4-008 | Medium | open | Object GC/publication race. |
 | M4-009 | Medium | open | Config export has no validated restore workflow. |
 | M7-001 | High | fixed `ea7237a` | Capability authorization, wired in `a0929f8` and `24e0392`; re-review needed. |
-| M7-002 | High | open | `ea7237a` scrubs known representations; arbitrary reflected transformations are not covered. |
+| M7-002 | High | accepted-risk (ADR-0010) | `ea7237a` scrubs exact and encoded representations and credential headers; arbitrary reflected transformations accepted per ADR-0010. |
 | M7-003 | Medium | fixed `ea7237a` | Durable key and directory sync, staged rotation recovery. |
 | M7-004 | Medium | fixed `ea7237a` | Strict path handling and sanitized path-length logging. |
 | M8-001 | High | open | Remote HTTP CLI credentials, `docs/reviews/M8-M9-review.md`. |
