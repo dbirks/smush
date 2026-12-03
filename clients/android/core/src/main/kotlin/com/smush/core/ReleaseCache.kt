@@ -15,18 +15,31 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         Files.writeString(temp, value)
         Files.move(temp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
-    fun stage(release: SignedRelease, bundle: ByteArray): Manifest {
+    fun stage(release: SignedRelease, bundle: ByteArray, assets: Map<String, ByteArray> = emptyMap()): Manifest {
         val manifest = verifier.verify(release)
         require(manifest.schemaVersion == 1 && manifest.entryBytes == bundle.size.toLong())
         val hash = MessageDigest.getInstance("SHA-256").digest(bundle).joinToString("") { "%02x".format(it) }
         require(manifest.entryObject == "sha256:$hash")
-        require(manifest.assets.isEmpty()) { "Asset-bearing releases are not supported yet" }
+        require(manifest.assets.map { it.path }.distinct().size == manifest.assets.size)
+        require(assets.keys == manifest.assets.map { it.path }.toSet())
+        manifest.assets.forEach { asset ->
+            require(asset.path.isNotEmpty() && !asset.path.startsWith("/") &&
+                asset.path.split('/').none { it.isEmpty() || it == "." || it == ".." } && !asset.path.contains('\\'))
+            val bytes = assets.getValue(asset.path)
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            require(bytes.size.toLong() == asset.bytes && asset.hash == "sha256:$digest")
+        }
         val releaseJson = Json.encodeToString(SignedRelease.serializer(), release)
         val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseJson.toByteArray()).joinToString("") { "%02x".format(it) }
         val dir = root.resolve(releaseId)
         if (!Files.exists(dir)) {
             val temp = Files.createTempDirectory(root, ".stage-")
             Files.write(temp.resolve("bundle.js"), bundle)
+            manifest.assets.forEach { asset ->
+                val path = temp.resolve("assets").resolve(asset.path)
+                Files.createDirectories(path.parent)
+                Files.write(path, assets.getValue(asset.path))
+            }
             Files.writeString(temp.resolve("release.json"), releaseJson)
             Files.move(temp, dir, StandardCopyOption.ATOMIC_MOVE)
         }

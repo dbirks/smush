@@ -41,4 +41,28 @@ class ApiClient(private val base: String, private val key: KeyPair) {
     fun refresh(refreshToken: String): JsonObject = request("/auth/refresh", buildJsonObject { put("refreshToken", refreshToken) })
     fun sync(accessToken: String): JsonObject = request("/device/sync", token = accessToken)
     fun ack(accessToken: String, body: JsonObject): JsonObject = request("/device/ack", body, accessToken)
+    fun objectBytes(accessToken: String, hash: String, expectedBytes: Long): ByteArray {
+        require(hash.matches(Regex("sha256:[0-9a-f]{64}")))
+        require(expectedBytes in 0..100L * 1024 * 1024)
+        val url = base.trimEnd('/') + "/api/v1/objects/" + hash
+        val request = Request.Builder().url(url)
+            .header("DPoP", Dpop.proof(key, "GET", url, accessToken))
+            .header("Authorization", "DPoP $accessToken").build()
+        client.newCall(request).execute().use { response ->
+            check(response.isSuccessful) { "Object download failed: ${response.code}" }
+            val stream = response.body.byteStream()
+            val output = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                require(output.size().toLong() + count <= expectedBytes) { "Object exceeds declared size" }
+                output.write(buffer, 0, count)
+            }
+            val bytes = output.toByteArray()
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            require(bytes.size.toLong() == expectedBytes && hash == "sha256:$digest") { "Object integrity check failed" }
+            return bytes
+        }
+    }
 }

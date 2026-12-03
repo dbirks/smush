@@ -7,6 +7,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReleaseVerifierTest {
+    @Test fun cacheRejectsModifiedAssetsAndTraversal() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val asset = "image".toByteArray()
+        fun hash(bytes: ByteArray) = "sha256:" + java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val bundle = "bundle".toByteArray()
+        fun release(path: String): SignedRelease {
+            val manifest = """{"schemaVersion":1,"appId":"test.app","appUuid":"00000000-0000-0000-0000-000000000000","generation":1,"runtimeRange":"*","sdkVersion":"1.0.0","uiProtocolVersion":1,"targets":["android"],"entryKind":"script","entryObject":"${hash(bundle)}","entryBytes":${bundle.size},"assets":[{"path":"$path","hash":"${hash(asset)}","bytes":${asset.size}}],"requestedCapabilities":[],"storageSchemaVersion":0,"createdAt":"2026-01-01T00:00:00Z"}"""
+            val signer = Signature.getInstance("Ed25519"); signer.initSign(pair.private); signer.update(manifest.toByteArray())
+            return SignedRelease(manifest, Base64.getEncoder().encodeToString(signer.sign()), "key", "Ed25519")
+        }
+        val cache = ReleaseCache(java.nio.file.Files.createTempDirectory("smush-cache"), ReleaseVerifier(mapOf("key" to pair.public.encoded.takeLast(32).toByteArray())))
+        assertTrue(runCatching { cache.stage(release("img/a"), bundle, mapOf("img/a" to "bad".toByteArray())) }.isFailure)
+        assertTrue(runCatching { cache.stage(release("../escape"), bundle, mapOf("../escape" to asset)) }.isFailure)
+        cache.stage(release("img/a"), bundle, mapOf("img/a" to asset))
+        val bundlePath = cache.beginBoot()
+        assertArrayEquals(asset, java.nio.file.Files.readAllBytes(bundlePath.parent.resolve("assets/img/a")))
+        cache.ready()
+        assertEquals(bundlePath, cache.recover())
+    }
     @Test fun verifiesBeforeParsingAndRejectsChanges() {
         val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val manifest = """{"schemaVersion":1,"appId":"test.app","appUuid":"00000000-0000-0000-0000-000000000000","generation":1,"runtimeRange":"*","sdkVersion":"1.0.0","uiProtocolVersion":1,"targets":["android"],"entryKind":"script","entryObject":"sha256:0000000000000000000000000000000000000000000000000000000000000000","entryBytes":1,"assets":[],"requestedCapabilities":[],"storageSchemaVersion":0,"createdAt":"2026-01-01T00:00:00Z"}"""
