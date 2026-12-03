@@ -273,58 +273,179 @@ func TestClaimHonoursSchedule(t *testing.T) {
 	}
 }
 
-func TestLeaseExpiryReclaimAndUnknownOutcome(t *testing.T) {
-	t.Run("reclaim counts the attempt", func(t *testing.T) {
+// TestExpiredLeaseSettlement covers M1-B2-002: an attempt whose lease expired has an
+// ambiguous outcome and is replayed only for kinds registered safe to retry.
+func TestExpiredLeaseSettlement(t *testing.T) {
+	t.Run("kind not safe to retry becomes unknown_outcome", func(t *testing.T) {
 		q, clk := newQueue(t)
 		insertApp(t, q.db, "app-a")
-		job := mustSubmit(t, q, "app-a", "", "t.slow", "k", `{}`)
-		first, err := q.Claim(context.Background(), "w1", 1, time.Minute)
-		if err != nil || len(first) != 1 {
+		// Registering the kind with SafeToRetry false must behave like no registration.
+		q.RegisterKind("t.effect", KindPolicy{SafeToRetry: false})
+		if p, ok := q.Policy("t.effect"); !ok || p.SafeToRetry {
+			t.Fatalf("policy = %+v registered=%v", p, ok)
+		}
+		if _, ok := q.Policy("t.never"); ok {
+			t.Fatal("unregistered kind reported as registered")
+		}
+		job := mustSubmit(t, q, "app-a", "", "t.effect", "k", `{}`)
+
+		// Attempt 1 performs an external effect and then the worker dies without
+		// recording the outcome, so the lease is left to expire.
+		claimed, err := q.Claim(context.Background(), "w1", 1, time.Minute)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("claim: %+v %v", claimed, err)
+		}
+		effects := runExternalEffectOnce(t, q, "w1", job)
+		clk.Advance(2 * time.Minute)
+
+		again, err := q.Claim(context.Background(), "w2", 1, time.Minute)
+		if err != nil || len(again) != 0 {
+			t.Fatalf("ambiguous attempt was replayed: %+v %v", again, err)
+		}
+		if effects != 1 {
+			t.Fatalf("external effects performed = %d, want 1", effects)
+		}
+		after := get(t, q, "app-a", job.ID)
+		if after.State != StateUnknownOutcome {
+			t.Fatalf("state = %s, want unknown_outcome", after.State)
+		}
+		if after.Error == nil || !strings.Contains(after.Error.Message, leaseExpiredReason) {
+			t.Fatalf("error = %+v, want detail %q", after.Error, leaseExpiredReason)
+		}
+		if after.Error.Retryable {
+			t.Fatalf("unknown outcome must not be retryable: %+v", after.Error)
+		}
+		if after.Attempt != 1 || after.FinishedAt == nil {
+			t.Fatalf("settled job = %+v", after)
+		}
+		if after.leaseOwner.Valid {
+			t.Fatalf("lease not released: %+v", after.leaseOwner)
+		}
+		// unknown_outcome is terminal: further claims never revive it.
+		clk.Advance(time.Hour)
+		if more, _ := q.Claim(context.Background(), "w3", 5, time.Minute); len(more) != 0 {
+			t.Fatalf("settled job was replayed: %+v", more)
+		}
+	})
+
+	t.Run("safe to retry kind is replayed while attempts remain", func(t *testing.T) {
+		q, clk := newQueue(t)
+		insertApp(t, q.db, "app-a")
+		q.RegisterKind("t.idem", KindPolicy{SafeToRetry: true})
+		job := mustSubmit(t, q, "app-a", "", "t.idem", "k", `{}`,
+			func(r *SubmitRequest) { r.MaxAttempts = 2 })
+		if first, err := q.Claim(context.Background(), "w1", 1, time.Minute); err != nil || len(first) != 1 ||
+			first[0].Attempt != 1 {
 			t.Fatalf("claim: %+v %v", first, err)
 		}
-		if second, err := q.Claim(context.Background(), "w2", 1, time.Minute); err != nil || len(second) != 0 {
-			t.Fatalf("live lease was stolen: %+v %v", second, err)
+		if live, err := q.Claim(context.Background(), "w2", 1, time.Minute); err != nil || len(live) != 0 {
+			t.Fatalf("live lease was stolen: %+v %v", live, err)
 		}
 		clk.Advance(2 * time.Minute)
 		reclaimed, err := q.Claim(context.Background(), "w2", 1, time.Minute)
 		if err != nil || len(reclaimed) != 1 {
-			t.Fatalf("expired lease not reclaimed: %+v %v", reclaimed, err)
+			t.Fatalf("safe attempt not reclaimed: %+v %v", reclaimed, err)
 		}
-		if reclaimed[0].Attempt != 2 || !reclaimed[0].leased("w2") {
+		if reclaimed[0].Attempt != 2 || !reclaimed[0].leased("w2") || reclaimed[0].State != StateRunning {
 			t.Fatalf("reclaimed job = %+v", reclaimed[0])
 		}
-		// A heartbeat on the new lease keeps it alive and reports no cancellation.
 		if cancel, err := q.Heartbeat(context.Background(), "w2", job.ID, time.Minute); err != nil || cancel {
 			t.Fatalf("heartbeat cancel=%v err=%v", cancel, err)
 		}
+		// The last attempt may not be replayed either: it settles as unknown_outcome.
+		clk.Advance(2 * time.Minute)
+		if more, err := q.Claim(context.Background(), "w3", 1, time.Minute); err != nil || len(more) != 0 {
+			t.Fatalf("exhausted safe attempt was replayed: %+v %v", more, err)
+		}
+		if after := get(t, q, "app-a", job.ID); after.State != StateUnknownOutcome || after.Attempt != 2 {
+			t.Fatalf("job after exhausted safe retries = %+v", after)
+		}
 	})
 
-	t.Run("exhausted attempts become unknown_outcome", func(t *testing.T) {
+	t.Run("cancelled job with an expired lease is not restarted", func(t *testing.T) {
 		q, clk := newQueue(t)
 		insertApp(t, q.db, "app-a")
-		job := mustSubmit(t, q, "app-a", "", "t.slow", "k", `{}`, func(r *SubmitRequest) { r.MaxAttempts = 1 })
+		// Even a kind that is safe to replay must honour the cancellation.
+		q.RegisterKind("t.idem", KindPolicy{SafeToRetry: true})
+		job := mustSubmit(t, q, "app-a", "", "t.idem", "k", `{}`)
+		if _, err := q.Claim(context.Background(), "w1", 1, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.Cancel(context.Background(), "app-a", job.ID)
+		if err != nil || got.State != StateCancelRequested {
+			t.Fatalf("cancel running = %+v %v", got, err)
+		}
+		clk.Advance(2 * time.Minute)
+		if again, err := q.Claim(context.Background(), "w2", 1, time.Minute); err != nil || len(again) != 0 {
+			t.Fatalf("cancel_requested job was restarted: %+v %v", again, err)
+		}
+		after := get(t, q, "app-a", job.ID)
+		if after.State != StateUnknownOutcome {
+			t.Fatalf("state = %s, want unknown_outcome", after.State)
+		}
+		if !strings.Contains(after.Error.Message, leaseExpiredReason) {
+			t.Fatalf("error = %+v", after.Error)
+		}
+	})
+
+	t.Run("settling is audited inside the transaction", func(t *testing.T) {
+		q, clk := newQueue(t)
+		insertApp(t, q.db, "app-a")
+		var seen []LeaseSettle
+		q.SetLeaseAudit(func(ctx context.Context, tx *sql.Tx, ev LeaseSettle) {
+			var n int
+			if err := tx.QueryRow(`SELECT count(*) FROM jobs WHERE id = ? AND state = ?`,
+				ev.JobID, string(ev.State)).Scan(&n); err != nil {
+				t.Errorf("audit hook: %v", err)
+				return
+			}
+			if n != 1 {
+				t.Errorf("audit hook ran while the settled state was not visible in its own transaction")
+			}
+			seen = append(seen, ev)
+		})
+		job := mustSubmit(t, q, "app-a", "", "t.audit", "k", `{}`)
 		if _, err := q.Claim(context.Background(), "w1", 1, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		clk.Advance(2 * time.Minute)
-		got, err := q.Claim(context.Background(), "w2", 1, time.Minute)
-		if err != nil {
+		if _, err := q.Claim(context.Background(), "w2", 1, time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 0 {
-			t.Fatalf("ambiguous job was replayed: %+v", got)
+		if len(seen) != 1 {
+			t.Fatalf("audit events = %+v, want exactly one", seen)
 		}
-		after := get(t, q, "app-a", job.ID)
-		if after.State != StateUnknownOutcome {
-			t.Fatalf("state=%s want unknown_outcome", after.State)
+		ev := seen[0]
+		if ev.JobID != job.ID || ev.AppID != "app-a" || ev.Type != "t.audit" || ev.Attempt != 1 {
+			t.Fatalf("audit event = %+v", ev)
 		}
-		if after.Attempt != 2 || after.FinishedAt == nil {
-			t.Fatalf("unknown_outcome job = %+v", after)
+		if ev.State != StateUnknownOutcome || ev.Reason != leaseExpiredReason {
+			t.Fatalf("audit event = %+v", ev)
 		}
-		if after.Error == nil || after.Error.Code != httpx.CodeTimeout {
-			t.Fatalf("error = %+v", after.Error)
+		// No settle, no audit event.
+		seen = nil
+		if _, err := q.Claim(context.Background(), "w2", 1, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 0 {
+			t.Fatalf("audit events after a quiet claim = %+v", seen)
 		}
 	})
+}
+
+// runExternalEffectOnce stands in for a non-idempotent side effect performed by a
+// handler that then crashes: it runs exactly once and reports the counter.
+func runExternalEffectOnce(t *testing.T, q *Queue, owner string, job *Job) int {
+	t.Helper()
+	var effects int
+	h := func(context.Context, *Job) (json.RawMessage, error) {
+		effects++ // e.g. a payment that left the building
+		return nil, errors.New("worker died before recording the outcome")
+	}
+	if _, err := h(context.Background(), job); err == nil {
+		t.Fatal("handler must report the crash")
+	}
+	return effects
 }
 
 func TestFailRetryBackoffAndTerminalFailure(t *testing.T) {

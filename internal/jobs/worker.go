@@ -41,6 +41,27 @@ type Runner struct {
 
 	mu       sync.Mutex
 	handlers map[string]Handler
+
+	// tickHook, when set, is called at the top of every scheduling iteration of Run.
+	// Tests use it to prove the loop blocks instead of busy-spinning (M1-B2-001).
+	tickHook func()
+	// claimHook, when set, is called with the batch size before every Queue.Claim by Run.
+	// Tests use it to bound how hard an idle runner hits the queue.
+	claimHook func(n int)
+}
+
+// tick announces one scheduling iteration to the test hook, if any.
+func (r *Runner) tick() {
+	if r.tickHook != nil {
+		r.tickHook()
+	}
+}
+
+// noteClaim announces a claim attempt to the test hook, if any.
+func (r *Runner) noteClaim(n int) {
+	if r.claimHook != nil {
+		r.claimHook(n)
+	}
 }
 
 // Register associates a handler with a job type; later registrations win.
@@ -86,8 +107,9 @@ func (r *Runner) Config() (concurrency int, lease, poll time.Duration) {
 }
 
 // Run claims and executes jobs until ctx is done. On shutdown it stops claiming and
-// waits up to 10s for in-flight handlers; unfinished jobs keep their lease so that
-// they are reclaimed after the lease expires. Run returns nil on clean shutdown.
+// waits up to 10s for in-flight handlers; an unfinished handler keeps its lease, so the
+// attempt is reconciled later - replayed only if its kind is safe to retry, settled as
+// unknown_outcome otherwise (see Claim). Run returns nil on clean shutdown.
 func (r *Runner) Run(ctx context.Context) error {
 	if r.Queue == nil {
 		return httpx.Errorf(httpx.CodeInternal, "runner has no queue")
@@ -102,34 +124,43 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	var wg sync.WaitGroup
 
+	// One slot token per iteration: wait for a single free slot, claim at most one job
+	// for it, and go round again. Blocking on the token is what keeps an occupied runner
+	// idle: the takeSlots this replaces looped until it held every token, so with any slot
+	// occupied it spun on its default case, claimed no other work and never looked at
+	// ctx.Done (M1-B2-001). Taking one token at a time is what lets a free slot claim new
+	// work while other slots are still busy.
+loop:
 	for ctx.Err() == nil {
-		free := takeSlots(ctx, slots, concurrency)
-		if free <= 0 {
-			break
+		r.tick()
+		select {
+		case <-slots:
+		case <-ctx.Done():
+			break loop
 		}
-		claimed, err := r.Queue.Claim(ctx, r.Owner, free, lease)
+		r.noteClaim(1)
+		claimed, err := r.Queue.Claim(ctx, r.Owner, 1, lease)
 		if err != nil {
-			putSlots(slots, free)
+			freeSlot(slots)
 			if ctx.Err() != nil {
-				break
+				break loop
 			}
 			r.logger().Error("jobs: claim failed", "owner", r.Owner, "err", err)
 			wait(ctx, poll)
 			continue
 		}
-		for i := range claimed {
-			job := claimed[i]
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() { slots <- struct{}{} }()
-				r.execute(ctx, &job, lease)
-			}()
-		}
-		putSlots(slots, free-len(claimed))
 		if len(claimed) == 0 {
+			freeSlot(slots) // nothing due: sleep, but never while holding a slot
 			wait(ctx, poll)
+			continue
 		}
+		job := claimed[0]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer freeSlot(slots)
+			r.execute(ctx, &job, lease)
+		}()
 	}
 
 	// Graceful shutdown: wait for in-flight handlers, bounded by the grace period.
@@ -157,36 +188,11 @@ func wait(ctx context.Context, d time.Duration) {
 	}
 }
 
-// takeSlots removes up to max free slot tokens, blocking for at least one unless ctx ends.
-func takeSlots(ctx context.Context, slots chan struct{}, max int) int {
-	taken := 0
-	for taken < max {
-		select {
-		case <-slots:
-			taken++
-			continue
-		default:
-			break
-		}
-	}
-	if taken > 0 {
-		return taken
-	}
-	select {
-	case <-slots:
-		return 1
-	case <-ctx.Done():
-		return 0
-	}
-}
-
-func putSlots(slots chan struct{}, n int) {
-	for i := 0; i < n; i++ {
-		select {
-		case slots <- struct{}{}:
-		default:
-		}
-	}
+// freeSlot returns one slot token to the pool. The channel has capacity concurrency and
+// at most concurrency tokens are ever outstanding, so the send never blocks - not even
+// during shutdown, after ctx is already cancelled.
+func freeSlot(slots chan struct{}) {
+	slots <- struct{}{}
 }
 
 // execute runs one attempt of one job and reports the outcome to the queue.
@@ -206,6 +212,14 @@ func (r *Runner) execute(runCtx context.Context, job *Job, lease time.Duration) 
 
 	jobCtx, cancel := context.WithTimeout(runCtx, time.Duration(job.TimeoutMs)*time.Millisecond)
 	defer cancel()
+
+	// The handler has not been invoked yet, so this attempt cannot have produced any
+	// effect. If we are already shutting down, give the lease back rather than leaving it
+	// to expire: its outcome would be ambiguous and the queue would refuse to replay it.
+	if runCtx.Err() != nil {
+		r.releaseUnstarted(runCtx, job, log)
+		return
+	}
 
 	hb := &heartbeater{runner: r, job: job, lease: lease, runCtx: runCtx, cancel: cancel}
 	hb.start()
@@ -246,6 +260,21 @@ func (r *Runner) reportFail(ctx context.Context, job *Job, p *httpx.Problem, log
 	log.Warn("jobs: attempt failed", "code", p.Code, "retryable", p.Retryable, "message", p.Message)
 	if err := r.Queue.Fail(context.WithoutCancel(ctx), r.Owner, job.ID, p); err != nil {
 		log.Error("jobs: report failure failed", "err", err)
+	}
+}
+
+// releaseUnstarted hands back a job whose handler never ran (M1-B2-002). It uses the
+// queue's conditional update, so a cancellation requested in the meantime settles the job
+// as cancelled and a lease that was already taken away is left alone.
+func (r *Runner) releaseUnstarted(runCtx context.Context, job *Job, log *slog.Logger) {
+	state, err := r.Queue.requeueUnstarted(context.WithoutCancel(runCtx), r.Owner, job.ID)
+	switch {
+	case err != nil:
+		log.Error("jobs: releasing unstarted attempt failed", "err", err)
+	case state == "":
+		log.Info("jobs: shutdown before handler start, lease already released")
+	default:
+		log.Info("jobs: interrupted before handler start, attempt not consumed", "releasedTo", string(state))
 	}
 }
 

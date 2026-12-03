@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,9 +177,9 @@ func TestRunnerCooperativeCancellation(t *testing.T) {
 	}
 }
 
-// TestServerRestartReclaimsInFlightJob is the crash-recovery case (J-01): the first
-// runner dies mid-job, the process restarts, and the job is reclaimed after its lease
-// expires and runs to completion.
+// TestServerRestartReclaimsInFlightJob is the crash-recovery case (J-01) for a kind the
+// operator declared safe to replay: the first runner dies mid-job, the process restarts,
+// and the job is reclaimed after its lease expires and runs to completion.
 func TestServerRestartReclaimsInFlightJob(t *testing.T) {
 	db, path := newDB(t)
 	q := NewQueue(db, time.Now)
@@ -210,10 +211,12 @@ func TestServerRestartReclaimsInFlightJob(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Second process: reopen, wait out the old lease, and finish the job.
+	// Second process: reopen, wait out the old lease, and finish the job. Replaying it is
+	// allowed only because this process registered the kind as safe to retry.
 	db2 := openFile(t, path)
 	defer db2.Close()
 	q2 := NewQueue(db2, time.Now)
+	q2.RegisterKind("t.restart", KindPolicy{SafeToRetry: true})
 	r2 := newRunner(q2, "w2", 2*time.Second)
 	r2.Register("t.restart", func(ctx context.Context, j *Job) (json.RawMessage, error) {
 		if j.Attempt < 2 {
@@ -235,6 +238,96 @@ func TestServerRestartReclaimsInFlightJob(t *testing.T) {
 	}
 	if got.Attempt != 2 || string(got.Result) != `{"done":true}` {
 		t.Fatalf("restarted job = %+v", got)
+	}
+	cancel2()
+	<-done2
+}
+
+// TestServerRestartDoesNotReplayAmbiguousEffect is the other half of J-01: a handler that
+// already performed an external effect and then died is never replayed automatically.
+func TestServerRestartDoesNotReplayAmbiguousEffect(t *testing.T) {
+	db, path := newDB(t)
+	q := NewQueue(db, time.Now)
+	insertApp(t, db, "app-a")
+	job := mustSubmit(t, q, "app-a", "", "t.effect", "k", `{"step":1}`)
+
+	// The effect is counted in a table that outlives the worker, unlike an in-memory
+	// counter, so a replay would be visible as a second row.
+	if _, err := db.Exec(`CREATE TABLE effects (job_id TEXT NOT NULL, at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	effect := func(jobID string) {
+		if _, err := db.Exec(`INSERT INTO effects (job_id, at) VALUES (?, ?)`, jobID, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countEffects := func(d *sql.DB) int {
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM effects WHERE job_id = ?`, job.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	started := make(chan struct{})
+	r1 := newRunner(q, "w1", 250*time.Millisecond)
+	r1.Register("t.effect", func(ctx context.Context, j *Job) (json.RawMessage, error) {
+		effect(j.ID) // the payment leaves the building...
+		close(started)
+		<-ctx.Done() // ... and the process dies before the queue learns about it
+		return nil, ctx.Err()
+	})
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- r1.Run(ctx1) }()
+	<-started
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatalf("first runner: %v", err)
+	}
+	if n := countEffects(db); n != 1 {
+		t.Fatalf("effects after the crash = %d, want 1", n)
+	}
+
+	// Process restart, same database file. Nothing registers t.effect as safe to retry.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2 := openFile(t, path)
+	defer db2.Close()
+	q2 := NewQueue(db2, time.Now)
+	replayed := make(chan struct{})
+	r2 := newRunner(q2, "w2", 2*time.Second)
+	r2.Register("t.effect", func(ctx context.Context, j *Job) (json.RawMessage, error) {
+		effect(j.ID)
+		close(replayed)
+		return nil, nil
+	})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() { done2 <- r2.Run(ctx2) }()
+
+	// The lease expired, so the attempt is settled instead of replayed, with a detail
+	// saying why.
+	waitFor(t, 6*time.Second, func() bool {
+		got, err := q2.Get(context.Background(), "app-a", job.ID)
+		return err == nil && got.State == StateUnknownOutcome
+	})
+	if n := countEffects(db2); n != 1 {
+		t.Fatalf("effects after restart = %d, want 1 (the ambiguous attempt was replayed)", n)
+	}
+	select {
+	case <-replayed:
+		t.Fatal("handler ran again after the lease expired")
+	default:
+	}
+	if got, err := q2.Get(context.Background(), "app-a", job.ID); err != nil {
+		t.Fatal(err)
+	} else if got.Error == nil || !strings.Contains(got.Error.Message, leaseExpiredReason) {
+		t.Fatalf("settled job error = %+v, want detail %q", got.Error, leaseExpiredReason)
+	} else if got.Attempt != 1 {
+		t.Fatalf("attempt = %d, want 1", got.Attempt)
 	}
 	cancel2()
 	<-done2

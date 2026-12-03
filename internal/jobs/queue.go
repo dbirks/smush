@@ -1,8 +1,9 @@
-// Package jobs implements the durable SQLite job queue (J-01): idempotent submit,
-// atomic lease-based claiming, heartbeats, cooperative cancellation, bounded retries
-// with jittered backoff and ambiguous-outcome handling. Delivery is at-least-once:
-// jobs whose lease expired too many times become unknown_outcome and are never
-// replayed automatically because the side effect may already have happened.
+// Package jobs implements the durable SQLite job queue (J-01): idempotent submit, atomic
+// lease-based claiming, heartbeats, cooperative cancellation, bounded retries with
+// jittered backoff and ambiguous-outcome handling. Delivery is at-least-once, not
+// exactly-once: an attempt whose lease expired is terminalised as unknown_outcome and is
+// replayed only for kinds registered with KindPolicy{SafeToRetry: true}, because its
+// external side effects may already have happened.
 package jobs
 
 import (
@@ -19,6 +20,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
@@ -197,15 +199,20 @@ type Queue struct {
 	db  *sql.DB
 	now func() time.Time
 	rnd func() float64
+
+	kindMu     sync.Mutex
+	kinds      map[string]KindPolicy
+	leaseAudit func(ctx context.Context, tx *sql.Tx, ev LeaseSettle)
 }
 
 // NewQueue returns a queue using db and the clock now. Jitter uses a
-// crypto-random source unless replaced with SetRand.
+// crypto-random source unless replaced with SetRand. No job kind is safe to retry
+// until a caller registers it with RegisterKind (see KindPolicy).
 func NewQueue(db *sql.DB, now func() time.Time) *Queue {
 	if now == nil {
 		now = time.Now
 	}
-	return &Queue{db: db, now: now, rnd: cryptoFloat}
+	return &Queue{db: db, now: now, rnd: cryptoFloat, kinds: map[string]KindPolicy{}}
 }
 
 // SetRand replaces the jitter source (used by tests to make backoff deterministic).
@@ -420,116 +427,6 @@ func (s State) Terminal() bool {
 	return false
 }
 
-// Cancel requests cancellation. queued → cancelled immediately; running →
-// cancel_requested (the worker observes it on its next heartbeat); terminal → no-op.
-func (q *Queue) Cancel(ctx context.Context, appID, id string) (*Job, error) {
-	j, err := q.Get(ctx, appID, id)
-	if err != nil {
-		return nil, err
-	}
-	if j.State.Terminal() {
-		return j, nil
-	}
-	now := fmtTime(q.now())
-	switch j.State {
-	case StateQueued:
-		if _, err := q.db.ExecContext(ctx,
-			`UPDATE jobs SET state = ?, finished_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
-			 WHERE id = ? AND state = ?`,
-			string(StateCancelled), now, now, id, string(StateQueued)); err != nil {
-			return nil, err
-		}
-	case StateRunning, StateCancelRequested:
-		if _, err := q.db.ExecContext(ctx,
-			`UPDATE jobs SET state = ?, updated_at = ? WHERE id = ? AND state IN (?, ?)`,
-			string(StateCancelRequested), now, id, string(StateRunning), string(StateCancelRequested)); err != nil {
-			return nil, err
-		}
-	}
-	return q.Get(ctx, appID, id)
-}
-
-// dueWhere selects claimable rows: queued and due, or leased work whose lease expired.
-const dueWhere = `(state = 'queued' AND scheduled_at <= ?)
-	OR (state IN ('running','cancel_requested') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)`
-
-// ambiguousWhen is true for reclaimed leases whose next attempt would exceed max_attempts.
-const ambiguousWhen = `state IN ('running','cancel_requested') AND attempt + 1 > max_attempts`
-
-// Claim atomically leases up to n jobs to owner and returns them. Expired leases are
-// reclaimed and their attempt counter advances; a reclaimed job that would exceed
-// max_attempts becomes unknown_outcome instead of being replayed.
-func (q *Queue) Claim(ctx context.Context, owner string, n int, lease time.Duration) ([]Job, error) {
-	if owner == "" {
-		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "owner is required")
-	}
-	if n <= 0 {
-		n = defaultClaimBatch
-	}
-	if n > 100 {
-		n = 100
-	}
-	if lease <= 0 {
-		lease = 30 * time.Second
-	}
-	now := q.now().UTC()
-	expiry := fmtTime(now.Add(lease))
-	var out []Job
-	unknown := 0
-	err := q.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx,
-			`UPDATE jobs SET
-				state = CASE WHEN `+ambiguousWhen+` THEN 'unknown_outcome' ELSE 'running' END,
-				attempt = attempt + 1,
-				lease_owner = CASE WHEN `+ambiguousWhen+` THEN NULL ELSE ? END,
-				lease_expires_at = CASE WHEN `+ambiguousWhen+` THEN NULL ELSE ? END,
-				updated_at = ?,
-				finished_at = CASE WHEN `+ambiguousWhen+` THEN ? ELSE NULL END,
-				error_json = CASE WHEN `+ambiguousWhen+` THEN ? ELSE error_json END
-			 WHERE id IN (SELECT id FROM jobs WHERE `+dueWhere+` ORDER BY scheduled_at ASC, id ASC LIMIT ?)
-			 RETURNING `+jobCols,
-			owner, expiry, fmtTime(now), fmtTime(now), leaseExpiredErrorJSON,
-			fmtTime(now), fmtTime(now), n)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			j, err := scanJob(rows)
-			if err != nil {
-				return err
-			}
-			if j.State == StateUnknownOutcome {
-				// Ambiguous outcome: never replayed automatically, omitted from the lease batch.
-				unknown++
-				continue
-			}
-			out = append(out, *j)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if len(out) == 0 && unknown == 0 {
-			return errRollback
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// leaseExpiredErrorJSON is stored on jobs promoted to unknown_outcome.
-var leaseExpiredErrorJSON = func() string {
-	b, _ := json.Marshal(&httpx.Problem{
-		Code:      httpx.CodeTimeout,
-		Message:   "lease expired before the attempt completed; outcome unknown, not replayed automatically",
-		Retryable: false,
-	})
-	return string(b)
-}()
-
 var errRollback = errors.New("jobs: rollback")
 
 func (q *Queue) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -545,28 +442,6 @@ func (q *Queue) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// Heartbeat extends the lease held by owner on id and reports whether cancellation
-// has been requested for it.
-func (q *Queue) Heartbeat(ctx context.Context, owner, id string, lease time.Duration) (bool, error) {
-	if lease <= 0 {
-		lease = 30 * time.Second
-	}
-	now := q.now().UTC()
-	var state string
-	err := q.db.QueryRowContext(ctx,
-		`UPDATE jobs SET lease_expires_at = ?, updated_at = ?
-		 WHERE id = ? AND lease_owner = ? AND state IN ('running','cancel_requested')
-		 RETURNING state`,
-		fmtTime(now.Add(lease)), fmtTime(now), id, owner).Scan(&state)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, httpx.Errorf(httpx.CodeConflict, "lease for job %q is not held by %q", id, owner)
-	}
-	if err != nil {
-		return false, err
-	}
-	return State(state) == StateCancelRequested, nil
 }
 
 // Complete marks a leased job succeeded and stores its result.
