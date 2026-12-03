@@ -1,6 +1,7 @@
 package releases
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -26,6 +27,13 @@ type ObjectSource interface {
 	Put(ctx context.Context, r io.Reader, mediaType string) (string, int64, error)
 }
 
+// ConfigSource computes the effective per-install configuration for a device
+// (*appconfig.Service satisfies it; keeping the interface here avoids a
+// releases → appconfig import).
+type ConfigSource interface {
+	Effective(ctx context.Context, app string, device *string, schema json.RawMessage) (map[string]any, map[string]string, int, error)
+}
+
 // SyncExtender may add fields to a /device/sync response — internal/permissions
 // uses it to fill "grants" (P-01). Extenders run in registration order over the
 // assembled response map; an extender error aborts the sync.
@@ -39,6 +47,7 @@ type SyncHandler struct {
 	signer   *Signer
 	deployer *Deployer
 	objs     ObjectSource
+	configs  ConfigSource
 	now      func() time.Time
 	log      *slog.Logger
 
@@ -67,6 +76,12 @@ func (s *SyncHandler) Log(l *slog.Logger) {
 	}
 }
 
+// SetConfig attaches the per-install configuration service used to populate
+// apps[].config in /device/sync (CFG-01, AC-28).
+func (s *SyncHandler) SetConfig(c ConfigSource) {
+	s.configs = c
+}
+
 // UseExtender registers a SyncExtender (internal/permissions calls this at wiring
 // time so it can publish grants without editing this package).
 func (s *SyncHandler) UseExtender(f SyncExtender) {
@@ -93,6 +108,13 @@ type syncApp struct {
 	Deployment syncDeployment `json:"deployment"`
 	Release    SignedRelease  `json:"release"`
 	Objects    []syncObject   `json:"objects"`
+	Config     *syncAppConfig `json:"config,omitempty"`
+}
+
+type syncAppConfig struct {
+	Version int               `json:"version"`
+	Values  map[string]any    `json:"values"`
+	Aliases map[string]string `json:"aliases"`
 }
 
 type syncDeployment struct {
@@ -206,7 +228,7 @@ func (s *SyncHandler) syncApps(ctx context.Context, deviceID string) ([]syncApp,
 		if err := rows.Scan(&appUUID, &seq, &want, &rollback, &appKey, &name, &launcher); err != nil {
 			return nil, httpx.Errorf(httpx.CodeInternal, "device sync: %v", err)
 		}
-		item, err := s.syncAppFor(ctx, appEntry{uuid: appUUID, key: appKey, name: name}, seq, want, rollback != 0, launcher != 0)
+		item, err := s.syncAppFor(ctx, deviceID, appEntry{uuid: appUUID, key: appKey, name: name}, seq, want, rollback != 0, launcher != 0)
 		if err != nil {
 			// One unreadable generation must not withhold the rest of the device's
 			// catalogue; the device keeps running what it has (B-04).
@@ -221,7 +243,7 @@ func (s *SyncHandler) syncApps(ctx context.Context, deviceID string) ([]syncApp,
 	return out, nil
 }
 
-func (s *SyncHandler) syncAppFor(ctx context.Context, app appEntry, seq, want int64, rollback, launcher bool) (*syncApp, error) {
+func (s *SyncHandler) syncAppFor(ctx context.Context, deviceID string, app appEntry, seq, want int64, rollback, launcher bool) (*syncApp, error) {
 	gen, err := s.gens.Get(ctx, app.uuid, want)
 	if err != nil {
 		return nil, err
@@ -230,7 +252,7 @@ func (s *SyncHandler) syncAppFor(ctx context.Context, app appEntry, seq, want in
 	if err := json.Unmarshal([]byte(gen.ManifestJSON), &m); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "device sync: corrupt manifest for %s", app.key)
 	}
-	return &syncApp{
+	item := &syncApp{
 		AppUUID:    app.uuid,
 		AppID:      app.key,
 		Name:       app.name,
@@ -238,7 +260,31 @@ func (s *SyncHandler) syncAppFor(ctx context.Context, app appEntry, seq, want in
 		Deployment: syncDeployment{Sequence: seq, DesiredGeneration: want, IsRollback: rollback},
 		Release:    gen.Signed(),
 		Objects:    s.objectList(ctx, gen, &m),
-	}, nil
+	}
+	if hasConfigSchema(m.ConfigSchema) && s.configs != nil {
+		values, aliases, version, err := s.configs.Effective(ctx, app.uuid, &deviceID, m.ConfigSchema)
+		if err != nil {
+			s.log.Warn("device sync: omitting config", "app", app.key, "generation", want, "err", err.Error())
+		} else {
+			if values == nil {
+				values = map[string]any{}
+			}
+			if aliases == nil {
+				aliases = map[string]string{}
+			}
+			item.Config = &syncAppConfig{
+				Version: version,
+				Values:  values,
+				Aliases: aliases,
+			}
+		}
+	}
+	return item, nil
+}
+
+func hasConfigSchema(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && string(trimmed) != "null"
 }
 
 type appEntry struct{ uuid, key, name string }

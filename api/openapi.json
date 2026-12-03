@@ -9173,6 +9173,9 @@
             "items": {
               "$ref": "#/components/schemas/SyncObject"
             }
+          },
+          "config": {
+            "$ref": "#/components/schemas/EffectiveConfig"
           }
         }
       },

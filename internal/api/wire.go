@@ -87,6 +87,7 @@ func (s *Server) routeGroups() []routeGroup {
 		return d.Platform, nil
 	}
 	syncer := releases.NewSync(s.db, gens, signer, deployer, s.objects, s.now)
+	syncer.SetConfig(s.appConfig)
 	syncer.UseExtender(func(ctx context.Context, deviceID string, resp map[string]any) error {
 		grants, err := s.permissions.DeviceGrants(ctx, deviceID)
 		if err != nil {

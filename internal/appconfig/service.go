@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/dbirks/smush/internal/httpx"
-	"github.com/google/uuid"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/dbirks/smush/internal/audit"
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/google/uuid"
 )
 
 type Service struct {
@@ -143,6 +145,52 @@ func changes(old, new map[string]any) []Change {
 	return out
 }
 
+func valuesEqual(a, b any) bool {
+	if na, okA := number(a); okA {
+		if nb, okB := number(b); okB {
+			return na == nb
+		}
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func changedKeyPaths(old, new map[string]any) []string {
+	out := []string{}
+	collectChangedPaths(old, new, "", &out)
+	sort.Strings(out)
+	return out
+}
+
+func collectChangedPaths(old, new map[string]any, prefix string, out *[]string) {
+	keys := map[string]bool{}
+	for k := range old {
+		keys[k] = true
+	}
+	for k := range new {
+		keys[k] = true
+	}
+	for k := range keys {
+		ov, oOk := old[k]
+		nv, nOk := new[k]
+		if oOk && nOk && valuesEqual(ov, nv) {
+			continue
+		}
+		path := k
+		if prefix != "" {
+			path = prefix + "." + k
+		}
+		om, omOk := ov.(map[string]any)
+		nm, nmOk := nv.(map[string]any)
+		if (omOk && nmOk) || (omOk && !nOk && len(om) > 0) || (nmOk && !oOk && len(nm) > 0) {
+			if len(om) > 0 || len(nm) > 0 {
+				collectChangedPaths(om, nm, path, out)
+				continue
+			}
+		}
+		*out = append(*out, path)
+	}
+}
+
 // versionAllocateAttempts bounds the retry loop in insertVersion. SQLite serialises writers, so a
 // retry is only needed for the narrow busy-snapshot / duplicate-version windows described below.
 const versionAllocateAttempts = 24
@@ -166,11 +214,11 @@ SELECT ?,?,?,(SELECT COALESCE(MAX(version),0)+1 FROM app_configs WHERE app_id=?)
 // insertVersion commits one config row with an atomically allocated version and returns it. It
 // retries while SQLite reports a transient write conflict (busy snapshot or, defensively, a
 // duplicate version produced by a racing writer).
-func (s *Service) insertVersion(ctx context.Context, id, app string, device *string, valuesJSON, by string) (int, error) {
+func (s *Service) insertVersion(ctx context.Context, id, app string, device *string, valuesJSON, by, action string, rollbackTo *int, changedPaths []string) (int, error) {
 	var lastErr error
 	for attempt := 0; attempt < versionAllocateAttempts; attempt++ {
 		var version int
-		version, lastErr = s.insertVersionOnce(ctx, id, app, device, valuesJSON, by)
+		version, lastErr = s.insertVersionOnce(ctx, id, app, device, valuesJSON, by, action, rollbackTo, changedPaths)
 		if lastErr == nil {
 			return version, nil
 		}
@@ -186,7 +234,7 @@ func (s *Service) insertVersion(ctx context.Context, id, app string, device *str
 	return 0, lastErr
 }
 
-func (s *Service) insertVersionOnce(ctx context.Context, id, app string, device *string, valuesJSON, by string) (int, error) {
+func (s *Service) insertVersionOnce(ctx context.Context, id, app string, device *string, valuesJSON, by, action string, rollbackTo *int, changedPaths []string) (int, error) {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return 0, e
@@ -199,10 +247,52 @@ func (s *Service) insertVersionOnce(ctx context.Context, id, app string, device 
 	if e = tx.QueryRowContext(ctx, `SELECT version FROM app_configs WHERE id=?`, id).Scan(&version); e != nil {
 		return 0, e
 	}
+	var fromVersion int
+	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM app_configs WHERE app_id=? AND device_id IS ? AND version < ?`, app, device, version).Scan(&fromVersion); e != nil {
+		return 0, e
+	}
+	if e = s.recordAuditTx(ctx, tx, app, device, by, action, fromVersion, version, rollbackTo, changedPaths); e != nil {
+		return 0, e
+	}
 	if e = tx.Commit(); e != nil {
 		return 0, e
 	}
 	return version, nil
+}
+
+func (s *Service) recordAuditTx(ctx context.Context, tx *sql.Tx, app string, device *string, by, action string, fromVersion, toVersion int, rollbackTo *int, changedPaths []string) error {
+	actorKind := string(httpx.ActorAdmin)
+	actorID := by
+	if actor := httpx.ActorFrom(ctx); actor.Kind != httpx.ActorAnonymous {
+		actorKind = string(actor.Kind)
+		if actorID == "" {
+			actorID = actor.ID
+		}
+	}
+	var dev any
+	if device != nil {
+		dev = *device
+	}
+	if changedPaths == nil {
+		changedPaths = []string{}
+	}
+	ectx := map[string]any{
+		"deviceId":     dev,
+		"fromVersion":  fromVersion,
+		"toVersion":    toVersion,
+		"changedPaths": changedPaths,
+	}
+	if rollbackTo != nil {
+		ectx["targetVersion"] = *rollbackTo
+	}
+	return audit.New(s.db, s.now).RecordTx(ctx, tx, audit.Event{
+		ActorKind: actorKind,
+		ActorID:   actorID,
+		Action:    action,
+		Target:    app,
+		Outcome:   audit.OK,
+		Context:   ectx,
+	})
 }
 
 // retryableAllocation reports the two transient failures insertVersion can recover from: SQLite
@@ -221,6 +311,10 @@ func retryableAllocation(err error) bool {
 }
 
 func (s *Service) Set(ctx context.Context, app string, device *string, schema json.RawMessage, values map[string]any, by string, dry bool) (int, []Change, error) {
+	return s.set(ctx, app, device, schema, values, by, dry, "appconfig.set", nil)
+}
+
+func (s *Service) set(ctx context.Context, app string, device *string, schema json.RawMessage, values map[string]any, by string, dry bool, action string, rollbackTo *int) (int, []Change, error) {
 	m, e := parse(schema)
 	if e != nil {
 		return 0, nil, e
@@ -264,7 +358,7 @@ func (s *Service) Set(ctx context.Context, app string, device *string, schema js
 	if e != nil {
 		return 0, nil, e
 	}
-	version, e := s.insertVersion(ctx, id.String(), app, device, string(b), by)
+	version, e := s.insertVersion(ctx, id.String(), app, device, string(b), by, action, rollbackTo, changedKeyPaths(old, values))
 	if e != nil {
 		return 0, nil, e
 	}
@@ -303,7 +397,7 @@ func (s *Service) Rollback(ctx context.Context, app string, device *string, to i
 	if e = json.Unmarshal([]byte(b), &v); e != nil {
 		return 0, e
 	}
-	n, _, e := s.Set(ctx, app, device, schema, v, by, false)
+	n, _, e := s.set(ctx, app, device, schema, v, by, false, "appconfig.rollback", &to)
 	return n, e
 }
 func (s *Service) ForDevice(ctx context.Context, app, device string, schema json.RawMessage) (map[string]any, error) {
