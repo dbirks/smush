@@ -86,7 +86,7 @@ public final class InMemoryRemoteDebuggingStore: RemoteDebuggingStore, @unchecke
 @MainActor
 public enum AppScreenshotRenderer {
     nonisolated public static let maxPNGBytes = 1_572_864 // 1.5 MiB
-    nonisolated static let maxEnvelopeSafePNGBytes = 1_450_000 // leaves headroom for base64 + JSON wrapper under 2 MiB
+    nonisolated public static let maxEnvelopeSafePNGBytes = 1_450_000 // leaves headroom for base64 + JSON wrapper under 2 MiB
 
     public struct RenderedScreenshot: Sendable, Equatable {
         public let pngData: Data
