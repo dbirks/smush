@@ -1,0 +1,167 @@
+{
+  "namespace": "device",
+  "description": "Non-identifying platform, device class and runtime metadata (K-01).",
+  "methods": [
+    {
+      "id": "device.info",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "platform": {
+            "enum": [
+              "watchos",
+              "ios",
+              "android",
+              "preview"
+            ]
+          },
+          "screenClass": {
+            "enum": [
+              "compact",
+              "regular"
+            ]
+          },
+          "runtimeVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "maxLength": 32
+          },
+          "sdkVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "maxLength": 32
+          },
+          "locale": {
+            "type": "string",
+            "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$",
+            "maxLength": 35
+          }
+        },
+        "required": [
+          "platform",
+          "screenClass",
+          "runtimeVersion",
+          "sdkVersion",
+          "locale"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Report minimal non-identifying platform and device-class information for the active host.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "platform": "watchos",
+            "screenClass": "compact",
+            "runtimeVersion": "1.0.0",
+            "sdkVersion": "1.0.0",
+            "locale": "en-US"
+          }
+        }
+      ]
+    },
+    {
+      "id": "device.capabilities",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "watchos",
+                "ios",
+                "android",
+                "preview"
+              ]
+            },
+            "maxItems": 4
+          },
+          "protocolVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "runtimeVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "maxLength": 32
+          },
+          "sdkVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "maxLength": 32
+          }
+        },
+        "required": [
+          "targets",
+          "protocolVersion"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List the capability targets and protocol versions this host advertises for the running app.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "targets": [
+              "watchos",
+              "ios",
+              "android",
+              "preview"
+            ],
+            "protocolVersion": 1,
+            "runtimeVersion": "1.0.0",
+            "sdkVersion": "1.0.0"
+          }
+        }
+      ]
+    }
+  ]
+}

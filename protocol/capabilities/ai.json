@@ -1,0 +1,207 @@
+{
+  "namespace": "ai",
+  "description": "Bounded chat completion through server-side provider aliases; provider credentials never reach the device (V-03).",
+  "methods": [
+    {
+      "id": "ai.chat",
+      "version": 1,
+      "grant": "ai.chat",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "mutation",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "enum": [
+                    "system",
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "content": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 16384
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 50
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "finishReason": {
+            "enum": [
+              "stop",
+              "length",
+              "content_filter",
+              "error"
+            ]
+          }
+        },
+        "required": [
+          "content",
+          "model",
+          "finishReason"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "INCOMPATIBLE",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "QUOTA",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": true,
+      "consent": "ai-provider",
+      "idempotent": false,
+      "limits": {
+        "maxInputChars": 65536,
+        "maxOutputTokens": 4096,
+        "maxPerHour": 120
+      },
+      "description": "Send a bounded message list to a configured provider alias and return one assistant reply.",
+      "examples": [
+        {
+          "args": {
+            "messages": [
+              {
+                "role": "user",
+                "content": "Summarise today's ideas"
+              }
+            ],
+            "maxTokens": 200
+          },
+          "result": {
+            "content": "Three ideas; one blocked on the bridge retry.",
+            "model": "fake-chat-1",
+            "finishReason": "stop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ai.models",
+      "version": 1,
+      "grant": "ai.chat",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "query",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "alias": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,63}$"
+            },
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "chat",
+                  "streaming",
+                  "vision",
+                  "tools",
+                  "audio",
+                  "json_mode"
+                ]
+              },
+              "maxItems": 8
+            }
+          },
+          "required": [
+            "alias",
+            "capabilities"
+          ],
+          "additionalProperties": false
+        },
+        "maxItems": 64
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List configured provider aliases with the capability flags this app may rely on.",
+      "examples": [
+        {
+          "args": {},
+          "result": [
+            {
+              "alias": "default",
+              "capabilities": [
+                "chat",
+                "json_mode"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

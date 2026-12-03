@@ -1,0 +1,240 @@
+import { assertJsonSafeAndSized, validateFrameToParentMessage } from "./protocol/messages.js";
+import type {
+  DebugCommand,
+  LogLevel,
+  ParentToFrameMessage,
+  PreviewFixtures,
+  PreviewManifest,
+  PreviewProfile,
+  SimSettings,
+  SmushError,
+  UiEvent,
+  UiTree,
+} from "./protocol/types.js";
+
+export type {
+  DebugCommand,
+  FrameToParentMessage,
+  LogLevel,
+  ParentToFrameMessage,
+  PreviewFixtures,
+  PreviewManifest,
+  PreviewProfile,
+  SimSettings,
+  SmushError,
+  UiEvent,
+  UiTree,
+} from "./protocol/types.js";
+
+export interface LoadOptions {
+  bundle: string;
+  manifest?: PreviewManifest;
+  profile: PreviewProfile;
+  fixtures?: PreviewFixtures;
+}
+
+export interface PreviewController {
+  load(options: LoadOptions): void;
+  sendEvent(event: UiEvent): void;
+  sendDebug<T = unknown>(command: DebugCommand, args?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+  onTree(cb: (tree: UiTree) => void): () => void;
+  onLog(cb: (entry: { level: LogLevel; message: string }) => void): () => void;
+  onFatal(cb: (message: string) => void): () => void;
+  onReady(cb: () => void): () => void;
+  reset(): void;
+  simulate(setting: SimSettings): void;
+  dispose(): void;
+}
+
+export class PreviewDebugError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(err: SmushError) {
+    super(err.message);
+    this.name = "PreviewDebugError";
+    this.code = err.code;
+    this.retryable = err.retryable;
+  }
+}
+
+function isOpaqueSandboxedIframe(iframe: HTMLIFrameElement): boolean {
+  if (!iframe.hasAttribute("sandbox")) return false;
+  return !iframe.sandbox.contains("allow-same-origin");
+}
+
+function normalizeOrigin(origin: string): string {
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return origin;
+  }
+}
+
+export function createPreview(iframe: HTMLIFrameElement, previewOrigin: string): PreviewController {
+  const expectedOrigin = normalizeOrigin(previewOrigin);
+  const treeListeners = new Set<(tree: UiTree) => void>();
+  const logListeners = new Set<(entry: { level: LogLevel; message: string }) => void>();
+  const fatalListeners = new Set<(message: string) => void>();
+  const readyListeners = new Set<() => void>();
+
+  let nextDebugId = 1;
+  let readyFired = false;
+  let disposed = false;
+
+  const pendingDebug = new Map<
+    string,
+    {
+      resolve: (val: unknown) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const postToFrame = (msg: ParentToFrameMessage): void => {
+    if (disposed) throw new Error("Preview controller has been disposed");
+    const win = iframe.contentWindow;
+    if (!win) throw new Error("Preview iframe has no contentWindow");
+    const check = assertJsonSafeAndSized(msg);
+    if (!check.ok) {
+      throw new Error(`Invalid preview message: ${check.error}`);
+    }
+    // Opaque-origin sandboxed iframes (without allow-same-origin) have origin "null",
+    // so postMessage requires targetOrigin "*" to deliver across the opaque boundary.
+    const targetOrigin = isOpaqueSandboxedIframe(iframe) ? "*" : expectedOrigin;
+    win.postMessage(msg, targetOrigin);
+  };
+
+  const onMessage = (event: MessageEvent): void => {
+    if (disposed) return;
+    if (event.source !== iframe.contentWindow) return;
+
+    const opaque = isOpaqueSandboxedIframe(iframe);
+    if (opaque) {
+      // Opaque-origin iframes always serialize event.origin as "null"
+      if (event.origin !== "null" && event.origin !== expectedOrigin) return;
+      if (iframe.src) {
+        try {
+          if (new URL(iframe.src).origin !== expectedOrigin) return;
+        } catch {
+          return;
+        }
+      }
+    } else {
+      if (event.origin !== expectedOrigin) return;
+    }
+
+    const msg = validateFrameToParentMessage(event.data);
+    if (!msg) return;
+
+    switch (msg.t) {
+      case "ready":
+        readyFired = true;
+        for (const cb of readyListeners) cb();
+        return;
+      case "tree":
+        for (const cb of treeListeners) cb(msg.tree);
+        return;
+      case "log":
+        for (const cb of logListeners) cb({ level: msg.level, message: msg.message });
+        return;
+      case "fatal":
+        for (const cb of fatalListeners) cb(msg.message);
+        return;
+      case "debug-result": {
+        const entry = pendingDebug.get(msg.id);
+        if (!entry) return;
+        pendingDebug.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new PreviewDebugError(msg.error));
+        }
+        return;
+      }
+    }
+  };
+
+  window.addEventListener("message", onMessage);
+
+  return {
+    load(options) {
+      postToFrame({
+        t: "load",
+        bundle: options.bundle,
+        manifest: options.manifest,
+        profile: options.profile,
+        fixtures: options.fixtures,
+      });
+    },
+    sendEvent(event) {
+      postToFrame({ t: "event", event });
+    },
+    sendDebug<T = unknown>(
+      command: DebugCommand,
+      args?: Record<string, unknown>,
+      timeoutMs = 10000,
+    ): Promise<T> {
+      if (disposed) {
+        return Promise.reject(new Error("Preview controller has been disposed"));
+      }
+      const id = `dbg-${nextDebugId++}`;
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingDebug.delete(id);
+          reject(new Error(`Debug command '${command}' timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        pendingDebug.set(id, {
+          resolve: resolve as (val: unknown) => void,
+          reject,
+          timer,
+        });
+        try {
+          postToFrame({ t: "debug", id, command, ...(args ? { args } : {}) });
+        } catch (err) {
+          pendingDebug.delete(id);
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    },
+    onTree(cb) {
+      treeListeners.add(cb);
+      return () => treeListeners.delete(cb);
+    },
+    onLog(cb) {
+      logListeners.add(cb);
+      return () => logListeners.delete(cb);
+    },
+    onFatal(cb) {
+      fatalListeners.add(cb);
+      return () => fatalListeners.delete(cb);
+    },
+    onReady(cb) {
+      readyListeners.add(cb);
+      if (readyFired) queueMicrotask(cb);
+      return () => readyListeners.delete(cb);
+    },
+    reset() {
+      postToFrame({ t: "reset" });
+    },
+    simulate(setting) {
+      postToFrame({ t: "sim", setting });
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      window.removeEventListener("message", onMessage);
+      for (const entry of pendingDebug.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("Preview controller disposed"));
+      }
+      pendingDebug.clear();
+      treeListeners.clear();
+      logListeners.clear();
+      fatalListeners.clear();
+      readyListeners.clear();
+    },
+  };
+}

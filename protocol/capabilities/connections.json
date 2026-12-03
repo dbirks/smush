@@ -1,0 +1,299 @@
+{
+  "namespace": "connections",
+  "description": "Brokered calls to user-configured named connections; the server holds credentials and dials (SEC-04).",
+  "methods": [
+    {
+      "id": "connections.list",
+      "version": 1,
+      "grant": "connections",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "alias": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,63}$"
+            },
+            "methods": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "GET",
+                  "POST",
+                  "PUT",
+                  "PATCH",
+                  "DELETE"
+                ]
+              },
+              "maxItems": 5
+            },
+            "pathPrefixes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9._/-]{0,255}$",
+                "maxLength": 256
+              },
+              "minItems": 1,
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "alias",
+            "methods",
+            "pathPrefixes"
+          ],
+          "additionalProperties": false
+        },
+        "maxItems": 64
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List safe connection aliases, allowed methods and path prefixes granted to this app.",
+      "examples": [
+        {
+          "args": {},
+          "result": [
+            {
+              "alias": "weather",
+              "methods": [
+                "GET"
+              ],
+              "pathPrefixes": [
+                "/v1/forecast"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "connections.request",
+      "version": 1,
+      "grant": "connections",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "mutation",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$"
+          },
+          "method": {
+            "enum": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^/[A-Za-z0-9._~%:@+/]{0,512}$",
+            "maxLength": 512
+          },
+          "query": {
+            "type": "object",
+            "maxProperties": 32,
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          },
+          "body": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        "required": [
+          "alias",
+          "method",
+          "path"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599
+          },
+          "headers": {
+            "type": "object",
+            "maxProperties": 64,
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]{1,64}$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 8192
+            }
+          },
+          "body": {
+            "$ref": "#/$defs/jsonValue"
+          },
+          "bodyText": {
+            "type": "string",
+            "maxLength": 262144
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "headers",
+          "truncated"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "QUOTA",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": true,
+      "idempotent": false,
+      "limits": {
+        "maxRequestBytes": 262144,
+        "maxResponseBytes": 1048576,
+        "maxPerMinute": 30
+      },
+      "description": "Issue one brokered HTTP request to a granted connection alias; credentials never reach the device.",
+      "examples": [
+        {
+          "args": {
+            "alias": "weather",
+            "method": "GET",
+            "path": "/v1/forecast/current"
+          },
+          "result": {
+            "status": 200,
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": {
+              "tempC": 4
+            },
+            "truncated": false
+          }
+        }
+      ]
+    }
+  ]
+}

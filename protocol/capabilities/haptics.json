@@ -1,0 +1,77 @@
+{
+  "namespace": "haptics",
+  "description": "Bounded non-identifying tactile feedback; preview reports a simulated result (R-06).",
+  "methods": [
+    {
+      "id": "haptics.play",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "enum": [
+              "success",
+              "failure",
+              "warning",
+              "click",
+              "start",
+              "stop"
+            ]
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "played": {
+            "type": "boolean"
+          },
+          "simulated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "played"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "UNAVAILABLE",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxPerSecond": 5
+      },
+      "description": "Play one bounded haptic pattern; preview hosts return a simulated acknowledgement.",
+      "examples": [
+        {
+          "args": {
+            "pattern": "success"
+          },
+          "result": {
+            "played": true
+          }
+        }
+      ]
+    }
+  ]
+}

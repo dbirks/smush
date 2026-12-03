@@ -1,0 +1,422 @@
+{
+  "namespace": "log",
+  "description": "Bounded, sanitized, app-scoped structured logging into the host log ring.",
+  "methods": [
+    {
+      "id": "log.debug",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxMessageBytes": 4096,
+        "maxDataBytes": 8192,
+        "maxPerMinute": 120
+      },
+      "description": "Append a debug-level message and optional structured data to this app's log ring.",
+      "examples": [
+        {
+          "args": {
+            "message": "app started"
+          },
+          "result": {
+            "accepted": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "log.info",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxMessageBytes": 4096,
+        "maxDataBytes": 8192,
+        "maxPerMinute": 120
+      },
+      "description": "Append an info-level message and optional structured data to this app's log ring.",
+      "examples": [
+        {
+          "args": {
+            "message": "app started"
+          },
+          "result": {
+            "accepted": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "log.warn",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxMessageBytes": 4096,
+        "maxDataBytes": 8192,
+        "maxPerMinute": 120
+      },
+      "description": "Append a warning-level message and optional structured data to this app's log ring.",
+      "examples": [
+        {
+          "args": {
+            "message": "app started"
+          },
+          "result": {
+            "accepted": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "log.error",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxMessageBytes": 4096,
+        "maxDataBytes": 8192,
+        "maxPerMinute": 120
+      },
+      "description": "Append an error-level message and optional structured data to this app's log ring.",
+      "examples": [
+        {
+          "args": {
+            "message": "app started"
+          },
+          "result": {
+            "accepted": true
+          }
+        }
+      ]
+    }
+  ]
+}

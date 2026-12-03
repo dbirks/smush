@@ -1,0 +1,412 @@
+{
+  "namespace": "navigation",
+  "description": "In-app screen stack control plus launcher-scoped app hand-off.",
+  "methods": [
+    {
+      "id": "navigation.push",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          },
+          "params": {
+            "type": "object",
+            "maxProperties": 64,
+            "propertyNames": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/jsonValue"
+            }
+          }
+        },
+        "required": [
+          "screen"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        },
+        "required": [
+          "screen",
+          "depth"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "UNAVAILABLE",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Push one declared screen of this app onto the navigation stack.",
+      "examples": [
+        {
+          "args": {
+            "screen": "detail",
+            "params": {
+              "entryId": "3f2a"
+            }
+          },
+          "result": {
+            "screen": "detail",
+            "depth": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "navigation.pop",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "canPop": {
+            "type": "boolean"
+          },
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "canPop"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Pop the top screen of this app's navigation stack.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "canPop": true,
+            "screen": "inbox"
+          }
+        }
+      ]
+    },
+    {
+      "id": "navigation.replace",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          },
+          "params": {
+            "type": "object",
+            "maxProperties": 64,
+            "propertyNames": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/jsonValue"
+            }
+          }
+        },
+        "required": [
+          "screen"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        },
+        "required": [
+          "screen",
+          "depth"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "UNAVAILABLE",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Replace the top screen of this app's navigation stack with another declared screen.",
+      "examples": [
+        {
+          "args": {
+            "screen": "done"
+          },
+          "result": {
+            "screen": "done",
+            "depth": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "navigation.openApp",
+      "version": 1,
+      "grant": "launcher",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$",
+            "maxLength": 128
+          },
+          "screen": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$",
+            "maxLength": 128
+          },
+          "params": {
+            "type": "object",
+            "maxProperties": 64,
+            "propertyNames": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/jsonValue"
+            }
+          }
+        },
+        "required": [
+          "appId"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "opened": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "opened"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "UNAVAILABLE",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Hand off to another installed app through the launcher (requires the launcher grant).",
+      "examples": [
+        {
+          "args": {
+            "appId": "com.example.idea-inbox",
+            "screen": "compose"
+          },
+          "result": {
+            "opened": true
+          }
+        }
+      ]
+    }
+  ]
+}

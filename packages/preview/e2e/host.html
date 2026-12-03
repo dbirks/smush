@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Smush Preview Host Test Harness</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: #0b0c10;
+        color: #f4f4f6;
+        font-family: system-ui, sans-serif;
+        height: 100%;
+      }
+      #preview-frame {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        border: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <iframe id="preview-frame" sandbox="allow-scripts"></iframe>
+    <script type="module">
+      import { createPreview } from "/dist/embed.js";
+
+      const params = new URLSearchParams(location.search);
+      const previewOrigin = params.get("previewOrigin") || "http://127.0.0.1:9641";
+      const iframe = document.getElementById("preview-frame");
+      iframe.src = `${previewOrigin}/index.html`;
+
+      const controller = createPreview(iframe, previewOrigin);
+      const state = {
+        ready: false,
+        trees: [],
+        logs: [],
+        fatals: [],
+      };
+
+      controller.onReady(() => { state.ready = true; });
+      controller.onTree((tree) => { state.trees.push(tree); });
+      controller.onLog((entry) => { state.logs.push(entry); });
+      controller.onFatal((message) => { state.fatals.push(message); });
+
+      window.__preview = controller;
+      window.__previewState = state;
+    </script>
+  </body>
+</html>

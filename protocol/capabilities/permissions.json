@@ -1,0 +1,151 @@
+{
+  "namespace": "permissions",
+  "description": "Read or request native approval for a capability; these calls can never grant themselves.",
+  "methods": [
+    {
+      "id": "permissions.status",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "capability": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "capability"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "capability": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$",
+            "maxLength": 64
+          },
+          "state": {
+            "enum": [
+              "granted",
+              "denied",
+              "prompt",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "capability",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Report the OS/user approval state for one capability without prompting.",
+      "examples": [
+        {
+          "args": {
+            "capability": "voice"
+          },
+          "result": {
+            "capability": "voice",
+            "state": "prompt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "permissions.request",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "user-initiated",
+      "offline": "works",
+      "timeoutMs": 130000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "capability": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "capability"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "capability": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$",
+            "maxLength": 64
+          },
+          "state": {
+            "enum": [
+              "granted",
+              "denied",
+              "prompt",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "capability",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "UNAVAILABLE",
+        "CANCELLED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Prompt the user or operating system for one capability; requests for permissions itself are denied.",
+      "examples": [
+        {
+          "args": {
+            "capability": "voice"
+          },
+          "result": {
+            "capability": "voice",
+            "state": "granted"
+          }
+        }
+      ]
+    }
+  ]
+}

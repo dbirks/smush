@@ -1,0 +1,415 @@
+{
+  "namespace": "outbox",
+  "description": "Client outbox that persists intents before returning so nothing is lost offline (J-02).",
+  "methods": [
+    {
+      "id": "outbox.enqueue",
+      "version": 1,
+      "grant": "outbox",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "pattern": "^[a-z][a-zA-Z]*(\\.[a-zA-Z][a-zA-Z]*){1,2}$",
+            "maxLength": 64
+          },
+          "payload": {
+            "$ref": "#/$defs/jsonValue"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{8,64}$",
+            "maxLength": 64
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "operation",
+          "payload",
+          "idempotencyKey"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "status": {
+            "enum": [
+              "queued_local",
+              "queued",
+              "sending",
+              "delivered",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "DENIED",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxPayloadBytes": 262144,
+        "maxItems": 512
+      },
+      "description": "Persist an operation and payload in the local outbox before returning, replaying it online.",
+      "examples": [
+        {
+          "args": {
+            "operation": "backend.request",
+            "payload": {
+              "path": "/v1/entries"
+            },
+            "idempotencyKey": "idem-0003"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002",
+            "status": "queued_local"
+          }
+        }
+      ]
+    },
+    {
+      "id": "outbox.status",
+      "version": 1,
+      "grant": "outbox",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "operation": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-zA-Z]*(\\.[a-zA-Z][a-zA-Z]*){0,2}$",
+                  "maxLength": 64
+                },
+                "status": {
+                  "enum": [
+                    "queued_local",
+                    "queued",
+                    "sending",
+                    "delivered",
+                    "failed",
+                    "cancelled",
+                    "blocked"
+                  ]
+                },
+                "attempts": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "target": {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                "capturedAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+                  "maxLength": 40,
+                  "description": "UTC RFC 3339 timestamp."
+                },
+                "nextAttemptAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+                  "maxLength": 40,
+                  "description": "UTC RFC 3339 timestamp."
+                },
+                "error": {
+                  "type": "string",
+                  "maxLength": 2048
+                }
+              },
+              "required": [
+                "id",
+                "operation",
+                "status",
+                "attempts",
+                "capturedAt"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 512
+          },
+          "pending": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "items",
+          "pending"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Report outbox items, all or one, with attempts and next retry time.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "items": [
+              {
+                "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002",
+                "operation": "backend.request",
+                "status": "queued_local",
+                "attempts": 0,
+                "capturedAt": "2026-02-03T07:10:00Z"
+              }
+            ],
+            "pending": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "outbox.retry",
+      "version": 1,
+      "grant": "outbox",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "status": {
+            "enum": [
+              "queued_local",
+              "queued",
+              "sending",
+              "delivered",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "CONFLICT",
+        "DENIED",
+        "OFFLINE",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Retry one outbox item now without rewriting its captured payload.",
+      "examples": [
+        {
+          "args": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002",
+            "status": "sending"
+          }
+        }
+      ]
+    },
+    {
+      "id": "outbox.cancel",
+      "version": 1,
+      "grant": "outbox",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "status": {
+            "enum": [
+              "queued_local",
+              "queued",
+              "sending",
+              "delivered",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "CONFLICT",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Cancel an unsent outbox item; delivered items cannot be recalled.",
+      "examples": [
+        {
+          "args": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000002",
+            "status": "cancelled"
+          }
+        }
+      ]
+    }
+  ]
+}

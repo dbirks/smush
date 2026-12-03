@@ -1,0 +1,123 @@
+{
+  "namespace": "config",
+  "description": "Per-install nonsecret configuration values and safe aliases (CFG-01).",
+  "methods": [
+    {
+      "id": "config.get",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "values": {
+            "type": "object",
+            "maxProperties": 128,
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[a-z][a-zA-Z0-9_]{0,63}$"
+            },
+            "additionalProperties": {
+              "$ref": "#/$defs/jsonValue"
+            }
+          },
+          "aliases": {
+            "type": "object",
+            "maxProperties": 32,
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[a-z][a-zA-Z0-9_-]{0,63}$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        },
+        "required": [
+          "values",
+          "aliases"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "limits": {
+        "maxValues": 128,
+        "maxValueBytes": 262144
+      },
+      "description": "Read validated nonsecret configuration values for this app install, served from cache offline.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "values": {
+              "reminderHour": 7,
+              "units": "metric",
+              "enabled": true
+            },
+            "aliases": {
+              "weather": "OpenWeather connection"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

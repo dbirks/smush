@@ -1,0 +1,437 @@
+import {
+  newQuickJSWASMModuleFromVariant,
+  newVariant,
+  type QuickJSContext,
+  type QuickJSHandle,
+  type QuickJSRuntime,
+  type QuickJSWASMModule,
+} from "quickjs-emscripten-core";
+import quickjsNgVariant from "@jitl/quickjs-ng-wasmfile-release-sync";
+import { MAX_MESSAGE_BYTES, type LogLevel, type PreviewProfile } from "./protocol/types.js";
+
+export const WATCH_MEMORY_LIMIT = 16 * 1024 * 1024;
+export const PHONE_MEMORY_LIMIT = 32 * 1024 * 1024;
+export const MAX_STACK_SIZE = 512 * 1024;
+export const EVAL_SLICE_MS = 2000;
+export const EXECUTION_SLICE_MS = 100;
+export const MAX_PENDING_TIMERS = 256;
+export const INTERRUPT_ERROR_MESSAGE = "Script exceeded time slice (infinite loop?)";
+
+const encoder = new TextEncoder();
+
+export interface VmCallbacks {
+  onPost: (json: string) => void;
+  onLog: (level: LogLevel, message: string) => void;
+  onFatal: (message: string) => void;
+  now?: () => number;
+}
+
+export interface VmLimits {
+  memoryBytes: number;
+  stackBytes: number;
+  evalSliceMs: number;
+  sliceMs: number;
+  maxPendingTimers: number;
+  maxMessageBytes: number;
+}
+
+export function defaultLimitsForProfile(profile: PreviewProfile): VmLimits {
+  return {
+    memoryBytes: profile === "watch" ? WATCH_MEMORY_LIMIT : PHONE_MEMORY_LIMIT,
+    stackBytes: MAX_STACK_SIZE,
+    evalSliceMs: EVAL_SLICE_MS,
+    sliceMs: EXECUTION_SLICE_MS,
+    maxPendingTimers: MAX_PENDING_TIMERS,
+    maxMessageBytes: MAX_MESSAGE_BYTES,
+  };
+}
+
+const moduleCache = new Map<string, Promise<QuickJSWASMModule>>();
+
+export async function loadQuickJSModule(wasmUrl?: string): Promise<QuickJSWASMModule> {
+  const key = wasmUrl ?? "__default__";
+  let cached = moduleCache.get(key);
+  if (!cached) {
+    const variant = wasmUrl
+      ? newVariant(quickjsNgVariant, {
+          locateFile: (fileName: string) => (fileName.endsWith(".wasm") ? wasmUrl : fileName),
+        })
+      : quickjsNgVariant;
+    cached = newQuickJSWASMModuleFromVariant(variant);
+    moduleCache.set(key, cached);
+  }
+  return cached;
+}
+
+interface PendingTimer {
+  timerId: ReturnType<typeof setTimeout>;
+  fnHandle: QuickJSHandle;
+  argHandles: QuickJSHandle[];
+}
+
+export class SmushVm {
+  private readonly rt: QuickJSRuntime;
+  private readonly ctx: QuickJSContext;
+  private readonly limits: VmLimits;
+  private readonly callbacks: VmCallbacks;
+  private readonly timers = new Map<number, PendingTimer>();
+  private nextTimerId = 1;
+  private deadlineMs = Number.POSITIVE_INFINITY;
+  private interrupted = false;
+  private disposed = false;
+
+  private constructor(
+    rt: QuickJSRuntime,
+    ctx: QuickJSContext,
+    limits: VmLimits,
+    callbacks: VmCallbacks,
+  ) {
+    this.rt = rt;
+    this.ctx = ctx;
+    this.limits = limits;
+    this.callbacks = callbacks;
+    this.rt.setMemoryLimit(limits.memoryBytes);
+    this.rt.setMaxStackSize(limits.stackBytes);
+    this.rt.setInterruptHandler(() => {
+      if (Date.now() > this.deadlineMs) {
+        this.interrupted = true;
+        return true;
+      }
+      return false;
+    });
+    this.installHostGlobals();
+  }
+
+  static async create(
+    profile: PreviewProfile,
+    callbacks: VmCallbacks,
+    options: { wasmUrl?: string; limits?: Partial<VmLimits> } = {},
+  ): Promise<SmushVm> {
+    const mod = await loadQuickJSModule(options.wasmUrl);
+    const rt = mod.newRuntime();
+    const ctx = rt.newContext();
+    const limits = { ...defaultLimitsForProfile(profile), ...options.limits };
+    return new SmushVm(rt, ctx, limits, callbacks);
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  private installHostGlobals(): void {
+    const ctx = this.ctx;
+
+    // __smushHost = { post(json), now() }
+    const hostObj = ctx.newObject();
+
+    const postFn = ctx.newFunction("post", (arg) => {
+      if (this.disposed) return;
+      if (ctx.typeof(arg) !== "string") {
+        throw new TypeError("__smushHost.post expects a JSON string");
+      }
+      const json = ctx.getString(arg);
+      if (encoder.encode(json).byteLength > this.limits.maxMessageBytes) {
+        throw new RangeError(`Message exceeds ${this.limits.maxMessageBytes} bytes`);
+      }
+      this.callbacks.onPost(json);
+    });
+    ctx.setProp(hostObj, "post", postFn);
+    postFn.dispose();
+
+    const nowFn = ctx.newFunction("now", () => {
+      const now = this.callbacks.now ? this.callbacks.now() : Date.now();
+      return ctx.newNumber(now);
+    });
+    ctx.setProp(hostObj, "now", nowFn);
+    nowFn.dispose();
+
+    ctx.setProp(ctx.global, "__smushHost", hostObj);
+    hostObj.dispose();
+
+    // console.{log,info,warn,error,debug}
+    const consoleObj = ctx.newObject();
+    const installConsoleMethod = (name: string, level: LogLevel) => {
+      const fn = ctx.newFunction(name, (...args) => {
+        if (this.disposed) return;
+        const parts: string[] = [];
+        for (const h of args) {
+          const dumped = this.formatHandleForLog(h);
+          parts.push(dumped);
+        }
+        const msg = parts.join(" ").slice(0, 8192);
+        this.callbacks.onLog(level, msg);
+      });
+      ctx.setProp(consoleObj, name, fn);
+      fn.dispose();
+    };
+    installConsoleMethod("log", "info");
+    installConsoleMethod("info", "info");
+    installConsoleMethod("warn", "warn");
+    installConsoleMethod("error", "error");
+    installConsoleMethod("debug", "debug");
+    ctx.setProp(ctx.global, "console", consoleObj);
+    consoleObj.dispose();
+
+    // setTimeout / clearTimeout (bounded, max 256 pending)
+    const setTimeoutFn = ctx.newFunction("setTimeout", (fnArg, delayArg, ...restArgs) => {
+      if (this.disposed) return ctx.newNumber(0);
+      if (ctx.typeof(fnArg) !== "function") {
+        throw new TypeError("setTimeout callback must be a function");
+      }
+      if (this.timers.size >= this.limits.maxPendingTimers) {
+        throw new Error(`Pending timer quota exceeded (max ${this.limits.maxPendingTimers})`);
+      }
+      const rawDelay = delayArg && ctx.typeof(delayArg) === "number" ? ctx.getNumber(delayArg) : 0;
+      const delayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(rawDelay, 0x7fffffff)) : 0;
+      const id = this.nextTimerId++;
+      const fnHandle = fnArg.dup();
+      const argHandles = restArgs.map((a) => a.dup());
+      const timerId = setTimeout(() => {
+        const entry = this.timers.get(id);
+        if (!entry) return;
+        this.timers.delete(id);
+        this.fireTimer(entry);
+      }, delayMs);
+      this.timers.set(id, { timerId, fnHandle, argHandles });
+      return ctx.newNumber(id);
+    });
+    ctx.setProp(ctx.global, "setTimeout", setTimeoutFn);
+    setTimeoutFn.dispose();
+
+    const clearTimeoutFn = ctx.newFunction("clearTimeout", (idArg) => {
+      if (!idArg || ctx.typeof(idArg) !== "number") return;
+      const id = ctx.getNumber(idArg);
+      const entry = this.timers.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timerId);
+      this.timers.delete(id);
+      entry.fnHandle.dispose();
+      for (const h of entry.argHandles) h.dispose();
+    });
+    ctx.setProp(ctx.global, "clearTimeout", clearTimeoutFn);
+    clearTimeoutFn.dispose();
+  }
+
+  private formatHandleForLog(handle: QuickJSHandle): string {
+    const t = this.ctx.typeof(handle);
+    if (t === "string") return this.ctx.getString(handle);
+    if (t === "undefined") return "undefined";
+    try {
+      const dumped = this.ctx.dump(handle);
+      if (typeof dumped === "string") return dumped;
+      return JSON.stringify(dumped) ?? String(dumped);
+    } catch {
+      return `[${t}]`;
+    }
+  }
+
+  private fireTimer(entry: PendingTimer): void {
+    try {
+      if (this.disposed) return;
+      this.runWithDeadline(this.limits.sliceMs, () => {
+        const res = this.ctx.callFunction(entry.fnHandle, this.ctx.undefined, ...entry.argHandles);
+        this.checkEvalResult(res);
+        this.drainJobsWithinDeadline();
+      });
+    } finally {
+      entry.fnHandle.dispose();
+      for (const h of entry.argHandles) h.dispose();
+    }
+  }
+
+  evalBundle(code: string, filename = "bundle.js"): boolean {
+    if (this.disposed) return false;
+    return this.runWithDeadline(this.limits.evalSliceMs, () => {
+      const res = this.ctx.evalCode(code, filename, { type: "global", strict: false });
+      this.checkEvalResult(res);
+      this.drainJobsWithinDeadline();
+    });
+  }
+
+  start(): boolean {
+    if (this.disposed) return false;
+    return this.runWithDeadline(this.limits.sliceMs, () => {
+      const guestHandle = this.ctx.getProp(this.ctx.global, "__smushGuest");
+      try {
+        if (this.ctx.typeof(guestHandle) === "object") {
+          const startHandle = this.ctx.getProp(guestHandle, "start");
+          try {
+            if (this.ctx.typeof(startHandle) === "function") {
+              const res = this.ctx.callFunction(startHandle, guestHandle);
+              this.checkEvalResult(res);
+            }
+          } finally {
+            startHandle.dispose();
+          }
+        }
+      } finally {
+        guestHandle.dispose();
+      }
+      this.drainJobsWithinDeadline();
+    });
+  }
+
+  deliver(json: string): boolean {
+    if (this.disposed) return false;
+    if (encoder.encode(json).byteLength > this.limits.maxMessageBytes) {
+      this.callbacks.onLog("error", "Host message exceeds maximum size (1 MiB)");
+      return false;
+    }
+    return this.runWithDeadline(this.limits.sliceMs, () => {
+      const guestHandle = this.ctx.getProp(this.ctx.global, "__smushGuest");
+      try {
+        if (this.ctx.typeof(guestHandle) !== "object") {
+          throw new Error("Guest did not install globalThis.__smushGuest");
+        }
+        const receiveHandle = this.ctx.getProp(guestHandle, "receive");
+        try {
+          if (this.ctx.typeof(receiveHandle) !== "function") {
+            throw new Error("globalThis.__smushGuest.receive is not a function");
+          }
+          const argHandle = this.ctx.newString(json);
+          try {
+            const res = this.ctx.callFunction(receiveHandle, guestHandle, argHandle);
+            this.checkEvalResult(res);
+          } finally {
+            argHandle.dispose();
+          }
+        } finally {
+          receiveHandle.dispose();
+        }
+      } finally {
+        guestHandle.dispose();
+      }
+      this.drainJobsWithinDeadline();
+    });
+  }
+
+  private runWithDeadline(sliceMs: number, fn: () => void): boolean {
+    if (this.disposed) return false;
+    this.interrupted = false;
+    this.deadlineMs = Date.now() + sliceMs;
+    try {
+      fn();
+      return true;
+    } catch (err) {
+      if (this.interrupted) {
+        this.dispose();
+        this.callbacks.onFatal(INTERRUPT_ERROR_MESSAGE);
+        return false;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("out of memory") || message.includes("OutOfMemory")) {
+        this.dispose();
+        this.callbacks.onFatal(`Script exceeded memory limit (${Math.round(this.limits.memoryBytes / (1024 * 1024))} MiB)`);
+        return false;
+      }
+      this.callbacks.onFatal(message);
+      return false;
+    } finally {
+      this.deadlineMs = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  private checkEvalResult(res: ReturnType<QuickJSContext["evalCode"]>): void {
+    if (res.error) {
+      const dumped = this.ctx.dump(res.error);
+      res.error.dispose();
+      const message =
+        typeof dumped === "object" && dumped !== null && "message" in dumped
+          ? String((dumped as { message: unknown }).message)
+          : String(dumped);
+      if (this.interrupted || message === "interrupted") {
+        this.interrupted = true;
+        throw new Error(INTERRUPT_ERROR_MESSAGE);
+      }
+      throw new Error(message);
+    }
+    res.value.dispose();
+  }
+
+  private drainJobsWithinDeadline(): void {
+    while (this.rt.hasPendingJob()) {
+      const jobRes = this.rt.executePendingJobs(16);
+      if (jobRes.error) {
+        const dumped = this.ctx.dump(jobRes.error);
+        jobRes.error.dispose();
+        const message =
+          typeof dumped === "object" && dumped !== null && "message" in dumped
+            ? String((dumped as { message: unknown }).message)
+            : String(dumped);
+        if (this.interrupted || message === "interrupted") {
+          this.interrupted = true;
+          throw new Error(INTERRUPT_ERROR_MESSAGE);
+        }
+        throw new Error(message);
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.deadlineMs = Number.POSITIVE_INFINITY;
+    for (const entry of this.timers.values()) {
+      clearTimeout(entry.timerId);
+      entry.fnHandle.dispose();
+      for (const h of entry.argHandles) h.dispose();
+    }
+    this.timers.clear();
+    this.rt.removeInterruptHandler();
+    this.ctx.dispose();
+    this.rt.dispose();
+  }
+}
+
+/**
+ * Runs dev-only `debug eval` code in a completely separate fresh QuickJS context
+ * with NO host bridge, NO timers, and a strict 100 ms interrupt deadline.
+ */
+export async function evalInIsolatedContext(
+  code: string,
+  options: { wasmUrl?: string; timeoutMs?: number; memoryBytes?: number } = {},
+): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  const mod = await loadQuickJSModule(options.wasmUrl);
+  const rt = mod.newRuntime();
+  rt.setMemoryLimit(options.memoryBytes ?? WATCH_MEMORY_LIMIT);
+  rt.setMaxStackSize(MAX_STACK_SIZE);
+  let interrupted = false;
+  const deadline = Date.now() + (options.timeoutMs ?? EXECUTION_SLICE_MS);
+  rt.setInterruptHandler(() => {
+    if (Date.now() > deadline) {
+      interrupted = true;
+      return true;
+    }
+    return false;
+  });
+  const ctx = rt.newContext();
+  try {
+    const res = ctx.evalCode(code, "debug-eval.js", { type: "global", strict: false });
+    if (res.error) {
+      const dumped = ctx.dump(res.error);
+      res.error.dispose();
+      if (interrupted) {
+        return { ok: false, error: INTERRUPT_ERROR_MESSAGE };
+      }
+      const message =
+        typeof dumped === "object" && dumped !== null && "message" in dumped
+          ? String((dumped as { message: unknown }).message)
+          : String(dumped);
+      return { ok: false, error: message };
+    }
+    const rawVal = ctx.dump(res.value);
+    res.value.dispose();
+    // Round-trip through JSON to ensure serializable debug-result payload
+    const jsonVal = rawVal === undefined ? null : JSON.parse(JSON.stringify(rawVal));
+    return { ok: true, value: jsonVal };
+  } catch (err) {
+    if (interrupted) {
+      return { ok: false, error: INTERRUPT_ERROR_MESSAGE };
+    }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    rt.removeInterruptHandler();
+    ctx.dispose();
+    rt.dispose();
+  }
+}
