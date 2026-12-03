@@ -9,7 +9,7 @@ title = "Smush gitleaks config"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = """
 Fake, clearly-labelled test fixtures only. No production, developer, or CI credential is
 ever allowlisted here. Review all entries by 2027-06-01.
@@ -21,7 +21,15 @@ paths = [
   # "smush:test-signing-key:v1:TEST ONLY" (internal/releases/fixtures_test.go). Not a secret.
   # Review by 2027-06-01.
   '''(^|/)protocol/fixtures/releases/test-signing-key\.txt$''',
-  # Fake DPoP key material (private JWKs whose comments say TEST ONLY) consumed by the
-  # Go/TS/Swift/Kotlin device-auth fixtures. Review by 2027-06-01.
-  '''(^|/)protocol/fixtures/dpop/.*$''',
+]
+
+# Golden DPoP proof fixtures (internal/devices/fixtures_test.go): compact JWTs signed by a fixed TEST-ONLY P-256
+# key, with past iat values, bound to example URLs. Only the `jwt` rule is suppressed, and only for these exact
+# proof files, so any other secret type in them (or any other file in the directory) still fails the scan (M9-001).
+# Review by 2027-06-01.
+[[allowlists]]
+description = "DPoP golden proof JWTs (TEST ONLY)"
+targetRules = ["jwt"]
+paths = [
+  '''(^|/)protocol/fixtures/dpop/proof-(valid|valid-ath|missing-ath|bad-(alg|alg-none|ath|htm|htu|iat|jti-empty|jti-long|jwk-crv|jwk-private|signature|typ))\.json$''',
 ]

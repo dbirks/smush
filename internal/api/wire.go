@@ -12,9 +12,11 @@ import (
 	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/debugsess"
+	"github.com/dbirks/smush/internal/devices"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/jobs"
 	"github.com/dbirks/smush/internal/obs"
+	"github.com/dbirks/smush/internal/pairing"
 	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/preview"
 	"github.com/dbirks/smush/internal/providers"
@@ -34,6 +36,8 @@ func (s *Server) routeGroups() []routeGroup {
 	previewSvc.SetBundleSource(previewBundles{s})
 	deps := &httpx.Deps{DB: s.db, Log: s.log, Now: s.now}
 	signer := releases.NewSigner(s.db, s.paths.KeysDir(), s.now)
+	deviceSvc := devices.New(s.db, s.now)
+	pairingSvc := pairing.New(s.db, deviceSvc, pairingTrust{signer}, s.now)
 	gens := releases.NewStore(s.db, signer, s.now)
 	deployer := releases.NewDeployer(s.db, gens, s.now)
 	deployed := func(ctx context.Context, deviceID, appID string) (bool, error) {
@@ -76,8 +80,8 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "jobs", routes: jobs.Routes(s.jobsQueue)},
 		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
 		{owner: "snapshots", routes: s.snapshots.Routes()},
-		// TODO(pairing): wire internal/pairing routes once package has Go files.
-		// TODO(devices): wire internal/devices routes and DeviceAuthenticator once package has Go files.
+		{owner: "pairing", routes: pairingSvc.Routes()},
+		{owner: "devices", routes: deviceSvc.Routes()},
 		{owner: "registry", routes: registry.Routes(registry.New(s.db, s.now))},
 		{owner: "releases", routes: releases.DeployRoutes(deployer, gens, s.objects)},
 		{owner: "releases", routes: releases.SyncRoutes(syncer)},
@@ -117,10 +121,28 @@ func (s *Server) lookupRequested(ctx context.Context, appID string) ([]string, s
 	if err != nil {
 		return nil, "", err
 	}
-	return m.RequestedCapabilities, "", nil
+	platform := ""
+	if actor := httpx.ActorFrom(ctx); actor.Kind == httpx.ActorDevice {
+		d, err := devices.New(s.db, s.now).Get(ctx, actor.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		platform = d.Platform
+	}
+	return m.RequestedCapabilities, platform, nil
+}
+
+type pairingTrust struct{ signer *releases.Signer }
+
+func (t pairingTrust) TrustRoot(ctx context.Context) (any, error) {
+	if _, _, err := t.signer.EnsureKey(ctx); err != nil {
+		return nil, err
+	}
+	return t.signer.TrustRoot(ctx)
 }
 
 func (s *Server) buildAdminHandler() http.Handler {
+	s.deviceAuth = devices.New(s.db, s.now).AuthenticateRequest
 	mux := http.NewServeMux()
 	mountRoutes(mux, s.routeGroups(), s.wrapRoute)
 

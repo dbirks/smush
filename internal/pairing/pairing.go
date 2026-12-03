@@ -1,0 +1,691 @@
+package pairing
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/dbirks/smush/internal/devices"
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/store"
+
+	"github.com/go-jose/go-jose/v4"
+)
+
+// TrustSource supplies the server trust root included in enrollment results.
+// releases.Signer satisfies this interface via an adapter added later.
+type TrustSource interface {
+	TrustRoot(ctx context.Context) (any, error)
+}
+
+// Enrollment states (enrollments.state).
+const (
+	StatePending  = "pending"
+	StateApproved = "approved"
+	StateDenied   = "denied"
+	StateRedeemed = "redeemed"
+	StateExpired  = "expired"
+)
+
+// Enrollment timing and limits (A-02).
+const (
+	// EnrollmentTTL is how long an enrollment stays pending.
+	EnrollmentTTL = 5 * time.Minute
+	// PollInterval is the minimum time between polls.
+	PollInterval = 5 * time.Second
+	// MaxPendingEnrollments is the global cap on pending (unexpired) enrollments.
+	MaxPendingEnrollments = 20
+	// MaxEnrollmentsPerIP is the per-client-IP enrollment rate per rate window.
+	MaxEnrollmentsPerIP = 5
+	// rateWindow is the sliding window for the per-IP rate.
+	rateWindow = 10 * time.Minute
+
+	// verificationHint tells the administrator how to approve the enrollment.
+	verificationHint = "Run: smush pair <phrase> or approve in the console"
+)
+
+var validPlatforms = map[string]bool{
+	"watchos": true, "ios": true, "android": true, "preview": true, "test": true,
+}
+
+// enrollment is one enrollments row.
+type enrollment struct {
+	ID             string
+	DeviceCodeHash string
+	PhraseHash     string
+	PublicJWK      string
+	JWKThumbprint  string
+	Label          string
+	Platform       string
+	RuntimeVersion string
+	ClientIP       string
+	State          string
+	DeviceID       string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	DecidedAt      time.Time
+	DecidedBy      *string
+	LastPollAt     *time.Time
+}
+
+// Service is the pairing enrollment state machine.
+type Service struct {
+	db      *sql.DB
+	devices *devices.Service
+	trust   TrustSource
+	now     func() time.Time
+
+	// TrustProxy lets RequestURL honour X-Forwarded-Proto on poll; set by the api
+	// wiring when the server sits behind a trusted proxy.
+	TrustProxy bool
+
+	mu       sync.Mutex
+	hits     map[string][]time.Time // client IP -> enrollment attempt times (rate limit)
+	createMu sync.Mutex
+}
+
+// New returns a pairing service. devices is the key-bound token issuer used at
+// redemption; trust supplies the trust root; now is an injectable clock.
+func New(db *sql.DB, devices *devices.Service, trust TrustSource, now func() time.Time) *Service {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &Service{
+		db:      db,
+		devices: devices,
+		trust:   trust,
+		now:     now,
+		hits:    map[string][]time.Time{},
+	}
+}
+
+// allowEnrollment applies the in-memory per-IP rate limit (MaxEnrollmentsPerIP per
+// sliding 10-minute window) using the injected clock. It consumes one slot.
+func (s *Service) allowEnrollment(ip string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := now.Add(-rateWindow)
+	recent := s.hits[ip][:0]
+	for _, t := range s.hits[ip] {
+		if t.After(cutoff) {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) >= MaxEnrollmentsPerIP {
+		s.hits[ip] = recent
+		return false
+	}
+	s.hits[ip] = append(recent, now)
+	return true
+}
+
+// p256JWK is the normalized enrollment JWK stored in the database.
+type p256JWK struct {
+	Kty string `json:"kty"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+// parseEnrollmentJWK strictly validates the enrollment JWK: it must be a public EC
+// P-256 key, on-curve, with no private part (d) or other parameters. Returns the
+// normalized JWK JSON (kty/crv/x/y only) and the RFC 7638 thumbprint.
+func parseEnrollmentJWK(raw json.RawMessage) (normalized []byte, thumbprint string, err error) {
+	var jwk jose.JSONWebKey
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&jwk); err != nil {
+		return nil, "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid publicJwk: %v", err)
+	}
+	pub, ok := jwk.Key.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, "", httpx.Errorf(httpx.CodeInvalidArgument, "publicJwk must be a public EC P-256 key")
+	}
+	if pub.Curve != elliptic.P256() {
+		return nil, "", httpx.Errorf(httpx.CodeInvalidArgument, "publicJwk curve must be P-256")
+	}
+	if !pub.Curve.IsOnCurve(pub.X, pub.Y) {
+		return nil, "", httpx.Errorf(httpx.CodeInvalidArgument, "publicJwk point is not on the P-256 curve")
+	}
+	x := base64.RawURLEncoding.EncodeToString(pad32(pub.X.Bytes()))
+	y := base64.RawURLEncoding.EncodeToString(pad32(pub.Y.Bytes()))
+	thumbprint, err = devices.ThumbprintEC(x, y)
+	if err != nil {
+		return nil, "", err
+	}
+	normalized, err = json.Marshal(p256JWK{Kty: "EC", Crv: "P-256", X: x, Y: y})
+	if err != nil {
+		return nil, "", err
+	}
+	return normalized, thumbprint, nil
+}
+
+// pad32 left-pads a big.Int coordinate to 32 bytes (JWK x/y encoding).
+func pad32(b []byte) []byte {
+	if len(b) == 32 {
+		return b
+	}
+	out := make([]byte, 32)
+	copy(out[32-len(b):], b)
+	return out
+}
+
+// CreateEnrollmentRequest is the POST /enrollments body.
+type CreateEnrollmentRequest struct {
+	PublicJWK      json.RawMessage `json:"publicJwk"`
+	Label          string          `json:"label"`
+	Platform       string          `json:"platform"`
+	RuntimeVersion string          `json:"runtimeVersion"`
+	Nonce          string          `json:"nonce"`
+}
+
+// CreateEnrollmentResponse is the POST /enrollments result. userPhrase and
+// deviceCode are shown to the user exactly once and never logged.
+type CreateEnrollmentResponse struct {
+	EnrollmentID     string    `json:"enrollmentId"`
+	DeviceCode       string    `json:"deviceCode"`
+	UserPhrase       string    `json:"userPhrase"`
+	ExpiresAt        time.Time `json:"expiresAt"`
+	Interval         int       `json:"interval"`
+	ServerID         string    `json:"serverId"`
+	VerificationHint string    `json:"verificationHint"`
+}
+
+// CreateEnrollment starts an enrollment: validates the request, applies the global
+// and per-IP rate limits, generates the opaque device code and user phrase, and
+// stores only their sha256 hashes.
+func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequest, clientIP string) (*CreateEnrollmentResponse, error) {
+	if len(req.Label) < 1 || len(req.Label) > 64 {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "label must be 1-64 characters")
+	}
+	if len(req.RuntimeVersion) < 1 || len(req.RuntimeVersion) > 64 {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "runtimeVersion must be 1-64 characters")
+	}
+	if !validPlatforms[req.Platform] {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "platform must be one of watchos, ios, android, preview, test")
+	}
+	if req.Nonce == "" || len(req.Nonce) > 256 {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "nonce must be 1-256 characters")
+	}
+	jwkJSON, thumbprint, err := parseEnrollmentJWK(req.PublicJWK)
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.now().UTC()
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+	var pending int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM enrollments WHERE state = ? AND expires_at > ?`,
+		StatePending, store.FormatTime(now)).Scan(&pending); err != nil {
+		return nil, fmt.Errorf("pairing: count pending: %w", err)
+	}
+	if pending >= MaxPendingEnrollments {
+		return nil, httpx.Errorf(httpx.CodeQuota, "too many pending enrollments")
+	}
+	if !s.allowEnrollment(clientIP, now) {
+		return nil, httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts from this client")
+	}
+
+	var codeBytes [32]byte
+	if _, err := rand.Read(codeBytes[:]); err != nil {
+		return nil, fmt.Errorf("pairing: device code: %w", err)
+	}
+	deviceCode := base64.RawURLEncoding.EncodeToString(codeBytes[:])
+	phrase, err := SamplePhrase()
+	if err != nil {
+		return nil, err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, fmt.Errorf("pairing: enrollment id: %w", err)
+	}
+	expiresAt := now.Add(EnrollmentTTL)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO enrollments (id, device_code_hash, phrase_hash, public_jwk, jwk_thumbprint, label, platform,
+		                           runtime_version, client_ip, state, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), sha256hex(deviceCode), PhraseHash(NormalizePhrase(phrase)), string(jwkJSON),
+		thumbprint, req.Label, req.Platform, req.RuntimeVersion, clientIP, StatePending,
+		store.FormatTime(now), store.FormatTime(expiresAt)); err != nil {
+		return nil, fmt.Errorf("pairing: insert enrollment: %w", err)
+	}
+	serverID, err := store.EnsureServer(ctx, s.db, now)
+	if err != nil {
+		return nil, fmt.Errorf("pairing: server id: %w", err)
+	}
+	return &CreateEnrollmentResponse{
+		EnrollmentID:     id.String(),
+		DeviceCode:       deviceCode,
+		UserPhrase:       phrase,
+		ExpiresAt:        expiresAt,
+		Interval:         int(PollInterval / time.Second),
+		ServerID:         serverID,
+		VerificationHint: verificationHint,
+	}, nil
+}
+
+// PollOutcome is the soft result of a poll: authorization_pending, slow_down or
+// approved (with the redeemed tokens).
+type PollOutcome struct {
+	State  string // authorization_pending | slow_down | approved
+	Device string // approved only: device id
+	Tokens *tokenResult
+}
+
+// tokenResult is the redeemed key-bound token pair returned on approval.
+type tokenResult struct {
+	DeviceID     string `json:"deviceId"`
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	TokenType    string `json:"tokenType"`
+	ExpiresIn    int    `json:"expiresIn"`
+	TrustRoot    any    `json:"trustRoot"`
+	ServerID     string `json:"serverId"`
+}
+
+// Poll implements the device poll step. The DPoP proof must be signed by the
+// enrollment key (thumbprint match, else DENIED). A pending enrollment answers
+// CONFLICT authorization_pending (or slow_down when polled too fast); an approved
+// enrollment is redeemed exactly once, transactionally issuing the key-bound token
+// pair; denied/expired/redeemed enrollments are rejected.
+func (s *Service) Poll(ctx context.Context, deviceCode, proof, method, htu string) (*PollOutcome, error) {
+	now := s.now().UTC()
+	enr, err := s.getEnrollmentByCode(ctx, sha256hex(deviceCode))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "unknown device code")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pairing: look up enrollment: %w", err)
+	}
+
+	thumbprint, err := devices.VerifyProof(ctx, s.db, now, proof, method, htu, "")
+	if err != nil {
+		return nil, err
+	}
+	if thumbprint != enr.JWKThumbprint {
+		return nil, httpx.Errorf(httpx.CodeDenied, "proof key does not match enrollment")
+	}
+
+	switch enr.State {
+	case StatePending:
+		if !now.Before(enr.ExpiresAt) {
+			s.markExpired(ctx, enr.ID)
+			return nil, expiredToken()
+		}
+		if enr.LastPollAt != nil && now.Sub(*enr.LastPollAt) < PollInterval {
+			return &PollOutcome{State: "slow_down"}, nil
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE enrollments SET last_poll_at = ? WHERE id = ? AND state = ?`,
+			store.FormatTime(now), enr.ID, StatePending); err != nil {
+			return nil, fmt.Errorf("pairing: record poll: %w", err)
+		}
+		return &PollOutcome{State: "authorization_pending"}, nil
+
+	case StateApproved:
+		if !now.Before(enr.ExpiresAt) {
+			return nil, expiredToken()
+		}
+		if enr.LastPollAt != nil && now.Sub(*enr.LastPollAt) < PollInterval {
+			return &PollOutcome{State: "slow_down"}, nil
+		}
+		return s.redeem(ctx, enr, now)
+
+	case StateDenied:
+		return nil, httpx.Errorf(httpx.CodeDenied, "enrollment denied")
+	case StateExpired, StateRedeemed:
+		return nil, expiredToken()
+	default:
+		return nil, fmt.Errorf("pairing: unexpected enrollment state %q", enr.State)
+	}
+}
+
+// redeem atomically transitions approved -> redeemed (single use) and issues the
+// key-bound token pair in the same transaction.
+func (s *Service) redeem(ctx context.Context, enr *enrollment, now time.Time) (*PollOutcome, error) {
+	trustRoot, err := s.trust.TrustRoot(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("pairing: trust root: %w", err)
+	}
+	serverID, err := store.EnsureServer(ctx, s.db, now)
+	if err != nil {
+		return nil, fmt.Errorf("pairing: server id: %w", err)
+	}
+	var access, refresh string
+	err = store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE enrollments SET state = ?, last_poll_at = ? WHERE id = ? AND state = ?`,
+			StateRedeemed, store.FormatTime(now), enr.ID, StateApproved)
+		if err != nil {
+			return fmt.Errorf("pairing: redeem: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			// A concurrent poll redeemed first: this attempt sees the token as used.
+			return expiredToken()
+		}
+		if enr.DeviceID == "" {
+			return fmt.Errorf("pairing: approved enrollment %s has no device", enr.ID)
+		}
+		access, refresh, err = s.devices.IssueTokens(ctx, tx, enr.DeviceID, enr.JWKThumbprint)
+		if err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &PollOutcome{
+		State:  "approved",
+		Device: enr.DeviceID,
+		Tokens: &tokenResult{
+			DeviceID:     enr.DeviceID,
+			AccessToken:  access,
+			RefreshToken: refresh,
+			TokenType:    "DPoP",
+			ExpiresIn:    900,
+			TrustRoot:    trustRoot,
+			ServerID:     serverID,
+		},
+	}, nil
+}
+
+func expiredToken() *httpx.Problem {
+	p := httpx.Errorf(httpx.CodeInvalidArgument, "enrollment expired or already used")
+	p.Details = map[string]any{"state": "expired_token"}
+	return p
+}
+
+// markExpired lazily persists the expired state (best effort).
+func (s *Service) markExpired(ctx context.Context, id string) {
+	_, _ = s.db.ExecContext(ctx, `UPDATE enrollments SET state = ? WHERE id = ? AND state = ?`,
+		StateExpired, id, StatePending)
+}
+
+// getEnrollmentByCode fetches an enrollment by its device code hash.
+func (s *Service) getEnrollmentByCode(ctx context.Context, codeHash string) (*enrollment, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id, device_code_hash, phrase_hash, public_jwk, jwk_thumbprint, label,
+		platform, runtime_version, client_ip, state, device_id, created_at, expires_at, decided_at, decided_by, last_poll_at
+		FROM enrollments WHERE device_code_hash = ?`, codeHash)
+	return scanEnrollment(row)
+}
+
+// EnrollmentView is the admin-facing enrollment item (no secrets, no phrase hash).
+type EnrollmentView struct {
+	ID             string    `json:"id"`
+	Label          string    `json:"label"`
+	Platform       string    `json:"platform"`
+	RuntimeVersion string    `json:"runtimeVersion"`
+	Fingerprint    string    `json:"fingerprint"`
+	CreatedAt      time.Time `json:"createdAt"`
+	ExpiresAt      time.Time `json:"expiresAt"`
+	ClientIP       string    `json:"clientIp"`
+}
+
+// List returns enrollment views for the given state (default pending); pending
+// results exclude already-expired rows.
+func (s *Service) List(ctx context.Context, state string) ([]EnrollmentView, error) {
+	if state == "" {
+		state = StatePending
+	}
+	switch state {
+	case StatePending, StateApproved, StateDenied, StateRedeemed, StateExpired:
+	default:
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "unknown state %q", state)
+	}
+	now := s.now().UTC()
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, label, platform, runtime_version, jwk_thumbprint, created_at, expires_at, client_ip
+		   FROM enrollments
+		  WHERE state = ? AND (state != ? OR expires_at > ?)
+		  ORDER BY created_at, id
+		  LIMIT 100`, state, StatePending, store.FormatTime(now))
+	if err != nil {
+		return nil, fmt.Errorf("pairing: list enrollments: %w", err)
+	}
+	defer rows.Close()
+	var out []EnrollmentView
+	for rows.Next() {
+		var v EnrollmentView
+		var tp string
+		var created, expires string
+		if err := rows.Scan(&v.ID, &v.Label, &v.Platform, &v.RuntimeVersion, &tp, &created, &expires, &v.ClientIP); err != nil {
+			return nil, err
+		}
+		v.Fingerprint = Fingerprint(tp)
+		v.CreatedAt, err = store.ParseTime(created)
+		if err != nil {
+			return nil, err
+		}
+		v.ExpiresAt, err = store.ParseTime(expires)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Fingerprint renders the first 16 thumbprint characters grouped in 4s for display.
+func Fingerprint(thumbprint string) string {
+	s := thumbprint
+	if len(s) > 16 {
+		s = s[:16]
+	}
+	var parts []string
+	for i := 0; i+4 <= len(s); i += 4 {
+		parts = append(parts, s[i:i+4])
+	}
+	if r := len(s) % 4; r != 0 {
+		parts = append(parts, s[len(s)-r:])
+	}
+	return joinDashes(parts)
+}
+
+// Approve transitions a pending enrollment to approved and creates the devices row
+// in the same transaction.
+func (s *Service) Approve(ctx context.Context, id, decidedBy string) (*EnrollmentView, error) {
+	return s.decide(ctx, id, decidedBy, StateApproved)
+}
+
+// Deny transitions a pending enrollment to denied.
+func (s *Service) Deny(ctx context.Context, id, decidedBy string) (*EnrollmentView, error) {
+	return s.decide(ctx, id, decidedBy, StateDenied)
+}
+
+func (s *Service) decide(ctx context.Context, id, decidedBy, toState string) (*EnrollmentView, error) {
+	now := s.now().UTC()
+	err := store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT id, device_code_hash, phrase_hash, public_jwk, jwk_thumbprint, label,
+			platform, runtime_version, client_ip, state, device_id, created_at, expires_at, decided_at, decided_by, last_poll_at
+			FROM enrollments WHERE id = ?`, id)
+		decided, err := scanEnrollment(row)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return httpx.Errorf(httpx.CodeNotFound, "enrollment not found")
+			}
+			return err
+		}
+		if decided.State != StatePending {
+			return httpx.Errorf(httpx.CodeConflict, "enrollment is not pending")
+		}
+		if !now.Before(decided.ExpiresAt) {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE enrollments SET state = ? WHERE id = ? AND state = ?`,
+				StateExpired, id, StatePending); err != nil {
+				return err
+			}
+			return expiredToken()
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE enrollments SET state = ?, decided_at = ?, decided_by = ? WHERE id = ? AND state = ?`,
+			toState, store.FormatTime(now), decidedBy, id, StatePending)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return httpx.Errorf(httpx.CodeConflict, "enrollment is not pending")
+		}
+		if toState == StateApproved {
+			deviceID, err := s.devices.CreateFromEnrollment(ctx, tx, decided.Label, decided.Platform,
+				decided.PublicJWK, decided.JWKThumbprint, decided.RuntimeVersion)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET device_id = ? WHERE id = ?`, deviceID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.getViewByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return view, nil
+}
+
+// ApprovePhrase approves the single pending unexpired enrollment matching the
+// normalized phrase hash (what `smush pair <words>` calls).
+func (s *Service) ApprovePhrase(ctx context.Context, phrase, decidedBy string) (*EnrollmentView, error) {
+	normalized := NormalizePhrase(phrase)
+	hash := PhraseHash(normalized)
+	now := s.now().UTC()
+	var ids []string
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM enrollments WHERE phrase_hash = ? AND state = ? AND expires_at > ? ORDER BY created_at, id`,
+		hash, StatePending, store.FormatTime(now))
+	if err != nil {
+		return nil, fmt.Errorf("pairing: find by phrase: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	switch len(ids) {
+	case 0:
+		return nil, httpx.Errorf(httpx.CodeNotFound, "no pending enrollment matches this phrase")
+	case 1:
+		return s.Approve(ctx, ids[0], decidedBy)
+	default:
+		return nil, httpx.Errorf(httpx.CodeConflict, "multiple pending enrollments match this phrase")
+	}
+}
+
+// getViewByID returns the admin view for one enrollment.
+func (s *Service) getViewByID(ctx context.Context, id string) (*EnrollmentView, error) {
+	var v EnrollmentView
+	var tp string
+	var created, expires string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, label, platform, runtime_version, jwk_thumbprint, created_at, expires_at, client_ip
+		   FROM enrollments WHERE id = ?`, id,
+	).Scan(&v.ID, &v.Label, &v.Platform, &v.RuntimeVersion, &tp, &created, &expires, &v.ClientIP)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, httpx.Errorf(httpx.CodeNotFound, "enrollment not found")
+		}
+		return nil, err
+	}
+	v.Fingerprint = Fingerprint(tp)
+	v.CreatedAt, err = store.ParseTime(created)
+	if err != nil {
+		return nil, err
+	}
+	v.ExpiresAt, err = store.ParseTime(expires)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// scanEnrollment reads one enrollment row; returns sql.ErrNoRows when absent.
+func scanEnrollment(row *sql.Row) (*enrollment, error) {
+	var e enrollment
+	var created, expires string
+	var decidedAt *string
+	var lastPollAt *string
+	var deviceID *string
+	var clientIP *string
+	if err := row.Scan(&e.ID, &e.DeviceCodeHash, &e.PhraseHash, &e.PublicJWK, &e.JWKThumbprint, &e.Label,
+		&e.Platform, &e.RuntimeVersion, &clientIP, &e.State, &deviceID, &created, &expires, &decidedAt,
+		&e.DecidedBy, &lastPollAt); err != nil {
+		return nil, err
+	}
+	if clientIP != nil {
+		e.ClientIP = *clientIP
+	}
+	if deviceID != nil {
+		e.DeviceID = *deviceID
+	}
+	if decidedAt != nil {
+		t, err := store.ParseTime(*decidedAt)
+		if err != nil {
+			return nil, err
+		}
+		e.DecidedAt = t
+	}
+	if lastPollAt != nil {
+		t, err := store.ParseTime(*lastPollAt)
+		if err != nil {
+			return nil, err
+		}
+		e.LastPollAt = &t
+	}
+	var err error
+	if e.CreatedAt, err = store.ParseTime(created); err != nil {
+		return nil, err
+	}
+	if e.ExpiresAt, err = store.ParseTime(expires); err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+func sha256hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func joinDashes(parts []string) string {
+	out := ""
+	for i, p := range parts {
+		if i > 0 {
+			out += "-"
+		}
+		out += p
+	}
+	return out
+}

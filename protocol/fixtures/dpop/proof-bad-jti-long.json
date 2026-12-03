@@ -1,0 +1,8 @@
+{
+  "proof": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJ0eXAiOiJkcG9wK2p3dCJ9.eyJqdGkiOiJ6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6eiIsImh0bSI6IlBPU1QiLCJodHUiOiJodHRwczovL3NtdXNoLmV4YW1wbGUvYXBpL3YxL2Vucm9sbG1lbnRzL3BvbGwiLCJpYXQiOjE3NjczMjMwNDV9.Rq2FS3C4m9ks8XWOkIhFW3_HxCRxprA0oS9IxIUj4WVxScYgde6SmfzOo1tCG4huech9B0XN9SuGJ_J5pR-7Hw",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectCode": "INVALID_ARGUMENT",
+  "note": "jti longer than 64 chars"
+}

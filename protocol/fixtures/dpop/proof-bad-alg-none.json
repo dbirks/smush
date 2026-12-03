@@ -1,0 +1,8 @@
+{
+  "proof": "eyJhbGciOiJub25lIiwiandrIjp7ImNydiI6IlAtMjU2Iiwia3R5IjoiRUMiLCJ4IjoiYXhmUjh1RXNRa2Y0dk9ibFk2UkE4bmNEZllFdDZ6T2c5S0U1UmRpWXdwWSIsInkiOiJULU5DNHY0YWY1dU81LXRLZkEtZUZpdk9NMWRyTVY3T3k3WkFhRGVfVWZVIn0sInR5cCI6ImRwb3Arand0In0.eyJqdGkiOiJmaXh0dXJlLW5vbmUiLCJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9zbXVzaC5leGFtcGxlL2FwaS92MS9lbnJvbGxtZW50cy9wb2xsIiwiaWF0IjoxNzY3MzIzMDQ1fQ.",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectCode": "INVALID_ARGUMENT",
+  "note": "alg none must be rejected"
+}

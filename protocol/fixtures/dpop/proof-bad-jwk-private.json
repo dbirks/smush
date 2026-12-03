@@ -1,0 +1,8 @@
+{
+  "proof": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImQiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFFIiwia3R5IjoiRUMiLCJ4IjoiYXhmUjh1RXNRa2Y0dk9ibFk2UkE4bmNEZllFdDZ6T2c5S0U1UmRpWXdwWSIsInkiOiJULU5DNHY0YWY1dU81LXRLZkEtZUZpdk9NMWRyTVY3T3k3WkFhRGVfVWZVIn0sInR5cCI6ImRwb3Arand0In0.eyJqdGkiOiJmaXh0dXJlLXByaXYtandrIiwiaHRtIjoiUE9TVCIsImh0dSI6Imh0dHBzOi8vc211c2guZXhhbXBsZS9hcGkvdjEvZW5yb2xsbWVudHMvcG9sbCIsImlhdCI6MTc2NzMyMzA0NX0.9nSHvpmhOYGpU7rwLyyl3waJKhibUSnd5IfgkJYVlmjYqeBx1BsTHevRmK_qdwuWHdmkdotR_7uFWEQoavXgmQ",
+  "method": "POST",
+  "htu": "https://smush.example/api/v1/enrollments/poll",
+  "iat": 1767323045,
+  "expectCode": "INVALID_ARGUMENT",
+  "note": "jwk header must be a public P-256 key (no private part d)"
+}
