@@ -7,7 +7,7 @@
   "scripts": {
     "sdk:generate": "tsx src/generate.ts",
     "sdk:check": "tsx src/check.ts",
-    "sdk:pack": "echo 'sdk:pack not implemented yet' && exit 1",
+    "sdk:pack": "tsx src/pack.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
