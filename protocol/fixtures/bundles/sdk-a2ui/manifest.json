@@ -1,0 +1,15 @@
+{
+  "appId": "dev.smush.example.a2ui",
+  "displayName": "a2ui",
+  "entryKind": "script",
+  "requestedCapabilities": [],
+  "runtimeRange": "\u003e=1.0.0",
+  "sdkVersion": "1.0.0",
+  "storageSchemaVersion": 0,
+  "targets": [
+    "watchos",
+    "ios",
+    "android",
+    "preview"
+  ]
+}

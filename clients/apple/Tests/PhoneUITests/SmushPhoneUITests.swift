@@ -6,6 +6,33 @@ final class SmushPhoneUITests: XCTestCase {
     }
 
     @MainActor
+    func testA2uiStarterRendersSupportedSubset() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SmushDemo", "a2ui"]
+        app.launch()
+
+        let prompt = app.staticTexts["prompt"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 15), "A2UI prompt should render")
+        XCTAssertEqual(prompt.label, "Pick the next thing to do, then press Submit.")
+
+        let answerLabel = app.staticTexts["answer-label"]
+        XCTAssertTrue(answerLabel.waitForExistence(timeout: 10), "A2UI answer label should render")
+        XCTAssertEqual(answerLabel.label, "Your answer")
+
+        let answerField = app.textFields["answer-field"]
+        XCTAssertTrue(answerField.waitForExistence(timeout: 10), "A2UI answer text field should render")
+
+        let submitButton = app.buttons["submit-button"]
+        XCTAssertTrue(submitButton.waitForExistence(timeout: 10), "A2UI submit button should render")
+        XCTAssertEqual(submitButton.label, "Submit")
+
+        let unsupported = app.staticTexts["about-tabs"]
+        XCTAssertTrue(scrollUntilVisible(unsupported, in: app), "Unsupported Tabs placeholder should render")
+        XCTAssertEqual(unsupported.label, "Unsupported component: Tabs")
+        attachScreenshot(named: "phone-a2ui-starter")
+    }
+
+    @MainActor
     func testCounterDemoIncrementsAndTrustedMenuIsReachable() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-SmushDemo", "counter"]
@@ -147,6 +174,20 @@ final class SmushPhoneUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
         return element.label == expected
+    }
+
+    @MainActor
+    private func scrollUntilVisible(_ element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 6) -> Bool {
+        if element.waitForExistence(timeout: 2) && element.isHittable {
+            return true
+        }
+        for _ in 0..<maxSwipes {
+            app.swipeUp()
+            if element.exists && element.isHittable {
+                return true
+            }
+        }
+        return element.waitForExistence(timeout: 2)
     }
 
     @MainActor

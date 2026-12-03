@@ -39,6 +39,14 @@ targets:
           - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-react-counter/bundle.js
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/react-counter.js
+      - name: Copy A2UI fixture
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          cp "$SRCROOT/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/a2ui.js"
+        inputFiles:
+          - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/a2ui.js
     settings:
       base:
         INFOPLIST_FILE: Watch/Info.plist
@@ -66,6 +74,15 @@ targets:
         buildPhase: resources
       - path: ../../protocol/fixtures/bundles/counter/release.signed.json
         buildPhase: resources
+    postCompileScripts:
+      - name: Copy A2UI fixture
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          cp "$SRCROOT/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/a2ui.js"
+        inputFiles:
+          - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/a2ui.js
     settings:
       base:
         INFOPLIST_FILE: Phone/Info.plist
