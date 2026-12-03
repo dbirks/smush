@@ -1025,8 +1025,25 @@ final class SecurityHardeningTests: XCTestCase {
             XCTAssertEqual(r3Acks[2].observedGeneration, 1)
         }
 
-        // Repeat sync of broken sequence 3 must skip re-ack, and corrected gen 2 at sequence 4 must activate.
-        box.withLock { $0.acks.removeAll() }
+        // Even a changed release at the same sequence must not retry the failed deployment.
+        let rel2Fixed = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 2, entryData: goodData, signer: signer)
+        box.withLock { s in
+            s.acks.removeAll()
+            s.objectFetches.removeAll()
+            s.payload = DeviceSyncResponse(
+                serverId: "srv-1",
+                serverTime: "2026-12-03T00:02:30Z",
+                trustRoot: [trustKey],
+                apps: [DeviceSyncApp(
+                    appUuid: appUuid,
+                    appId: appId,
+                    name: "PreVerify",
+                    deployment: DeviceSyncDeployment(sequence: 3, desiredGeneration: 2),
+                    release: rel2Fixed,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )]
+            )
+        }
         let r3Repeat = await controller.performSync()
         if case .rolledBack(let failedGen, let activeGen, _) = r3Repeat?.apps.first?.status {
             XCTAssertEqual(failedGen, 2)
@@ -1035,8 +1052,9 @@ final class SecurityHardeningTests: XCTestCase {
             XCTFail("Expected cached rolledBack status without re-download, got \(String(describing: r3Repeat))")
         }
         XCTAssertTrue(box.withLock { $0.acks.isEmpty })
+        XCTAssertTrue(box.withLock { $0.objectFetches.isEmpty })
 
-        let rel2Fixed = try makeSignedRelease(appId: appId, appUuid: appUuid, generation: 2, entryData: goodData, signer: signer)
+        // A new sequence permits the corrected release to activate.
         box.withLock { s in
             s.acks.removeAll()
             s.payload = DeviceSyncResponse(
