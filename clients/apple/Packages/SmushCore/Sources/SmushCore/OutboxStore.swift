@@ -318,7 +318,7 @@ public final class SQLiteOutboxStore: @unchecked Sendable, OutboxStore {
                    idempotency_key, target, created_at_ms, attempts, next_attempt_at_ms,
                    status, last_error, app_uuid
             FROM outbox
-            ORDER BY created_at_ms ASC, id ASC;
+            ORDER BY created_at_ms ASC, rowid ASC;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
