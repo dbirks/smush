@@ -129,6 +129,11 @@ jobs:
         working-directory: clients/apple
         run: |
           mkdir -p build
+          # Free runner resources and pre-boot the iPhone simulator: a cold boot inside xcodebuild
+          # times out launching the app on hosted runners.
+          xcrun simctl shutdown "${WATCH_SIM_UDID}" || true
+          xcrun simctl boot "${IOS_SIM_UDID}" || true
+          xcrun simctl bootstatus "${IOS_SIM_UDID}" -b
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushPhone -only-testing:SmushPhoneUITests \
