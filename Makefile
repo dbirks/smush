@@ -58,7 +58,8 @@ test: test-go test-ts
 test-go:
 	go vet ./...
 	go test ./...
-	go test -race ./...
+	# The race detector needs cgo; release binaries stay CGO_ENABLED=0 (pure Go).
+	@if command -v cc >/dev/null 2>&1; then CGO_ENABLED=1 go test -race ./...; else echo "test-go: no C compiler, skipping -race"; fi
 
 test-ts:
 	pnpm typecheck
