@@ -114,12 +114,21 @@ jobs:
             -resultBundlePath build/SmushCoreTests.xcresult \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Run all SmushCoreTests on watchOS Simulator
+      # SmushCoreTests on watchOS, except the four classes that drive SmushCore through a URLProtocol mock
+      # HTTP server: watchOS does not route URLSession traffic through custom URLProtocol subclasses
+      # (https://developer.apple.com/documentation/foundation/urlprotocol), so those requests go to real
+      # DNS and fail with "hostname could not be found". The same classes run against the same SmushCore
+      # code in the iOS SmushCoreTests step above.
+      - name: Run SmushCoreTests on watchOS Simulator (minus URLProtocol-mock network classes)
         working-directory: clients/apple/Packages/SmushCore
         run: |
           xcodebuild test \
             -scheme SmushCore \
             -only-testing:SmushCoreTests \
+            -skip-testing:SmushCoreTests/DebugSessionClientTests \
+            -skip-testing:SmushCoreTests/OutboxTests \
+            -skip-testing:SmushCoreTests/SecurityHardeningTests \
+            -skip-testing:SmushCoreTests/SyncAndMockServerTests \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
