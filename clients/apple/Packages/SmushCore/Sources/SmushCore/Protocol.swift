@@ -692,6 +692,33 @@ public enum HostMessage {
         let eventType: UiEventType
         let handlerId: String
         let payload: UiEventPayload?
+        // ARCHITECTURE §6.1 / protocol/fixtures/README.md: the event object is nested under `event` (what @smush/runtime
+        // reads). The flat fields stay for hand-written guests, the same dual shape the browser preview host sends.
+        let event: UiEvent
+    }
+
+    private struct BridgeResponseBody: Encodable {
+        let v: Int
+        let requestId: String
+        let ok: Bool
+        let result: JSONValue?
+        let error: SmushError?
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(v, forKey: .v)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(ok, forKey: .ok)
+            if ok {
+                try c.encode(result ?? .null, forKey: .result)
+            } else {
+                try c.encode(error, forKey: .error)
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case v, requestId, ok, result, error
+        }
     }
 
     private struct BridgeResponseEnvelope: Encodable {
@@ -713,10 +740,12 @@ public enum HostMessage {
             } else {
                 try c.encode(error, forKey: .error)
             }
+            // Nested `response` is the contract @smush/runtime reads; flat fields stay for hand-written guests.
+            try c.encode(BridgeResponseBody(v: v, requestId: requestId, ok: ok, result: result, error: error), forKey: .response)
         }
 
         enum CodingKeys: String, CodingKey {
-            case type, v, requestId, ok, result, error
+            case type, v, requestId, ok, result, error, response
         }
     }
 
@@ -732,7 +761,8 @@ public enum HostMessage {
             nodeId: event.nodeId,
             eventType: event.eventType,
             handlerId: event.handlerId,
-            payload: event.payload
+            payload: event.payload,
+            event: event
         )
         let data = try JSONEncoder().encode(env)
         return String(decoding: data, as: UTF8.self)
