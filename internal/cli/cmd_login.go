@@ -14,6 +14,22 @@ import (
 )
 
 func addLogin(root *cobra.Command, app *App) {
+	previousPreRun := root.PersistentPreRunE
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if app.Server == "" {
+			p, err := config.ResolvePaths(app.Home)
+			if err != nil {
+				return err
+			}
+			b, err := os.ReadFile(filepath.Join(p.Config, "server-url"))
+			if err == nil {
+				app.Server = strings.TrimSpace(string(b))
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return previousPreRun(cmd, args)
+	}
 	var stdin, bootstrap bool
 	var label string
 	cmd := &cobra.Command{Use: "login", Short: "Authenticate the CLI", Long: "Verify and store an admin token, or redeem a local bootstrap token.", Example: "  smush login --server http://127.0.0.1:8080 --token-stdin", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
@@ -84,6 +100,23 @@ func addLogin(root *cobra.Command, app *App) {
 			return err
 		}
 		if err = os.Rename(f.Name(), filepath.Join(p.Config, "admin-token")); err != nil {
+			return err
+		}
+		sf, err := os.CreateTemp(p.Config, ".server-url-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(sf.Name())
+		if err = sf.Chmod(0600); err == nil {
+			_, err = sf.WriteString(app.Server + "\n")
+		}
+		if closeErr := sf.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		if err = os.Rename(sf.Name(), filepath.Join(p.Config, "server-url")); err != nil {
 			return err
 		}
 		app.Print(map[string]any{"server": app.Server}, func(w io.Writer) { fmt.Fprintln(w, "Login successful") })

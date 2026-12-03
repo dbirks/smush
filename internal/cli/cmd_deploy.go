@@ -24,6 +24,7 @@ func init() { Register(addDeploy) }
 func addDeploy(root *cobra.Command, app *App) {
 	var device string
 	var all bool
+	var generation int64
 	cmd := &cobra.Command{Use: "deploy [path]", Short: "Build and deploy an app", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if device != "" && all {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "specify at most one of --device or --all")
@@ -31,6 +32,16 @@ func addDeploy(root *cobra.Command, app *App) {
 		path := "."
 		if len(args) != 0 {
 			path = args[0]
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.IsDir() {
+			if len(args) == 0 || generation <= 0 || device == "" || all {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "app deployment requires APP_ID --generation N --device ID")
+			}
+			return requestData(cmd, app, "POST", "/apps/"+url.PathEscape(path)+"/deployments", map[string]any{"deviceId": device, "generation": generation})
+		}
+		if cmd.Flags().Changed("generation") {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "--generation requires an app ID")
 		}
 		p, err := build.LoadProject(path)
 		if err != nil {
@@ -81,7 +92,17 @@ func addDeploy(root *cobra.Command, app *App) {
 			Generation int64 `json:"generation"`
 		}
 		if err = uploadGeneration(cmd.Context(), c, p, b.Bundle, &gen); err != nil {
-			return err
+			var problem *httpx.Problem
+			if !errors.As(err, &problem) || problem.Code != httpx.CodeNotFound {
+				return err
+			}
+			var registered any
+			if err = c.Do(cmd.Context(), "POST", "/apps", map[string]any{"appId": p.Manifest.ID, "name": p.Manifest.Name}, &registered); err != nil {
+				return err
+			}
+			if err = uploadGeneration(cmd.Context(), c, p, b.Bundle, &gen); err != nil {
+				return err
+			}
 		}
 		deployments := make([]map[string]any, 0, len(ids))
 		for _, id := range ids {
@@ -102,6 +123,17 @@ func addDeploy(root *cobra.Command, app *App) {
 		})
 		return nil
 	}}
+	cmd.Flags().Int64Var(&generation, "generation", 0, "Existing generation number")
+	var statusDevice string
+	status := &cobra.Command{Use: "status APP_ID", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		path := "/apps/" + url.PathEscape(args[0]) + "/deployments"
+		if statusDevice != "" {
+			path += "?" + url.Values{"deviceId": []string{statusDevice}}.Encode()
+		}
+		return requestData(cmd, app, "GET", path, nil)
+	}}
+	status.Flags().StringVar(&statusDevice, "device", "", "Device ID")
+	cmd.AddCommand(status)
 	cmd.Flags().StringVar(&device, "device", "", "Device ID")
 	cmd.Flags().BoolVar(&all, "all", false, "Deploy to all active devices")
 	root.AddCommand(cmd)

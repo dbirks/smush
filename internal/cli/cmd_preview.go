@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"github.com/dbirks/smush/internal/config"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +50,11 @@ func addPreview(root *cobra.Command, app *App) {
 			Profile    string `json:"profile"`
 			ExpiresAt  string `json:"expiresAt"`
 		}
-		err = client.Do(cmd.Context(), "POST", "/preview/sessions", map[string]any{"appId": args[0], "generation": generation, "profile": profile}, &session)
+		appID, err := resolvePreviewApp(cmd.Context(), client, args[0])
+		if err != nil {
+			return err
+		}
+		err = client.Do(cmd.Context(), "POST", "/preview/sessions", map[string]any{"appId": appID, "generation": generation, "profile": profile}, &session)
 		if err != nil {
 			return err
 		}
@@ -207,4 +213,33 @@ func stopPreviewDriver(home, id string) {
 		}
 	}
 	_ = os.Remove(file)
+}
+
+func resolvePreviewApp(ctx context.Context, client *Client, id string) (string, error) {
+	if !strings.Contains(id, ".") {
+		return id, nil
+	}
+	var page struct {
+		Items []struct {
+			ID    string `json:"id"`
+			AppID string `json:"appId"`
+		} `json:"items"`
+		NextCursor *string `json:"nextCursor"`
+	}
+	path := "/apps"
+	for {
+		if err := client.Do(ctx, "GET", path, nil, &page); err != nil {
+			return "", err
+		}
+		for _, item := range page.Items {
+			if item.AppID == id {
+				return item.ID, nil
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			break
+		}
+		path = "/apps?cursor=" + url.QueryEscape(*page.NextCursor)
+	}
+	return "", httpx.Errorf(httpx.CodeNotFound, "app %s not found", id)
 }
