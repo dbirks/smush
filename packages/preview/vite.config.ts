@@ -9,7 +9,12 @@ export default defineConfig({
     target: "es2022",
   },
   worker: {
-    format: "es",
+    format: "iife",
+    rollupOptions: {
+      output: {
+        codeSplitting: false,
+      },
+    },
   },
   preview: {
     cors: true,

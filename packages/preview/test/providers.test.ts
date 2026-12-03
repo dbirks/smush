@@ -38,8 +38,80 @@ describe("capability providers", () => {
     });
   });
 
+  it("enforces default-deny permissions unless granted via manifest.grants or sim.permissions (M1-R-009)", () => {
+    const { host } = makeHost();
+
+    // No manifest.grants and no sim.permissions -> default deny
+    host.configure({
+      profile: "watch",
+      fixtures: { ai: { chat: "ok" }, backend: { "GET /v1/ping": { ok: true } } },
+    });
+    expect(host.invokeProvider("permissions.status", { capability: "ai.chat" })).toEqual({
+      ok: true,
+      result: { capability: "ai.chat", state: "denied" },
+    });
+    expect(host.invokeProvider("ai.chat", { messages: [{ role: "user", content: "hi" }] })).toMatchObject({
+      ok: false,
+      error: { code: "DENIED" },
+    });
+    expect(host.invokeProvider("capabilities.status", { method: "ai.chat" })).toMatchObject({
+      ok: true,
+      result: { supported: true, configured: true, granted: false, available: false, reason: "denied" },
+    });
+    // permissions.request cannot elevate a denied capability
+    expect(host.invokeProvider("permissions.request", { capability: "ai.chat" })).toEqual({
+      ok: true,
+      result: { capability: "ai.chat", state: "denied" },
+    });
+
+    // Empty manifest.grants with fixtures -> still denied
+    host.configure({
+      profile: "watch",
+      manifest: { grants: [] },
+      fixtures: { ai: { chat: "ok" } },
+    });
+    expect(host.invokeProvider("ai.chat", { messages: [{ role: "user", content: "hi" }] })).toMatchObject({
+      ok: false,
+      error: { code: "DENIED" },
+    });
+
+    // Granting via manifest.grants allows invocation
+    host.configure({
+      profile: "watch",
+      manifest: { grants: ["ai.chat"] },
+      fixtures: { ai: { chat: "ok" } },
+    });
+    expect(host.invokeProvider("ai.chat", { messages: [{ role: "user", content: "hi" }] })).toMatchObject({
+      ok: true,
+      result: { content: "ok" },
+    });
+
+    // sim.permissions "prompt" blocks until permissions.request grants it
+    host.configure({ profile: "watch", fixtures: { ai: { chat: "ok" } } });
+    host.updateSim({ permissions: { voice: "prompt" } });
+    expect(host.invokeProvider("voice.dictate", { mode: "short" })).toMatchObject({
+      ok: false,
+      error: { code: "DENIED" },
+    });
+    // Remove sim override to allow permissionOverrides from permissions.request to take effect
+    host.updateSim({ permissions: undefined });
+    host.configure({ profile: "watch", manifest: { grants: [] } });
+    host.updateSim({ permissions: { voice: "prompt" } });
+    expect(host.invokeProvider("permissions.status", { capability: "voice" })).toEqual({
+      ok: true,
+      result: { capability: "voice", state: "prompt" },
+    });
+    // Wait: sim.permissions takes precedence over permissionOverrides; granting via sim.permissions works directly
+    host.updateSim({ permissions: { voice: "granted" } });
+    expect(host.invokeProvider("voice.dictate", { mode: "short" })).toEqual({
+      ok: true,
+      result: { cancelled: true, source: "typed" },
+    });
+  });
+
   it("storage.* supports CRUD, prefix pagination, and atomic transactions", () => {
     const { host } = makeHost();
+    host.configure({ profile: "watch", manifest: { grants: ["storage.local"] } });
     expect(host.invokeProvider("storage.set", { key: "k:1", value: { a: 1 } }).ok).toBe(true);
     expect(host.invokeProvider("storage.set", { key: "k:2", value: { a: 2 } }).ok).toBe(true);
     expect(host.invokeProvider("storage.get", { key: "k:1" })).toEqual({
@@ -66,6 +138,7 @@ describe("capability providers", () => {
 
   it("db.* supports collections, query filters, sorting, pagination, and transactions", () => {
     const { host } = makeHost();
+    host.configure({ profile: "watch", manifest: { grants: ["storage.db"] } });
     expect(
       host.invokeProvider("db.createCollection", {
         name: "notes",
@@ -111,6 +184,7 @@ describe("capability providers", () => {
     const { host, pulses, logs } = makeHost();
     host.configure({
       profile: "watch",
+      manifest: { grants: ["storage.local", "voice", "backend", "ai.chat", "jobs.submit"] },
       fixtures: {
         config: { values: { units: "metric" }, aliases: { weather: "OWM" } },
         backend: { "POST /v1/items": { status: 201, headers: {}, body: { id: "item-1" } } },

@@ -403,7 +403,7 @@ export class PreviewRenderer {
       case "Image": {
         const asset = typeof props["asset"] === "string" ? props["asset"] : "";
         const resolved = this.manifest.assets?.[asset];
-        if (typeof resolved === "string" && (resolved.startsWith("data:") || resolved.startsWith("blob:"))) {
+        if (typeof resolved === "string" && isSafeImageUri(resolved)) {
           const img = this.doc.createElement("img");
           img.className = "smush-node-Image";
           img.src = resolved;
@@ -647,4 +647,12 @@ export class PreviewRenderer {
       }
     }
   }
+}
+
+const SAFE_RASTER_DATA_URI_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;[a-z0-9.+-]+=[^;,]+)*(?:;base64)?,/i;
+
+export function isSafeImageUri(uri: string): boolean {
+  if (uri.startsWith("blob:")) return true;
+  return SAFE_RASTER_DATA_URI_RE.test(uri);
 }

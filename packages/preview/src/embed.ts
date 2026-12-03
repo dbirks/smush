@@ -71,8 +71,30 @@ function normalizeOrigin(origin: string): string {
   }
 }
 
+export function buildPreviewUrl(previewOrigin: string, parentOrigin = window.location.origin): string {
+  const base = normalizeOrigin(previewOrigin);
+  const parent = normalizeOrigin(parentOrigin);
+  return `${base}/index.html#parent=${encodeURIComponent(parent)}`;
+}
+
 export function createPreview(iframe: HTMLIFrameElement, previewOrigin: string): PreviewController {
   const expectedOrigin = normalizeOrigin(previewOrigin);
+  if (typeof window !== "undefined" && window.location?.origin) {
+    const parentFrag = `parent=${encodeURIComponent(normalizeOrigin(window.location.origin))}`;
+    if (!iframe.src) {
+      iframe.src = `${expectedOrigin}/index.html#${parentFrag}`;
+    } else {
+      try {
+        const u = new URL(iframe.src);
+        if (u.origin === expectedOrigin && !new URLSearchParams(u.hash.replace(/^#/, "")).has("parent")) {
+          u.hash = parentFrag;
+          iframe.src = u.toString();
+        }
+      } catch {
+        // Leave unparseable iframe.src untouched; onMessage will reject it
+      }
+    }
+  }
   const treeListeners = new Set<(tree: UiTree) => void>();
   const logListeners = new Set<(entry: { level: LogLevel; message: string }) => void>();
   const fatalListeners = new Set<(message: string) => void>();

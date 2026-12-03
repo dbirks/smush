@@ -155,6 +155,47 @@ describe("PreviewRenderer (jsdom)", () => {
     expect(container.querySelector(".smush-diagnostic-panel")?.textContent).toContain("bad tree");
   });
 
+  it("restricts Image data: URIs to safe raster image types (M1-R-014)", () => {
+    const dom = new JSDOM("<!doctype html><html><head></head><body><div id='root'></div></body></html>");
+    const container = dom.window.document.getElementById("root")!;
+    const renderer = new PreviewRenderer({
+      document: dom.window.document,
+      container,
+      profile: "iphone",
+      onEvent: () => {},
+    });
+
+    renderer.setProfile("iphone", {
+      assets: {
+        "ok.png": "data:image/png;base64,iVBORw0KGgo=",
+        "blob.png": "blob:http://127.0.0.1:9641/123",
+        "bad.svg": "data:image/svg+xml,<svg onload=alert(1)>",
+        "bad.html": "data:text/html,<script>alert(1)</script>",
+      },
+    });
+    renderer.renderTree({
+      protocol: 1,
+      instanceId: "img-sec",
+      revision: 1,
+      root: {
+        id: "scr",
+        type: "Screen",
+        props: {},
+        children: [
+          { id: "i1", type: "Image", props: { asset: "ok.png" }, children: [] },
+          { id: "i2", type: "Image", props: { asset: "blob.png" }, children: [] },
+          { id: "i3", type: "Image", props: { asset: "bad.svg" }, children: [] },
+          { id: "i4", type: "Image", props: { asset: "bad.html" }, children: [] },
+        ],
+      },
+    });
+
+    expect(container.querySelector("[data-smush-id='i1']")?.tagName).toBe("IMG");
+    expect(container.querySelector("[data-smush-id='i2']")?.tagName).toBe("IMG");
+    expect(container.querySelector("[data-smush-id='i3']")?.className).toBe("smush-node-Image-placeholder");
+    expect(container.querySelector("[data-smush-id='i4']")?.className).toBe("smush-node-Image-placeholder");
+  });
+
   it("renders any protocol/fixtures/ui/valid-*.json fixtures when present", () => {
     const fixturesDir = path.resolve(process.cwd(), "../../protocol/fixtures/ui");
     if (!fs.existsSync(fixturesDir)) return;

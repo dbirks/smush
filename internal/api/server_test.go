@@ -249,7 +249,7 @@ func TestServerLifecycleInfoAndRestartPreservesID(t *testing.T) {
 		t.Fatalf("preview origin must not set cookies, got %q", got)
 	}
 	pcsp := resp.Header.Get("Content-Security-Policy")
-	if !strings.Contains(pcsp, "default-src 'none'") || !strings.Contains(pcsp, "connect-src 'self' "+previewURL) {
+	if !strings.Contains(pcsp, "default-src 'none'") || !strings.Contains(pcsp, "connect-src 'self'") || !strings.Contains(pcsp, "frame-ancestors "+adminURL) {
 		t.Fatalf("unexpected preview CSP: %q", pcsp)
 	}
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {

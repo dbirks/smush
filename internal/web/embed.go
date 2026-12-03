@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -114,11 +115,11 @@ func ConsoleHandler() http.Handler {
 }
 
 // PreviewHandler serves only the embedded static preview host files (preview/) with strict CSP,
-// public static CORS (Access-Control-Allow-Origin: * for opaque-origin iframe .wasm/.js loads),
-// and no cookies or API surface.
-func PreviewHandler(previewOrigin string) http.Handler {
+// public static CORS (Access-Control-Allow-Origin: * for opaque-origin iframe .wasm/.js/worker loads),
+// frame-ancestors restricted to adminOrigin, and no cookies or API surface.
+func PreviewHandler(adminOrigin string) http.Handler {
 	sub := PreviewFS()
-	csp := previewCSP(previewOrigin)
+	csp := previewCSP(adminOrigin)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
@@ -162,19 +163,42 @@ func PreviewHandler(previewOrigin string) http.Handler {
 	})
 }
 
-func previewCSP(previewOrigin string) string {
-	originSrc := "'self'"
-	if previewOrigin != "" {
-		originSrc = "'self' " + previewOrigin
+func sanitizeOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, ";,\r\n\t ") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// previewCSP returns the strict Content-Security-Policy for the isolated preview origin.
+// Verified in Chromium inside <iframe sandbox="allow-scripts"> (opaque "null" origin):
+//   - script-src 'self' 'wasm-unsafe-eval': allows preview module scripts and QuickJS-NG WASM instantiation.
+//   - worker-src 'self' blob:: allows instantiating the classic QuickJS Worker via a Blob URL in opaque sandboxes.
+//   - connect-src 'self': required in Chromium for fetch() of same-preview-origin .wasm and worker script text
+//     (connect-src 'none' blocks fetch(new URL(..., location.href)) inside the preview frame).
+//   - frame-ancestors <adminOrigin>: restricts embedding to the configured admin origin ('none' if empty/invalid).
+func previewCSP(adminOrigin string) string {
+	frameAncestors := "'none'"
+	if origin := sanitizeOrigin(adminOrigin); origin != "" {
+		frameAncestors = origin
 	}
 	return "default-src 'none'; " +
-		"script-src " + originSrc + " 'wasm-unsafe-eval'; " +
-		"worker-src 'self'; " +
-		"style-src " + originSrc + " 'unsafe-inline'; " +
+		"script-src 'self' 'wasm-unsafe-eval'; " +
+		"worker-src 'self' blob:; " +
+		"style-src 'self' 'unsafe-inline'; " +
 		"img-src 'self' data: blob:; " +
-		"connect-src " + originSrc + "; " +
+		"connect-src 'self'; " +
 		"base-uri 'none'; " +
-		"form-action 'none'"
+		"form-action 'none'; " +
+		"frame-ancestors " + frameAncestors
 }
 
 func cleanRelPath(urlPath string) (string, bool) {

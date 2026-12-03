@@ -50,7 +50,7 @@ export function createCapabilitiesMethods(getCatalog: () => MethodMetadata[]): M
           });
         }
         const online = !ctx.sim.offline;
-        const granted = meta.grant ? ctx.getPermissionState(meta.grant) !== "denied" : true;
+        const granted = meta.grant ? ctx.getPermissionState(meta.grant) === "granted" : true;
         let configured = true;
         if (methodId.startsWith("ai.")) configured = ctx.fixtures.ai !== undefined;
         if (methodId.startsWith("backend.")) configured = ctx.fixtures.backend !== undefined;

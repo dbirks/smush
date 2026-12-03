@@ -117,7 +117,7 @@ export class PreviewHost {
     if (Array.isArray(this.manifest.grants) && this.manifest.grants.includes(capability)) {
       return "granted";
     }
-    return "granted";
+    return "denied";
   };
 
   private setPermissionState = (capability: string, state: PermissionState): void => {

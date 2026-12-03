@@ -1,4 +1,5 @@
 import wasmAssetUrl from "@jitl/quickjs-ng-wasmfile-release-sync/wasm?url";
+import workerAssetUrl from "./worker.ts?worker&url";
 import { PreviewDebugger } from "./debug.js";
 import { PreviewHost } from "./host.js";
 import { assertJsonSafeAndSized, validateParentToFrameMessage } from "./protocol/messages.js";
@@ -13,6 +14,31 @@ import { PreviewRenderer } from "./render/renderer.js";
 import { SmushVm } from "./vm.js";
 
 const resolvedWasmUrl = new URL(wasmAssetUrl, import.meta.url).href;
+const resolvedWorkerUrl = new URL(workerAssetUrl, import.meta.url).href;
+
+/**
+ * Extracts and validates the expected parent origin from `#parent=<origin>`.
+ * Returns `null` when missing or not an explicit `http:`/`https:` origin.
+ */
+export function parseExpectedParentOrigin(hash: string): string | null {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!raw) return null;
+  const params = new URLSearchParams(raw);
+  const parent = params.get("parent");
+  if (!parent) return null;
+  try {
+    const parsed = new URL(parent);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.origin === "null" || parsed.origin !== parent) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 interface VmRunner {
   load(bundle: string, profile: PreviewProfile): Promise<void>;
@@ -26,14 +52,81 @@ function createRunner(callbacks: {
   onLog: (level: LogLevel, message: string) => void;
   onFatal: (message: string) => void;
 }): VmRunner {
-  // Opaque-origin sandboxed iframes (without allow-same-origin) throw SecurityError
-  // when constructing dedicated Workers in Chromium. Use Worker on same-origin frames
-  // and fall back cleanly to the main-thread QuickJS-NG VM with strict interrupt slices
-  // when window.origin === "null" or Worker construction is blocked.
-  if (typeof Worker !== "undefined" && window.origin !== "null") {
+  let worker: Worker | null = null;
+  let blobUrl: string | null = null;
+  let vm: SmushVm | null = null;
+  let currentMode: "worker" | "main-thread" = "main-thread";
+  let disposed = false;
+
+  const cleanupWorker = () => {
+    if (worker) {
+      try {
+        worker.postMessage({ t: "dispose" });
+      } catch {
+        // Ignore postMessage failure during teardown
+      }
+      worker.terminate();
+      worker = null;
+    }
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+      blobUrl = null;
+    }
+  };
+
+  const cleanupVm = () => {
+    if (vm) {
+      vm.dispose();
+      vm = null;
+    }
+  };
+
+  const tryLoadInWorker = async (bundle: string, profile: PreviewProfile): Promise<boolean> => {
+    if (typeof Worker === "undefined") return false;
+    cleanupWorker();
+
+    let createdWorker: Worker;
+    let createdBlobUrl: string | null = null;
     try {
-      const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-      worker.addEventListener("message", (ev: MessageEvent) => {
+      if (window.origin !== "null") {
+        createdWorker = new Worker(resolvedWorkerUrl);
+      } else {
+        // Opaque-origin sandboxed iframes (without allow-same-origin) block cross-origin/script-URL
+        // Workers in Chromium, but allow classic Workers instantiated from a same-document Blob URL
+        // under CSP `worker-src 'self' blob:` + `connect-src 'self'`.
+        const resp = await fetch(resolvedWorkerUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch worker script (${resp.status})`);
+        }
+        const scriptText = await resp.text();
+        if (disposed) return false;
+        createdBlobUrl = URL.createObjectURL(new Blob([scriptText], { type: "text/javascript" }));
+        createdWorker = new Worker(createdBlobUrl);
+      }
+    } catch {
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+      return false;
+    }
+
+    if (disposed) {
+      createdWorker.terminate();
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+      return false;
+    }
+
+    worker = createdWorker;
+    blobUrl = createdBlobUrl;
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      createdWorker.addEventListener("message", (ev: MessageEvent) => {
+        if (disposed || worker !== createdWorker) return;
         const data = ev.data as { t?: string; json?: string; level?: LogLevel; message?: string } | null;
         if (!data || typeof data !== "object") return;
         if (data.t === "post" && typeof data.json === "string") {
@@ -42,53 +135,70 @@ function createRunner(callbacks: {
           callbacks.onLog(data.level, data.message);
         } else if (data.t === "fatal" && typeof data.message === "string") {
           callbacks.onFatal(data.message);
+        } else if (data.t === "loaded") {
+          currentMode = "worker";
+          settle(true);
         }
       });
-      worker.addEventListener("error", (ev) => {
-        callbacks.onFatal(ev.message || "Worker error");
-      });
-      return {
-        mode: "worker",
-        async load(bundle, profile) {
-          worker.postMessage({ t: "load", bundle, profile, wasmUrl: resolvedWasmUrl });
-        },
-        deliver(json) {
-          worker.postMessage({ t: "deliver", json });
-        },
-        dispose() {
-          worker.postMessage({ t: "dispose" });
-          worker.terminate();
-        },
-      };
-    } catch {
-      // Fall through to main-thread VM runner
-    }
-  }
 
-  let vm: SmushVm | null = null;
+      createdWorker.addEventListener("error", (ev) => {
+        if (!settled) {
+          cleanupWorker();
+          settle(false);
+          return;
+        }
+        if (!disposed && worker === createdWorker) {
+          callbacks.onFatal(ev.message || "Worker error");
+        }
+      });
+
+      createdWorker.postMessage({ t: "load", bundle, profile, wasmUrl: resolvedWasmUrl });
+    });
+  };
+
   return {
-    mode: "main-thread",
+    get mode() {
+      return currentMode;
+    },
     async load(bundle, profile) {
-      if (vm) {
-        vm.dispose();
-        vm = null;
+      if (disposed) return;
+      const workerOk = await tryLoadInWorker(bundle, profile);
+      if (disposed) {
+        cleanupWorker();
+        return;
       }
+      if (workerOk) {
+        cleanupVm();
+        return;
+      }
+
+      // Safe main-thread fallback with strict QuickJS interrupt deadlines
+      // (EVAL_SLICE_MS = 2000ms initial eval, EXECUTION_SLICE_MS = 100ms per event/timer slice).
+      cleanupWorker();
+      cleanupVm();
+      currentMode = "main-thread";
       const created = await SmushVm.create(profile, callbacks, { wasmUrl: resolvedWasmUrl });
+      if (disposed) {
+        created.dispose();
+        return;
+      }
       vm = created;
       if (created.evalBundle(bundle, "bundle.js")) {
         created.start();
       }
     },
     deliver(json) {
-      if (vm && !vm.isDisposed) {
+      if (disposed) return;
+      if (worker) {
+        worker.postMessage({ t: "deliver", json });
+      } else if (vm && !vm.isDisposed) {
         vm.deliver(json);
       }
     },
     dispose() {
-      if (vm) {
-        vm.dispose();
-        vm = null;
-      }
+      disposed = true;
+      cleanupWorker();
+      cleanupVm();
     },
   };
 }
@@ -97,19 +207,20 @@ export function bootPreviewFrame(): void {
   const root = document.getElementById("smush-preview-root");
   if (!root) return;
 
-  let parentTargetOrigin = "*";
+  const expectedParentOrigin = parseExpectedParentOrigin(window.location.hash);
 
   const postToParent = (msg: FrameToParentMessage): void => {
+    if (!expectedParentOrigin) return;
     const check = assertJsonSafeAndSized(msg);
     if (!check.ok) {
       const fallback: FrameToParentMessage = {
         t: "fatal",
         message: `Preview message rejected: ${check.error}`,
       };
-      window.parent.postMessage(fallback, parentTargetOrigin);
+      window.parent.postMessage(fallback, expectedParentOrigin);
       return;
     }
-    window.parent.postMessage(msg, parentTargetOrigin);
+    window.parent.postMessage(msg, expectedParentOrigin);
   };
 
   let runner: VmRunner | null = null;
@@ -179,7 +290,7 @@ export function bootPreviewFrame(): void {
       runner.dispose();
       runner = null;
     }
-    runner = createRunner({
+    const nextRunner = createRunner({
       onPost: (json) => host.handleGuestMessage(json),
       onLog: (level, message) => host.addLog(level, message),
       onFatal: (message) => {
@@ -189,17 +300,19 @@ export function bootPreviewFrame(): void {
         postToParent({ t: "fatal", message });
       },
     });
-    await runner.load(spec.bundle, spec.profile);
+    runner = nextRunner;
+    await nextRunner.load(spec.bundle, spec.profile);
+    if (runner === nextRunner) {
+      root.dataset["smushVmMode"] = nextRunner.mode;
+    }
   };
 
   window.addEventListener("message", (event: MessageEvent) => {
+    if (!expectedParentOrigin) return;
     if (event.source !== window.parent) return;
+    if (event.origin !== expectedParentOrigin) return;
     const msg = validateParentToFrameMessage(event.data);
     if (!msg) return;
-
-    if (event.origin && event.origin !== "null") {
-      parentTargetOrigin = event.origin;
-    }
 
     switch (msg.t) {
       case "load":
@@ -241,7 +354,9 @@ export function bootPreviewFrame(): void {
     }
   });
 
-  postToParent({ t: "ready" });
+  if (expectedParentOrigin) {
+    postToParent({ t: "ready" });
+  }
 }
 
 if (typeof document !== "undefined") {

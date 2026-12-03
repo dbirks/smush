@@ -29,7 +29,7 @@
       const params = new URLSearchParams(location.search);
       const previewOrigin = params.get("previewOrigin") || "http://127.0.0.1:9641";
       const iframe = document.getElementById("preview-frame");
-      iframe.src = `${previewOrigin}/index.html`;
+      iframe.src = `${previewOrigin}/index.html#parent=${encodeURIComponent(window.location.origin)}`;
 
       const controller = createPreview(iframe, previewOrigin);
       const state = {

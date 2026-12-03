@@ -72,7 +72,8 @@ func (s *Server) buildAdminHandler() http.Handler {
 
 func (s *Server) buildPreviewHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		web.PreviewHandler(s.PreviewOrigin()).ServeHTTP(w, r)
+		adminOrigin := originForListen(s.ListenAddr(), s.cfg.PublicURL, s.scheme())
+		web.PreviewHandler(adminOrigin).ServeHTTP(w, r)
 	})
 }
 

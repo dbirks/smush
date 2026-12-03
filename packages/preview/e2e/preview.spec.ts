@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import * as esbuild from "esbuild";
@@ -95,18 +96,24 @@ async function openHarness(page: Page) {
   await page.waitForFunction(() => Boolean((window as unknown as { __previewState?: { ready: boolean } }).__previewState?.ready));
 }
 
-async function loadBundle(page: Page, bundle: string, profile: "watch" | "iphone" | "android", fixtures?: Record<string, unknown>) {
+async function loadBundle(
+  page: Page,
+  bundle: string,
+  profile: "watch" | "iphone" | "android",
+  fixtures?: Record<string, unknown>,
+  manifest?: Record<string, unknown>,
+) {
   await page.evaluate(
-    ({ bundle: b, profile: p, fixtures: f }) => {
+    ({ bundle: b, profile: p, fixtures: f, manifest: m }) => {
       const w = window as unknown as {
         __preview: { load: (opts: unknown) => void };
         __previewState: { trees: unknown[]; fatals: string[] };
       };
       w.__previewState.trees = [];
       w.__previewState.fatals = [];
-      w.__preview.load({ bundle: b, profile: p, fixtures: f });
+      w.__preview.load({ bundle: b, profile: p, fixtures: f, manifest: m });
     },
-    { bundle, profile, fixtures },
+    { bundle, profile, fixtures, manifest },
   );
 }
 
@@ -117,6 +124,7 @@ test.describe("@smush/preview cross-origin sandboxed iframe e2e", () => {
     await page.waitForFunction(() => (window as unknown as { __previewState: { trees: unknown[] } }).__previewState.trees.length > 0);
 
     const frame = page.frameLocator("#preview-frame");
+    await expect(frame.locator("#smush-preview-root")).toHaveAttribute("data-smush-vm-mode", "worker");
     await expect(frame.locator(".smush-preview-banner")).toHaveText("approximate preview — not a simulator");
     await expect(frame.getByTestId("count-value")).toHaveText("0");
 
@@ -191,12 +199,25 @@ test.describe("@smush/preview cross-origin sandboxed iframe e2e", () => {
     expect(result.evalRes).toBe(42);
   });
 
-  test("offline sim returns OFFLINE for backend.request and online returns canned fixture", async ({ page }) => {
+  test("default-deny blocks ungranted backend.request, offline sim returns OFFLINE, and granted online returns canned fixture", async ({ page }) => {
     await openHarness(page);
     await loadBundle(page, OFFLINE_BACKEND_BUNDLE, "iphone", {
       backend: { "GET /v1/ping": { status: 200, headers: {}, body: { pong: true } } },
     });
     const frame = page.frameLocator("#preview-frame");
+    await expect(frame.getByTestId("backend-status")).toHaveText("Idle");
+    await frame.getByTestId("call-backend").click();
+    await expect(frame.getByTestId("backend-status")).toHaveText("ERR:DENIED");
+
+    await loadBundle(
+      page,
+      OFFLINE_BACKEND_BUNDLE,
+      "iphone",
+      {
+        backend: { "GET /v1/ping": { status: 200, headers: {}, body: { pong: true } } },
+      },
+      { grants: ["backend"] },
+    );
     await expect(frame.getByTestId("backend-status")).toHaveText("Idle");
 
     await page.evaluate(() => {
@@ -309,6 +330,117 @@ export default function main(): void {
       await frame.getByTestId("increment").click();
       await expect(frame.getByTestId("count-value")).toHaveText("1");
       await page.screenshot({ path: path.join(shotsDir, `profile-${profile}.png`), fullPage: true });
+    }
+  });
+
+  test("hostile page on third origin is ignored (no tree, no eval) while legitimate console works under strict CSP", async ({ page }) => {
+    const distRoot = path.resolve(process.cwd(), "dist");
+    const legitimateOrigin = "http://127.0.0.1:9642";
+    const cspMime: Record<string, string> = {
+      ".html": "text/html; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".wasm": "application/wasm",
+      ".json": "application/json; charset=utf-8",
+    };
+
+    // Preview server enforcing the exact production CSP from internal/web/embed.go
+    const cspPreviewSrv = http.createServer((req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+      const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+      const filePath = path.resolve(distRoot, rel);
+      if (!filePath.startsWith(distRoot) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(filePath);
+      res.writeHead(200, {
+        "Content-Type": cspMime[ext] ?? "application/octet-stream",
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy":
+          `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${legitimateOrigin}`,
+      });
+      fs.createReadStream(filePath).pipe(res);
+    });
+
+    const hostileSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><body>
+        <iframe id="evil-no-parent" sandbox="allow-scripts" src="${PREVIEW_ORIGIN}/index.html"></iframe>
+        <iframe id="evil-spoof-parent" sandbox="allow-scripts" src="${PREVIEW_ORIGIN}/index.html#parent=${encodeURIComponent(legitimateOrigin)}"></iframe>
+        <iframe id="evil-csp-blocked" sandbox="allow-scripts"></iframe>
+        <script>
+          window.__evilMessages = [];
+          window.addEventListener("message", (ev) => {
+            window.__evilMessages.push({ origin: ev.origin, data: ev.data });
+          });
+          window.__attack = (cspPreviewOrigin, bundle) => {
+            document.getElementById("evil-csp-blocked").src = cspPreviewOrigin + "/index.html#parent=" + encodeURIComponent(window.location.origin);
+            for (const id of ["evil-no-parent", "evil-spoof-parent", "evil-csp-blocked"]) {
+              const win = document.getElementById(id).contentWindow;
+              if (!win) continue;
+              win.postMessage({ t: "load", profile: "watch", bundle }, "*");
+              win.postMessage({ t: "debug", id: "evil-dbg-" + id, command: "eval", args: { code: "6 * 7" } }, "*");
+            }
+          };
+        </script>
+      </body></html>`);
+    });
+
+    await new Promise<void>((r) => cspPreviewSrv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => hostileSrv.listen(0, "127.0.0.1", r));
+    const cspPreviewPort = (cspPreviewSrv.address() as { port: number }).port;
+    const hostilePort = (hostileSrv.address() as { port: number }).port;
+    const cspPreviewOrigin = `http://127.0.0.1:${cspPreviewPort}`;
+    const hostileOrigin = `http://127.0.0.1:${hostilePort}`;
+
+    try {
+      // 1. Hostile third-origin page frames preview and posts load/debug -> ignored (no tree, no eval result)
+      await page.goto(hostileOrigin);
+      await page.waitForTimeout(300);
+      await page.evaluate(
+        ({ origin, bundle }) => {
+          (window as unknown as { __attack: (o: string, b: string) => void }).__attack(origin, bundle);
+        },
+        { origin: cspPreviewOrigin, bundle: RAW_COUNTER_BUNDLE },
+      );
+      await page.waitForTimeout(400);
+
+      const evilMsgs = await page.evaluate(
+        () => (window as unknown as { __evilMessages: unknown[] }).__evilMessages,
+      );
+      expect(evilMsgs).toEqual([]);
+      for (const frameId of ["#evil-no-parent", "#evil-spoof-parent"]) {
+        await expect(page.frameLocator(frameId).locator(".smush-node-Screen")).toHaveCount(0);
+      }
+
+      // 2. Legitimate console origin works against the strict-CSP preview origin (worker mode + eval)
+      const cspErrors: string[] = [];
+      page.on("console", (m) => {
+        if (m.type() === "error") cspErrors.push(m.text());
+      });
+      await page.goto(`/?previewOrigin=${encodeURIComponent(cspPreviewOrigin)}`);
+      await page.waitForFunction(() => Boolean((window as unknown as { __previewState?: { ready: boolean } }).__previewState?.ready));
+      await loadBundle(page, RAW_COUNTER_BUNDLE, "watch");
+      await page.waitForFunction(() => (window as unknown as { __previewState: { trees: unknown[] } }).__previewState.trees.length > 0);
+
+      const legitFrame = page.frameLocator("#preview-frame");
+      await expect(legitFrame.locator("#smush-preview-root")).toHaveAttribute("data-smush-vm-mode", "worker");
+      await expect(legitFrame.getByTestId("count-value")).toHaveText("0");
+      const evalRes = await page.evaluate(async () => {
+        const w = window as unknown as {
+          __preview: { sendDebug: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+        };
+        return w.__preview.sendDebug("eval", { code: "6 * 7" });
+      });
+      expect(evalRes).toBe(42);
+      expect(cspErrors).toEqual([]);
+    } finally {
+      cspPreviewSrv.close();
+      hostileSrv.close();
     }
   });
 });

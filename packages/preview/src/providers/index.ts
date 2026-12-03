@@ -53,10 +53,15 @@ export function createProviderRegistry(): ProviderRegistry {
       if (methodVersion !== meta.version) {
         return fail("INCOMPATIBLE", `Method '${method}' requires version ${meta.version}, got ${methodVersion}`);
       }
-      // Permission check for methods with a grant
+      // Permission check for methods with a grant (default-deny: must be explicitly "granted")
       if (meta.grant) {
         const permState: PermissionState = ctx.getPermissionState(meta.grant);
-        if (permState === "denied" || ctx.getPermissionState(method) === "denied") {
+        const simPerms = ctx.sim.permissions;
+        const methodDenied =
+          simPerms !== null &&
+          typeof simPerms === "object" &&
+          simPerms[method] === "denied";
+        if (permState !== "granted" || methodDenied) {
           return fail("DENIED", `Permission '${meta.grant}' denied for '${method}'`);
         }
       }
