@@ -21,6 +21,7 @@ import java.security.interfaces.ECPublicKey
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     companion object { private val recovered = AtomicBoolean(false) }
@@ -92,7 +93,7 @@ class MainActivity : ComponentActivity() {
                         Text("Safe mode", style = MaterialTheme.typography.headlineSmall)
                         Text("No installed apps")
                     }
-                    "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it) } ?: ShellColumn { Text("Release unavailable") } }
+                    "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it, onBack = { screen = "Apps" }) } ?: ShellColumn { Text("Release unavailable") } }
                     "Wipe app data" -> ShellColumn {
                         Text("Wipe local app data", style = MaterialTheme.typography.headlineSmall)
                         apps.forEach { (id, name) -> Button(onClick = { repository.wipe(id); syncStatus = "Wiped $name" }) { Text("Wipe $name") } }
@@ -172,33 +173,57 @@ class MainActivity : ComponentActivity() {
         val source = remember(name) { assets.open("$name.js").bufferedReader().use { it.readText() } }
         AppInstance("demo:$name", source)
     }
-    @Composable fun AppInstance(appId: String, source: String) {
+    @Composable fun AppInstance(appId: String, source: String, onBack: () -> Unit = {}) {
+        var attempt by remember(appId, source) { mutableIntStateOf(0) }
+        key(appId, source, attempt) {
+            RunningApp(appId, source, onRetry = { attempt++ }, onBack = onBack)
+        }
+    }
+    @Composable private fun RunningApp(appId: String, source: String, onRetry: () -> Unit, onBack: () -> Unit) {
         var tree by remember { mutableStateOf<UiTree?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
+        val active = remember { AtomicBoolean(true) }
         val activity = this
+        fun fail(message: String) { activity.runOnUiThread { if (active.get()) error = message } }
         val storage = remember(appId) { AppStorage(this, appId) }
         val repository = remember(appId) { HostRepository(this) }
         lateinit var dispatcher: HostBridge
         val engine = remember(appId, source) { QuickJsEngine { message ->
             try {
                 val obj = Json.parseToJsonElement(message).jsonObject
-                if (obj["type"]?.jsonPrimitive?.content == "bridge.request") dispatcher.post(message)
-                if (obj["type"]?.jsonPrimitive?.content == "ui.commit") {
-                    val candidate = Json.decodeFromJsonElement<UiTree>(obj["tree"]!!)
-                    if (TreeValidator.validate(candidate)) activity.runOnUiThread { tree = candidate }
+                when (obj["type"]?.jsonPrimitive?.content) {
+                    "bridge.request" -> dispatcher.post(message)
+                    "fatal" -> fail(obj["message"]?.jsonPrimitive?.content ?: "App failed")
+                    "ui.commit" -> {
+                        val candidate = Json.decodeFromJsonElement<UiTree>(obj.getValue("tree"))
+                        require(TreeValidator.validate(candidate)) { "Invalid UI tree" }
+                        activity.runOnUiThread { if (active.get() && error == null) tree = candidate }
+                    }
                 }
-            } catch (e: Exception) { activity.runOnUiThread { error = e.message } }
+            } catch (e: Exception) { fail(e.message ?: "Invalid guest message") }
         } }
         dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId)) { response -> runCatching { engine.deliver(response) } } }
         DisposableEffect(engine) {
-            engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
-            onDispose { dispatcher.close(); engine.close(); storage.close() }
+            engine.setSliceMs(QuickJsEngine.STARTUP_SLICE_MS)
+                .thenCompose { engine.eval(source) }
+                .thenCompose { engine.start() }
+                .handle { _, failure -> failure }
+                .thenCompose { failure -> engine.setSliceMs(0).handle { _, resetFailure -> failure ?: resetFailure } }
+                .thenAccept { failure -> if (failure != null) fail(failure.message ?: "App failed to start") }
+            onDispose { active.set(false); dispatcher.close(); engine.close(); storage.close() }
         }
-        Column(Modifier.fillMaxSize()) {
-            error?.let { Text("Runtime error: $it", Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
-            tree?.let { current -> RenderTree(current, asset = { HostRepository(activity).asset(appId, it) }) { node, type, handler, payload ->
+        LaunchedEffect(engine) {
+            delay(2000)
+            if (tree == null && error == null) error = "App did not render a valid UI within 2 seconds"
+        }
+        val failure = error
+        if (failure != null) {
+            FatalErrorView(message = failure, onRetry = onRetry, onBack = onBack)
+        } else {
+            tree?.let { current -> RenderTree(current, asset = { repository.asset(appId, it) }) { node, type, handler, payload ->
                 val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
-                engine.deliver(event.toString())
+                runCatching { engine.deliver(event.toString()).exceptionally { fail(it.message ?: "App event failed"); null } }
+                    .onFailure { fail(it.message ?: "App event failed") }
             } } ?: ShellColumn { Text("Loading…") }
         }
     }
