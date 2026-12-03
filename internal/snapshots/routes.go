@@ -1,0 +1,262 @@
+package snapshots
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/objects"
+)
+
+// MaxExtractBody is the response body cap for the generation file endpoint.
+const MaxExtractBody = 4 << 20
+
+// Routes returns the backup and generation-history endpoints (G-01, G-03, AC-16). Backups are
+// admin-scope; reading generation sources is dev-scope.
+func (s *Service) Routes() []httpx.Route {
+	routes := []httpx.Route{
+		{Method: http.MethodPost, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handleCreate},
+		{Method: http.MethodGet, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleList},
+		{Method: http.MethodPost, Pattern: "/backups/{id}/restore", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 1 << 20, Handler: s.handleRestore},
+		{Method: http.MethodPost, Pattern: "/backups/{id}/pin", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handlePin},
+		{Method: http.MethodPost, Pattern: "/apps/{id}/backups/prune", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handlePrune},
+		{Method: http.MethodGet, Pattern: "/backups/{id}/config", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleConfig},
+	}
+	if s.gens != nil {
+		routes = append(routes,
+			httpx.Route{Method: http.MethodGet, Pattern: "/apps/{id}/generations/{a}/diff/{b}", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.handleDiff},
+			httpx.Route{Method: http.MethodGet, Pattern: "/apps/{id}/generations/{gen}/files", Auth: httpx.AuthAdmin, Scope: "dev", Handler: s.handleGenerationFile},
+		)
+	}
+	return routes
+}
+
+// appID reads and checks the {id} path parameter against the caller's app scope.
+func appID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		httpx.WriteError(w, r, errInvalid("app id is required"))
+		return "", false
+	}
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.AllowsApp(id) {
+		httpx.WriteError(w, r, errForbidden("this token may not touch app %s", redactID(id)))
+		return "", false
+	}
+	return id, true
+}
+
+type createRequest struct {
+	Kind    string `json:"kind"`
+	Encrypt bool   `json:"encrypt,omitempty"`
+}
+
+func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) error {
+	app, ok := appID(w, r)
+	if !ok {
+		return nil
+	}
+	var req createRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	by := actorLabel(r)
+	var (
+		snap *Snapshot
+		err  error
+	)
+	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	case "", KindData:
+		snap, err = s.CreateData(r.Context(), app, by, req.Encrypt)
+	case KindConfig:
+		if req.Encrypt {
+			return errInvalid("snapshots: configuration exports are never encrypted; they contain no secret material")
+		}
+		snap, err = s.CreateConfig(r.Context(), app, by)
+	default:
+		return errInvalid("snapshots: kind must be %q or %q", KindData, KindConfig)
+	}
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusCreated, snap)
+}
+
+func (s *Service) handleList(w http.ResponseWriter, r *http.Request) error {
+	app, ok := appID(w, r)
+	if !ok {
+		return nil
+	}
+	items, err := s.List(r.Context(), app)
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, httpx.Page[Snapshot]{Items: items, NextCursor: nil})
+}
+
+func (s *Service) handleConfig(w http.ResponseWriter, r *http.Request) error {
+	id := strings.TrimSpace(r.PathValue("id"))
+	export, err := s.ConfigExport(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, export)
+}
+
+type restoreRequest struct {
+	Keys    []string `json:"keys,omitempty"`
+	DryRun  bool     `json:"dryRun,omitempty"`
+	Confirm bool     `json:"confirm,omitempty"`
+}
+
+func (s *Service) handleRestore(w http.ResponseWriter, r *http.Request) error {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req restoreRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	snap, err := s.Get(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.AllowsApp(snap.AppID) {
+		return errForbidden("this token may not touch app %s", redactID(snap.AppID))
+	}
+	if req.DryRun {
+		plan, err := s.PlanRestore(r.Context(), snap.ID, req.Keys)
+		if err != nil {
+			return err
+		}
+		return httpx.WriteJSON(w, http.StatusOK, plan)
+	}
+	plan, err := s.Restore(r.Context(), snap.ID, req.Keys, req.Confirm, actorLabel(r))
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, plan)
+}
+
+type pinRequest struct {
+	Pinned bool `json:"pinned"`
+}
+
+func (s *Service) handlePin(w http.ResponseWriter, r *http.Request) error {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req pinRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	snap, err := s.Get(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.AllowsApp(snap.AppID) {
+		return errForbidden("this token may not touch app %s", redactID(snap.AppID))
+	}
+	if err := s.SetPinned(r.Context(), snap.ID, req.Pinned); err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": snap.ID, "pinned": req.Pinned})
+}
+
+type pruneRequest struct {
+	DryRun bool `json:"dryRun,omitempty"`
+}
+
+func (s *Service) handlePrune(w http.ResponseWriter, r *http.Request) error {
+	app, ok := appID(w, r)
+	if !ok {
+		return nil
+	}
+	var req pruneRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	removed, err := s.Prune(r.Context(), app, req.DryRun)
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"appId": app, "dryRun": req.DryRun, "removed": removed, "keep": s.keep,
+	})
+}
+
+func (s *Service) handleDiff(w http.ResponseWriter, r *http.Request) error {
+	app, ok := appID(w, r)
+	if !ok {
+		return nil
+	}
+	a, err := intParam(r, "a")
+	if err != nil {
+		return err
+	}
+	b, err := intParam(r, "b")
+	if err != nil {
+		return err
+	}
+	diffs, err := s.DiffGenerationArchives(r.Context(), app, a, b)
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"appId": app, "from": a, "to": b, "changes": diffs,
+	})
+}
+
+func (s *Service) handleGenerationFile(w http.ResponseWriter, r *http.Request) error {
+	app, ok := appID(w, r)
+	if !ok {
+		return nil
+	}
+	gen, err := intParam(r, "gen")
+	if err != nil {
+		return err
+	}
+	want := r.URL.Query().Get("path")
+	if strings.TrimSpace(want) == "" {
+		return errInvalid("snapshots: ?path= is required")
+	}
+	content, err := s.GenerationFile(r.Context(), app, gen, want)
+	if err != nil {
+		return err
+	}
+	if int64(len(content)) > MaxExtractBody {
+		return errQuota("snapshots: source file is %d bytes, limit %d", len(content), MaxExtractBody)
+	}
+	w.Header().Set("Content-Type", detectJSONOrText(content))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Smush-Content-Sha256", strings.TrimPrefix(objects.Hash(content), "sha256:"))
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write(content)
+	return err
+}
+
+func intParam(r *http.Request, name string) (int64, error) {
+	raw := strings.TrimSpace(r.PathValue(name))
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return 0, errInvalid("snapshots: %s must be a positive generation number", name)
+	}
+	return n, nil
+}
+
+// actorLabel records who asked for a backup.
+func actorLabel(r *http.Request) string {
+	actor := httpx.ActorFrom(r.Context())
+	if actor.ID != "" {
+		return actor.ID
+	}
+	return string(actor.Kind)
+}
+
+func detectJSONOrText(b []byte) string {
+	var v any
+	if err := json.Unmarshal(b, &v); err == nil {
+		return "application/json; charset=utf-8"
+	}
+	return "text/plain; charset=utf-8"
+}
