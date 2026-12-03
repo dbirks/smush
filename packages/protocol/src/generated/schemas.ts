@@ -124,9 +124,125 @@ export interface Method {
   deprecated?: boolean;
 }
 
-// ---- manifest.v1.json ----
+// ---- device-ack.v1.json ----
+/**
+ * Request body of POST /device/ack: one device reporting what it did about one deployment (B-04). The server never marks a deployment healthy on its own; only a healthy ack here does. sequence must be the device's current sequence for that app — an older one is answered STALE_REVISION (A-03).
+ */
+export interface DeviceAck {
+  /**
+   * appUuid exactly as it appeared in /device/sync
+   */
+  appUuid: string;
+  /**
+   * The deployment sequence being acknowledged
+   */
+  sequence: number;
+  /**
+   * Device-reported state; queued is server-owned and never accepted here
+   */
+  status: "downloading" | "blocked" | "activating" | "healthy" | "failed" | "rolled_back";
+  /**
+   * Generation actually running. Required with status healthy, and must equal the staged generation; carried with failed/rolled_back so the server records what is live
+   */
+  observedGeneration?: number;
+  /**
+   * Short human-readable reason. Required with status rolled_back: it must explain the local fallback (G-02)
+   */
+  detail?: string;
+}
+
+// ---- device-sync.v1.json ----
 export type Hash = string;
 
+/**
+ * Response of GET /device/sync: everything an enrolled device needs in one round trip (B-04). apps lists the device's latest deployment per app; archived apps are absent. trustRoot is the pinned-key set (A-03). grants is filled by the permissions package through a SyncExtender and is always an array.
+ */
+export interface DeviceSync {
+  /**
+   * Wire protocol version of this response (API-01)
+   */
+  protocol: 1;
+  /**
+   * Stable id of this server instance (opaque to devices); empty before the servers row exists
+   */
+  serverId: string;
+  /**
+   * Server clock, RFC 3339 UTC; devices use it to spot clock drift, never to authorise
+   */
+  serverTime: string;
+  /**
+   * @maxItems 32
+   */
+  trustRoot: TrustKey[];
+  /**
+   * @maxItems 2000
+   */
+  apps: App[];
+  /**
+   * Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.
+   *
+   * @maxItems 512
+   */
+  grants: {
+    [k: string]: unknown;
+  }[];
+  /**
+   * Reserved for per-device app config (CFG-01); always 0 in V1
+   */
+  configVersion: 0;
+}
+
+export interface TrustKey {
+  keyId: string;
+  publicKey: string;
+  status: "active" | "retired";
+}
+
+export interface App {
+  appUuid: string;
+  appId: string;
+  name: string;
+  isLauncher: boolean;
+  deployment: Deployment;
+  release: Release;
+  /**
+   * Exactly the objects GET /objects/{hash} will serve for this release (B-04)
+   *
+   * @minItems 1
+   * @maxItems 258
+   */
+  objects: Object[];
+}
+
+export interface Deployment {
+  /**
+   * Monotonic deployment sequence; ack this exact value (A-03)
+   */
+  sequence: number;
+  desiredGeneration: number;
+  /**
+   * True when this sequence deliberately re-publishes an older generation (G-01)
+   */
+  isRollback: boolean;
+}
+
+/**
+ * SignedRelease envelope (protocol/schemas/signed-release.v1.json): verify over the manifest bytes before parsing
+ */
+export interface Release {
+  manifest: string;
+  signature: string;
+  keyId: string;
+  alg: "Ed25519";
+}
+
+export interface Object {
+  hash: Hash;
+  bytes: number;
+  kind: "entry" | "asset" | "backend";
+}
+
+// ---- manifest.v1.json ----
 /**
  * Unsigned release manifest (B-03). Signed form = RFC 8785 canonical bytes of this object + detached Ed25519 signature.
  */
@@ -550,6 +666,279 @@ export const schemas = {
         "methods"
       ],
       "title": "CapabilityNamespaceFile",
+      "type": "object"
+    },
+  "device-ack.v1": {
+      "$id": "https://smush.local/schemas/device-ack.v1.json",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Request body of POST /device/ack: one device reporting what it did about one deployment (B-04). The server never marks a deployment healthy on its own; only a healthy ack here does. sequence must be the device's current sequence for that app — an older one is answered STALE_REVISION (A-03).",
+      "properties": {
+        "appUuid": {
+          "description": "appUuid exactly as it appeared in /device/sync",
+          "format": "uuid",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Short human-readable reason. Required with status rolled_back: it must explain the local fallback (G-02)",
+          "maxLength": 512,
+          "type": "string"
+        },
+        "observedGeneration": {
+          "description": "Generation actually running. Required with status healthy, and must equal the staged generation; carried with failed/rolled_back so the server records what is live",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sequence": {
+          "description": "The deployment sequence being acknowledged",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "status": {
+          "description": "Device-reported state; queued is server-owned and never accepted here",
+          "enum": [
+            "downloading",
+            "blocked",
+            "activating",
+            "healthy",
+            "failed",
+            "rolled_back"
+          ]
+        }
+      },
+      "required": [
+        "appUuid",
+        "sequence",
+        "status"
+      ],
+      "title": "DeviceAck",
+      "type": "object"
+    },
+  "device-sync.v1": {
+      "$defs": {
+        "App": {
+          "additionalProperties": false,
+          "properties": {
+            "appId": {
+              "maxLength": 128,
+              "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$",
+              "type": "string"
+            },
+            "appUuid": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "deployment": {
+              "$ref": "#/$defs/Deployment"
+            },
+            "isLauncher": {
+              "type": "boolean"
+            },
+            "name": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "objects": {
+              "description": "Exactly the objects GET /objects/{hash} will serve for this release (B-04)",
+              "items": {
+                "$ref": "#/$defs/Object"
+              },
+              "maxItems": 258,
+              "minItems": 1,
+              "type": "array"
+            },
+            "release": {
+              "$ref": "#/$defs/Release"
+            }
+          },
+          "required": [
+            "appUuid",
+            "appId",
+            "name",
+            "isLauncher",
+            "deployment",
+            "release",
+            "objects"
+          ],
+          "type": "object"
+        },
+        "Deployment": {
+          "additionalProperties": false,
+          "properties": {
+            "desiredGeneration": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "isRollback": {
+              "description": "True when this sequence deliberately re-publishes an older generation (G-01)",
+              "type": "boolean"
+            },
+            "sequence": {
+              "description": "Monotonic deployment sequence; ack this exact value (A-03)",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "sequence",
+            "desiredGeneration",
+            "isRollback"
+          ],
+          "type": "object"
+        },
+        "Hash": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "Object": {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "maximum": 67108864,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "kind": {
+              "enum": [
+                "entry",
+                "asset",
+                "backend"
+              ]
+            }
+          },
+          "required": [
+            "hash",
+            "bytes",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "Release": {
+          "additionalProperties": false,
+          "description": "SignedRelease envelope (protocol/schemas/signed-release.v1.json): verify over the manifest bytes before parsing",
+          "properties": {
+            "alg": {
+              "const": "Ed25519"
+            },
+            "keyId": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "manifest": {
+              "maxLength": 262144,
+              "minLength": 1,
+              "type": "string"
+            },
+            "signature": {
+              "maxLength": 88,
+              "minLength": 88,
+              "type": "string"
+            }
+          },
+          "required": [
+            "manifest",
+            "signature",
+            "keyId",
+            "alg"
+          ],
+          "type": "object"
+        },
+        "TrustKey": {
+          "additionalProperties": false,
+          "properties": {
+            "keyId": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "publicKey": {
+              "maxLength": 64,
+              "minLength": 44,
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "active",
+                "retired"
+              ]
+            }
+          },
+          "required": [
+            "keyId",
+            "publicKey",
+            "status"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "https://smush.local/schemas/device-sync.v1.json",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Response of GET /device/sync: everything an enrolled device needs in one round trip (B-04). apps lists the device's latest deployment per app; archived apps are absent. trustRoot is the pinned-key set (A-03). grants is filled by the permissions package through a SyncExtender and is always an array.",
+      "properties": {
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/App"
+          },
+          "maxItems": 2000,
+          "type": "array"
+        },
+        "configVersion": {
+          "const": 0,
+          "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
+        },
+        "grants": {
+          "description": "Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.",
+          "items": {
+            "required": [
+              "appId",
+              "capability",
+              "decision"
+            ],
+            "type": "object"
+          },
+          "maxItems": 512,
+          "type": "array"
+        },
+        "protocol": {
+          "const": 1,
+          "description": "Wire protocol version of this response (API-01)"
+        },
+        "serverId": {
+          "description": "Stable id of this server instance (opaque to devices); empty before the servers row exists",
+          "maxLength": 64,
+          "type": "string"
+        },
+        "serverTime": {
+          "description": "Server clock, RFC 3339 UTC; devices use it to spot clock drift, never to authorise",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+          "type": "string"
+        },
+        "trustRoot": {
+          "items": {
+            "$ref": "#/$defs/TrustKey"
+          },
+          "maxItems": 32,
+          "type": "array"
+        }
+      },
+      "required": [
+        "protocol",
+        "serverId",
+        "serverTime",
+        "trustRoot",
+        "apps",
+        "grants",
+        "configVersion"
+      ],
+      "title": "DeviceSync",
       "type": "object"
     },
   "error.v1": {
