@@ -27,7 +27,7 @@ LDLIBS := -lm -lpthread
 
 QJS_SRC := $(QUICKJS)/quickjs-amalgam.c
 SHIM_SRCS := smush_engine.c smush_host.c smush_util.c
-TEST_SRCS := test/harness.c test/harness_host.c
+TEST_SRCS := test/harness.c test/harness_host.c test/sdk_counter.c
 SHIM_OBJS := $(notdir $(SHIM_SRCS:.c=.o))
 TEST_OBJS := $(notdir $(TEST_SRCS:.c=.o))
 DEPS := smush_engine.h smush_engine_extra.h smush_internal.h test/harness.h

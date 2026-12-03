@@ -516,6 +516,7 @@ int main(int argc, char **argv)
     RUN("limits", case_limits);
     RUN("noguest", case_no_guest);
     RUN("counter", case_counter);
+    RUN("sdk_counter", case_sdk_counter);
     RUN("promise", case_promise);
     RUN("timers", case_timers);
     RUN("timer_error", case_timer_error);

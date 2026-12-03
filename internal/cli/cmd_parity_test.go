@@ -147,3 +147,46 @@ func TestParityCommandHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildWritesOutputs(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		t.Run(fmt.Sprint(custom), func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{"smush.toml", "src/main.ts", "src/util.ts"} {
+				data, err := os.ReadFile(filepath.Join("../build/testdata/hello-script", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				dest := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dest, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output := filepath.Join(dir, ".smush/build/bundle.js")
+			args := []string{"build", "--project", dir, "--json"}
+			if custom {
+				output = filepath.Join(dir, "other", "custom.js")
+				args = append(args, "--output", output)
+			}
+			var out bytes.Buffer
+			app := &App{Out: &out, Err: &out, input: strings.NewReader("")}
+			root := newRoot(app)
+			root.SetArgs(args)
+			if err := root.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{output, filepath.Join(filepath.Dir(output), "manifest.json")} {
+				data, err := os.ReadFile(path)
+				if err != nil || len(data) == 0 {
+					t.Fatalf("%s: %v", path, err)
+				}
+				if !strings.Contains(out.String(), path) {
+					t.Fatalf("output missing %s: %s", path, out.String())
+				}
+			}
+		})
+	}
+}

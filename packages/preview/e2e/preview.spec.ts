@@ -12,6 +12,11 @@ const RAW_COUNTER_BUNDLE = fs.readFileSync(
   "utf8",
 );
 
+const SDK_COUNTER_BUNDLE = fs.readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../protocol/fixtures/bundles/sdk-counter/bundle.js"),
+  "utf8",
+);
+
 const OFFLINE_BACKEND_BUNDLE = `
 (function () {
   var statusText = "Idle";
@@ -99,6 +104,15 @@ test.describe("@smush/preview cross-origin sandboxed iframe e2e", () => {
 
     await frame.getByTestId("increment").click();
     await expect(frame.getByTestId("count-value")).toHaveText("2");
+  });
+
+  test("boots the SDK-built counter and handles a tap", async ({ page }) => {
+    await openHarness(page);
+    await loadBundle(page, SDK_COUNTER_BUNDLE, "watch", undefined, { grants: ["storage.local"] });
+    const frame = page.frameLocator("#preview-frame");
+    await expect(frame.getByTestId("count")).toHaveText("0");
+    await frame.getByTestId("increment").click();
+    await expect(frame.getByTestId("count")).toHaveText("1");
   });
 
   test("terminates infinite-loop bundle with fatal message and keeps preview responsive", async ({ page }) => {

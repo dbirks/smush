@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 
 	"github.com/dbirks/smush/internal/build"
 	"github.com/dbirks/smush/internal/httpx"
@@ -78,7 +79,46 @@ func addParity(root *cobra.Command, app *App) {
 		if err != nil {
 			return err
 		}
-		printData(app, map[string]any{"appId": p.Manifest.ID, "bytes": result.Bytes, "inputs": result.Inputs, "warnings": result.Warnings})
+		output, err := cmd.Flags().GetString("output")
+		if err != nil {
+			return err
+		}
+		if output == "" {
+			output = filepath.Join(p.Dir, ".smush", "build", "bundle.js")
+		}
+		manifestPath := filepath.Join(filepath.Dir(output), "manifest.json")
+		if filepath.Clean(output) == filepath.Clean(manifestPath) {
+			return fmt.Errorf("bundle output cannot be manifest.json")
+		}
+		runtime := p.Manifest.MinimumRuntime
+		if runtime == "" {
+			runtime = "1.0.0"
+		}
+		storage := 0
+		if p.Manifest.Storage != nil {
+			storage = p.Manifest.Storage.SchemaVersion
+		}
+		draft := map[string]any{"appId": p.Manifest.ID, "displayName": p.Manifest.Name, "runtimeRange": ">=" + runtime, "sdkVersion": "1.0.0", "targets": p.Manifest.Targets, "entryKind": p.Manifest.EntryKind, "requestedCapabilities": p.Manifest.Capabilities, "storageSchemaVersion": storage}
+		if len(p.ConfigSchema) != 0 {
+			draft["configSchema"] = p.ConfigSchema
+		}
+		if p.Manifest.Backend != nil {
+			draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
+		}
+		manifest, err := json.MarshalIndent(draft, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+			return err
+		}
+		if err = os.WriteFile(output, result.Bundle, 0644); err != nil {
+			return err
+		}
+		if err = os.WriteFile(manifestPath, append(manifest, '\n'), 0644); err != nil {
+			return err
+		}
+		printData(app, map[string]any{"appId": p.Manifest.ID, "bytes": result.Bytes, "inputs": result.Inputs, "warnings": result.Warnings, "bundlePath": output, "manifestPath": manifestPath})
 		return nil
 	}}
 	buildCmd.Flags().StringVar(&project, "project", ".", "Project directory")

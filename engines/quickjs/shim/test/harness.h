@@ -36,6 +36,7 @@ typedef struct {
     int cancelled; /* cancel_timer calls seen */
 } Host;
 
+void case_sdk_counter(void);
 extern Host host;
 extern int g_fails; /* failures in the running case */
 extern int g_cases;

@@ -125,6 +125,7 @@ step test-redaction bash scripts/test-verify-redaction.sh
 step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts
+step sdk-fixture  bash scripts/regen-sdk-fixture.sh --check
 step test-engine   make test-engine
 step build         make build
 step test-e2e      make test-e2e
