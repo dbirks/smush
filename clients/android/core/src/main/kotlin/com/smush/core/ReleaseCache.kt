@@ -9,14 +9,43 @@ import kotlinx.serialization.json.Json
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 
+internal interface CacheIo {
+    fun directories(path: Path)
+    fun tempFile(root: Path, prefix: String): Path
+    fun tempDirectory(root: Path, prefix: String): Path
+    fun write(path: Path, bytes: ByteArray)
+    fun sync(path: Path, directory: Boolean = false)
+    fun move(from: Path, to: Path, replace: Boolean = false)
+    fun delete(path: Path)
+}
+
+internal object RealCacheIo : CacheIo {
+    override fun directories(path: Path) { Files.createDirectories(path) }
+    override fun tempFile(root: Path, prefix: String): Path = Files.createTempFile(root, prefix, ".tmp")
+    override fun tempDirectory(root: Path, prefix: String): Path = Files.createTempDirectory(root, prefix)
+    override fun write(path: Path, bytes: ByteArray) { Files.write(path, bytes) }
+    override fun sync(path: Path, directory: Boolean) {
+        FileChannel.open(path, if (directory) StandardOpenOption.READ else StandardOpenOption.WRITE).use { it.force(true) }
+    }
+    override fun move(from: Path, to: Path, replace: Boolean) {
+        if (replace) Files.move(from, to, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        else Files.move(from, to, StandardCopyOption.ATOMIC_MOVE)
+    }
+    override fun delete(path: Path) { Files.deleteIfExists(path) }
+}
+
 /** Immutable release directories and atomically replaced pointer files. */
-class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null) {
-    init { Files.createDirectories(root) }
+class ReleaseCache private constructor(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long, private val appId: String?, private val io: CacheIo) {
+    constructor(root: Path, verifier: ReleaseVerifier, clock: () -> Long = System::currentTimeMillis, appId: String? = null) : this(root, verifier, clock, appId, RealCacheIo)
+    internal constructor(root: Path, verifier: ReleaseVerifier, io: CacheIo) : this(root, verifier, System::currentTimeMillis, null, io)
+    init { io.directories(root) }
     private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let { String(Files.readAllBytes(it), Charsets.UTF_8) }
     private fun setPointer(name: String, value: String) {
-        val temp = Files.createTempFile(root, ".pointer-", ".tmp")
-        Files.write(temp, value.toByteArray(Charsets.UTF_8))
-        Files.move(temp, root.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        val temp = io.tempFile(root, ".pointer-")
+        io.write(temp, value.toByteArray(Charsets.UTF_8))
+        io.sync(temp)
+        io.move(temp, root.resolve(name), replace = true)
+        io.sync(root, directory = true)
     }
     fun stage(release: SignedRelease, bundle: ByteArray, assets: Map<String, ByteArray> = emptyMap()): Manifest {
         val manifest = verifier.verify(release)
@@ -36,22 +65,32 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseJson.toByteArray()).joinToString("") { "%02x".format(it) }
         val dir = root.resolve(releaseId)
         if (!Files.exists(dir)) {
-            val temp = Files.createTempDirectory(root, ".stage-")
-            Files.write(temp.resolve("bundle.js"), bundle)
+            val temp = io.tempDirectory(root, ".stage-")
+            io.write(temp.resolve("bundle.js"), bundle)
+            io.sync(temp.resolve("bundle.js"))
             manifest.assets.forEach { asset ->
                 val path = temp.resolve("assets").resolve(asset.path)
-                Files.createDirectories(path.parent)
-                Files.write(path, assets.getValue(asset.path))
+                io.directories(path.parent)
+                io.write(path, assets.getValue(asset.path))
+                io.sync(path)
+                var parent = path.parent
+                while (parent != temp) { io.sync(parent, directory = true); parent = parent.parent }
             }
-            Files.write(temp.resolve("release.json"), releaseJson.toByteArray(Charsets.UTF_8))
-            Files.move(temp, dir, StandardCopyOption.ATOMIC_MOVE)
+            io.write(temp.resolve("release.json"), releaseJson.toByteArray(Charsets.UTF_8))
+            io.sync(temp.resolve("release.json"))
+            io.sync(temp, directory = true)
+            io.move(temp, dir)
+            io.sync(root, directory = true)
         }
         setPointer("staged", releaseId)
         return manifest
     }
     @Serializable private data class Journal(val current: String? = null, val previous: String? = null, val sequence: Long = 0, val appId: String? = null, val name: String? = null)
     private fun quarantine(path: Path) {
-        if (Files.exists(path)) Files.move(path, root.resolve(".quarantine-${path.fileName}-${java.util.UUID.randomUUID()}"))
+        if (Files.exists(path)) {
+            io.move(path, root.resolve(".quarantine-${path.fileName}-${java.util.UUID.randomUUID()}"))
+            io.sync(root, directory = true)
+        }
     }
     private fun journal(): Journal {
         val legacyState = root.resolve("state.json")
@@ -67,18 +106,13 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         if (j.current != null && j.appId != null && j.name != null) j.appId to j.name else null
     }
     private fun writeJournal(value: Journal) {
-        val temp = Files.createTempFile(root, ".journal-", ".tmp")
-        try {
-            FileChannel.open(temp, StandardOpenOption.WRITE).use { channel ->
-                val bytes = Json.encodeToString(Journal.serializer(), value).toByteArray(Charsets.UTF_8)
-                val buffer = java.nio.ByteBuffer.wrap(bytes)
-                while (buffer.hasRemaining()) channel.write(buffer)
-                channel.force(true)
-            }
-            Files.move(temp, root.resolve("journal.json"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            FileChannel.open(root, StandardOpenOption.READ).use { it.force(true) }
-        } finally { Files.deleteIfExists(temp) }
+        val temp = io.tempFile(root, ".journal-")
+        io.write(temp, Json.encodeToString(Journal.serializer(), value).toByteArray(Charsets.UTF_8))
+        io.sync(temp)
+        io.move(temp, root.resolve("journal.json"), replace = true)
+        io.sync(root, directory = true)
     }
+
     fun migrateMetadata(id: String, name: String) {
         val state = journal()
         if (state.appId == null && current() != null) {
@@ -98,7 +132,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         val old = journal()
         require(sequence > old.sequence) { "Stale deployment sequence" }
         writeJournal(Journal(parts[0], old.current, sequence, appId ?: old.appId, name ?: old.name))
-        Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
+        io.delete(root.resolve("boot")); io.delete(root.resolve("staged"))
     }
     private fun verifyCached(id: String): Path {
         require(id.matches(Regex("[0-9a-f]{64}")))
@@ -141,7 +175,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         return verified
     }
     fun recover(): Path? {
-        if (Files.exists(root.resolve("boot"))) { Files.delete(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged")) }
+        if (Files.exists(root.resolve("boot"))) { io.delete(root.resolve("boot")); io.delete(root.resolve("staged")) }
         return current()
     }
 }
