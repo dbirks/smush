@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 
 	"github.com/dbirks/smush/internal/backend"
 	"github.com/dbirks/smush/internal/httpx"
@@ -36,6 +37,7 @@ type guestConfig struct {
 	denyDir     string // WASI filesystem root: a nonexistent path (see newDriver)
 	memoryBytes int64  // QuickJS heap cap
 	out         io.Writer
+	log         *slog.Logger // engine identity log target; nil means slog.Default()
 }
 
 // newGuest instantiates a fresh guest. ctx is the wall-clock budget for the
@@ -46,6 +48,19 @@ type guestConfig struct {
 // fastschema/qjs caches the wazero runtime config on first use; every call
 // site here passes true.
 func newGuest(ctx context.Context, cfg guestConfig) (*guest, error) {
+	g, err := newGuestUnreported(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	// First guest of the process: log which engine module was just loaded
+	// (engine.go). Non-blocking on every later call (sync.Once).
+	reportEngine(cfg.log, cfg)
+	return g, nil
+}
+
+// newGuestUnreported is newGuest without the one-off engine identity report,
+// so probeEngineVersion can instantiate its own throwaway guest recursively.
+func newGuestUnreported(ctx context.Context, cfg guestConfig) (*guest, error) {
 	stdout := io.Discard
 	if cfg.out != nil {
 		stdout = cfg.out

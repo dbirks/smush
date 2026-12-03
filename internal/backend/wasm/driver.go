@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -76,6 +77,7 @@ func (r *logRing) last(n int) []string {
 type Driver struct {
 	limits  backend.Limits
 	denyDir string
+	log     *slog.Logger
 
 	mu       sync.RWMutex
 	prepared map[string]*prepared // key: appID + "\x00" + generation
@@ -88,6 +90,10 @@ type Driver struct {
 // Options configures a Driver. Zero Limits get the BE-02 defaults.
 type Options struct {
 	Limits backend.Limits
+
+	// Log receives the one-off engine identity report (engine, version,
+	// sha256) when the QuickJS module is first loaded. Nil uses slog.Default.
+	Log *slog.Logger
 }
 
 // New creates a wasm driver. Zero Limit fields get the BE-02 defaults, and
@@ -120,9 +126,15 @@ func New(opts Options) *Driver {
 	// panics), which denies host data without a writable sandbox dir.
 	denyDir := filepath.Join(os.TempDir(), "smush-wasm-deny-"+strconv.Itoa(os.Getpid())+"-never-exists")
 
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+
 	return &Driver{
 		limits:   lim,
 		denyDir:  denyDir,
+		log:      log,
 		prepared: map[string]*prepared{},
 		active:   map[string]int64{},
 		logs:     map[string]*logRing{},
@@ -145,7 +157,7 @@ func (d *Driver) Validate(ctx context.Context, bundle []byte) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20})
+	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
 		return classifyGuestFault("validate", err.Error(), 4<<20)
 	}
@@ -166,7 +178,7 @@ func (d *Driver) Prepare(ctx context.Context, appID string, generation int64, bu
 	// again. Compile is compile-only (no execution).
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20})
+	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
 		return classifyGuestFault("prepare", err.Error(), 4<<20)
 	}
@@ -226,7 +238,7 @@ func (d *Driver) Health(ctx context.Context, appID string, generation int64) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20})
+	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
 		return classifyGuestFault("health", err.Error(), 4<<20)
 	}
@@ -318,6 +330,7 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 	g, err := newGuest(callCtx, guestConfig{
 		denyDir:     d.denyDir,
 		memoryBytes: d.limits.MemoryBytes,
+		log:         d.log,
 	})
 	if err != nil {
 		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
