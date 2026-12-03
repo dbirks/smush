@@ -9,10 +9,11 @@ toolchain and cross-compiling cgo is fragile. Decision: no cgo in the server; `m
 somewhat slower SQLite than the C driver; acceptable for the 10-device/50-app target. Online backup uses the
 driver's backup API or `VACUUM INTO` (verified in snapshots tests).
 
-## ADR-0002 Backend JS sandbox: QuickJS-NG compiled to WASM, run in wazero via fastschema/qjs (spike)
-Status: proposed, pending M0 spike evidence. Context: BE-02. `github.com/fastschema/qjs` (MIT) embeds QuickJS-NG WASM
-in wazero without cgo. Decision: use it if the spike proves eval, host functions, promises, memory limits and
-termination; otherwise build our own ABI shim on `quickjs-ng` `qjs-wasi-reactor.wasm`.
+## ADR-0002 Backend JS sandbox: QuickJS-NG compiled to WASM, run in wazero via fastschema/qjs
+Status: accepted (2026-12-03). Context: BE-02, AC-14, M0-001. `github.com/fastschema/qjs v0.0.6` (MIT) embeds QuickJS-NG WASM in wazero without cgo.
+Decision: adopt `internal/backend/wasm` (`kind = "wasm-js"`) on `github.com/fastschema/qjs v0.0.6` and `github.com/tetratelabs/wazero v1.11.0`.
+Note on versions and ABI workarounds: `wazero` is pinned at `v1.11.0` rather than `v1.12.0` (`docs/ARCHITECTURE.md` §1) because `fastschema/qjs` compiles `qjs.wasm` in one `wazero.Runtime` and instantiates it in per-guest runtimes, which fails with `signature mismatch` under `wazero v1.12.0`. Response and `smush.db.set` JSON serialization uses a pre-lockdown capture of native `JSON.stringify` instead of `qjs.Value.JSONStringify()` because `QJS_JSONStringify` in `fastschema/qjs v0.0.6` frees the C string before returning its pointer. Guest isolation deletes `std`/`os`/`bjson`/`navigator`/timer globals and sets WASI `CWD` to a nonexistent `denyDir` so `import("qjs:std"|"qjs:os")` cannot read/write/stat/readdir host paths.
+Consequences & evidence (`CGO_ENABLED=1 go test -v -race -count=1 ./internal/backend/...`, `internal/backend/wasm` 13.900s): `TestKind` (0.00s), `TestValidate` (5.49s), `TestHelloRoundtrip` (0.06s), `TestNotes` (0.17s — `smush.db.{set,get,list,delete}` round-trip), `TestLoopTerminates` (1.31s — wall-time deadline 1.009s and context cancel 153ms, driver stays usable), `TestMemBombContained` (2.60s — 8 MiB heap cap in 2.440s, driver stays usable), `TestThrowsNoHostStack` (0.09s), `TestEscapeNoCapabilities` (0.11s), `TestConcurrencyLimit` (0.70s), `TestFiftySequential` (1.56s — avg 30.31ms), `TestNoStateAcrossRequests` (0.14s), `TestResponseContractViolations` (0.14s), `TestRequestLimits` (0.06s), `TestLifecycleAndLogs` (0.11s), `TestWrongGeneration` (0.07s), `TestPromiseAndSyncHandlers` (0.25s).
 
 ## ADR-0003 Browser preview on a dedicated origin
 Status: accepted. Context: SEC-04/W-02 require user code never to run on the admin origin. Decision: `smush serve`

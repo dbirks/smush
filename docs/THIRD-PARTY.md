@@ -21,13 +21,13 @@ on a self-hosted server binary we distribute as a single Go executable.
 | github.com/google/uuid | v1.6.0 | BSD-3-Clause | UUIDv7 identifiers |
 | github.com/gowebpki/jcs | v1.0.2 | Apache-2.0 | RFC 8785 canonical manifest bytes |
 | github.com/inconshreveable/mousetrap | v1.1.0 | Apache-2.0 | cobra Windows helper (transitive) |
-| github.com/mattn/go-isatty | v0.0.24 | MIT | indirect Go module |
+| github.com/mattn/go-isatty | v0.0.24 | MIT | Go dependency |
 | github.com/ncruces/go-strftime | v1.1.0 | MIT | indirect Go module |
 | github.com/remyoudompheng/bigfft | v0.0.0-20230129092748-24d4a6f8daec | BSD-3-Clause | indirect Go module |
 | github.com/santhosh-tekuri/jsonschema/v6 | v6.0.3 | Apache-2.0 | wire-schema validation |
 | github.com/spf13/cobra | v1.10.2 | Apache-2.0 | CLI command tree |
 | github.com/spf13/pflag | v1.0.9 | BSD-3-Clause | CLI flags (cobra dependency) |
-| github.com/tetratelabs/wazero | v1.12.0 | Apache-2.0 | WASM backend sandbox |
+| github.com/tetratelabs/wazero | v1.11.0 | Apache-2.0 | WASM backend sandbox |
 | golang.org/x/crypto | v0.59.0 | BSD-3-Clause | Argon2id password hashing |
 | golang.org/x/sys | v0.50.0 | BSD-3-Clause | platform syscalls (pure Go) |
 | golang.org/x/text | v0.44.0 | BSD-3-Clause | text/Unicode support (transitive) |
