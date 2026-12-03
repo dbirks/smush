@@ -272,8 +272,12 @@ func bundleDemoBackend(t *testing.T) (string, string, []byte) {
 	}
 	copyFile(filepath.Join(demoDir, "smush.toml"), filepath.Join(tmp, "smush.toml"))
 	copyFile(filepath.Join(demoDir, "backend", "handler.ts"), filepath.Join(tmp, "backend", "handler.ts"))
-	copyFile(filepath.Join(repoRoot, "packages", "server", "package.json"), filepath.Join(tmp, "node_modules", "@smush", "server", "package.json"))
-	copyFile(filepath.Join(repoRoot, "packages", "server", "dist", "index.js"), filepath.Join(tmp, "node_modules", "@smush", "server", "dist", "index.js"))
+	// Bundle @smush/server from its TypeScript source (no imports) so `go test` does not need a prior pnpm build.
+	copyFile(filepath.Join(repoRoot, "packages", "server", "src", "index.ts"), filepath.Join(tmp, "node_modules", "@smush", "server", "src", "index.ts"))
+	if err := os.WriteFile(filepath.Join(tmp, "node_modules", "@smush", "server", "package.json"),
+		[]byte(`{"name":"@smush/server","version":"0.1.0","private":true,"type":"module","exports":{".":{"import":"./src/index.ts"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(tmp, "src"), 0o755); err != nil {
 		t.Fatal(err)
 	}
