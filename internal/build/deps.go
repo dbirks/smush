@@ -26,6 +26,11 @@ type DepsOptions struct {
 	AllowNetwork bool // registry access requires separate approval (--offline when false)
 	PnpmPath     string
 	Timeout      time.Duration
+	// StoreDir, when set, is passed as --store-dir: the frozen-install verification uses the store the
+	// project's own install recorded, because pnpm otherwise picks a store per filesystem (and from rc
+	// files under HOME, which this install replaces), so an offline install in a temp copy could look
+	// in a different, empty store.
+	StoreDir string
 }
 
 // DepsReport is the dependency report produced by CheckDeps/InstallDeps.
@@ -291,6 +296,9 @@ func InstallDeps(ctx context.Context, dir string, o DepsOptions) (*DepsReport, e
 	args := []string{"install", "--frozen-lockfile", "--ignore-scripts", "--config.side-effects-cache=false"}
 	if !o.AllowNetwork {
 		args = append(args, "--offline")
+	}
+	if o.StoreDir != "" {
+		args = append(args, "--store-dir="+o.StoreDir)
 	}
 	rep.Command = append([]string{pnpm}, args...)
 

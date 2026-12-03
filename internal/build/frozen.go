@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -69,6 +70,7 @@ func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o Fr
 
 	if _, err := InstallDeps(ctx, copied, DepsOptions{
 		Locked: true, AllowNetwork: o.AllowNetwork, PnpmPath: pnpm, Timeout: o.Timeout,
+		StoreDir: projectStoreDir(projectDir),
 	}); err != nil {
 		return err
 	}
@@ -78,6 +80,28 @@ func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o Fr
 			map[string]any{"diagnostics": diags, "file": "pnpm-lock.yaml"})
 	}
 	return nil
+}
+
+var storeDirLine = regexp.MustCompile(`(?m)^\s*"?storeDir"?\s*:\s*"?([^"\r\n]+?)"?\s*,?\s*$`)
+var storeVersionSuffix = regexp.MustCompile(`[\\/]v[0-9]+$`)
+
+// projectStoreDir returns the pnpm store the project's own install used, as recorded in
+// node_modules/.modules.yaml, without pnpm's layout-version suffix (pnpm appends it again), or "" when
+// the file or key is absent (pnpm then chooses its default store).
+func projectStoreDir(projectDir string) string {
+	b, err := os.ReadFile(filepath.Join(projectDir, "node_modules", ".modules.yaml"))
+	if err != nil {
+		return ""
+	}
+	m := storeDirLine.FindSubmatch(b)
+	if m == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(string(m[1]))
+	if !filepath.IsAbs(dir) {
+		return ""
+	}
+	return storeVersionSuffix.ReplaceAllString(dir, "")
 }
 
 // copyProjectForVerification copies the parts of the project an install needs
