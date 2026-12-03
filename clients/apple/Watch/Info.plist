@@ -24,6 +24,8 @@
     <true/>
     <key>WKRunsIndependentlyOfCompanionApp</key>
     <true/>
+    <key>WKWatchOnly</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Smush uses the microphone for voice capture and dictation when an app requests voice input.</string>
     <key>NSLocalNetworkUsageDescription</key>
