@@ -5,7 +5,15 @@
   "description": "Response of GET /device/sync: everything an enrolled device needs in one round trip (B-04). apps lists the device's latest deployment per app; archived apps are absent. trustRoot is the pinned-key set (A-03). grants is filled by the permissions package through a SyncExtender and is always an array.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["protocol", "serverId", "serverTime", "trustRoot", "apps", "grants", "configVersion"],
+  "required": [
+    "protocol",
+    "serverId",
+    "serverTime",
+    "trustRoot",
+    "apps",
+    "grants",
+    "configVersion"
+  ],
   "properties": {
     "protocol": {
       "const": 1,
@@ -25,49 +33,137 @@
     "trustRoot": {
       "type": "array",
       "maxItems": 32,
-      "items": { "$ref": "#/$defs/TrustKey" }
+      "items": {
+        "$ref": "#/$defs/TrustKey"
+      }
     },
     "apps": {
       "type": "array",
       "maxItems": 2000,
-      "items": { "$ref": "#/$defs/App" }
+      "items": {
+        "$ref": "#/$defs/App"
+      }
     },
     "grants": {
       "type": "array",
       "maxItems": 512,
-      "description": "Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.",
+      "description": "Live capability grants for this device (P-01, SEC-03). Clients apply them as the only source of grants: absent = denied.",
       "items": {
         "type": "object",
-        "required": ["appId", "capability", "decision"]
+        "additionalProperties": false,
+        "required": [
+          "appId",
+          "capability",
+          "decision"
+        ],
+        "properties": {
+          "appId": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "App UUID (apps.id), same value as apps[].appUuid"
+          },
+          "capability": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Capability id, e.g. ai.chat"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Grant is denied at/after this UTC instant"
+          }
+        }
       }
     },
     "configVersion": {
       "const": 0,
       "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
+    },
+    "trustRotations": {
+      "type": "array",
+      "maxItems": 32,
+      "description": "Signing-key rotation chain in chronological order (A-03). Each statement is signed by the previous key over the exact UTF-8 bytes of `statement`.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "statement",
+          "signature"
+        ],
+        "properties": {
+          "statement": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Canonical JSON {type:'smush.key-rotation',newKeyId,newPublicKey,previousKeyId,notBefore}"
+          },
+          "signature": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Base64 Ed25519 signature by previousKeyId"
+          }
+        }
+      }
     }
   },
   "$defs": {
-    "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "Hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
     "TrustKey": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["keyId", "publicKey", "status"],
+      "required": [
+        "keyId",
+        "publicKey",
+        "status"
+      ],
       "properties": {
-        "keyId": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "publicKey": { "type": "string", "minLength": 44, "maxLength": 64 },
-        "status": { "enum": ["active", "retired"] }
+        "keyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "publicKey": {
+          "type": "string",
+          "minLength": 44,
+          "maxLength": 64
+        },
+        "status": {
+          "enum": [
+            "active",
+            "retired"
+          ]
+        }
       }
     },
     "Deployment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sequence", "desiredGeneration", "isRollback"],
+      "required": [
+        "sequence",
+        "desiredGeneration",
+        "isRollback"
+      ],
       "properties": {
         "sequence": {
-          "type": "integer", "minimum": 1,
+          "type": "integer",
+          "minimum": 1,
           "description": "Monotonic deployment sequence; ack this exact value (A-03)"
         },
-        "desiredGeneration": { "type": "integer", "minimum": 1 },
+        "desiredGeneration": {
+          "type": "integer",
+          "minimum": 1
+        },
         "isRollback": {
           "type": "boolean",
           "description": "True when this sequence deliberately re-publishes an older generation (G-01)"
@@ -77,42 +173,103 @@
     "Release": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["manifest", "signature", "keyId", "alg"],
+      "required": [
+        "manifest",
+        "signature",
+        "keyId",
+        "alg"
+      ],
       "description": "SignedRelease envelope (protocol/schemas/signed-release.v1.json): verify over the manifest bytes before parsing",
       "properties": {
-        "manifest": { "type": "string", "minLength": 1, "maxLength": 262144 },
-        "signature": { "type": "string", "minLength": 88, "maxLength": 88 },
-        "keyId": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "alg": { "const": "Ed25519" }
+        "manifest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 262144
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 88,
+          "maxLength": 88
+        },
+        "keyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "alg": {
+          "const": "Ed25519"
+        }
       }
     },
     "Object": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["hash", "bytes", "kind"],
+      "required": [
+        "hash",
+        "bytes",
+        "kind"
+      ],
       "properties": {
-        "hash": { "$ref": "#/$defs/Hash" },
-        "bytes": { "type": "integer", "minimum": 0, "maximum": 67108864 },
-        "kind": { "enum": ["entry", "asset", "backend"] }
+        "hash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        },
+        "kind": {
+          "enum": [
+            "entry",
+            "asset",
+            "backend"
+          ]
+        }
       }
     },
     "App": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["appUuid", "appId", "name", "isLauncher", "deployment", "release", "objects"],
+      "required": [
+        "appUuid",
+        "appId",
+        "name",
+        "isLauncher",
+        "deployment",
+        "release",
+        "objects"
+      ],
       "properties": {
-        "appUuid": { "type": "string", "format": "uuid" },
-        "appId": { "type": "string", "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$", "maxLength": 128 },
-        "name": { "type": "string", "maxLength": 64 },
-        "isLauncher": { "type": "boolean" },
-        "deployment": { "$ref": "#/$defs/Deployment" },
-        "release": { "$ref": "#/$defs/Release" },
+        "appUuid": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "appId": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "isLauncher": {
+          "type": "boolean"
+        },
+        "deployment": {
+          "$ref": "#/$defs/Deployment"
+        },
+        "release": {
+          "$ref": "#/$defs/Release"
+        },
         "objects": {
           "type": "array",
           "minItems": 1,
           "maxItems": 258,
           "description": "Exactly the objects GET /objects/{hash} will serve for this release (B-04)",
-          "items": { "$ref": "#/$defs/Object" }
+          "items": {
+            "$ref": "#/$defs/Object"
+          }
         }
       }
     }

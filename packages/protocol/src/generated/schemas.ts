@@ -179,17 +179,44 @@ export interface DeviceSync {
    */
   apps: App[];
   /**
-   * Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.
+   * Live capability grants for this device (P-01, SEC-03). Clients apply them as the only source of grants: absent = denied.
    *
    * @maxItems 512
    */
   grants: {
-    [k: string]: unknown;
+    /**
+     * App UUID (apps.id), same value as apps[].appUuid
+     */
+    appId: string;
+    /**
+     * Capability id, e.g. ai.chat
+     */
+    capability: string;
+    decision: "allow" | "deny";
+    /**
+     * Grant is denied at/after this UTC instant
+     */
+    expiresAt?: string | null;
   }[];
   /**
    * Reserved for per-device app config (CFG-01); always 0 in V1
    */
   configVersion: 0;
+  /**
+   * Signing-key rotation chain in chronological order (A-03). Each statement is signed by the previous key over the exact UTF-8 bytes of `statement`.
+   *
+   * @maxItems 32
+   */
+  trustRotations?: {
+    /**
+     * Canonical JSON {type:'smush.key-rotation',newKeyId,newPublicKey,previousKeyId,notBefore}
+     */
+    statement: string;
+    /**
+     * Base64 Ed25519 signature by previousKeyId
+     */
+    signature: string;
+  }[];
 }
 
 export interface TrustKey {
@@ -894,8 +921,35 @@ export const schemas = {
           "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
         },
         "grants": {
-          "description": "Capability grants for this device/app pair (P-01). Empty until internal/permissions registers a SyncExtender.",
+          "description": "Live capability grants for this device (P-01, SEC-03). Clients apply them as the only source of grants: absent = denied.",
           "items": {
+            "additionalProperties": false,
+            "properties": {
+              "appId": {
+                "description": "App UUID (apps.id), same value as apps[].appUuid",
+                "maxLength": 64,
+                "type": "string"
+              },
+              "capability": {
+                "description": "Capability id, e.g. ai.chat",
+                "maxLength": 128,
+                "type": "string"
+              },
+              "decision": {
+                "enum": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "expiresAt": {
+                "description": "Grant is denied at/after this UTC instant",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
             "required": [
               "appId",
               "capability",
@@ -924,6 +978,31 @@ export const schemas = {
         "trustRoot": {
           "items": {
             "$ref": "#/$defs/TrustKey"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "trustRotations": {
+          "description": "Signing-key rotation chain in chronological order (A-03). Each statement is signed by the previous key over the exact UTF-8 bytes of `statement`.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "signature": {
+                "description": "Base64 Ed25519 signature by previousKeyId",
+                "maxLength": 128,
+                "type": "string"
+              },
+              "statement": {
+                "description": "Canonical JSON {type:'smush.key-rotation',newKeyId,newPublicKey,previousKeyId,notBefore}",
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "statement",
+              "signature"
+            ],
+            "type": "object"
           },
           "maxItems": 32,
           "type": "array"
