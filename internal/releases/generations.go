@@ -37,9 +37,19 @@ func (g *Generation) Signed() SignedRelease {
 // Store owns the generations table. Generation numbers are assigned per app in
 // an IMMEDIATE transaction, so concurrent deploys get consecutive numbers.
 type Store struct {
-	db     *sql.DB
-	signer *Signer
-	now    func() time.Time
+	db      *sql.DB
+	signer  *Signer
+	now     func() time.Time
+	objects interface {
+		Ref(context.Context, *sql.Tx, string) error
+	}
+}
+
+// SetObjects enables transactional retention of generation artifacts.
+func (st *Store) SetObjects(objects interface {
+	Ref(context.Context, *sql.Tx, string) error
+}) {
+	st.objects = objects
 }
 
 // NewStore returns a Store signing with signer and stamping times from now.
@@ -77,23 +87,18 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 		return nil, err
 	}
 
-	conn, err := st.db.Conn(ctx)
+	tx, err := st.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation: %v", err)
 	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	defer tx.Rollback()
+	// Acquire the SQLite write lock before reading the next generation number.
+	if _, err := tx.ExecContext(ctx, `UPDATE apps SET id = id WHERE id = ?`, appUUID); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation: %v", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-		}
-	}()
 
 	var exists int
-	err = conn.QueryRowContext(ctx, `SELECT 1 FROM apps WHERE id = ?`, appUUID).Scan(&exists)
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM apps WHERE id = ?`, appUUID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, httpx.Errorf(httpx.CodeNotFound, "unknown app %s", appUUID)
 	}
@@ -102,7 +107,7 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 	}
 
 	var maxGen int64
-	if err := conn.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(generation), 0) FROM generations WHERE app_id = ?`, appUUID).Scan(&maxGen); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation: %v", err)
 	}
@@ -128,13 +133,32 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 	hash := ManifestHash(canonical)
 	sig := key.sign(canonical)
 	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	if st.objects != nil {
+		hashes := []string{next.EntryObject, next.SourceObject, backendObject(next.Backend)}
+		for _, asset := range next.Assets {
+			hashes = append(hashes, asset.Hash)
+		}
+		seen := map[string]bool{}
+		for _, hash := range hashes {
+			if hash == "" || seen[hash] {
+				continue
+			}
+			seen[hash] = true
+			if err := st.objects.Ref(ctx, tx, hash); err != nil {
+				return nil, httpx.Errorf(httpx.CodeNotFound, "generation artifact %s: %v", hash, err)
+			}
+		}
+	}
 
 	// The object columns are the manifest's own content hashes (B-03): the entry
 	// bundle is NOT NULL and required by the manifest, backend and source objects
 	// are stored only when the manifest declares them. The deploy pipeline has to
 	// upload those objects before calling Create, so a row never points at a hash
 	// that was not uploaded.
-	if _, err := conn.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO generations (id, app_id, generation, parent_generation, manifest_json, manifest_hash,
 		   signature, key_id, source_object, bundle_object, backend_object, created_by, pinned, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
@@ -142,10 +166,9 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 		nullStr(next.SourceObject), next.EntryObject, nullStr(backendObject(next.Backend)), createdBy, next.CreatedAt); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation insert: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation commit: %v", err)
 	}
-	committed = true
 
 	return &Generation{
 		ID: id, AppID: appUUID, Generation: next.Generation, Parent: parent,

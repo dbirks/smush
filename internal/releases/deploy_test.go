@@ -42,6 +42,7 @@ func newDeployStack(t *testing.T) *deployStack {
 		t.Fatalf("objects store: %v", err)
 	}
 	st := NewStore(db, signer, clk.Now)
+	st.SetObjects(objs)
 	return &deployStack{t: t, ctx: context.Background(), db: db, store: st, signer: signer,
 		objs: objs, clk: clk, dep: NewDeployer(db, st, clk.Now)}
 }
@@ -76,9 +77,11 @@ func (s *deployStack) generation(appUUID string, targets []string, entry string,
 	m.Targets = targets
 	m.EntryObject = s.putObject(entry)
 	m.EntryBytes = int64(len(entry))
-	// The fixture already declares two assets and two capabilities: an empty array
-	// would hit the empty-array normalisation bug reported in NOTES, so the helper
-	// always keeps at least one of each.
+	for i := range m.Assets {
+		content := "fixture asset " + m.Assets[i].Path
+		m.Assets[i].Hash = s.putObject(content)
+		m.Assets[i].Bytes = int64(len(content))
+	}
 	if len(assets) > 0 {
 		m.Assets = nil
 		for _, a := range assets {

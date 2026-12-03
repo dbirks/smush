@@ -2,6 +2,8 @@ package releases
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,12 @@ import (
 // (API-01). d carries the deployment surface; gens and objs are needed for the
 // generation list/show/upload routes, so the whole group is taken together.
 func DeployRoutes(d *Deployer, gens *Store, objs ObjectSource) []httpx.Route {
+	if refs, ok := objs.(interface {
+		Ref(context.Context, *sql.Tx, string) error
+	}); ok {
+		gens.SetObjects(refs)
+	}
+	d.objects = objs
 	h := &deployHandler{deployer: d, gens: gens, objs: objs}
 	return []httpx.Route{
 		{Method: "POST", Pattern: "/apps/{id}/deployments", Auth: httpx.AuthAdmin, Scope: "deploy",

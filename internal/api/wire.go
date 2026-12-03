@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/preview"
 	"github.com/dbirks/smush/internal/providers"
+	"github.com/dbirks/smush/internal/registry"
 	"github.com/dbirks/smush/internal/releases"
 	"github.com/dbirks/smush/internal/web"
 )
@@ -30,20 +32,35 @@ func (s *Server) routeGroups() []routeGroup {
 	previewSvc.SetAuth(s.auth)
 	previewSvc.SetBundleSource(previewBundles{s})
 	deps := &httpx.Deps{DB: s.db, Log: s.log, Now: s.now}
+	signer := releases.NewSigner(s.db, s.paths.KeysDir(), s.now)
+	gens := releases.NewStore(s.db, signer, s.now)
+	deployer := releases.NewDeployer(s.db, gens, s.now)
+	deployed := func(ctx context.Context, deviceID, appID string) (bool, error) {
+		dep, err := deployer.Status(ctx, deviceID, appID)
+		var problem *httpx.Problem
+		if errors.As(err, &problem) && problem.Code == httpx.CodeNotFound {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return dep.Status == releases.DeployHealthy, nil
+	}
 	return []routeGroup{
 		{owner: "api", routes: s.ownRoutes()},
 		{owner: "auth", routes: s.auth.Routes()},
 		{owner: "vault", routes: s.vault.Routes()},
-		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker, connections.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested})},
-		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested})},
+		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker, connections.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
+		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "appconfig", routes: appconfig.Routes(s.appConfig, s.lookupAppSchema)},
 		{owner: "jobs", routes: jobs.Routes(s.jobsQueue)},
 		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
 		{owner: "snapshots", routes: s.snapshots.Routes()},
 		// TODO(pairing): wire internal/pairing routes once package has Go files.
 		// TODO(devices): wire internal/devices routes and DeviceAuthenticator once package has Go files.
-		// TODO(registry): wire internal/registry routes once package exists.
-		// TODO(releases): wire internal/releases routes once internal/releases builds cleanly.
+		{owner: "registry", routes: registry.Routes(registry.New(s.db, s.now))},
+		{owner: "releases", routes: releases.DeployRoutes(deployer, gens, s.objects)},
+		{owner: "releases", routes: releases.SyncRoutes(releases.NewSync(s.db, gens, signer, deployer, s.objects, s.now))},
 		// TODO(backend): wire internal/backend routes and job handlers once HTTP routes exist.
 		{owner: "preview", routes: previewSvc.Routes()},
 		{owner: "debugsess", routes: debugsess.Routes(deps)},

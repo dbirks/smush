@@ -60,9 +60,10 @@ type Ack struct {
 // Deployer owns the deployments table: staging a generation to a device and
 // recording what that device acknowledged.
 type Deployer struct {
-	db   *sql.DB
-	gens *Store
-	now  func() time.Time
+	db      *sql.DB
+	gens    *Store
+	now     func() time.Time
+	objects ObjectSource
 
 	// LookupDevice returns a device's platform and status. The api wiring injects
 	// internal/devices here; the default reads the devices row directly, because
@@ -124,6 +125,22 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 	var m Manifest
 	if err := json.Unmarshal([]byte(gen.ManifestJSON), &m); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: stored manifest is corrupt: %v", err)
+	}
+	if d.objects != nil {
+		hashes := []string{gen.BundleObject, gen.SourceObject, gen.BackendObject}
+		for _, asset := range m.Assets {
+			hashes = append(hashes, asset.Hash)
+		}
+		for _, hash := range hashes {
+			if hash == "" {
+				continue
+			}
+			r, _, err := d.objects.Open(ctx, hash)
+			if err != nil {
+				return nil, httpx.Errorf(httpx.CodeNotFound, "deployment artifact %s unavailable", hash)
+			}
+			_ = r.Close()
+		}
 	}
 	if !containsString(m.Targets, platform) {
 		return nil, httpx.Errorf(httpx.CodeIncompatible, "generation %d does not target %s (targets: %s)",
