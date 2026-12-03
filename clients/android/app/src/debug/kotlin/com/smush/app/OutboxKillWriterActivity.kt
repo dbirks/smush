@@ -10,7 +10,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 
 /**
- * Test-only activity running in `:outboxkill` that enqueues one outbox item into SQLite,
+ * Debug-only activity running in `:outboxkill` that enqueues one outbox item into SQLite,
  * broadcasts readiness, and blocks with the store open until killed by the test process.
  */
 class OutboxKillWriterActivity : Activity() {
@@ -25,12 +25,8 @@ class OutboxKillWriterActivity : Activity() {
         const val EXTRA_OPERATION = "operation"
         const val EXTRA_PAYLOAD = "payload"
         const val EXTRA_IDEMPOTENCY_KEY = "idempotencyKey"
-        const val EXTRA_CALLER_PACKAGE = "callerPackage"
         const val EXTRA_ITEM_ID = "itemId"
         const val EXTRA_WRITER_PID = "writerPid"
-        const val EXTRA_WRITER_UID = "writerUid"
-        const val EXTRA_WRITER_PACKAGE = "writerPackage"
-        const val EXTRA_DB_PATH = "dbPath"
         const val EXTRA_ERROR = "error"
     }
 
@@ -56,7 +52,6 @@ class OutboxKillWriterActivity : Activity() {
         val operation = intent.getStringExtra(EXTRA_OPERATION)!!
         val payload = intent.getStringExtra(EXTRA_PAYLOAD)!!
         val idempotencyKey = intent.getStringExtra(EXTRA_IDEMPOTENCY_KEY)!!
-        val callerPackage = intent.getStringExtra(EXTRA_CALLER_PACKAGE)!!
 
         Thread({
             try {
@@ -71,21 +66,18 @@ class OutboxKillWriterActivity : Activity() {
                 )
                 sendBroadcast(
                     Intent(ACTION_ENQUEUED)
-                        .setPackage(callerPackage)
+                        .setPackage(applicationContext.packageName)
                         .putExtra(EXTRA_RUN_ID, runId)
                         .putExtra(EXTRA_ITEM_ID, item.id)
                         .putExtra(EXTRA_IDEMPOTENCY_KEY, item.idempotencyKey)
-                        .putExtra(EXTRA_WRITER_PID, Process.myPid())
-                        .putExtra(EXTRA_WRITER_UID, Process.myUid())
-                        .putExtra(EXTRA_WRITER_PACKAGE, applicationContext.packageName)
-                        .putExtra(EXTRA_DB_PATH, applicationContext.getDatabasePath(dbName).absolutePath),
+                        .putExtra(EXTRA_WRITER_PID, Process.myPid()),
                 )
                 // Keep store open and thread blocked to simulate an in-flight flush until SIGKILL.
                 keepAliveLatch.await()
             } catch (t: Throwable) {
                 sendBroadcast(
                     Intent(ACTION_ENQUEUED)
-                        .setPackage(callerPackage)
+                        .setPackage(applicationContext.packageName)
                         .putExtra(EXTRA_RUN_ID, runId)
                         .putExtra(EXTRA_ERROR, t.stackTraceToString()),
                 )

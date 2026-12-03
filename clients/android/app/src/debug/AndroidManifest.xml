@@ -3,7 +3,7 @@
         <activity
             android:name="com.smush.app.OutboxKillWriterActivity"
             android:excludeFromRecents="true"
-            android:exported="true"
+            android:exported="false"
             android:noHistory="true"
             android:process=":outboxkill"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

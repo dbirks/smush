@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -35,16 +34,12 @@ class OutboxKillTest {
         val itemId: String,
         val idempotencyKey: String,
         val writerPid: Int,
-        val writerUid: Int,
-        val writerPackage: String,
-        val dbPath: String,
         val error: String?,
     )
 
     @Test fun survivesRealProcessKillAndLostResponseRetryDeduplicates() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val testContext = instrumentation.context
-        val targetContext = instrumentation.targetContext
+        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
+        val writerProcessName = "${targetContext.packageName}:outboxkill"
 
         val runId = UUID.randomUUID().toString()
         val dbName = "outbox-kill-$runId.db"
@@ -64,9 +59,6 @@ class OutboxKillTest {
                         itemId = intent.getStringExtra(OutboxKillWriterActivity.EXTRA_ITEM_ID).orEmpty(),
                         idempotencyKey = intent.getStringExtra(OutboxKillWriterActivity.EXTRA_IDEMPOTENCY_KEY).orEmpty(),
                         writerPid = intent.getIntExtra(OutboxKillWriterActivity.EXTRA_WRITER_PID, -1),
-                        writerUid = intent.getIntExtra(OutboxKillWriterActivity.EXTRA_WRITER_UID, -1),
-                        writerPackage = intent.getStringExtra(OutboxKillWriterActivity.EXTRA_WRITER_PACKAGE).orEmpty(),
-                        dbPath = intent.getStringExtra(OutboxKillWriterActivity.EXTRA_DB_PATH).orEmpty(),
                         error = intent.getStringExtra(OutboxKillWriterActivity.EXTRA_ERROR),
                     ),
                 )
@@ -82,12 +74,8 @@ class OutboxKillTest {
             targetContext.registerReceiver(receiver, filter)
         }
 
-        var writerPidToClean = -1
-        var writerUidToClean = -1
-        var writerPackageToClean = ""
-
         try {
-            val launchIntent = Intent(testContext, OutboxKillWriterActivity::class.java)
+            val launchIntent = Intent(targetContext, OutboxKillWriterActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(OutboxKillWriterActivity.EXTRA_RUN_ID, runId)
                 .putExtra(OutboxKillWriterActivity.EXTRA_DB_NAME, dbName)
@@ -98,7 +86,6 @@ class OutboxKillTest {
                 .putExtra(OutboxKillWriterActivity.EXTRA_OPERATION, "jobs.submit")
                 .putExtra(OutboxKillWriterActivity.EXTRA_PAYLOAD, payload)
                 .putExtra(OutboxKillWriterActivity.EXTRA_IDEMPOTENCY_KEY, idempotencyKey)
-                .putExtra(OutboxKillWriterActivity.EXTRA_CALLER_PACKAGE, targetContext.packageName)
 
             targetContext.startActivity(launchIntent)
 
@@ -112,28 +99,17 @@ class OutboxKillTest {
             assertTrue(enqueued.writerPid > 0)
             assertNotEquals("Writer must run in a separate process", Process.myPid(), enqueued.writerPid)
 
-            writerPidToClean = enqueued.writerPid
-            writerUidToClean = enqueued.writerUid
-            writerPackageToClean = enqueued.writerPackage
+            val writerPid = findProcessPid(targetContext, writerProcessName)
+            assertNotNull("Expected $writerProcessName in ActivityManager.runningAppProcesses", writerPid)
+            assertEquals(enqueued.writerPid, writerPid!!)
 
+            Process.killProcess(writerPid)
             assertTrue(
-                "Expected :outboxkill process ${enqueued.writerPid} to be alive before kill",
-                isProcessAlive(enqueued.writerPid, enqueued.writerUid),
+                "Expected :outboxkill process $writerPid to exit after kill",
+                waitForProcessExit(targetContext, writerPid),
             )
 
-            killProcess(enqueued.writerPid, enqueued.writerUid, enqueued.writerPackage)
-            assertTrue(
-                "Expected :outboxkill process ${enqueued.writerPid} to exit after kill",
-                waitForProcessExit(enqueued.writerPid, enqueued.writerUid),
-            )
-
-            val store = if (enqueued.writerUid == Process.myUid()) {
-                SqliteOutboxStore(testContext, dbName)
-            } else {
-                copyDatabaseFromWriterPackage(enqueued.writerPackage, enqueued.dbPath, targetContext, dbName)
-                SqliteOutboxStore(targetContext, dbName)
-            }
-
+            val store = SqliteOutboxStore(targetContext, dbName)
             try {
                 var clock = System.currentTimeMillis()
                 val outbox = Outbox(store, now = { clock }, jitter = { 1.0 })
@@ -180,91 +156,32 @@ class OutboxKillTest {
             }
         } finally {
             try { targetContext.unregisterReceiver(receiver) } catch (_: Throwable) {}
-            if (writerPidToClean > 0 && isProcessAlive(writerPidToClean, writerUidToClean)) {
-                try { killProcess(writerPidToClean, writerUidToClean, writerPackageToClean) } catch (_: Throwable) {}
+            findProcessPid(targetContext, writerProcessName)?.let { pid ->
+                Process.killProcess(pid)
             }
             targetContext.deleteDatabase(dbName)
-            if (writerUidToClean == Process.myUid()) {
-                testContext.deleteDatabase(dbName)
-                File(testContext.filesDir, "outbox-kill-$runId.started").delete()
-            } else if (writerPackageToClean.isNotBlank()) {
-                try {
-                    runShell(
-                        "run-as $writerPackageToClean rm -f databases/$dbName databases/$dbName-wal databases/$dbName-shm files/outbox-kill-$runId.started",
-                    )
-                } catch (_: Throwable) {}
-            }
+            File(targetContext.filesDir, "outbox-kill-$runId.started").delete()
         }
     }
 
-    private fun killProcess(pid: Int, writerUid: Int, writerPackage: String) {
-        if (writerUid == Process.myUid()) {
-            Process.killProcess(pid)
-            return
-        }
-        runShell("run-as $writerPackage kill -9 $pid")
+    private fun findProcessPid(context: Context, processName: String): Int? {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return am.runningAppProcesses.orEmpty()
+            .firstOrNull { it.processName == processName }
+            ?.pid
     }
 
-    private fun waitForProcessExit(pid: Int, writerUid: Int, timeoutMs: Long = 5_000L): Boolean {
+    private fun isProcessAlive(context: Context, pid: Int): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return am.runningAppProcesses.orEmpty().any { it.pid == pid }
+    }
+
+    private fun waitForProcessExit(context: Context, pid: Int, timeoutMs: Long = 5_000L): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
-            if (!isProcessAlive(pid, writerUid)) return true
+            if (!isProcessAlive(context, pid)) return true
             SystemClock.sleep(50)
         }
-        return !isProcessAlive(pid, writerUid)
-    }
-
-    private fun isProcessAlive(pid: Int, writerUid: Int): Boolean {
-        if (writerUid == Process.myUid()) {
-            val am = InstrumentationRegistry.getInstrumentation().targetContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            return am.runningAppProcesses.orEmpty().any { it.pid == pid }
-        }
-        val pidToken = pid.toString()
-        return runShell("ps -A").lineSequence().any { line ->
-            val cols = line.trim().split(Regex("\\s+"))
-            cols.size >= 3 && cols[1] == pidToken && cols.last().endsWith(":outboxkill")
-        }
-    }
-
-    private fun copyDatabaseFromWriterPackage(
-        writerPackage: String,
-        writerDbPath: String,
-        targetContext: Context,
-        dbName: String,
-    ) {
-        val targetDbFile = targetContext.getDatabasePath(dbName)
-        targetDbFile.parentFile?.mkdirs()
-        val targetWalFile = File(targetDbFile.parentFile, "$dbName-wal")
-        val targetShmFile = File(targetDbFile.parentFile, "$dbName-shm")
-        targetDbFile.delete()
-        targetWalFile.delete()
-        targetShmFile.delete()
-
-        val writerDbDir = File(writerDbPath).parent ?: error("Missing parent dir for $writerDbPath")
-        val entries = runShell("run-as $writerPackage ls $writerDbDir")
-            .trim()
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() }
-            .toSet()
-        check(dbName in entries) { "Expected $dbName in $writerDbDir, got: $entries" }
-
-        val mainBytes = readBytesViaShell("run-as $writerPackage cat $writerDbPath")
-        check(mainBytes.isNotEmpty()) { "Read empty database file from $writerDbPath" }
-        targetDbFile.writeBytes(mainBytes)
-
-        if ("$dbName-wal" in entries) {
-            val walBytes = readBytesViaShell("run-as $writerPackage cat $writerDbPath-wal")
-            if (walBytes.isNotEmpty()) {
-                targetWalFile.writeBytes(walBytes)
-            }
-        }
-    }
-
-    private fun runShell(command: String): String =
-        readBytesViaShell(command).toString(Charsets.UTF_8)
-
-    private fun readBytesViaShell(command: String): ByteArray {
-        val pfd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
-        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+        return !isProcessAlive(context, pid)
     }
 }
