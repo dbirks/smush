@@ -11,6 +11,7 @@ import (
 func (s *Service) Routes() []httpx.Route {
 	return []httpx.Route{
 		{Method: "GET", Pattern: "/devices", Auth: httpx.AuthAdmin, Scope: "devices", Handler: s.handleList},
+		{Method: "GET", Pattern: "/devices/{id}/capabilities", Auth: httpx.AuthAdmin, Scope: "devices", Handler: s.handleCapabilities},
 		{Method: "GET", Pattern: "/devices/{id}", Auth: httpx.AuthAdmin, Scope: "devices", Handler: s.handleGet},
 		{Method: "POST", Pattern: "/devices/{id}/revoke", Auth: httpx.AuthAdmin, Scope: "devices", MaxBody: 1024, Handler: s.handleRevoke},
 		{Method: "POST", Pattern: "/auth/refresh", Auth: httpx.AuthNone, MaxBody: 1 << 10, Handler: s.handleRefresh},

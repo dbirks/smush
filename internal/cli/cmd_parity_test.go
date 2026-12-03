@@ -16,6 +16,7 @@ func TestParityRequests(t *testing.T) {
 		args                      []string
 		method, path, query, body string
 	}{
+		{[]string{"devices", "capabilities", "device-1"}, "GET", "/api/v1/devices/device-1/capabilities", "", ""},
 		{[]string{"devices", "list"}, "GET", "/api/v1/devices", "", ""},
 		{[]string{"devices", "revoke", "device-1", "--confirm"}, "POST", "/api/v1/devices/device-1/revoke", "", `"confirm":true`},
 		{[]string{"apps", "inspect", "app-1"}, "GET", "/api/v1/apps/app-1", "", ""},
@@ -111,5 +112,38 @@ func TestDeployRegistersMissingApp(t *testing.T) {
 	want := []string{"POST /api/v1/apps/com.example.hello/generations", "POST /api/v1/apps", "POST /api/v1/apps/com.example.hello/generations"}
 	if strings.Join(calls, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests: %v", calls)
+	}
+}
+
+func TestDoctorFlags(t *testing.T) {
+	var out bytes.Buffer
+	app := &App{Out: &out, Err: &out, input: strings.NewReader("")}
+	root := newRoot(app)
+	root.SetArgs([]string{"doctor", "--dev", "--deep", "--json", "--home", t.TempDir()})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"ci-prereqs"`) {
+		t.Fatalf("dev check missing: %s", out.String())
+	}
+	doctorCmd, _, err := root.Find([]string{"doctor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"dev", "deep"} {
+		value, err := doctorCmd.Flags().GetBool(name)
+		if err != nil || !value {
+			t.Fatalf("%s flag = %v, %v", name, value, err)
+		}
+	}
+}
+
+func TestParityCommandHelp(t *testing.T) {
+	root := newRoot(&App{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, input: strings.NewReader("")})
+	for _, name := range []string{"deps", "pair"} {
+		cmd, _, err := root.Find([]string{name})
+		if err != nil || cmd.Short == "" || cmd.Example == "" {
+			t.Fatalf("%s missing description or example", name)
+		}
 	}
 }

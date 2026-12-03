@@ -109,11 +109,11 @@ func addParity(root *cobra.Command, app *App) {
 		return requestData(cmd, app, "POST", "/devices/"+url.PathEscape(a[0])+"/revoke", map[string]any{"confirm": true})
 	}}
 	revoke.Flags().BoolVar(&confirm, "confirm", false, "Confirm revocation")
-	devices.AddCommand(revoke, &cobra.Command{Use: "capabilities ID", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, _ []string) error {
-		return httpx.Errorf(httpx.CodeUnavailable, "server does not expose /devices/{id}/capabilities yet")
+	devices.AddCommand(revoke, &cobra.Command{Use: "capabilities ID", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, a []string) error {
+		return requestData(cmd, app, "GET", "/devices/"+url.PathEscape(a[0])+"/capabilities", nil)
 	}})
 	root.AddCommand(devices)
-	root.AddCommand(&cobra.Command{Use: "pair PHRASE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, a []string) error {
+	root.AddCommand(&cobra.Command{Use: "pair PHRASE", Short: "Approve a device pairing phrase", Example: "  smush pair 'example phrase'", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, a []string) error {
 		return requestData(cmd, app, "POST", "/admin/enrollments/approve-phrase", map[string]string{"phrase": a[0]})
 	}})
 	cfg := &cobra.Command{Use: "config", Short: "Manage app configuration"}
@@ -160,7 +160,7 @@ func addParity(root *cobra.Command, app *App) {
 		cfg.AddCommand(c)
 	}
 	root.AddCommand(cfg)
-	deps := &cobra.Command{Use: "deps"}
+	deps := &cobra.Command{Use: "deps", Short: "Manage project dependencies", Example: "  smush deps install --project ."}
 	var dir string
 	var locked bool
 	install := &cobra.Command{Use: "install", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
