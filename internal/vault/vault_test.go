@@ -1,15 +1,20 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/testutil"
@@ -379,4 +384,131 @@ func errCode(err error) string {
 		return "NON_PROBLEM:" + err.Error()
 	}
 	return p.Code
+}
+
+func TestMissingKeysAndExclusiveCreation(t *testing.T) {
+	v, dir := openTestVault(t)
+	ctx := context.Background()
+	if _, err := v.Set(ctx, "old", []byte("old-value")); err != nil {
+		t.Fatal(err)
+	}
+	var blob []byte
+	if err := v.db.QueryRow(`SELECT ciphertext FROM secrets WHERE name = 'old'`).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.db.Exec(`UPDATE secrets SET ciphertext = ?, key_version = 1 WHERE name = 'old'`, blob); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "keys", "master.key")
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(v.db, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reopened.Resolve(ctx, "old")
+	assertMissingKey(t, err, 1, old)
+	active := filepath.Join(dir, "keys", "master.v2.key")
+	if err := os.Remove(active); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Open(v.db, dir, nil)
+	assertMissingKey(t, err, 2, active)
+}
+
+func assertMissingKey(t *testing.T, err error, version int, path string) {
+	t.Helper()
+	var missing *ErrKeyMissing
+	var problem *httpx.Problem
+	if !errors.As(err, &missing) || missing.Version != version || missing.Path != path {
+		t.Fatalf("missing key error = %v", err)
+	}
+	if !errors.As(err, &problem) || problem.Code != "FAILED_PRECONDITION" || !strings.Contains(problem.Message, missing.Error()) {
+		t.Fatalf("problem = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("missing key was created: %v", err)
+	}
+}
+
+func TestRotateDoesNotOverwriteKey(t *testing.T) {
+	v, dir := openTestVault(t)
+	path := filepath.Join(dir, "keys", "master.v2.key")
+	existing := []byte("fake-existing-key\n")
+	if err := os.WriteFile(path, existing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rotate(context.Background()); err == nil {
+		t.Fatal("rotation overwrote existing key")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, existing) {
+		t.Fatalf("existing key changed: %q, %v", got, err)
+	}
+}
+
+func TestConcurrentSetResolveRotate(t *testing.T) {
+	v, _ := openTestVault(t)
+	ctx := context.Background()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	var wg sync.WaitGroup
+	errs := make(chan error, 11)
+	lasts := make([]string, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := fmt.Sprintf("concurrent-%d", i)
+			last := ""
+			for n := 0; time.Now().Before(deadline) || n == 0; n++ {
+				last = fmt.Sprintf("fake-value-%d-%d", i, n)
+				if _, err := v.Set(ctx, name, []byte(last)); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := v.Resolve(ctx, name); err != nil {
+					errs <- err
+					return
+				}
+			}
+			lasts[i] = last
+			got, err := v.Resolve(ctx, name)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if string(got) != last {
+				errs <- fmt.Errorf("%s: got %q want %q", name, got, last)
+			}
+		}(i)
+	}
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				if err := v.Rotate(ctx); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	for i := 0; i < 8; i++ {
+		got, err := v.Resolve(ctx, fmt.Sprintf("concurrent-%d", i))
+		if err != nil {
+			t.Error(err)
+		} else if string(got) != lasts[i] {
+			t.Errorf("secret %d: got %q want %q", i, got, lasts[i])
+		}
+	}
 }

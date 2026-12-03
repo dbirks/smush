@@ -75,8 +75,18 @@ func (v *Vault) encrypt(cv *keyVersion, name string, version int, value []byte) 
 
 // decrypt opens a stored record, verifying it belongs to (name, version) and was sealed with keyVersion.
 func (v *Vault) decrypt(keyVersion int, name string, version int, blob []byte) ([]byte, error) {
-	cv, err := v.keys.get(keyVersion)
+	v.keys.mu.Lock()
+	defer v.keys.mu.Unlock()
+	return v.decryptLocked(keyVersion, name, version, blob)
+}
+
+func (v *Vault) decryptLocked(keyVersion int, name string, version int, blob []byte) ([]byte, error) {
+	cv, err := v.keys.getLocked(keyVersion)
 	if err != nil {
+		var missing *ErrKeyMissing
+		if errors.As(err, &missing) {
+			return nil, err
+		}
 		return nil, httpx.Errorf(httpx.CodeInternal, "vault: master key version %d unavailable", keyVersion)
 	}
 	ns := cv.aead.NonceSize()
@@ -102,6 +112,8 @@ func (v *Vault) Set(ctx context.Context, name string, value []byte) (int, error)
 	if len(value) > MaxValueSize {
 		return 0, httpx.Errorf(httpx.CodeQuota, "secret value exceeds %d bytes", MaxValueSize)
 	}
+	v.keys.mu.Lock()
+	defer v.keys.mu.Unlock()
 	var maxVer sql.NullInt64
 	if err := v.db.QueryRowContext(ctx, `SELECT MAX(version) FROM secrets WHERE name = ?`, name).Scan(&maxVer); err != nil {
 		return 0, httpx.Errorf(httpx.CodeInternal, "vault: version lookup failed")
@@ -215,6 +227,8 @@ func (v *Vault) Resolve(ctx context.Context, name string) ([]byte, error) {
 // Secret versions and plaintexts are unchanged; if the process dies mid-rotation the next call repeats
 // safely (rows still sealed under the old key are decrypted with that key before re-sealing).
 func (v *Vault) Rotate(ctx context.Context) error {
+	v.keys.mu.Lock()
+	defer v.keys.mu.Unlock()
 	newKey, err := v.keys.rotate()
 	if err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "vault: rotation unavailable: %v", err)
@@ -239,7 +253,7 @@ func (v *Vault) Rotate(ctx context.Context) error {
 			_ = rows.Close()
 			return httpx.Errorf(httpx.CodeInternal, "vault: rotation read failed")
 		}
-		plain, err := v.decrypt(r.keyVer, r.name, r.version, blob)
+		plain, err := v.decryptLocked(r.keyVer, r.name, r.version, blob)
 		if err != nil {
 			_ = rows.Close()
 			return err

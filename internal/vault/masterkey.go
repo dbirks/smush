@@ -12,6 +12,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/dbirks/smush/internal/httpx"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -30,11 +33,26 @@ const keyLen = chacha20poly1305.KeySize
 //
 // Files readable by group or other are refused on unix; the remedy is spelled out in the error.
 type keyRing struct {
+	mu         sync.RWMutex
 	dir        string // keys directory ("" when the env source is used)
 	envPath    string // SMUSH_MASTER_KEY_FILE path ("" when unset)
 	active     int
 	envVersion *keyVersion
 	files      map[int]*keyVersion
+}
+
+// ErrKeyMissing identifies a master key that must be restored from backup.
+type ErrKeyMissing struct {
+	Version int
+	Path    string
+}
+
+func (e *ErrKeyMissing) Error() string {
+	return fmt.Sprintf("restore master key version %d from backup into %s", e.Version, e.Path)
+}
+
+func (e *ErrKeyMissing) Unwrap() error {
+	return httpx.Errorf("FAILED_PRECONDITION", "%s", e.Error())
 }
 
 type keyVersion struct {
@@ -64,7 +82,14 @@ func newKeyRing(dataDir string) (*keyRing, error) {
 		return nil, fmt.Errorf("secure keys directory %s: %w", k.dir, err)
 	}
 	if _, err := os.Stat(k.versionPath()); errors.Is(err, fs.ErrNotExist) {
-		if _, err := k.loadFile(k.pathFor(1), 1); err != nil {
+		entries, err := os.ReadDir(k.dir)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) != 0 {
+			return nil, fmt.Errorf("keyring has files but no VERSION; restore the keyring from backup")
+		}
+		if _, err := k.createKeyFile(k.pathFor(1)); err != nil {
 			return nil, err
 		}
 		if err := k.writeVersion(1); err != nil {
@@ -108,14 +133,14 @@ func (k *keyRing) writeVersion(n int) error {
 	return k.writeFileAtomic(k.versionPath(), []byte(strconv.Itoa(n)+"\n"))
 }
 
-// loadFile reads, decodes and caches one key file, creating it (0600, random 32 bytes) when missing.
+// loadFile reads, decodes and caches an existing key file. Caller holds the lock when shared.
 func (k *keyRing) loadFile(path string, version int) (*keyVersion, error) {
 	if cv, ok := k.files[version]; ok && cv.path == path {
 		return cv, nil
 	}
 	b, err := k.readGuarded(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		b, err = k.createKeyFile(path)
+		return nil, &ErrKeyMissing{Version: version, Path: path}
 	}
 	if err != nil {
 		return nil, err
@@ -145,11 +170,18 @@ func (k *keyRing) createKeyFile(path string) ([]byte, error) {
 	}
 	enc := append([]byte(base64.StdEncoding.EncodeToString(raw)), '\n')
 	zero(raw)
-	if err := os.WriteFile(path, enc, 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return nil, fmt.Errorf("create master key file %s: %w", path, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, fmt.Errorf("secure master key file %s: %w", path, err)
+	if _, err := f.Write(enc); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("write master key file %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("write master key file %s: %w", path, err)
 	}
 	return enc, nil
 }
@@ -200,6 +232,9 @@ func (k *keyRing) rotate() (*keyVersion, error) {
 		return nil, fmt.Errorf("key rotation is not supported with SMUSH_MASTER_KEY_FILE; replace the mounted key and re-encrypt via an offline tool")
 	}
 	next := k.active + 1
+	if _, err := k.createKeyFile(k.pathFor(next)); err != nil {
+		return nil, err
+	}
 	cv, err := k.loadFile(k.pathFor(next), next)
 	if err != nil {
 		return nil, err
@@ -214,6 +249,12 @@ func (k *keyRing) rotate() (*keyVersion, error) {
 // get returns the AEAD for a key version, loading it on demand (old versions stay readable so
 // ciphertext produced before a crash can still be recovered until Rotate completes).
 func (k *keyRing) get(version int) (*keyVersion, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.getLocked(version)
+}
+
+func (k *keyRing) getLocked(version int) (*keyVersion, error) {
 	if k.envVersion != nil && version == k.envVersion.num {
 		return k.envVersion, nil
 	}
