@@ -44,26 +44,63 @@ final class ReleaseVerifierTests: XCTestCase {
         XCTAssertThrowsError(try ReleaseVerifier.verify(signedRelease: tampered, trustedKeys: trustedKeys))
     }
 
-    func testReleaseFixturesFromProtocolIfPresent() throws {
+    func testReleaseFixturesFromProtocol() throws {
         let releaseURLs = TestResources.fixtureURLs(in: "fixtures/releases")
         guard let validURL = releaseURLs.first(where: { $0.lastPathComponent == "manifest-valid.signed.json" }),
               let tamperedURL = releaseURLs.first(where: { $0.lastPathComponent == "manifest-tampered.signed.json" }) else {
             throw XCTSkip("Release fixtures manifest-valid.signed.json / manifest-tampered.signed.json not present yet")
         }
 
-        guard let keyURL = releaseURLs.first(where: { $0.lastPathComponent.contains("key") && $0.pathExtension == "json" }) else {
-            throw XCTSkip("Release fixture public key JSON not present yet")
-        }
+        let seedHex = try TestResources.loadString(name: "test-signing-key", ext: "txt", subdirectory: "fixtures/releases")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let seedData = try XCTUnwrap(Data(hexString: seedHex))
+        let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seedData)
+        let pubKey = signingKey.publicKey
+        let keyId = ReleaseVerifier.keyId(for: pubKey)
+        XCTAssertEqual(keyId, "SOf2RF7Qf0uxhi0DAzDVzQ")
 
-        let keyData = try Data(contentsOf: keyURL)
-        let trustKey = try JSONDecoder().decode(TrustKey.self, from: keyData)
-        let trustedKeys = try ReleaseVerifier.buildKeyMap(from: [trustKey])
+        let trustKey = TrustKey(
+            keyId: keyId,
+            publicKey: pubKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        let trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: [trustKey])
 
         let validSigned = try JSONDecoder().decode(SignedRelease.self, from: Data(contentsOf: validURL))
-        let manifest = try ReleaseVerifier.verify(signedRelease: validSigned, trustedKeys: trustedKeys)
+        let manifest = try ReleaseVerifier.verify(
+            signedRelease: validSigned,
+            trustedKeys: trustedKeys,
+            expectedTarget: "watchos"
+        )
         XCTAssertEqual(manifest.schemaVersion, 1)
+        XCTAssertEqual(manifest.appId, "com.example.idea-inbox")
+        XCTAssertEqual(manifest.generation, 12)
 
         let tamperedSigned = try JSONDecoder().decode(SignedRelease.self, from: Data(contentsOf: tamperedURL))
-        XCTAssertThrowsError(try ReleaseVerifier.verify(signedRelease: tamperedSigned, trustedKeys: trustedKeys))
+        XCTAssertThrowsError(try ReleaseVerifier.verify(signedRelease: tamperedSigned, trustedKeys: trustedKeys)) { err in
+            XCTAssertEqual(err as? ReleaseVerificationError, .invalidSignature)
+        }
+
+        if let badPathURL = releaseURLs.first(where: { $0.lastPathComponent == "manifest-bad-path.json" }) {
+            let badManifest = try JSONDecoder().decode(ReleaseManifest.self, from: Data(contentsOf: badPathURL))
+            XCTAssertThrowsError(try ReleaseVerifier.validateManifest(badManifest, expectedTarget: "watchos"))
+        }
+    }
+}
+
+private extension Data {
+    init?(hexString: String) {
+        let chars = Array(hexString)
+        guard chars.count % 2 == 0 else { return nil }
+        var bytes = Data()
+        bytes.reserveCapacity(chars.count / 2)
+        var idx = 0
+        while idx < chars.count {
+            let pair = String(chars[idx..<(idx + 2)])
+            guard let byte = UInt8(pair, radix: 16) else { return nil }
+            bytes.append(byte)
+            idx += 2
+        }
+        self = bytes
     }
 }

@@ -53,42 +53,80 @@ public enum HostSheet: Identifiable, Sendable, Equatable {
 public final class SmushHostController: ObservableObject {
     @Published public var isSafeMode: Bool = false
     @Published public var activeAppId: String?
+    @Published public private(set) var activeInstance: AppInstance?
     @Published public var activeSheet: HostSheet?
     @Published public var cachedApps: [String] = []
+    @Published public var installedApps: [ReleaseCache.CachedAppSummary] = []
     @Published public var syncStatus: String = "Not synced"
     @Published public var isSyncing: Bool = false
+    @Published public var lastSyncAt: Date?
 
     // Pairing state
     @Published public var serverURLString: String = "https://smush.local:8443"
     @Published public var pairingPhrase: String?
+    @Published public var pairingHint: String?
     @Published public var pairingStatus: String = "Enter your Smush server URL to pair."
     @Published public var isPairing: Bool = false
     @Published public var pairedServerURL: String?
 
     public let profile: TreeProfile
-    public let appInstance: AppInstance
+    public let broker: CapabilityBroker
     public let releaseCache: ReleaseCache
     public let serverStore: ServerStore
     public let apiClient: APIClient
     public let deviceKey: DeviceKey
+    public let tokenCoordinator: TokenRefreshCoordinator
+    public let syncService: SyncService
 
+    private var instances: [String: AppInstance] = [:]
     private var pairingTask: Task<Void, Never>?
+    private var syncTask: Task<Void, Never>?
     private var didBootstrap = false
 
     public init(
         profile: TreeProfile,
-        appInstance: AppInstance = AppInstance(),
+        broker: CapabilityBroker? = nil,
         releaseCache: ReleaseCache = ReleaseCache(),
         serverStore: ServerStore = ServerStore(),
         apiClient: APIClient = APIClient(),
-        deviceKey: DeviceKey? = nil
+        deviceKey: DeviceKey? = nil,
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
     ) {
+        let resolvedBroker = broker ?? CapabilityBroker(profile: profile)
+        let resolvedKey = deviceKey ?? (try? DeviceKey.loadOrCreate()) ?? DeviceKey.ephemeralForTesting()
+        let coordinator = TokenRefreshCoordinator()
+
         self.profile = profile
-        self.appInstance = appInstance
+        self.broker = resolvedBroker
         self.releaseCache = releaseCache
         self.serverStore = serverStore
         self.apiClient = apiClient
-        self.deviceKey = deviceKey ?? (try? DeviceKey.loadOrCreate()) ?? DeviceKey.ephemeralForTesting()
+        self.deviceKey = resolvedKey
+        self.tokenCoordinator = coordinator
+        self.syncService = SyncService(
+            apiClient: apiClient,
+            serverStore: serverStore,
+            releaseCache: releaseCache,
+            deviceKey: resolvedKey,
+            tokenCoordinator: coordinator,
+            profile: profile,
+            bootTimeout: bootTimeout
+        )
+    }
+
+    public func instance(for appId: String) -> AppInstance {
+        if let existing = instances[appId] {
+            return existing
+        }
+        let created = AppInstance(broker: broker)
+        instances[appId] = created
+        return created
+    }
+
+    public func allInstances() -> [(appId: String, instance: AppInstance)] {
+        instances
+            .sorted { $0.key < $1.key }
+            .map { (appId: $0.key, instance: $0.value) }
     }
 
     public func bootstrapIfNeeded(bundle: Bundle = .main) {
@@ -109,18 +147,43 @@ public final class SmushHostController: ObservableObject {
             }
             if let demo = options.demoName {
                 self.launchDemo(name: demo, from: bundle)
-            } else if let firstApp = self.cachedApps.first {
-                await self.launchCachedApp(appId: firstApp)
+            } else if let launcher = self.installedApps.first(where: \.isLauncher) ?? self.installedApps.first {
+                await self.launchCachedApp(appId: launcher.appId)
             }
+        }
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            activeInstance?.sendLifecycle(.resume)
+            guard !isSafeMode, LaunchOptions.fromEnvironment().demoName == nil else { return }
+            Task {
+                guard let session = await serverStore.load(), session.isPaired else { return }
+                if let lastSyncAt, Date().timeIntervalSince(lastSyncAt) < 5 {
+                    return
+                }
+                await performSync()
+            }
+        case .inactive, .background:
+            activeInstance?.sendLifecycle(.suspend)
+        @unknown default:
+            break
         }
     }
 
     public func enterSafeMode() {
         pairingTask?.cancel()
         pairingTask = nil
+        syncTask?.cancel()
+        syncTask = nil
         isPairing = false
-        appInstance.stop()
+        isSyncing = false
+        for instance in instances.values {
+            instance.stop()
+        }
         activeAppId = nil
+        activeInstance = nil
         isSafeMode = true
         activeSheet = nil
         Task {
@@ -132,8 +195,16 @@ public final class SmushHostController: ObservableObject {
         isSafeMode = false
     }
 
+    public func returnToLauncher() {
+        activeInstance?.sendLifecycle(.suspend)
+        activeAppId = nil
+        activeInstance = nil
+        activeSheet = nil
+    }
+
     public func refreshCachedApps() async {
         cachedApps = await releaseCache.listCachedApps()
+        installedApps = await releaseCache.listAppSummaries()
     }
 
     public func launchDemo(name: String, from bundle: Bundle = .main) {
@@ -147,15 +218,21 @@ public final class SmushHostController: ObservableObject {
         }
         let source = String(decoding: data, as: UTF8.self)
         let appId = "dev.smush.demo.\(trimmed)"
+        if let prevId = activeAppId, prevId != appId {
+            instances[prevId]?.sendLifecycle(.suspend)
+        }
+        let targetInstance = instance(for: appId)
         activeAppId = appId
+        activeInstance = targetInstance
         activeSheet = nil
+
         let context = CapabilityBroker.AppContext(
             appId: appId,
             deviceId: "demo-device",
             generation: 1,
-            grantedCapabilities: ["storage", "haptics", "log", "device"]
+            grantedCapabilities: ["storage.local", "storage", "haptics", "log", "device"]
         )
-        appInstance.load(
+        targetInstance.load(
             bundleSource: source,
             filename: "\(trimmed).js",
             context: context,
@@ -165,93 +242,143 @@ public final class SmushHostController: ObservableObject {
 
     public func launchCachedApp(appId: String) async {
         guard !isSafeMode else { return }
+        if let prevId = activeAppId, prevId != appId {
+            instances[prevId]?.sendLifecycle(.suspend)
+        }
+        let targetInstance = instance(for: appId)
         activeAppId = appId
+        activeInstance = targetInstance
         activeSheet = nil
+
+        if case .running = targetInstance.state,
+           targetInstance.currentAppId == appId,
+           targetInstance.tree != nil {
+            let latestGen = (try? await releaseCache.state(for: appId))?.currentGeneration
+            if latestGen == targetInstance.currentGeneration {
+                targetInstance.sendLifecycle(.resume)
+                return
+            }
+        }
+
+        let deviceId = (await serverStore.load())?.deviceId ?? "local-device"
         do {
-            let loaded = try await releaseCache.bootWithWatchdog(
+            let report = try await releaseCache.bootWithWatchdogReport(
                 appId: appId,
-                into: appInstance,
-                profile: profile
+                into: targetInstance,
+                profile: profile,
+                deviceId: deviceId
             )
-            if loaded == nil {
-                syncStatus = "No healthy release for \(appId); entering safe view"
+            await refreshCachedApps()
+            switch report.outcome {
+            case .healthy:
+                break
+            case .rolledBack(let failedGen, let reason, let fallback):
+                syncStatus = "Gen \(failedGen) failed (\(reason)); rolled back to gen \(fallback.manifest.generation)"
+            case .failed(_, let reason):
+                syncStatus = "Failed to launch \(appId): \(reason)"
+            case .none:
+                syncStatus = "No healthy release for \(appId)"
                 activeAppId = nil
+                activeInstance = nil
             }
         } catch {
             syncStatus = "Failed to launch \(appId): \(error.localizedDescription)"
             activeAppId = nil
+            activeInstance = nil
         }
     }
 
     public func startPairing() {
         pairingTask?.cancel()
+        pairingTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.performPairing()
+        }
+    }
+
+    @discardableResult
+    public func performPairing() async -> Bool {
         guard let baseURL = URL(string: serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = baseURL.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+              scheme == "https" || scheme == "http",
+              baseURL.host != nil else {
             pairingStatus = "Invalid server URL"
-            return
+            return false
         }
 
         isPairing = true
         pairingPhrase = nil
+        pairingHint = nil
         pairingStatus = "Contacting server..."
 
         let platform = profile == .watch ? "watchos" : "ios"
         let label = profile == .watch ? "Apple Watch" : "iPhone"
 
-        pairingTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let start = try await apiClient.startEnrollment(
+        do {
+            let start = try await apiClient.startEnrollment(
+                baseURL: baseURL,
+                key: deviceKey,
+                label: label,
+                platform: platform
+            )
+            self.pairingPhrase = start.userPhrase
+            self.pairingHint = start.verificationHint
+            self.pairingStatus = "Approve phrase on server, polling..."
+
+            var pollInterval = max(1, start.interval)
+            while !Task.isCancelled {
+                try await Task.sleep(for: .seconds(pollInterval))
+                let poll = try await apiClient.pollEnrollment(
                     baseURL: baseURL,
                     key: deviceKey,
-                    label: label,
-                    platform: platform
+                    deviceCode: start.deviceCode
                 )
-                self.pairingPhrase = start.userPhrase
-                self.pairingStatus = "Approve phrase on server, polling..."
-
-                let pollInterval = max(2, start.pollIntervalSeconds)
-                while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(pollInterval))
-                    let poll = try await apiClient.pollEnrollment(
-                        baseURL: baseURL,
-                        key: deviceKey,
-                        deviceCode: start.deviceCode
+                switch poll {
+                case .approved(let approved):
+                    let expiresAt = approved.expiresIn.map { Date().addingTimeInterval(TimeInterval($0)) }
+                    let session = ServerSession(
+                        serverURL: baseURL.absoluteString,
+                        serverId: approved.serverId ?? start.serverId,
+                        deviceId: approved.deviceId,
+                        accessToken: approved.accessToken,
+                        refreshToken: approved.refreshToken,
+                        accessTokenExpiresAt: expiresAt,
+                        trustKeys: approved.trustRoot
                     )
-                    switch poll.state {
-                    case "approved", "redeemed":
-                        let session = ServerSession(
-                            serverURL: baseURL.absoluteString,
-                            deviceId: poll.deviceId,
-                            accessToken: poll.accessToken,
-                            refreshToken: poll.refreshToken,
-                            trustKeys: poll.trustKeys ?? []
-                        )
-                        await serverStore.save(session)
-                        self.pairedServerURL = baseURL.absoluteString
-                        self.pairingStatus = "Paired as \(poll.deviceId ?? "device")"
-                        self.isPairing = false
-                        return
-                    case "denied":
-                        self.pairingStatus = "Enrollment denied by administrator"
-                        self.isPairing = false
-                        return
-                    case "expired":
-                        self.pairingStatus = "Enrollment expired; try again"
-                        self.isPairing = false
-                        return
-                    default:
-                        self.pairingStatus = "Waiting for approval..."
-                    }
+                    await serverStore.save(session)
+                    self.pairedServerURL = baseURL.absoluteString
+                    self.pairingStatus = "Paired as \(approved.deviceId)"
+                    self.isPairing = false
+                    return true
+
+                case .denied(let msg):
+                    self.pairingStatus = msg ?? "Enrollment denied by administrator"
+                    self.isPairing = false
+                    return false
+
+                case .expired(let msg):
+                    self.pairingStatus = msg ?? "Enrollment expired; try again"
+                    self.isPairing = false
+                    return false
+
+                case .slowDown:
+                    pollInterval += 5
+                    self.pairingStatus = "Waiting for approval (slowing poll to \(pollInterval)s)..."
+
+                case .pending:
+                    self.pairingStatus = "Waiting for approval..."
                 }
-            } catch is CancellationError {
-                self.isPairing = false
-                self.pairingStatus = "Pairing cancelled"
-            } catch {
-                self.isPairing = false
-                self.pairingStatus = "Pairing error: \(error.localizedDescription)"
             }
+            self.isPairing = false
+            return false
+        } catch is CancellationError {
+            self.isPairing = false
+            self.pairingStatus = "Pairing cancelled"
+            return false
+        } catch {
+            self.isPairing = false
+            self.pairingStatus = "Pairing error: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -262,96 +389,109 @@ public final class SmushHostController: ObservableObject {
     }
 
     public func syncNow() {
-        Task {
-            isSyncing = true
-            defer { isSyncing = false }
-
-            guard let session = await serverStore.load(),
-                  let baseURL = URL(string: session.serverURL),
-                  let accessToken = session.accessToken else {
-                syncStatus = "Not paired with a server"
-                return
-            }
-
-            do {
-                let sync = try await apiClient.syncDevice(
-                    baseURL: baseURL,
-                    key: deviceKey,
-                    accessToken: accessToken
-                )
-                let trustedKeys = try ReleaseVerifier.buildKeyMap(from: sync.trustKeys)
-                let targetName = profile == .watch ? "watchos" : "ios"
-                var ackStates: [DeviceAckAppState] = []
-
-                for app in sync.apps {
-                    guard let release = app.release else { continue }
-                    let unverifiedManifestData = Data(release.manifest.utf8)
-                    let unverifiedMeta = try? JSONDecoder().decode(ReleaseManifest.self, from: unverifiedManifestData)
-                    var objects: [String: Data] = [:]
-                    if let meta = unverifiedMeta {
-                        objects[meta.entryObject] = try await apiClient.downloadObject(
-                            baseURL: baseURL,
-                            key: deviceKey,
-                            accessToken: accessToken,
-                            hash: meta.entryObject
-                        )
-                        for asset in meta.assets {
-                            objects[asset.hash] = try await apiClient.downloadObject(
-                                baseURL: baseURL,
-                                key: deviceKey,
-                                accessToken: accessToken,
-                                hash: asset.hash
-                            )
-                        }
-                    }
-
-                    do {
-                        let verified = try await releaseCache.stageAndActivate(
-                            signedRelease: release,
-                            objects: objects,
-                            trustedKeys: trustedKeys,
-                            expectedTarget: targetName
-                        )
-                        ackStates.append(DeviceAckAppState(
-                            appId: app.appId,
-                            activeGeneration: verified.generation,
-                            deploymentSequence: app.deploymentSequence,
-                            status: "staged"
-                        ))
-                    } catch {
-                        ackStates.append(DeviceAckAppState(
-                            appId: app.appId,
-                            activeGeneration: nil,
-                            deploymentSequence: app.deploymentSequence,
-                            status: "failed",
-                            error: error.localizedDescription
-                        ))
-                    }
-                }
-
-                try await apiClient.ackDevice(
-                    baseURL: baseURL,
-                    key: deviceKey,
-                    accessToken: accessToken,
-                    ack: DeviceAckRequest(apps: ackStates)
-                )
-                await refreshCachedApps()
-                syncStatus = "Synced \(sync.apps.count) app(s)"
-            } catch {
-                syncStatus = "Sync failed: \(error.localizedDescription)"
-            }
+        syncTask?.cancel()
+        syncTask = Task { [weak self] in
+            await self?.performSync()
         }
+    }
+
+    @discardableResult
+    public func performSync() async -> SyncReport? {
+        guard !isSafeMode else {
+            syncStatus = "Sync disabled in Safe Mode"
+            return nil
+        }
+        guard !isSyncing else { return nil }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        guard let session = await serverStore.load(), session.isPaired else {
+            syncStatus = "Not paired with a server"
+            return nil
+        }
+
+        do {
+            let report = try await syncService.syncAll(
+                instanceProvider: { [weak self] appId in
+                    guard let self else { return AppInstance() }
+                    return self.instance(for: appId)
+                },
+                activeAppId: { [weak self] in
+                    self?.activeAppId
+                }
+            )
+            await refreshCachedApps()
+            lastSyncAt = Date()
+
+            let activated = report.apps.filter {
+                if case .activated = $0.status { return true }
+                return false
+            }.count
+            let rolledBack = report.apps.filter {
+                if case .rolledBack = $0.status { return true }
+                return false
+            }.count
+            let failed = report.apps.filter {
+                if case .failed = $0.status { return true }
+                return false
+            }.count
+
+            if rolledBack > 0 || failed > 0 {
+                syncStatus = "Synced \(report.apps.count): \(activated) updated, \(rolledBack) rolled back, \(failed) failed"
+            } else {
+                syncStatus = "Synced \(report.apps.count) app(s) (\(activated) updated)"
+            }
+            return report
+        } catch {
+            syncStatus = "Sync failed: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func wipeStorage(for appId: String) async {
+        instances[appId]?.stop()
+        instances.removeValue(forKey: appId)
+        if activeAppId == appId {
+            activeAppId = nil
+            activeInstance = nil
+        }
+        do {
+            try await broker.wipeStorage(appId: appId)
+            syncStatus = "Wiped storage for \(appId)"
+        } catch {
+            syncStatus = "Wipe failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func wipeAllLocalData() async {
+        pairingTask?.cancel()
+        syncTask?.cancel()
+        for instance in instances.values {
+            instance.stop()
+        }
+        instances.removeAll()
+        activeAppId = nil
+        activeInstance = nil
+        pairedServerURL = nil
+        pairingPhrase = nil
+        pairingHint = nil
+        lastSyncAt = nil
+
+        try? await broker.wipeAllStorage()
+        try? await releaseCache.wipeAll()
+        await serverStore.wipeCredentials()
+        await refreshCachedApps()
+        syncStatus = "Wiped all local app data and credentials"
+        pairingStatus = "Enter your Smush server URL to pair."
     }
 }
 
 @MainActor
 public struct TrustedHostRootView: View {
     @ObservedObject public var controller: SmushHostController
-    @ObservedObject private var appInstance: AppInstance
 
     public init(controller: SmushHostController) {
         self.controller = controller
-        self.appInstance = controller.appInstance
     }
 
     private var toolbarPlacement: ToolbarItemPlacement {
@@ -400,10 +540,40 @@ public struct TrustedHostRootView: View {
     private var mainContent: some View {
         if controller.isSafeMode {
             SafeModeAppsListView(controller: controller)
-        } else if let tree = appInstance.tree {
-            UiTreeView(tree: tree) { event in
+        } else if let instance = controller.activeInstance {
+            ActiveAppContentView(controller: controller, appInstance: instance)
+        } else {
+            NativeAppsListView(controller: controller)
+        }
+    }
+
+    @ViewBuilder
+    private func sheetBody(for sheet: HostSheet) -> some View {
+        switch sheet {
+        case .menu:
+            TrustedMenuView(controller: controller)
+        case .appsList:
+            NativeAppsListView(controller: controller)
+        case .pairServer:
+            PairingView(controller: controller)
+        case .diagnostics:
+            DiagnosticsView(controller: controller)
+        case .version:
+            VersionView()
+        }
+    }
+}
+
+@MainActor
+private struct ActiveAppContentView: View {
+    @ObservedObject var controller: SmushHostController
+    @ObservedObject var appInstance: AppInstance
+
+    var body: some View {
+        if let tree = appInstance.tree {
+            UiTreeView(tree: tree, assetsBaseURL: appInstance.assetsBaseURL) { event in
                 Task { @MainActor in
-                    controller.appInstance.dispatch(event)
+                    appInstance.dispatch(event)
                 }
             }
         } else if case .loading = appInstance.state {
@@ -434,26 +604,12 @@ public struct TrustedHostRootView: View {
             NativeAppsListView(controller: controller)
         }
     }
-
-    @ViewBuilder
-    private func sheetBody(for sheet: HostSheet) -> some View {
-        switch sheet {
-        case .menu:
-            TrustedMenuView(controller: controller)
-        case .appsList:
-            NativeAppsListView(controller: controller)
-        case .pairServer:
-            PairingView(controller: controller)
-        case .diagnostics:
-            DiagnosticsView(controller: controller)
-        case .version:
-            VersionView()
-        }
-    }
 }
 
 private struct TrustedMenuView: View {
     @ObservedObject var controller: SmushHostController
+    @State private var confirmWipeApp = false
+    @State private var confirmWipeAll = false
 
     var body: some View {
         List {
@@ -461,6 +617,13 @@ private struct TrustedMenuView: View {
                 controller.activeSheet = .appsList
             }
             .accessibilityIdentifier("menu-apps-list")
+
+            if controller.activeAppId != nil {
+                Button("Launcher Home") {
+                    controller.returnToLauncher()
+                }
+                .accessibilityIdentifier("menu-launcher-home")
+            }
 
             Button(controller.isSafeMode ? "Exit Safe Mode" : "Safe Mode") {
                 if controller.isSafeMode {
@@ -477,9 +640,10 @@ private struct TrustedMenuView: View {
             }
             .accessibilityIdentifier("menu-pair-server")
 
-            Button("Sync Now") {
+            Button(controller.isSyncing ? "Syncing..." : "Sync Now") {
                 controller.syncNow()
             }
+            .disabled(controller.isSyncing || controller.isSafeMode)
             .accessibilityIdentifier("menu-sync-now")
 
             Button("Diagnostics") {
@@ -491,6 +655,44 @@ private struct TrustedMenuView: View {
                 controller.activeSheet = .version
             }
             .accessibilityIdentifier("menu-version")
+
+            if let activeAppId = controller.activeAppId {
+                Section("Storage") {
+                    Button("Wipe Active App Data", role: .destructive) {
+                        confirmWipeApp = true
+                    }
+                    .accessibilityIdentifier("menu-wipe-app")
+                    .confirmationDialog(
+                        "Wipe local storage for \(activeAppId)?",
+                        isPresented: $confirmWipeApp,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Wipe App Storage", role: .destructive) {
+                            Task {
+                                await controller.wipeStorage(for: activeAppId)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("Reset") {
+                Button("Wipe All Local Data", role: .destructive) {
+                    confirmWipeAll = true
+                }
+                .accessibilityIdentifier("menu-wipe-all")
+                .confirmationDialog(
+                    "Remove all cached apps, SQLite data, and server credentials?",
+                    isPresented: $confirmWipeAll,
+                    titleVisibility: .visible
+                ) {
+                    Button("Wipe Everything", role: .destructive) {
+                        Task {
+                            await controller.wipeAllLocalData()
+                        }
+                    }
+                }
+            }
         }
         .navigationTitle("Smush")
     }
@@ -514,13 +716,19 @@ private struct SafeModeAppsListView: View {
             }
 
             Section("Installed Apps") {
-                if controller.cachedApps.isEmpty {
+                if controller.installedApps.isEmpty {
                     Text("No cached apps")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(controller.cachedApps, id: \.self) { appId in
-                        Text(appId)
+                    ForEach(controller.installedApps) { summary in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(summary.displayName)
+                                .font(.headline)
+                            Text("\(summary.appId) · gen \(summary.currentGeneration.map(String.init) ?? "-")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -549,12 +757,37 @@ private struct NativeAppsListView: View {
 
     var body: some View {
         List {
-            if !controller.cachedApps.isEmpty {
-                Section("Cached Apps") {
-                    ForEach(controller.cachedApps, id: \.self) { appId in
-                        Button(appId) {
+            if !controller.installedApps.isEmpty {
+                Section("Installed Apps") {
+                    ForEach(controller.installedApps) { summary in
+                        Button {
                             Task {
-                                await controller.launchCachedApp(appId: appId)
+                                await controller.launchCachedApp(appId: summary.appId)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(summary.displayName)
+                                    if summary.isLauncher {
+                                        Text("Launcher")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if controller.activeAppId == summary.appId {
+                                        Spacer()
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                Text("\(summary.appId) · gen \(summary.currentGeneration.map(String.init) ?? "-")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let err = summary.lastFailure {
+                                    Text("Fallback note: \(err)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(1)
+                                }
                             }
                         }
                     }
@@ -577,6 +810,10 @@ private struct NativeAppsListView: View {
                 Button("Pair Server") {
                     controller.activeSheet = .pairServer
                 }
+                Button(controller.isSyncing ? "Syncing..." : "Sync Now") {
+                    controller.syncNow()
+                }
+                .disabled(controller.isSyncing)
                 Button("Safe Mode") {
                     controller.enterSafeMode()
                 }
@@ -617,19 +854,32 @@ private struct PairingView: View {
                     Text(phrase)
                         .font(.headline)
                         .accessibilityIdentifier("pair-word-phrase")
+                    if let hint = controller.pairingHint {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
             Section("Device Key Fingerprint") {
+                Text(controller.deviceKey.formattedFingerprint)
+                    .font(.caption)
+                    .accessibilityIdentifier("pair-key-fingerprint")
                 Text(controller.deviceKey.thumbprint)
                     .font(.caption2)
-                    .accessibilityIdentifier("pair-key-fingerprint")
+                    .foregroundStyle(.secondary)
             }
 
             Section("Status") {
                 Text(controller.pairingStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let pairedURL = controller.pairedServerURL {
+                    Text("Paired: \(pairedURL)")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                }
             }
         }
         .navigationTitle("Pair Server")
@@ -639,42 +889,56 @@ private struct PairingView: View {
 @MainActor
 private struct DiagnosticsView: View {
     @ObservedObject var controller: SmushHostController
-    @ObservedObject private var appInstance: AppInstance
-
-    init(controller: SmushHostController) {
-        self.controller = controller
-        self.appInstance = controller.appInstance
-    }
 
     var body: some View {
         List {
             Section("Runtime") {
                 LabeledContent("Profile", value: controller.profile.rawValue)
                 LabeledContent("Safe Mode", value: controller.isSafeMode ? "Yes" : "No")
-                LabeledContent("JS Heap", value: "\(appInstance.memoryUsedBytes) B")
+                LabeledContent("Active App", value: controller.activeAppId ?? "Launcher")
+                LabeledContent("Instances", value: "\(controller.allInstances().count)")
                 LabeledContent("Key Backing", value: controller.deviceKey.storageKind.rawValue)
+                LabeledContent("Fingerprint", value: controller.deviceKey.formattedFingerprint)
                 LabeledContent("Sync", value: controller.syncStatus)
-                if let err = appInstance.lastError {
-                    Text("Last Error: \(err)")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
             }
 
-            Section("Logs") {
-                if appInstance.logs.isEmpty {
-                    Text("No logs yet")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(appInstance.logs.suffix(20)) { entry in
-                        Text("[\(entry.level)] \(entry.message)")
-                            .font(.caption2)
-                    }
-                }
+            if let active = controller.activeInstance {
+                ActiveInstanceDiagnosticsSection(appInstance: active)
             }
         }
         .navigationTitle("Diagnostics")
+    }
+}
+
+@MainActor
+private struct ActiveInstanceDiagnosticsSection: View {
+    @ObservedObject var appInstance: AppInstance
+
+    var body: some View {
+        Section("Active App") {
+            LabeledContent("JS Heap", value: "\(appInstance.memoryUsedBytes) B")
+            if let gen = appInstance.currentGeneration {
+                LabeledContent("Generation", value: "\(gen)")
+            }
+            if let err = appInstance.lastError {
+                Text("Last Error: \(err)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+
+        Section("Logs") {
+            if appInstance.logs.isEmpty {
+                Text("No logs yet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(appInstance.logs.suffix(20)) { entry in
+                    Text("[\(entry.level)] \(entry.message)")
+                        .font(.caption2)
+                }
+            }
+        }
     }
 }
 
@@ -690,6 +954,7 @@ private struct VersionView: View {
             LabeledContent("App", value: appVersion)
             LabeledContent("UI Protocol", value: "v1")
             LabeledContent("JS Engine", value: "QuickJS-NG v0.18.0")
+            LabeledContent("Storage", value: "SQLite3")
         }
         .navigationTitle("Version")
     }

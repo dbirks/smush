@@ -129,7 +129,10 @@ public enum DPoP {
         _ jwt: String,
         expectedMethod: String? = nil,
         expectedURL: URL? = nil,
-        expectedAccessToken: String? = nil
+        expectedAccessToken: String? = nil,
+        requireNoAccessTokenHash: Bool = false,
+        now: Date? = nil,
+        maxSkew: TimeInterval = 60
     ) throws -> VerifiedProof {
         let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3,
@@ -140,7 +143,12 @@ public enum DPoP {
         }
 
         let decoder = JSONDecoder()
-        let header = try decoder.decode(Header.self, from: headerData)
+        let header: Header
+        do {
+            header = try decoder.decode(Header.self, from: headerData)
+        } catch let err as DeviceKeyError {
+            throw DPoPError.unsupportedHeader(err.localizedDescription)
+        }
         guard header.typ == "dpop+jwt" else {
             throw DPoPError.unsupportedHeader("typ must be dpop+jwt")
         }
@@ -159,6 +167,15 @@ public enum DPoP {
         }
 
         let claims = try decoder.decode(Claims.self, from: claimsData)
+        guard !claims.jti.isEmpty, claims.jti.count <= 64 else {
+            throw DPoPError.claimMismatch("jti must be 1..64 characters")
+        }
+        if let now {
+            let delta = abs(now.timeIntervalSince1970 - Double(claims.iat))
+            if delta > maxSkew {
+                throw DPoPError.claimMismatch("iat outside allowed skew")
+            }
+        }
         if let expectedMethod, claims.htm != expectedMethod.uppercased() {
             throw DPoPError.claimMismatch("htm expected \(expectedMethod.uppercased()), got \(claims.htm)")
         }
@@ -168,11 +185,13 @@ public enum DPoP {
                 throw DPoPError.claimMismatch("htu expected \(expectedHTU), got \(claims.htu)")
             }
         }
-        if let expectedAccessToken {
+        if let expectedAccessToken, !expectedAccessToken.isEmpty {
             let expectedATH = accessTokenHash(expectedAccessToken)
             if claims.ath != expectedATH {
                 throw DPoPError.claimMismatch("ath mismatch")
             }
+        } else if requireNoAccessTokenHash, let ath = claims.ath, !ath.isEmpty {
+            throw DPoPError.claimMismatch("ath must be omitted when no access token is presented")
         }
 
         return VerifiedProof(

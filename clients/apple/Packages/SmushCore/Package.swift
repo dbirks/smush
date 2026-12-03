@@ -23,7 +23,10 @@ let package = Package(
         .target(
             name: "SmushCore",
             dependencies: ["CQuickJS"],
-            path: "Sources/SmushCore"
+            path: "Sources/SmushCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         ),
         .testTarget(
             name: "SmushCoreTests",

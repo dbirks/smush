@@ -20,6 +20,14 @@ public enum TreeProfile: String, Sendable, Equatable {
 
     public var maxDepth: Int { 32 }
     public var maxChildrenPerNode: Int { 500 }
+
+    /// Per-app local SQLite storage quota (K-03): 20 MiB on watch, 100 MiB on phone.
+    public var maxAppStorageBytes: Int {
+        switch self {
+        case .watch: return 20 * 1024 * 1024
+        case .phone: return 100 * 1024 * 1024
+        }
+    }
 }
 
 public enum TreeValidationError: Error, LocalizedError, Sendable, Equatable {

@@ -18,11 +18,40 @@ public struct ECJWK: Codable, Sendable, Equatable {
     public let x: String
     public let y: String
 
+    private enum CodingKeys: String, CodingKey {
+        case kty, crv, x, y
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+        init?(intValue: Int) {
+            return nil
+        }
+    }
+
     public init(kty: String = "EC", crv: String = "P-256", x: String, y: String) {
         self.kty = kty
         self.crv = crv
         self.x = x
         self.y = y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let rawContainer = try decoder.container(keyedBy: DynamicCodingKey.self)
+        let allowed: Set<String> = ["kty", "crv", "x", "y"]
+        for key in rawContainer.allKeys where !allowed.contains(key.stringValue) {
+            throw DeviceKeyError.invalidPublicKey
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.kty = try container.decode(String.self, forKey: .kty)
+        self.crv = try container.decode(String.self, forKey: .crv)
+        self.x = try container.decode(String.self, forKey: .x)
+        self.y = try container.decode(String.self, forKey: .y)
     }
 
     /// RFC 7638 JWK SHA-256 thumbprint for EC P-256 (`crv`, `kty`, `x`, `y` sorted).
@@ -80,6 +109,20 @@ public final class DeviceKey: @unchecked Sendable {
 
     public var isHardwareBacked: Bool {
         storageKind.isHardwareBacked
+    }
+
+    /// First 16 characters of the RFC 7638 thumbprint grouped in 4s (`xxxx-xxxx-xxxx-xxxx`)
+    /// to match admin enrollment listings (`GET /admin/enrollments`).
+    public var formattedFingerprint: String {
+        let prefix16 = String(thumbprint.prefix(16))
+        var groups: [String] = []
+        var idx = prefix16.startIndex
+        while idx < prefix16.endIndex {
+            let next = prefix16.index(idx, offsetBy: 4, limitedBy: prefix16.endIndex) ?? prefix16.endIndex
+            groups.append(String(prefix16[idx..<next]))
+            idx = next
+        }
+        return groups.joined(separator: "-")
     }
 
     private init(backing: Backing, storageKind: KeyStorageKind, publicKey: P256.Signing.PublicKey) throws {

@@ -1,11 +1,22 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct UiTreeView: View {
     public let tree: UiTree
+    public let assetsBaseURL: URL?
     public let onEvent: @Sendable (UiEvent) -> Void
 
-    public init(tree: UiTree, onEvent: @escaping @Sendable (UiEvent) -> Void) {
+    public init(
+        tree: UiTree,
+        assetsBaseURL: URL? = nil,
+        onEvent: @escaping @Sendable (UiEvent) -> Void
+    ) {
         self.tree = tree
+        self.assetsBaseURL = assetsBaseURL
         self.onEvent = onEvent
     }
 
@@ -14,6 +25,7 @@ public struct UiTreeView: View {
             node: tree.root,
             instanceId: tree.instanceId,
             revision: tree.revision,
+            assetsBaseURL: assetsBaseURL,
             onEvent: onEvent
         )
     }
@@ -23,17 +35,20 @@ public struct UiNodeView: View {
     public let node: UiNode
     public let instanceId: String
     public let revision: Int
+    public let assetsBaseURL: URL?
     public let onEvent: @Sendable (UiEvent) -> Void
 
     public init(
         node: UiNode,
         instanceId: String,
         revision: Int,
+        assetsBaseURL: URL? = nil,
         onEvent: @escaping @Sendable (UiEvent) -> Void
     ) {
         self.node = node
         self.instanceId = instanceId
         self.revision = revision
+        self.assetsBaseURL = assetsBaseURL
         self.onEvent = onEvent
     }
 
@@ -78,6 +93,7 @@ public struct UiNodeView: View {
             ScrollView(axis) {
                 childViews
             }
+            .scrollBounceBehavior(.basedOnSize)
 
         case KnownUiNodeType.Text.rawValue:
             let text = node.props["text"]?.stringValue ?? ""
@@ -99,6 +115,22 @@ public struct UiNodeView: View {
                 onEvent: onEvent
             )
 
+        case KnownUiNodeType.Picker.rawValue:
+            SmushPickerView(
+                node: node,
+                instanceId: instanceId,
+                revision: revision,
+                onEvent: onEvent
+            )
+
+        case KnownUiNodeType.Slider.rawValue:
+            SmushSliderView(
+                node: node,
+                instanceId: instanceId,
+                revision: revision,
+                onEvent: onEvent
+            )
+
         case KnownUiNodeType.Progress.rawValue:
             progressView
 
@@ -111,11 +143,26 @@ public struct UiNodeView: View {
         case KnownUiNodeType.List.rawValue:
             listView
 
+        case KnownUiNodeType.NavigationLink.rawValue:
+            navigationLinkView
+
+        case KnownUiNodeType.Modal.rawValue:
+            SmushModalView(
+                node: node,
+                instanceId: instanceId,
+                revision: revision,
+                assetsBaseURL: assetsBaseURL,
+                onEvent: onEvent
+            )
+
         case KnownUiNodeType.EmptyState.rawValue:
             emptyStateView
 
         case KnownUiNodeType.Icon.rawValue:
             iconView
+
+        case KnownUiNodeType.Image.rawValue:
+            imageView
 
         default:
             unsupportedView(type: node.type)
@@ -129,6 +176,7 @@ public struct UiNodeView: View {
                 node: child,
                 instanceId: instanceId,
                 revision: revision,
+                assetsBaseURL: assetsBaseURL,
                 onEvent: onEvent
             )
         }
@@ -248,30 +296,94 @@ public struct UiNodeView: View {
     @ViewBuilder
     private var listView: some View {
         let endHandler = node.props["onEndReached"]?.stringValue
-        List {
-            ForEach(node.children) { child in
-                UiNodeView(
-                    node: child,
-                    instanceId: instanceId,
-                    revision: revision,
-                    onEvent: onEvent
-                )
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(node.children) { child in
+                    UiNodeView(
+                        node: child,
+                        instanceId: instanceId,
+                        revision: revision,
+                        assetsBaseURL: assetsBaseURL,
+                        onEvent: onEvent
+                    )
+                }
+                if let endHandler {
+                    Color.clear
+                        .frame(height: 1)
+                        .onAppear {
+                            onEvent(
+                                UiEvent(
+                                    instanceId: instanceId,
+                                    revision: revision,
+                                    nodeId: node.id,
+                                    eventType: .endReached,
+                                    handlerId: endHandler
+                                )
+                            )
+                        }
+                }
             }
-            if let endHandler {
-                Color.clear
-                    .frame(height: 1)
-                    .onAppear {
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    @ViewBuilder
+    private var navigationLinkView: some View {
+        let label = node.props["label"]?.stringValue ?? ""
+        let handlerId = node.props["onPress"]?.stringValue
+
+        if !node.children.isEmpty {
+            NavigationLink {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        childViews
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                }
+                .navigationTitle(label)
+                .onAppear {
+                    if let handlerId {
                         onEvent(
                             UiEvent(
                                 instanceId: instanceId,
                                 revision: revision,
                                 nodeId: node.id,
-                                eventType: .endReached,
-                                handlerId: endHandler
+                                eventType: .press,
+                                handlerId: handlerId
                             )
                         )
                     }
+                }
+            } label: {
+                HStack {
+                    Text(label)
+                    Spacer()
+                }
             }
+        } else {
+            Button {
+                guard let handlerId else { return }
+                onEvent(
+                    UiEvent(
+                        instanceId: instanceId,
+                        revision: revision,
+                        nodeId: node.id,
+                        eventType: .press,
+                        handlerId: handlerId
+                    )
+                )
+            } label: {
+                HStack {
+                    Text(label)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(handlerId == nil)
         }
     }
 
@@ -307,6 +419,30 @@ public struct UiNodeView: View {
             img.font(.system(size: size))
         } else {
             img
+        }
+    }
+
+    @ViewBuilder
+    private var imageView: some View {
+        let assetPath = node.props["asset"]?.stringValue ?? ""
+        let width = cgFloat(node.props["width"])
+        let height = cgFloat(node.props["height"])
+        let fit = node.props["fit"]?.stringValue ?? "contain"
+
+        if let image = VerifiedAssetImageLoader.loadImage(assetPath: assetPath, assetsBaseURL: assetsBaseURL) {
+            let styled = image
+                .resizable()
+                .aspectRatio(contentMode: fit == "cover" ? .fill : .fit)
+                .frame(width: width, height: height)
+            if fit == "cover" || width != nil || height != nil {
+                styled.clipped()
+            } else {
+                styled
+            }
+        } else {
+            Image(systemName: "photo")
+                .foregroundStyle(.secondary)
+                .frame(width: width, height: height)
         }
     }
 
@@ -351,6 +487,41 @@ public struct UiNodeView: View {
         case "bottom": return .bottom
         default: return .center
         }
+    }
+}
+
+enum VerifiedAssetImageLoader {
+    static func resolveAssetURL(assetPath: String, assetsBaseURL: URL?) -> URL? {
+        guard let assetsBaseURL,
+              !assetPath.isEmpty,
+              !assetPath.hasPrefix("/"),
+              !assetPath.contains(".."),
+              !assetPath.contains("\\") else {
+            return nil
+        }
+        let baseStd = assetsBaseURL.standardizedFileURL
+        let candidate = baseStd.appendingPathComponent(assetPath, isDirectory: false).standardizedFileURL
+        let basePrefix = baseStd.path.hasSuffix("/") ? baseStd.path : baseStd.path + "/"
+        guard candidate.path.hasPrefix(basePrefix) else {
+            return nil
+        }
+        return candidate
+    }
+
+    static func loadImage(assetPath: String, assetsBaseURL: URL?) -> Image? {
+        guard let url = resolveAssetURL(assetPath: assetPath, assetsBaseURL: assetsBaseURL),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        #if canImport(UIKit)
+        guard let uiImage = UIImage(data: data) else { return nil }
+        return Image(uiImage: uiImage)
+        #elseif canImport(AppKit)
+        guard let nsImage = NSImage(data: data) else { return nil }
+        return Image(nsImage: nsImage)
+        #else
+        return nil
+        #endif
     }
 }
 
@@ -422,6 +593,236 @@ private struct SmushTextInputView: View {
                             payload: UiEventPayload(value: .string(draft))
                         )
                     )
+                }
+            }
+    }
+}
+
+private struct SmushPickerView: View {
+    struct Option: Identifiable, Equatable {
+        let value: String
+        let label: String
+        var id: String { value }
+    }
+
+    let node: UiNode
+    let instanceId: String
+    let revision: Int
+    let onEvent: @Sendable (UiEvent) -> Void
+
+    @State private var selection: String
+
+    private var options: [Option] {
+        (node.props["options"]?.arrayValue ?? []).compactMap { item in
+            guard let obj = item.objectValue,
+                  let val = obj["value"]?.stringValue,
+                  let lbl = obj["label"]?.stringValue else {
+                return nil
+            }
+            return Option(value: val, label: lbl)
+        }
+    }
+
+    init(
+        node: UiNode,
+        instanceId: String,
+        revision: Int,
+        onEvent: @escaping @Sendable (UiEvent) -> Void
+    ) {
+        self.node = node
+        self.instanceId = instanceId
+        self.revision = revision
+        self.onEvent = onEvent
+        let initialOptions = (node.props["options"]?.arrayValue ?? []).compactMap { $0.objectValue?["value"]?.stringValue }
+        let initialValue = node.props["value"]?.stringValue ?? initialOptions.first ?? ""
+        _selection = State(initialValue: initialValue)
+    }
+
+    var body: some View {
+        let label = node.props["label"]?.stringValue ?? ""
+        let externalValue = node.props["value"]?.stringValue ?? options.first?.value ?? ""
+        let handlerId = node.props["onChange"]?.stringValue
+
+        let binding = Binding<String>(
+            get: { selection },
+            set: { newValue in
+                guard newValue != selection else { return }
+                selection = newValue
+                if let handlerId {
+                    onEvent(
+                        UiEvent(
+                            instanceId: instanceId,
+                            revision: revision,
+                            nodeId: node.id,
+                            eventType: .change,
+                            handlerId: handlerId,
+                            payload: UiEventPayload(value: .string(newValue))
+                        )
+                    )
+                }
+            }
+        )
+
+        Picker(label, selection: binding) {
+            ForEach(options) { opt in
+                Text(opt.label).tag(opt.value)
+            }
+        }
+        .onChange(of: externalValue) { _, newValue in
+            if newValue != selection {
+                selection = newValue
+            }
+        }
+    }
+}
+
+private struct SmushSliderView: View {
+    let node: UiNode
+    let instanceId: String
+    let revision: Int
+    let onEvent: @Sendable (UiEvent) -> Void
+
+    @State private var draftValue: Double
+
+    init(
+        node: UiNode,
+        instanceId: String,
+        revision: Int,
+        onEvent: @escaping @Sendable (UiEvent) -> Void
+    ) {
+        self.node = node
+        self.instanceId = instanceId
+        self.revision = revision
+        self.onEvent = onEvent
+        _draftValue = State(initialValue: node.props["value"]?.doubleValue ?? 0)
+    }
+
+    var body: some View {
+        let minVal = node.props["min"]?.doubleValue ?? 0
+        let rawMax = node.props["max"]?.doubleValue ?? 1
+        let maxVal = rawMax > minVal ? rawMax : minVal + 1
+        let stepVal = node.props["step"]?.doubleValue
+        let label = node.props["label"]?.stringValue
+        let externalValue = min(max(node.props["value"]?.doubleValue ?? minVal, minVal), maxVal)
+        let handlerId = node.props["onChange"]?.stringValue
+
+        let binding = Binding<Double>(
+            get: { min(max(draftValue, minVal), maxVal) },
+            set: { newValue in
+                let clamped = min(max(newValue, minVal), maxVal)
+                guard clamped != draftValue else { return }
+                draftValue = clamped
+                if let handlerId {
+                    onEvent(
+                        UiEvent(
+                            instanceId: instanceId,
+                            revision: revision,
+                            nodeId: node.id,
+                            eventType: .change,
+                            handlerId: handlerId,
+                            payload: UiEventPayload(value: .number(clamped))
+                        )
+                    )
+                }
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            if let label, !label.isEmpty {
+                Text(label)
+                    .font(.caption)
+            }
+            if let stepVal, stepVal > 0 {
+                Slider(value: binding, in: minVal...maxVal, step: stepVal) {
+                    Text(label ?? "Slider")
+                }
+            } else {
+                Slider(value: binding, in: minVal...maxVal) {
+                    Text(label ?? "Slider")
+                }
+            }
+        }
+        .onChange(of: externalValue) { _, newValue in
+            if newValue != draftValue {
+                draftValue = newValue
+            }
+        }
+    }
+}
+
+private struct SmushModalView: View {
+    let node: UiNode
+    let instanceId: String
+    let revision: Int
+    let assetsBaseURL: URL?
+    let onEvent: @Sendable (UiEvent) -> Void
+
+    @State private var isPresented: Bool
+
+    init(
+        node: UiNode,
+        instanceId: String,
+        revision: Int,
+        assetsBaseURL: URL?,
+        onEvent: @escaping @Sendable (UiEvent) -> Void
+    ) {
+        self.node = node
+        self.instanceId = instanceId
+        self.revision = revision
+        self.assetsBaseURL = assetsBaseURL
+        self.onEvent = onEvent
+        _isPresented = State(initialValue: node.props["open"]?.boolValue ?? false)
+    }
+
+    var body: some View {
+        let open = node.props["open"]?.boolValue ?? false
+        let title = node.props["title"]?.stringValue ?? ""
+        let onDismissHandler = node.props["onDismiss"]?.stringValue
+
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: open) { _, newValue in
+                if newValue != isPresented {
+                    isPresented = newValue
+                }
+            }
+            .sheet(isPresented: $isPresented, onDismiss: {
+                if let onDismissHandler, open {
+                    onEvent(
+                        UiEvent(
+                            instanceId: instanceId,
+                            revision: revision,
+                            nodeId: node.id,
+                            eventType: .dismiss,
+                            handlerId: onDismissHandler
+                        )
+                    )
+                }
+            }) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(node.children) { child in
+                                UiNodeView(
+                                    node: child,
+                                    instanceId: instanceId,
+                                    revision: revision,
+                                    assetsBaseURL: assetsBaseURL,
+                                    onEvent: onEvent
+                                )
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    }
+                    .navigationTitle(title)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") {
+                                isPresented = false
+                            }
+                        }
+                    }
                 }
             }
     }
@@ -515,11 +916,15 @@ private struct CommonNodeModifier: ViewModifier {
             let weight = resolveFontWeight(style["fontWeight"]?.stringValue)
             let textAlign = resolveTextAlignment(style["textAlign"]?.stringValue)
             let opacity = style["opacity"]?.doubleValue
+            let align = style["align"]?.stringValue
+            let flex = style["flex"]?.doubleValue
 
             view
                 .modifier(OptionalForegroundModifier(color: fg))
                 .modifier(OptionalFontModifier(font: font, weight: weight))
                 .modifier(OptionalTextAlignModifier(alignment: textAlign))
+                .modifier(OptionalAlignModifier(align: align))
+                .modifier(OptionalFlexModifier(flex: flex))
                 .modifier(OptionalPaddingModifier(all: pad, horizontal: padH, vertical: padV))
                 .modifier(OptionalBackgroundModifier(color: bg, cornerRadius: radius))
                 .modifier(OptionalOpacityModifier(opacity: opacity))
@@ -605,6 +1010,33 @@ private struct OptionalTextAlignModifier: ViewModifier {
     let alignment: TextAlignment?
     @ViewBuilder func body(content: Content) -> some View {
         if let alignment { content.multilineTextAlignment(alignment) } else { content }
+    }
+}
+
+private struct OptionalAlignModifier: ViewModifier {
+    let align: String?
+    @ViewBuilder func body(content: Content) -> some View {
+        switch align {
+        case "stretch":
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        case "center":
+            content.frame(maxWidth: .infinity, alignment: .center)
+        case "trailing":
+            content.frame(maxWidth: .infinity, alignment: .trailing)
+        default:
+            content
+        }
+    }
+}
+
+private struct OptionalFlexModifier: ViewModifier {
+    let flex: Double?
+    @ViewBuilder func body(content: Content) -> some View {
+        if let flex, flex > 0 {
+            content.layoutPriority(flex)
+        } else {
+            content
+        }
     }
 }
 

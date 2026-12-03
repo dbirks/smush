@@ -20,7 +20,7 @@ public actor CapabilityBroker {
             generation: Int = 1,
             platform: String = Self.defaultPlatform,
             screenClass: String = Self.defaultScreenClass,
-            grantedCapabilities: Set<String> = ["storage", "haptics", "log", "device"]
+            grantedCapabilities: Set<String> = ["storage.local", "haptics", "log", "device"]
         ) {
             self.appId = appId
             self.deviceId = deviceId
@@ -42,11 +42,9 @@ public actor CapabilityBroker {
 
         public static var defaultScreenClass: String {
             #if os(watchOS)
-            return "watch-compact"
-            #elseif os(iOS)
-            return "phone"
+            return "compact"
             #else
-            return "desktop"
+            return "regular"
             #endif
         }
     }
@@ -67,12 +65,17 @@ public actor CapabilityBroker {
         }
     }
 
-    private let baseDirectory: URL
-    private let maxStorageBytes: Int
+    public let baseDirectory: URL
+    public let maxStorageBytes: Int
+    private var databases: [String: AppStorageDB] = [:]
     private var logRing: [LogEntry] = []
     private let maxLogEntries = 200
 
-    public init(baseDirectory: URL? = nil, maxStorageBytes: Int = 1024 * 1024) {
+    public init(
+        baseDirectory: URL? = nil,
+        profile: TreeProfile = .watch,
+        maxStorageBytes: Int? = nil
+    ) {
         if let baseDirectory {
             self.baseDirectory = baseDirectory
         } else {
@@ -80,7 +83,7 @@ public actor CapabilityBroker {
                 ?? FileManager.default.temporaryDirectory
             self.baseDirectory = support.appendingPathComponent("Smush", isDirectory: true)
         }
-        self.maxStorageBytes = maxStorageBytes
+        self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
     }
 
     public func recentLogs() -> [LogEntry] {
@@ -94,30 +97,76 @@ public actor CapabilityBroker {
         }
     }
 
+    public func storageUsageBytes(appId: String) throws -> Int {
+        guard isSafeAppId(appId) else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
+        }
+        let db = try openDatabase(for: appId)
+        return try db.totalStoredBytes()
+    }
+
+    public func wipeStorage(appId: String) throws {
+        guard isSafeAppId(appId) else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
+        }
+        if let db = databases.removeValue(forKey: appId) {
+            db.close()
+        }
+        let appDir = appDirectory(for: appId)
+        if FileManager.default.fileExists(atPath: appDir.path) {
+            try FileManager.default.removeItem(at: appDir)
+        }
+    }
+
+    public func wipeAllStorage() throws {
+        for db in databases.values {
+            db.close()
+        }
+        databases.removeAll()
+        let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
+        if FileManager.default.fileExists(atPath: appsRoot.path) {
+            try FileManager.default.removeItem(at: appsRoot)
+        }
+    }
+
     public func handle(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
         switch request.method {
         case "log.debug", "log.info", "log.warn", "log.error":
             return handleLog(request, context: context)
 
         case "device.info":
+            let locale = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
             return .success(
                 requestId: request.requestId,
                 result: .object([
                     "platform": .string(context.platform),
                     "screenClass": .string(context.screenClass),
-                    "runtimeVersion": .string("1.0.0")
+                    "runtimeVersion": .string("1.0.0"),
+                    "sdkVersion": .string("1.0.0"),
+                    "locale": .string(locale.isEmpty ? "en-US" : locale)
                 ])
             )
 
-        case "storage.get", "storage.set", "storage.delete", "storage.keys":
-            guard isGranted(method: request.method, namespace: "storage", context: context) else {
-                return denied(request.requestId, method: request.method)
+        case "device.capabilities":
+            return .success(
+                requestId: request.requestId,
+                result: .object([
+                    "targets": .array([.string("watchos"), .string("ios"), .string("android"), .string("preview")]),
+                    "protocolVersion": .number(1),
+                    "runtimeVersion": .string("1.0.0"),
+                    "sdkVersion": .string("1.0.0")
+                ])
+            )
+
+        case "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction":
+            guard isStorageGranted(context: context) else {
+                return denied(request.requestId, grant: "storage.local")
             }
             return handleStorage(request, context: context)
 
         case "haptics.play":
-            guard isGranted(method: request.method, namespace: "haptics", context: context) else {
-                return denied(request.requestId, method: request.method)
+            guard isGranted(method: request.method, grants: ["haptics"], context: context) else {
+                return denied(request.requestId, grant: "haptics")
             }
             return await handleHaptics(request)
 
@@ -133,16 +182,24 @@ public actor CapabilityBroker {
         }
     }
 
-    private func isGranted(method: String, namespace: String, context: AppContext) -> Bool {
-        context.grantedCapabilities.contains(method) || context.grantedCapabilities.contains(namespace)
+    private func isStorageGranted(context: AppContext) -> Bool {
+        context.grantedCapabilities.contains("storage.local")
+            || context.grantedCapabilities.contains("storage")
     }
 
-    private func denied(_ requestId: String, method: String) -> BridgeResponse {
+    private func isGranted(method: String, grants: [String], context: AppContext) -> Bool {
+        if context.grantedCapabilities.contains(method) {
+            return true
+        }
+        return grants.contains { context.grantedCapabilities.contains($0) }
+    }
+
+    private func denied(_ requestId: String, grant: String) -> BridgeResponse {
         .failure(
             requestId: requestId,
             error: SmushError(
                 code: .DENIED,
-                message: "Capability '\(method)' is not granted",
+                message: "grant \(grant) is not granted to this app",
                 retryable: false
             )
         )
@@ -150,61 +207,128 @@ public actor CapabilityBroker {
 
     private func handleLog(_ request: BridgeRequest, context: AppContext) -> BridgeResponse {
         let level = String(request.method.dropFirst("log.".count))
-        let message = request.args["message"]?.stringValue ?? ""
+        guard let message = request.args["message"]?.stringValue,
+              !message.isEmpty,
+              message.utf8.count <= 4096 else {
+            return invalidArg(request.requestId, "Missing or invalid log message")
+        }
         appendHostLog(appId: context.appId, level: level, message: message)
-        return .success(requestId: request.requestId, result: .bool(true))
+        return .success(requestId: request.requestId, result: .object(["accepted": .bool(true)]))
     }
 
     private func handleStorage(_ request: BridgeRequest, context: AppContext) -> BridgeResponse {
         guard isSafeAppId(context.appId) else {
-            return .failure(
-                requestId: request.requestId,
-                error: SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
-            )
+            return invalidArg(request.requestId, "Invalid appId for storage")
         }
 
-        let kvURL = baseDirectory
-            .appendingPathComponent("apps", isDirectory: true)
-            .appendingPathComponent(context.appId, isDirectory: true)
-            .appendingPathComponent("kv.json", isDirectory: false)
-
         do {
-            var store = try loadKV(at: kvURL)
+            let db = try openDatabase(for: context.appId)
 
             switch request.method {
             case "storage.get":
-                guard let key = request.args["key"]?.stringValue, !key.isEmpty else {
-                    return invalidArg(request.requestId, "Missing string key")
+                guard let key = request.args["key"]?.stringValue, isValidStorageKey(key) else {
+                    return invalidArg(request.requestId, "Invalid or missing storage key")
                 }
-                return .success(requestId: request.requestId, result: store[key] ?? .null)
+                if let value = try db.get(key: key) {
+                    return .success(
+                        requestId: request.requestId,
+                        result: .object(["found": .bool(true), "value": value])
+                    )
+                }
+                return .success(
+                    requestId: request.requestId,
+                    result: .object(["found": .bool(false)])
+                )
 
             case "storage.set":
-                guard let key = request.args["key"]?.stringValue, !key.isEmpty else {
-                    return invalidArg(request.requestId, "Missing string key")
+                guard let key = request.args["key"]?.stringValue, isValidStorageKey(key) else {
+                    return invalidArg(request.requestId, "Invalid or missing storage key")
                 }
-                let value = request.args["value"] ?? .null
-                store[key] = value
-                try saveKV(store, to: kvURL)
-                return .success(requestId: request.requestId, result: .bool(true))
+                guard let value = request.args["value"] else {
+                    return invalidArg(request.requestId, "Missing storage value")
+                }
+                let sizeBytes = try db.set(key: key, value: value)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "applied": .bool(true),
+                        "sizeBytes": .number(Double(sizeBytes))
+                    ])
+                )
 
             case "storage.delete":
-                guard let key = request.args["key"]?.stringValue, !key.isEmpty else {
-                    return invalidArg(request.requestId, "Missing string key")
+                guard let key = request.args["key"]?.stringValue, isValidStorageKey(key) else {
+                    return invalidArg(request.requestId, "Invalid or missing storage key")
                 }
-                let existed = store.removeValue(forKey: key) != nil
-                try saveKV(store, to: kvURL)
-                return .success(requestId: request.requestId, result: .bool(existed))
+                let deleted = try db.delete(key: key)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object(["deleted": .bool(deleted)])
+                )
 
             case "storage.keys":
                 let prefix = request.args["prefix"]?.stringValue
-                let keys = store.keys
-                    .filter { key in
-                        if let prefix { return key.hasPrefix(prefix) }
-                        return true
+                if let prefix, !isValidStoragePrefix(prefix) {
+                    return invalidArg(request.requestId, "Invalid storage key prefix")
+                }
+                let limit: Int
+                if let rawLimit = request.args["limit"] {
+                    guard let intLimit = rawLimit.intValue, (1...1000).contains(intLimit) else {
+                        return invalidArg(request.requestId, "limit must be an integer in 1..1000")
                     }
-                    .sorted()
-                    .map { JSONValue.string($0) }
-                return .success(requestId: request.requestId, result: .array(keys))
+                    limit = intLimit
+                } else {
+                    limit = 1000
+                }
+                let cursor = request.args["cursor"]?.stringValue
+                if let cursor, cursor.count > 256 {
+                    return invalidArg(request.requestId, "cursor exceeds 256 characters")
+                }
+
+                let page = try db.keys(prefix: prefix, limit: limit, cursor: cursor)
+                var resultObj: [String: JSONValue] = [
+                    "keys": .array(page.keys.map { .string($0) }),
+                    "truncated": .bool(page.truncated)
+                ]
+                if let nextCursor = page.nextCursor {
+                    resultObj["cursor"] = .string(nextCursor)
+                }
+                return .success(requestId: request.requestId, result: .object(resultObj))
+
+            case "storage.transaction":
+                guard let rawOps = request.args["ops"]?.arrayValue,
+                      (1...100).contains(rawOps.count) else {
+                    return invalidArg(request.requestId, "ops must be an array of 1..100 operations")
+                }
+                var parsedOps: [AppStorageDB.TransactionOp] = []
+                parsedOps.reserveCapacity(rawOps.count)
+                for item in rawOps {
+                    guard let obj = item.objectValue,
+                          let opKind = obj["op"]?.stringValue,
+                          let key = obj["key"]?.stringValue,
+                          isValidStorageKey(key) else {
+                        return invalidArg(request.requestId, "Invalid operation in storage.transaction")
+                    }
+                    switch opKind {
+                    case "set":
+                        guard let value = obj["value"] else {
+                            return invalidArg(request.requestId, "Missing value for set operation")
+                        }
+                        parsedOps.append(.set(key: key, value: value))
+                    case "delete":
+                        parsedOps.append(.delete(key: key))
+                    default:
+                        return invalidArg(request.requestId, "Unsupported transaction op: \(opKind)")
+                    }
+                }
+                try db.applyTransaction(ops: parsedOps)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "applied": .bool(true),
+                        "count": .number(Double(parsedOps.count))
+                    ])
+                )
 
             default:
                 return .failure(
@@ -222,62 +346,60 @@ public actor CapabilityBroker {
         }
     }
 
-    private func loadKV(at url: URL) throws -> [String: JSONValue] {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return [:]
+    private func openDatabase(for appId: String) throws -> AppStorageDB {
+        if let existing = databases[appId] {
+            return existing
         }
-        let data = try Data(contentsOf: url)
-        if data.isEmpty { return [:] }
-        return try JSONDecoder().decode([String: JSONValue].self, from: data)
+        let dbURL = appDirectory(for: appId).appendingPathComponent("storage.sqlite", isDirectory: false)
+        let db = try AppStorageDB(dbURL: dbURL, maxStorageBytes: maxStorageBytes)
+        databases[appId] = db
+        return db
     }
 
-    private func saveKV(_ dict: [String: JSONValue], to url: URL) throws {
-        let data = try JSONEncoder().encode(dict)
-        if data.count > maxStorageBytes {
-            throw SmushError(code: .QUOTA, message: "App storage quota exceeded")
-        }
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try data.write(to: url, options: .atomic)
+    private func appDirectory(for appId: String) -> URL {
+        baseDirectory
+            .appendingPathComponent("apps", isDirectory: true)
+            .appendingPathComponent(appId, isDirectory: true)
     }
 
     private func handleHaptics(_ request: BridgeRequest) async -> BridgeResponse {
-        let style = request.args["style"]?.stringValue ?? "click"
-        await Self.triggerHaptic(style: style)
-        return .success(requestId: request.requestId, result: .bool(true))
+        let pattern = request.args["pattern"]?.stringValue
+            ?? request.args["style"]?.stringValue
+            ?? "click"
+        await Self.triggerHaptic(pattern: pattern)
+        return .success(requestId: request.requestId, result: .object(["played": .bool(true)]))
     }
 
     @MainActor
-    private static func triggerHaptic(style: String) {
+    private static func triggerHaptic(pattern: String) {
         #if os(watchOS)
         let type: WKHapticType
-        switch style {
+        switch pattern {
         case "success": type = .success
         case "failure": type = .failure
-        case "warning", "heavy": type = .notification
-        case "light": type = .directionUp
+        case "warning": type = .notification
+        case "start": type = .start
+        case "stop": type = .stop
         default: type = .click
         }
         WKInterfaceDevice.current().play(type)
         #elseif os(iOS)
-        switch style {
+        switch pattern {
         case "success":
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         case "failure":
             UINotificationFeedbackGenerator().notificationOccurred(.error)
         case "warning":
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        case "light":
+        case "start":
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        case "heavy":
+        case "stop":
             UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         default:
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
         #else
-        _ = style
+        _ = pattern
         #endif
     }
 
@@ -289,5 +411,18 @@ public actor CapabilityBroker {
         guard !appId.isEmpty, appId.count <= 128, !appId.contains("..") else { return false }
         guard let range = appId.range(of: "^[a-zA-Z0-9._-]+$", options: .regularExpression) else { return false }
         return range == appId.startIndex..<appId.endIndex
+    }
+
+    private func isValidStorageKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.count <= 256 else { return false }
+        guard let range = key.range(of: "^[A-Za-z0-9_.:-]+$", options: .regularExpression) else { return false }
+        return range == key.startIndex..<key.endIndex
+    }
+
+    private func isValidStoragePrefix(_ prefix: String) -> Bool {
+        guard prefix.count <= 256 else { return false }
+        if prefix.isEmpty { return true }
+        guard let range = prefix.range(of: "^[A-Za-z0-9_.:-]+$", options: .regularExpression) else { return false }
+        return range == prefix.startIndex..<prefix.endIndex
     }
 }

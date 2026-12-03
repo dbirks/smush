@@ -7,6 +7,7 @@ public enum ReleaseCacheError: Error, LocalizedError, Sendable, Equatable {
     case invalidAssetPath(String)
     case generationAlreadyFailed(Int)
     case downgradeRejected(candidate: Int, highestSeen: Int)
+    case staleSequence(candidate: Int, highestSeen: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ public enum ReleaseCacheError: Error, LocalizedError, Sendable, Equatable {
             return "Generation \(gen) previously failed boot and is blocked"
         case .downgradeRejected(let candidate, let highest):
             return "Generation \(candidate) rejected as downgrade below \(highest)"
+        case .staleSequence(let candidate, let highest):
+            return "Deployment sequence \(candidate) rejected as stale below \(highest)"
         }
     }
 }
@@ -28,11 +31,32 @@ public struct CachedRelease: Sendable, Equatable {
     public let manifest: ReleaseManifest
     public let entrySource: String
     public let generationDir: URL
+    public let assetsDir: URL
+    public let appUuid: String?
+    public let displayName: String?
+    public let isLauncher: Bool
+    public let grantedCapabilities: [String]
+    public let deploymentSequence: Int?
 
-    public init(manifest: ReleaseManifest, entrySource: String, generationDir: URL) {
+    public init(
+        manifest: ReleaseManifest,
+        entrySource: String,
+        generationDir: URL,
+        appUuid: String? = nil,
+        displayName: String? = nil,
+        isLauncher: Bool = false,
+        grantedCapabilities: [String] = [],
+        deploymentSequence: Int? = nil
+    ) {
         self.manifest = manifest
         self.entrySource = entrySource
         self.generationDir = generationDir
+        self.assetsDir = generationDir.appendingPathComponent("assets", isDirectory: true)
+        self.appUuid = appUuid ?? manifest.appUuid
+        self.displayName = displayName ?? manifest.displayName
+        self.isLauncher = isLauncher
+        self.grantedCapabilities = grantedCapabilities
+        self.deploymentSequence = deploymentSequence
     }
 }
 
@@ -52,24 +76,106 @@ public actor ReleaseCache {
     }
 
     public struct AppReleaseState: Codable, Sendable, Equatable {
+        public var appUuid: String?
+        public var displayName: String?
+        public var isLauncher: Bool
+        public var highestSeenSequence: Int
+        public var activeDeploymentSequence: Int?
+        public var grantedCapabilities: [String]
         public var currentGeneration: Int?
         public var previousGeneration: Int?
         public var highestSeenGeneration: Int
         public var failedGenerations: [Int: String]
         public var bootAttempt: BootAttempt?
 
+        enum CodingKeys: String, CodingKey {
+            case appUuid
+            case displayName
+            case isLauncher
+            case highestSeenSequence
+            case activeDeploymentSequence
+            case grantedCapabilities
+            case currentGeneration
+            case previousGeneration
+            case highestSeenGeneration
+            case failedGenerations
+            case bootAttempt
+        }
+
         public init(
+            appUuid: String? = nil,
+            displayName: String? = nil,
+            isLauncher: Bool = false,
+            highestSeenSequence: Int = 0,
+            activeDeploymentSequence: Int? = nil,
+            grantedCapabilities: [String] = [],
             currentGeneration: Int? = nil,
             previousGeneration: Int? = nil,
             highestSeenGeneration: Int = 0,
             failedGenerations: [Int: String] = [:],
             bootAttempt: BootAttempt? = nil
         ) {
+            self.appUuid = appUuid
+            self.displayName = displayName
+            self.isLauncher = isLauncher
+            self.highestSeenSequence = highestSeenSequence
+            self.activeDeploymentSequence = activeDeploymentSequence
+            self.grantedCapabilities = grantedCapabilities
             self.currentGeneration = currentGeneration
             self.previousGeneration = previousGeneration
             self.highestSeenGeneration = highestSeenGeneration
             self.failedGenerations = failedGenerations
             self.bootAttempt = bootAttempt
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.appUuid = try c.decodeIfPresent(String.self, forKey: .appUuid)
+            self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+            self.isLauncher = try c.decodeIfPresent(Bool.self, forKey: .isLauncher) ?? false
+            self.highestSeenSequence = try c.decodeIfPresent(Int.self, forKey: .highestSeenSequence) ?? 0
+            self.activeDeploymentSequence = try c.decodeIfPresent(Int.self, forKey: .activeDeploymentSequence)
+            self.grantedCapabilities = try c.decodeIfPresent([String].self, forKey: .grantedCapabilities) ?? []
+            self.currentGeneration = try c.decodeIfPresent(Int.self, forKey: .currentGeneration)
+            self.previousGeneration = try c.decodeIfPresent(Int.self, forKey: .previousGeneration)
+            self.highestSeenGeneration = try c.decodeIfPresent(Int.self, forKey: .highestSeenGeneration) ?? 0
+            self.failedGenerations = try c.decodeIfPresent([Int: String].self, forKey: .failedGenerations) ?? [:]
+            self.bootAttempt = try c.decodeIfPresent(BootAttempt.self, forKey: .bootAttempt)
+        }
+    }
+
+    public struct CachedAppSummary: Sendable, Equatable, Identifiable {
+        public var id: String { appId }
+        public let appId: String
+        public let appUuid: String?
+        public let displayName: String
+        public let isLauncher: Bool
+        public let currentGeneration: Int?
+        public let previousGeneration: Int?
+        public let highestSeenSequence: Int
+        public let activeDeploymentSequence: Int?
+        public let lastFailure: String?
+    }
+
+    public enum BootReportOutcome: Sendable, Equatable {
+        case none
+        case healthy(CachedRelease)
+        case rolledBack(failedGeneration: Int, reason: String, fallback: CachedRelease)
+        case failed(failedGeneration: Int, reason: String)
+    }
+
+    public struct BootReport: Sendable, Equatable {
+        public let outcome: BootReportOutcome
+
+        public var activeRelease: CachedRelease? {
+            switch outcome {
+            case .none, .failed:
+                return nil
+            case .healthy(let release):
+                return release
+            case .rolledBack(_, _, let fallback):
+                return fallback
+            }
         }
     }
 
@@ -102,6 +208,54 @@ public actor ReleaseCache {
         return entries.map(\.lastPathComponent).sorted()
     }
 
+    public func listAppSummaries() -> [CachedAppSummary] {
+        listCachedApps().compactMap { appId in
+            guard let appDir = try? validatedAppDirectory(appId),
+                  let state = try? loadState(in: appDir) else {
+                return nil
+            }
+            let manifestName: String? = state.currentGeneration.flatMap { gen in
+                try? loadRelease(appDir: appDir, generation: gen, state: state).manifest.displayName
+            }
+            let name = state.displayName ?? manifestName ?? appId
+            let lastFailure = state.failedGenerations
+                .sorted { $0.key > $1.key }
+                .first?
+                .value
+            return CachedAppSummary(
+                appId: appId,
+                appUuid: state.appUuid,
+                displayName: name,
+                isLauncher: state.isLauncher,
+                currentGeneration: state.currentGeneration,
+                previousGeneration: state.previousGeneration,
+                highestSeenSequence: state.highestSeenSequence,
+                activeDeploymentSequence: state.activeDeploymentSequence,
+                lastFailure: lastFailure
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.isLauncher != rhs.isLauncher {
+                return lhs.isLauncher && !rhs.isLauncher
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    public func wipeApp(appId: String) throws {
+        let appDir = try validatedAppDirectory(appId)
+        if FileManager.default.fileExists(atPath: appDir.path) {
+            try FileManager.default.removeItem(at: appDir)
+        }
+    }
+
+    public func wipeAll() throws {
+        let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
+        if FileManager.default.fileExists(atPath: appsRoot.path) {
+            try FileManager.default.removeItem(at: appsRoot)
+        }
+    }
+
     /// Stages into a temporary directory, verifies Ed25519 manifest signature and object SHA-256 digests,
     /// atomically moves into generations/<gen>/, and updates the pointer + boot-attempt journal.
     @discardableResult
@@ -110,7 +264,13 @@ public actor ReleaseCache {
         objects: [String: Data],
         trustedKeys: [String: Curve25519.Signing.PublicKey],
         expectedTarget: String? = nil,
-        allowSameOrLowerGeneration: Bool = false
+        allowSameOrLowerGeneration: Bool = false,
+        sequence: Int? = nil,
+        isRollback: Bool = false,
+        appUuid: String? = nil,
+        displayName: String? = nil,
+        isLauncher: Bool = false,
+        grantedCapabilities: [String]? = nil
     ) throws -> ReleaseManifest {
         let manifest = try ReleaseVerifier.verify(
             signedRelease: signedRelease,
@@ -122,10 +282,13 @@ public actor ReleaseCache {
         try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
 
         var state = try loadState(in: appDir)
-        if state.failedGenerations[manifest.generation] != nil {
+        if let sequence, sequence < state.highestSeenSequence {
+            throw ReleaseCacheError.staleSequence(candidate: sequence, highestSeen: state.highestSeenSequence)
+        }
+        if !isRollback, state.failedGenerations[manifest.generation] != nil {
             throw ReleaseCacheError.generationAlreadyFailed(manifest.generation)
         }
-        if !allowSameOrLowerGeneration && manifest.generation < state.highestSeenGeneration {
+        if !allowSameOrLowerGeneration && !isRollback && manifest.generation < state.highestSeenGeneration {
             throw ReleaseCacheError.downgradeRejected(
                 candidate: manifest.generation,
                 highestSeen: state.highestSeenGeneration
@@ -187,6 +350,20 @@ public actor ReleaseCache {
            state.bootAttempt?.status != .pending {
             state.previousGeneration = current
         }
+        state.appUuid = appUuid ?? manifest.appUuid
+        if let displayName, !displayName.isEmpty {
+            state.displayName = displayName
+        } else if let mName = manifest.displayName, !mName.isEmpty {
+            state.displayName = mName
+        }
+        state.isLauncher = isLauncher
+        if let sequence {
+            state.highestSeenSequence = max(state.highestSeenSequence, sequence)
+            state.activeDeploymentSequence = sequence
+        }
+        if let grantedCapabilities {
+            state.grantedCapabilities = grantedCapabilities
+        }
         state.currentGeneration = manifest.generation
         state.highestSeenGeneration = max(state.highestSeenGeneration, manifest.generation)
         state.bootAttempt = BootAttempt(
@@ -224,7 +401,7 @@ public actor ReleaseCache {
             try saveState(state, in: appDir)
         }
 
-        return try loadRelease(appDir: appDir, generation: gen)
+        return try loadRelease(appDir: appDir, generation: gen, state: state)
     }
 
     public func markCommitSucceeded(appId: String, generation: Int) throws {
@@ -256,7 +433,7 @@ public actor ReleaseCache {
         guard let fallbackGen = state.currentGeneration else {
             return nil
         }
-        return try loadRelease(appDir: appDir, generation: fallbackGen)
+        return try loadRelease(appDir: appDir, generation: fallbackGen, state: state)
     }
 
     @discardableResult
@@ -268,12 +445,9 @@ public actor ReleaseCache {
         state.previousGeneration = nil
         state.bootAttempt = nil
         try saveState(state, in: appDir)
-        return try loadRelease(appDir: appDir, generation: prev)
+        return try loadRelease(appDir: appDir, generation: prev, state: state)
     }
 
-    /// Boots `appId` into `instance` and enforces the 2-second boot-attempt watchdog:
-    /// if the candidate does not post a valid `ui.commit` within `bootTimeout`, or posts `fatal`,
-    /// marks it failed and falls back to `previousGeneration`.
     public func bootWithWatchdog(
         appId: String,
         into instance: AppInstance,
@@ -281,16 +455,37 @@ public actor ReleaseCache {
         deviceId: String = "local-device",
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout
     ) async throws -> CachedRelease? {
+        let report = try await bootWithWatchdogReport(
+            appId: appId,
+            into: instance,
+            profile: profile,
+            deviceId: deviceId,
+            bootTimeout: bootTimeout
+        )
+        return report.activeRelease
+    }
+
+    /// Boots `appId` into `instance` and enforces the 2-second boot-attempt watchdog:
+    /// if the candidate does not post a valid `ui.commit` within `bootTimeout`, or posts `fatal`,
+    /// marks it failed and falls back to `previousGeneration`.
+    public func bootWithWatchdogReport(
+        appId: String,
+        into instance: AppInstance,
+        profile: TreeProfile,
+        deviceId: String = "local-device",
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
+    ) async throws -> BootReport {
         guard let candidate = try beginBoot(appId: appId) else {
-            return nil
+            return BootReport(outcome: .none)
         }
 
         let generation = candidate.manifest.generation
+        let granted = resolvedCapabilities(for: candidate)
         let context = CapabilityBroker.AppContext(
             appId: appId,
             deviceId: deviceId,
             generation: generation,
-            grantedCapabilities: Set(candidate.manifest.requestedCapabilities)
+            grantedCapabilities: granted
         )
 
         enum BootOutcome: Sendable {
@@ -322,6 +517,7 @@ public actor ReleaseCache {
                             filename: "\(appId)@g\(generation).js",
                             context: context,
                             profile: profile,
+                            assetsBaseURL: candidate.assetsDir,
                             onFirstHealthyCommit: {
                                 box.resolve(.healthy)
                             },
@@ -346,7 +542,7 @@ public actor ReleaseCache {
         switch outcome {
         case .healthy:
             try markCommitSucceeded(appId: appId, generation: generation)
-            return candidate
+            return BootReport(outcome: .healthy(candidate))
 
         case .failed(let reason):
             await MainActor.run {
@@ -357,23 +553,31 @@ public actor ReleaseCache {
                     appId: appId,
                     deviceId: deviceId,
                     generation: fallback.manifest.generation,
-                    grantedCapabilities: Set(fallback.manifest.requestedCapabilities)
+                    grantedCapabilities: resolvedCapabilities(for: fallback)
                 )
                 await MainActor.run {
                     instance.load(
                         bundleSource: fallback.entrySource,
                         filename: "\(appId)@g\(fallback.manifest.generation).js",
                         context: fallbackContext,
-                        profile: profile
+                        profile: profile,
+                        assetsBaseURL: fallback.assetsDir
                     )
                 }
-                return fallback
+                return BootReport(outcome: .rolledBack(failedGeneration: generation, reason: reason, fallback: fallback))
             }
-            return nil
+            return BootReport(outcome: .failed(failedGeneration: generation, reason: reason))
         }
     }
 
-    private func loadRelease(appDir: URL, generation: Int) throws -> CachedRelease {
+    private func resolvedCapabilities(for release: CachedRelease) -> Set<String> {
+        if !release.grantedCapabilities.isEmpty {
+            return Set(release.grantedCapabilities)
+        }
+        return Set(release.manifest.requestedCapabilities)
+    }
+
+    private func loadRelease(appDir: URL, generation: Int, state: AppReleaseState? = nil) throws -> CachedRelease {
         let genDir = appDir
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
@@ -381,7 +585,16 @@ public actor ReleaseCache {
         let manifest = try JSONDecoder().decode(ReleaseManifest.self, from: manifestData)
         let entryData = try Data(contentsOf: genDir.appendingPathComponent("entry.js"))
         let entrySource = String(decoding: entryData, as: UTF8.self)
-        return CachedRelease(manifest: manifest, entrySource: entrySource, generationDir: genDir)
+        return CachedRelease(
+            manifest: manifest,
+            entrySource: entrySource,
+            generationDir: genDir,
+            appUuid: state?.appUuid ?? manifest.appUuid,
+            displayName: state?.displayName ?? manifest.displayName,
+            isLauncher: state?.isLauncher ?? false,
+            grantedCapabilities: state?.grantedCapabilities ?? [],
+            deploymentSequence: state?.activeDeploymentSequence
+        )
     }
 
     private func loadState(in appDir: URL) throws -> AppReleaseState {

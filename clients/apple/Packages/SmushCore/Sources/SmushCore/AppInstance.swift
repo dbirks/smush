@@ -17,6 +17,7 @@ public final class AppInstance: ObservableObject {
     @Published public private(set) var lastError: String?
     @Published public private(set) var memoryUsedBytes: Int = 0
     @Published public private(set) var firstCommitAt: Date?
+    @Published public private(set) var assetsBaseURL: URL?
 
     public let broker: CapabilityBroker
     private var engine: Engine?
@@ -27,6 +28,9 @@ public final class AppInstance: ObservableObject {
     private var onFatalError: (@MainActor @Sendable (String) -> Void)?
     private let maxLogEntries = 200
 
+    public var currentAppId: String? { currentContext?.appId }
+    public var currentGeneration: Int? { currentContext?.generation }
+
     public init(broker: CapabilityBroker = CapabilityBroker()) {
         self.broker = broker
     }
@@ -36,6 +40,7 @@ public final class AppInstance: ObservableObject {
         filename: String = "bundle.js",
         context: CapabilityBroker.AppContext,
         profile: TreeProfile,
+        assetsBaseURL: URL? = nil,
         limits: EngineLimits? = nil,
         onFirstHealthyCommit: (@MainActor @Sendable () -> Void)? = nil,
         onFatalError: (@MainActor @Sendable (String) -> Void)? = nil
@@ -46,6 +51,7 @@ public final class AppInstance: ObservableObject {
         self.runId = activeRunId
         self.currentContext = context
         self.currentProfile = profile
+        self.assetsBaseURL = assetsBaseURL
         self.tree = nil
         self.lastError = nil
         self.firstCommitAt = nil
@@ -127,6 +133,7 @@ public final class AppInstance: ObservableObject {
         }
         engine = nil
         currentContext = nil
+        assetsBaseURL = nil
         onFirstHealthyCommit = nil
         onFatalError = nil
         if case .idle = state {

@@ -1,0 +1,55 @@
+{
+  "protocol": 1,
+  "serverId": "srv-fixture-01",
+  "serverTime": "2026-12-03T00:00:00Z",
+  "trustRoot": [
+    {
+      "keyId": "SOf2RF7Qf0uxhi0DAzDVzQ",
+      "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "status": "active"
+    }
+  ],
+  "apps": [
+    {
+      "appUuid": "0a1b2c3d-0e0f-4111-8111-0d1e2f304152",
+      "appId": "com.example.idea-inbox",
+      "name": "Idea Inbox",
+      "isLauncher": true,
+      "deployment": {
+        "sequence": 7,
+        "desiredGeneration": 12,
+        "isRollback": false
+      },
+      "release": {
+        "manifest": "{\"appId\":\"com.example.idea-inbox\",\"appUuid\":\"0a1b2c3d-0e0f-4111-8111-0d1e2f304152\",\"assets\":[{\"bytes\":3072,\"hash\":\"sha256:5123f9598ee4a588d66733764e23fe85d5672a43d0585cadd72038a5765c5533\",\"path\":\"data/seed-notes.json\"},{\"bytes\":2048,\"hash\":\"sha256:05f64cbae8824f2b839081ff63410b5208b0e8ee413d4385e4890590fc53186a\",\"path\":\"icon.png\"}],\"backend\":{\"kind\":\"wasm-js\",\"object\":\"sha256:1e95434155e6cab4766aefbd61a785680e197b7bb66ae790adff97128b50234e\"},\"configSchema\":{\"properties\":{\"weekly\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Idea Inbox\",\"entryBytes\":102400,\"entryKind\":\"react\",\"entryObject\":\"sha256:72c2a89090e3b3f9287bfe1ed8963af9bccf82410a805bca6bf153554233b06d\",\"generation\":12,\"parentGeneration\":11,\"requestedCapabilities\":[\"storage.local\",\"voice.dictate\"],\"runtimeRange\":\"\\u003e=1.0.0 \\u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"sourceObject\":\"sha256:3a56dc75101361966a9fb280a20f930243fa240c5e4b0792a0a17fe10e9b231a\",\"storageSchemaVersion\":1,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
+        "signature": "euIr7lHSDYP4MD7XYRzpoRiB9EJeTQoC8FSA3mZGiM2vIJW04xV/8h9nOLX2/9vgCtcSZJzAHpq/dMSqWliYAg==",
+        "keyId": "SOf2RF7Qf0uxhi0DAzDVzQ",
+        "alg": "Ed25519"
+      },
+      "objects": [
+        {
+          "hash": "sha256:72c2a89090e3b3f9287bfe1ed8963af9bccf82410a805bca6bf153554233b06d",
+          "bytes": 102400,
+          "kind": "entry"
+        },
+        {
+          "hash": "sha256:5123f9598ee4a588d66733764e23fe85d5672a43d0585cadd72038a5765c5533",
+          "bytes": 3072,
+          "kind": "asset"
+        },
+        {
+          "hash": "sha256:05f64cbae8824f2b839081ff63410b5208b0e8ee413d4385e4890590fc53186a",
+          "bytes": 2048,
+          "kind": "asset"
+        },
+        {
+          "hash": "sha256:1e95434155e6cab4766aefbd61a785680e197b7bb66ae790adff97128b50234e",
+          "bytes": 4096,
+          "kind": "backend"
+        }
+      ]
+    }
+  ],
+  "grants": [],
+  "configVersion": 0
+}

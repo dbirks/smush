@@ -56,10 +56,21 @@ public enum ReleaseVerifier {
 
     public static func buildKeyMap(from trustKeys: [TrustKey]) throws -> [String: Curve25519.Signing.PublicKey] {
         var map: [String: Curve25519.Signing.PublicKey] = [:]
-        for key in trustKeys where key.status == "active" {
+        // Include both active and retired pinned keys so previously signed generations remain verifiable (A-03),
+        // while excluding explicitly revoked keys.
+        for key in trustKeys where key.status != "revoked" {
             map[key.keyId] = try publicKey(fromBase64: key.publicKey)
         }
         return map
+    }
+
+    /// Resolves trusted keys strictly from the pinned trust root established during pairing (A-03).
+    /// Never silently trusts new keys from sync responses once keys are pinned.
+    public static func pinnedKeyMap(pinned: [TrustKey]) throws -> [String: Curve25519.Signing.PublicKey] {
+        guard !pinned.isEmpty else {
+            return [:]
+        }
+        return try buildKeyMap(from: pinned)
     }
 
     /// Verifies the detached Ed25519 signature over the raw UTF-8 bytes of `signedRelease.manifest`
@@ -105,8 +116,14 @@ public enum ReleaseVerifier {
         guard manifest.uiProtocolVersion == 1 else {
             throw ReleaseVerificationError.invalidManifestFields("uiProtocolVersion must be 1")
         }
+        guard manifest.appId.count <= 128, matches(manifest.appId, pattern: "^[a-z0-9]+(\\.[a-z0-9-]+)+$") else {
+            throw ReleaseVerificationError.invalidManifestFields("invalid appId")
+        }
         guard manifest.generation >= 1 else {
             throw ReleaseVerificationError.invalidManifestFields("generation must be >= 1")
+        }
+        guard matches(manifest.entryObject, pattern: "^sha256:[0-9a-f]{64}$") else {
+            throw ReleaseVerificationError.invalidManifestFields("invalid entryObject hash")
         }
         guard manifest.entryBytes >= 1 && manifest.entryBytes <= 10_485_760 else {
             throw ReleaseVerificationError.invalidManifestFields("entryBytes out of bounds")
@@ -117,12 +134,43 @@ public enum ReleaseVerifier {
         guard !manifest.targets.isEmpty else {
             throw ReleaseVerificationError.invalidManifestFields("targets cannot be empty")
         }
+        guard manifest.assets.count <= 256 else {
+            throw ReleaseVerificationError.invalidManifestFields("too many assets")
+        }
+        for asset in manifest.assets {
+            guard asset.path.count <= 128,
+                  !asset.path.contains(".."),
+                  matches(asset.path, pattern: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$") else {
+                throw ReleaseVerificationError.invalidManifestFields("invalid asset path: \(asset.path)")
+            }
+            guard matches(asset.hash, pattern: "^sha256:[0-9a-f]{64}$") else {
+                throw ReleaseVerificationError.invalidManifestFields("invalid asset hash for \(asset.path)")
+            }
+            guard asset.bytes >= 0 && asset.bytes <= 10_485_760 else {
+                throw ReleaseVerificationError.invalidManifestFields("asset bytes out of bounds for \(asset.path)")
+            }
+        }
+        guard manifest.requestedCapabilities.count <= 64 else {
+            throw ReleaseVerificationError.invalidManifestFields("too many requestedCapabilities")
+        }
+        for cap in manifest.requestedCapabilities {
+            guard matches(cap, pattern: "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$") else {
+                throw ReleaseVerificationError.invalidManifestFields("invalid capability id: \(cap)")
+            }
+        }
         if let expectedTarget, !manifest.targets.contains(expectedTarget) {
             throw ReleaseVerificationError.incompatibleTarget(
                 expected: expectedTarget,
                 actual: manifest.targets
             )
         }
+    }
+
+    private static func matches(_ value: String, pattern: String) -> Bool {
+        guard let range = value.range(of: pattern, options: .regularExpression) else {
+            return false
+        }
+        return range == value.startIndex..<value.endIndex
     }
 
     public static func verifyObject(
