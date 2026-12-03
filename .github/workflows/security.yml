@@ -121,8 +121,10 @@ jobs:
           node-version: "26"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Fetch pinned QuickJS-NG source (license text check)
+        run: scripts/fetch-quickjs.sh
       - name: License audit (fails on copyleft or unknown)
-        run: node scripts/license-audit.mjs
+        run: node scripts/license-audit.mjs --require-engine-source
       - name: Generate SBOM (CycloneDX-ish)
         run: |
           set -euo pipefail
