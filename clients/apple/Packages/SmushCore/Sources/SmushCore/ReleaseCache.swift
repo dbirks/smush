@@ -130,6 +130,7 @@ public actor ReleaseCache {
         public var failedReleaseHashes: [Int: String]
         public var bootAttempt: BootAttempt?
         public var config: DeviceAppConfig?
+        public var generationConfigs: [Int: DeviceAppConfig]
 
         enum CodingKeys: String, CodingKey {
             case appUuid
@@ -145,6 +146,7 @@ public actor ReleaseCache {
             case failedReleaseHashes
             case bootAttempt
             case config
+            case generationConfigs
         }
 
         public init(
@@ -175,6 +177,7 @@ public actor ReleaseCache {
             self.failedReleaseHashes = failedReleaseHashes
             self.bootAttempt = bootAttempt
             self.config = config
+            self.generationConfigs = [:]
         }
 
         public init(from decoder: Decoder) throws {
@@ -192,6 +195,7 @@ public actor ReleaseCache {
             self.failedReleaseHashes = try c.decodeIfPresent([Int: String].self, forKey: .failedReleaseHashes) ?? [:]
             self.bootAttempt = try c.decodeIfPresent(BootAttempt.self, forKey: .bootAttempt)
             self.config = try c.decodeIfPresent(DeviceAppConfig.self, forKey: .config)
+            self.generationConfigs = try c.decodeIfPresent([Int: DeviceAppConfig].self, forKey: .generationConfigs) ?? [:]
         }
     }
 
@@ -253,7 +257,14 @@ public actor ReleaseCache {
 
     public func state(for appId: String) throws -> AppReleaseState {
         let appDir = try validatedAppDirectory(appId)
-        return try loadState(in: appDir)
+        var state = try loadState(in: appDir)
+        if !state.generationConfigs.isEmpty {
+            let configs = state.generationConfigs
+            state.config = state.currentGeneration.flatMap { configs[$0] }
+        } else if state.currentGeneration == nil {
+            state.config = nil
+        }
+        return state
     }
 
     /// Store only config compatible with the currently active release.
@@ -270,6 +281,7 @@ public actor ReleaseCache {
               let schema = manifest.configSchema,
               Self.configValue(.object(config.values), matches: schema) else { return }
         state.config = config
+        state.generationConfigs[generation] = config
         try saveState(state, in: appDir)
     }
 
@@ -514,6 +526,16 @@ public actor ReleaseCache {
         }
         if let grantedCapabilities {
             try saveGrants(grantedCapabilities, in: appDir)
+        }
+        // Preserve the active generation's config for rollback, including legacy state files.
+        if let current = state.currentGeneration, current != manifest.generation {
+            let previousConfig = state.generationConfigs.isEmpty ? state.config : state.generationConfigs[current]
+            if let previousConfig {
+                state.generationConfigs[current] = previousConfig
+                state.generationConfigs[manifest.generation] = previousConfig
+            } else {
+                state.generationConfigs.removeValue(forKey: manifest.generation)
+            }
         }
         state.currentGeneration = manifest.generation
         state.highestSeenGeneration = max(state.highestSeenGeneration, manifest.generation)

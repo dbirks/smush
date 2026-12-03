@@ -281,6 +281,9 @@ public actor SyncService {
                     grantedCapabilities: granted
                 )
 
+                // The staged manifest is now current; validate and persist before guest startup.
+                if let config = app.config { try? await releaseCache.updateConfig(config, for: app.appId) }
+
                 bootReport = try await releaseCache.bootWithWatchdogReport(
                     appId: app.appId,
                     into: appInstance,
@@ -387,7 +390,6 @@ public actor SyncService {
 
             switch report.outcome {
             case .healthy(let cached):
-                if let config = app.config { try? await releaseCache.updateConfig(config, for: app.appId) }
                 if let healthyAck = try? ackMachine.transition(
                     to: .healthy,
                     observedGeneration: cached.manifest.generation,
