@@ -20,8 +20,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
+    companion object { private val recovered = AtomicBoolean(false) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (recovered.compareAndSet(false, true)) HostRepository(this).recoverOnStartup()
         val safe = intent.getBooleanExtra("smush.safeMode", false)
         val demo = intent.getStringExtra("smush.demo")?.takeIf { it == "hello" || it == "counter" }
         setContent { MaterialTheme { Shell(safe, demo) } }
@@ -71,7 +73,7 @@ class MainActivity : ComponentActivity() {
                 "Sync" -> Column { Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }; Text(syncStatus) }
                 "Pair server" -> Pairing()
                 "Version" -> Text("Smush 0.1")
-                "Diagnostics" -> Text("Diagnostics: native host")
+                "Diagnostics" -> Text("Device key security: ${runCatching { DeviceKey.getOrCreate("smush.device").securityLevel }.getOrElse { "unavailable" }}")
                 else -> Text("Sync is not configured")
             }
         }

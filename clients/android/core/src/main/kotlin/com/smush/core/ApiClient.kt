@@ -13,6 +13,33 @@ class ApiException(val status: Int, val code: String, val state: String?, messag
 /** A client is bound to one HTTPS origin and one device key. */
 class ApiClient(private val base: String, private val key: KeyPair) {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build()
+    @Volatile private var clockOffsetSeconds = 0L
+    private fun updateClock(date: String?) {
+        if (date == null) return
+        val server = runCatching { java.time.ZonedDateTime.parse(date, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() }.getOrNull() ?: return
+        val offset = server - System.currentTimeMillis() / 1000
+        require(offset in -300..300) { "Server clock differs by more than five minutes" }
+        clockOffsetSeconds = offset
+    }
+    private fun execute(builder: Request.Builder, method: String, url: String, token: String?, proof: Boolean): okhttp3.Response {
+        fun send(nonce: String?): okhttp3.Response {
+            if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, System.currentTimeMillis() / 1000 + clockOffsetSeconds, nonce))
+            return client.newCall(builder.build()).execute()
+        }
+        val first = send(null)
+        try {
+            updateClock(first.header("Date"))
+            val nonce = first.header("DPoP-Nonce")
+            val code = if (first.code == 401 && nonce != null) runCatching {
+                Json.parseToJsonElement(first.peekBody(65536).string()).jsonObject["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content
+            }.getOrNull() else null
+            if (proof && !nonce.isNullOrBlank() && code.equals("use_dpop_nonce", ignoreCase = true)) {
+                first.close()
+                return send(nonce).also { response -> try { updateClock(response.header("Date")) } catch (e: Exception) { response.close(); throw e } }
+            }
+            return first
+        } catch (e: Exception) { first.close(); throw e }
+    }
     init {
         val uri = java.net.URI(base)
         require(uri.scheme == "https" && uri.host != null && uri.userInfo == null && uri.query == null && uri.fragment == null && (uri.path.isNullOrEmpty() || uri.path == "/"))
@@ -22,9 +49,8 @@ class ApiClient(private val base: String, private val key: KeyPair) {
         val method = if (body == null) "GET" else "POST"
         val builder = Request.Builder().url(url)
         if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-        if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token))
         if (token != null) builder.header("Authorization", "DPoP $token")
-        client.newCall(builder.build()).execute().use { response ->
+        execute(builder, method, url, token, proof).use { response ->
             val text = response.body.string()
             val json = Json.parseToJsonElement(text).jsonObject
             if (!response.isSuccessful) {
@@ -45,10 +71,8 @@ class ApiClient(private val base: String, private val key: KeyPair) {
         require(hash.matches(Regex("sha256:[0-9a-f]{64}")))
         require(expectedBytes in 0..100L * 1024 * 1024)
         val url = base.trimEnd('/') + "/api/v1/objects/" + hash
-        val request = Request.Builder().url(url)
-            .header("DPoP", Dpop.proof(key, "GET", url, accessToken))
-            .header("Authorization", "DPoP $accessToken").build()
-        client.newCall(request).execute().use { response ->
+        val request = Request.Builder().url(url).header("Authorization", "DPoP $accessToken")
+        execute(request, "GET", url, accessToken, true).use { response ->
             check(response.isSuccessful) { "Object download failed: ${response.code}" }
             val stream = response.body.byteStream()
             val output = java.io.ByteArrayOutputStream()

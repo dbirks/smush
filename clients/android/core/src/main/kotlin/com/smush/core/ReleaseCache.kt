@@ -7,7 +7,7 @@ import java.security.MessageDigest
 import kotlinx.serialization.json.Json
 
 /** Immutable release directories and atomically replaced pointer files. */
-class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis) {
+class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null) {
     init { Files.createDirectories(root) }
     private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let(Files::readString)
     private fun setPointer(name: String, value: String) {
@@ -48,6 +48,7 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
     }
     fun beginBoot(): Path {
         val candidate = requireNotNull(pointer("staged"))
+        verifyCached(candidate)
         setPointer("boot", "$candidate\n${clock()}")
         return root.resolve(candidate).resolve("bundle.js")
     }
@@ -56,7 +57,41 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         pointer("current")?.let { setPointer("last-good", it) }
         setPointer("current", parts[0]); Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
     }
-    fun current(): Path? = (pointer("current") ?: pointer("last-good"))?.let { root.resolve(it).resolve("bundle.js") }
+    private fun verifyCached(id: String): Path {
+        require(id.matches(Regex("[0-9a-f]{64}")))
+        val dir = root.resolve(id)
+        val releaseText = Files.readString(dir.resolve("release.json"))
+        val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseText.toByteArray()).joinToString("") { "%02x".format(it) }
+        require(id == releaseId)
+        val manifest = verifier.verify(Json.decodeFromString<SignedRelease>(releaseText))
+        require(manifest.schemaVersion == 1 && (appId == null || manifest.appUuid == appId) && "android" in manifest.targets)
+        fun checkFile(path: Path, expected: String, size: Long) {
+            require(Files.isRegularFile(path) && Files.size(path) == size)
+            val hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)).joinToString("") { "%02x".format(it) }
+            require(expected == "sha256:$hash")
+        }
+        val bundle = dir.resolve("bundle.js")
+        checkFile(bundle, manifest.entryObject, manifest.entryBytes)
+        require(manifest.assets.map { it.path }.distinct().size == manifest.assets.size)
+        manifest.assets.forEach {
+            require(it.path.isNotEmpty() && !it.path.startsWith("/") && !it.path.contains('\\') && it.path.split('/').none { part -> part.isEmpty() || part == "." || part == ".." })
+            checkFile(dir.resolve("assets").resolve(it.path), it.hash, it.bytes)
+        }
+        return bundle
+    }
+    fun current(): Path? {
+        for (name in listOf("current", "last-good")) {
+            val id = pointer(name) ?: continue
+            val verified = runCatching { verifyCached(id) }.getOrNull()
+            if (verified != null) return verified
+            Files.deleteIfExists(root.resolve(name))
+            if (id.matches(Regex("[0-9a-f]{64}"))) {
+                val dir = root.resolve(id)
+                if (Files.exists(dir)) Files.move(dir, root.resolve(".quarantine-$id-${clock()}"))
+            }
+        }
+        return null
+    }
     fun recover(): Path? {
         if (Files.exists(root.resolve("boot"))) { Files.delete(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged")) }
         return current()

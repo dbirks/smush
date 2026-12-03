@@ -25,6 +25,9 @@ class ReleaseVerifierTest {
         assertArrayEquals(asset, java.nio.file.Files.readAllBytes(bundlePath.parent.resolve("assets/img/a")))
         cache.ready()
         assertEquals(bundlePath, cache.recover())
+        java.nio.file.Files.writeString(bundlePath.parent.resolve("assets/img/a"), "corrupt")
+        assertNull(cache.current())
+        assertFalse(java.nio.file.Files.exists(bundlePath))
     }
     @Test fun verifiesBeforeParsingAndRejectsChanges() {
         val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()

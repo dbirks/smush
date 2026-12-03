@@ -15,13 +15,29 @@ class HostRepository(private val context: Context) {
     private val credentials = CredentialStore(context)
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache {
         val name = MessageDigest.getInstance("SHA-256").digest(app.toByteArray()).joinToString("") { "%02x".format(it) }
-        return ReleaseCache(context.filesDir.toPath().resolve("releases").resolve(name), verifier)
+        return ReleaseCache(context.filesDir.toPath().resolve("releases").resolve(name), verifier, appId = app)
+    }
+    private fun pinnedVerifier(): ReleaseVerifier {
+        val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
+        val keys = saved.getValue("credentials").jsonObject.getValue("trustRoot").jsonArray.associate {
+            val key = it.jsonObject
+            key.getValue("keyId").jsonPrimitive.content to Base64.getDecoder().decode(key.getValue("publicKey").jsonPrimitive.content)
+        }
+        require(keys.isNotEmpty())
+        return ReleaseVerifier(keys)
     }
     fun installed(): List<Pair<String, String>> = prefs.all.keys.filter { it.endsWith(".name") }.map { it.removeSuffix(".name").let { id -> id to (prefs.getString(it, id) ?: id) } }.sortedBy { it.second }
-    fun bundle(id: String): String? = cache(id, ReleaseVerifier(emptyMap())).current()?.toFile()?.readText()
+    fun recoverOnStartup() {
+        val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return
+        val root = context.filesDir.toPath().resolve("releases")
+        if (java.nio.file.Files.isDirectory(root)) java.nio.file.Files.list(root).use { dirs ->
+            dirs.filter { java.nio.file.Files.isDirectory(it) }.forEach { runCatching { ReleaseCache(it, verifier).recover() } }
+        }
+    }
+    fun bundle(id: String): String? = runCatching { cache(id, pinnedVerifier()).current()?.toFile()?.readText() }.getOrNull()
     fun asset(id: String, path: String): ByteArray? {
         if (path.isEmpty() || path.startsWith("/") || path.contains('\\') || path.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
-        val bundle = cache(id, ReleaseVerifier(emptyMap())).current() ?: return null
+        val bundle = runCatching { cache(id, pinnedVerifier()).current() }.getOrNull() ?: return null
         return bundle.parent.resolve("assets").resolve(path).toFile().takeIf { it.isFile }?.readBytes()
     }
     fun wipe(id: String) { AppStorage(context, id).use { it.wipe() } }
@@ -46,6 +62,7 @@ class HostRepository(private val context: Context) {
         require(keys.isNotEmpty()) { "Enrollment has no pinned trust root" }
         val verifier = ReleaseVerifier(keys)
         val response = authorized { api.sync(it) }
+        // Rotation hook: process authenticated trustRotations here once the sync contract supplies them.
         require(response.getValue("protocol").jsonPrimitive.int == 1)
         require(response.getValue("serverId") == initial.getValue("serverId")) { "Server identity changed" }
         for (item in response.getValue("apps").jsonArray) {
