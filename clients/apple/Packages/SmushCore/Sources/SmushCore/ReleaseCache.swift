@@ -65,29 +65,39 @@ private enum BootWatchdogOutcome: Sendable {
     case failed(String)
 }
 
-private actor BootResumeBox {
+private final class BootResumeBox: @unchecked Sendable {
+    private let lock = NSLock()
     private var result: BootWatchdogOutcome?
     private var continuation: CheckedContinuation<BootWatchdogOutcome, Never>?
 
     func attach(_ cont: CheckedContinuation<BootWatchdogOutcome, Never>) {
+        lock.lock()
         if let existing = result {
+            lock.unlock()
             cont.resume(returning: existing)
             return
         }
         continuation = cont
+        lock.unlock()
     }
 
     func resolve(_ value: BootWatchdogOutcome) {
-        guard result == nil else { return }
-        result = value
-        if let cont = continuation {
-            continuation = nil
-            cont.resume(returning: value)
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return
         }
+        result = value
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
     }
 
     var isResolved: Bool {
-        result != nil
+        lock.lock()
+        defer { lock.unlock() }
+        return result != nil
     }
 }
 
@@ -654,11 +664,9 @@ public actor ReleaseCache {
                 let box = BootResumeBox()
                 return await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
-                        Task {
-                            await box.attach(continuation)
-                        }
+                        box.attach(continuation)
                         Task { @MainActor in
-                            guard !(await box.isResolved) else { return }
+                            guard !box.isResolved else { return }
                             instance.load(
                                 bundleSource: candidate.entrySource,
                                 filename: "\(appId)@g\(generation).js",
@@ -666,16 +674,16 @@ public actor ReleaseCache {
                                 profile: profile,
                                 assetsBaseURL: candidate.assetsDir,
                                 onFirstHealthyCommit: {
-                                    Task { await box.resolve(.healthy) }
+                                    box.resolve(.healthy)
                                 },
                                 onFatalError: { reason in
-                                    Task { await box.resolve(.failed(reason)) }
+                                    box.resolve(.failed(reason))
                                 }
                             )
                         }
                     }
                 } onCancel: {
-                    Task { await box.resolve(.failed("Boot cancelled")) }
+                    box.resolve(.failed("Boot cancelled"))
                 }
             }
 
@@ -720,25 +728,117 @@ public actor ReleaseCache {
             ) {
                 let fallbackGranted = resolvedCapabilities(for: fallback)
                 await broker.setGrants(fallbackGranted, for: appId)
+                let fallbackGen = fallback.manifest.generation
                 let fallbackContext = CapabilityBroker.AppContext(
                     appId: appId,
                     deviceId: deviceId,
-                    generation: fallback.manifest.generation,
+                    generation: fallbackGen,
                     grantedCapabilities: fallbackGranted
                 )
                 await MainActor.run {
                     instance.load(
                         bundleSource: fallback.entrySource,
-                        filename: "\(appId)@g\(fallback.manifest.generation).js",
+                        filename: "\(appId)@g\(fallbackGen).js",
                         context: fallbackContext,
                         profile: profile,
-                        assetsBaseURL: fallback.assetsDir
+                        assetsBaseURL: fallback.assetsDir,
+                        onFirstHealthyCommit: {
+                            Task {
+                                try? await self.markCommitSucceeded(appId: appId, generation: fallbackGen)
+                            }
+                        }
                     )
                 }
                 return BootReport(outcome: .rolledBack(failedGeneration: generation, reason: reason, fallback: fallback))
             }
             return BootReport(outcome: .failed(failedGeneration: generation, reason: reason))
         }
+    }
+
+    /// Restores and verifies the currently cached active generation when staging/download of a newer
+    /// generation fails before activation, ensuring the running `AppInstance` stays on the verified release.
+    public func restoreActiveGenerationAfterStagingFailure(
+        appId: String,
+        failedGeneration: Int,
+        failureReason: String,
+        sequence: Int? = nil,
+        recordFailure: Bool = true,
+        into instance: AppInstance,
+        profile: TreeProfile,
+        deviceId: String = "local-device",
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
+    ) async throws -> CachedRelease? {
+        let appDir = try validatedAppDirectory(appId)
+        var state = try loadState(in: appDir)
+        guard let activeGen = state.currentGeneration, activeGen != failedGeneration else {
+            return nil
+        }
+
+        let expectedTarget = profile == .watch ? "watchos" : "ios"
+        let keys = try resolveTrustedKeys(trustedKeys)
+        let activeRelease: CachedRelease
+        do {
+            activeRelease = try verifyAndLoadRelease(
+                appDir: appDir,
+                appId: appId,
+                generation: activeGen,
+                state: state,
+                trustedKeys: keys,
+                expectedTarget: expectedTarget
+            )
+        } catch {
+            let integrityReason = "Integrity check failed on fallback generation \(activeGen): \(error.localizedDescription)"
+            try quarantineGeneration(appDir: appDir, generation: activeGen, reason: integrityReason, state: &state)
+            return nil
+        }
+
+        if recordFailure {
+            state.failedGenerations[failedGeneration] = failureReason
+            if let sequence {
+                state.highestSeenSequence = max(state.highestSeenSequence, sequence)
+            }
+            try saveState(state, in: appDir)
+        }
+
+        let granted = resolvedCapabilities(for: activeRelease)
+        let broker = await MainActor.run { instance.broker }
+        await broker.setGrants(granted, for: appId)
+
+        let isAlreadyRunning = await MainActor.run {
+            if case .running = instance.state,
+               instance.currentAppId == appId,
+               instance.currentGeneration == activeGen,
+               instance.tree != nil {
+                instance.updateGrantedCapabilities(granted)
+                return true
+            }
+            return false
+        }
+
+        if !isAlreadyRunning {
+            let context = CapabilityBroker.AppContext(
+                appId: appId,
+                deviceId: deviceId,
+                generation: activeGen,
+                grantedCapabilities: granted
+            )
+            await MainActor.run {
+                instance.load(
+                    bundleSource: activeRelease.entrySource,
+                    filename: "\(appId)@g\(activeGen).js",
+                    context: context,
+                    profile: profile,
+                    assetsBaseURL: activeRelease.assetsDir,
+                    onFirstHealthyCommit: {
+                        Task {
+                            try? await self.markCommitSucceeded(appId: appId, generation: activeGen)
+                        }
+                    }
+                )
+            }
+        }
+
+        return activeRelease
     }
 
     private func resolvedCapabilities(for release: CachedRelease) -> Set<String> {

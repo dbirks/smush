@@ -70,8 +70,10 @@ public actor SyncService {
 
     public func syncAll(
         instanceProvider: @MainActor @Sendable (String) -> AppInstance,
-        activeAppId: @MainActor @Sendable () -> String?
+        activeAppId: @MainActor @Sendable () -> String?,
+        bootTimeout: Duration? = nil
     ) async throws -> SyncReport {
+        let effectiveBootTimeout = bootTimeout ?? self.bootTimeout
         guard let deviceKey else {
             throw DeviceKeyError.persistenceUnavailable("Persistent device identity key is unavailable")
         }
@@ -156,6 +158,8 @@ public actor SyncService {
 
             var ackMachine = AckStateMachine(appUuid: app.appUuid, sequence: app.deployment.sequence)
             let observedBefore = existingState?.currentGeneration
+            var didVerifyManifest = false
+            var didStartActivating = false
 
             do {
                 let downloadingAck = try ackMachine.transition(
@@ -186,6 +190,7 @@ public actor SyncService {
                         "manifest generation \(manifest.generation) does not match desiredGeneration \(app.deployment.desiredGeneration)"
                     )
                 }
+                didVerifyManifest = true
 
                 // Download entry + verified asset objects only (skip backend objects).
                 var requiredHashes: [(hash: String, maxBytes: Int)] = [
@@ -219,6 +224,7 @@ public actor SyncService {
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
                 try await sendAck(activatingAck, deviceKey: deviceKey)
+                didStartActivating = true
 
                 try await releaseCache.stageAndActivate(
                     signedRelease: release,
@@ -239,7 +245,7 @@ public actor SyncService {
                     into: appInstance,
                     profile: profile,
                     deviceId: deviceId,
-                    bootTimeout: bootTimeout,
+                    bootTimeout: effectiveBootTimeout,
                     trustedKeys: trustedKeys
                 )
 
@@ -318,10 +324,65 @@ public actor SyncService {
                     ))
                 }
             } catch {
+                let reason = error.localizedDescription
+                let isAuthOrCancel = (error is CancellationError)
+                    || ((error as? APIClientError)?.isUnauthenticated == true)
+                let isPermanentFailure = Self.isPermanentActivationFailure(error)
+                let canRollbackToPrevious = didVerifyManifest
+                    && !isAuthOrCancel
+                    && (didStartActivating || isPermanentFailure)
+                    && observedBefore != nil
+                    && observedBefore != app.deployment.desiredGeneration
+
+                if canRollbackToPrevious,
+                   let restored = try? await releaseCache.restoreActiveGenerationAfterStagingFailure(
+                       appId: app.appId,
+                       failedGeneration: app.deployment.desiredGeneration,
+                       failureReason: reason,
+                       sequence: app.deployment.sequence,
+                       recordFailure: isPermanentFailure,
+                       into: appInstance,
+                       profile: profile,
+                       deviceId: deviceId,
+                       trustedKeys: trustedKeys
+                   ) {
+                    let currentlyActive = await activeAppId()
+                    if currentlyActive != nil && currentlyActive != app.appId {
+                        await MainActor.run {
+                            appInstance.sendLifecycle(.suspend)
+                        }
+                    }
+                    if let failedAck = try? ackMachine.transition(
+                        to: .failed,
+                        observedGeneration: observedBefore,
+                        detail: reason
+                    ) {
+                        try? await sendAck(failedAck, deviceKey: deviceKey)
+                    }
+                    if let rolledBackAck = try? ackMachine.transition(
+                        to: .rolledBack,
+                        observedGeneration: restored.manifest.generation,
+                        detail: "Rolled back locally to generation \(restored.manifest.generation): \(reason)"
+                    ) {
+                        try? await sendAck(rolledBackAck, deviceKey: deviceKey)
+                    }
+                    outcomes.append(SyncAppOutcome(
+                        appId: app.appId,
+                        appUuid: app.appUuid,
+                        sequence: app.deployment.sequence,
+                        status: .rolledBack(
+                            failedGeneration: app.deployment.desiredGeneration,
+                            activeGeneration: restored.manifest.generation,
+                            reason: reason
+                        )
+                    ))
+                    continue
+                }
+
                 if let failedAck = try? ackMachine.transition(
                     to: .failed,
                     observedGeneration: observedBefore,
-                    detail: error.localizedDescription
+                    detail: reason
                 ) {
                     try? await sendAck(failedAck, deviceKey: deviceKey)
                 }
@@ -329,7 +390,7 @@ public actor SyncService {
                     appId: app.appId,
                     appUuid: app.appUuid,
                     sequence: app.deployment.sequence,
-                    status: .failed(reason: error.localizedDescription)
+                    status: .failed(reason: reason)
                 ))
             }
         }
@@ -438,6 +499,24 @@ public actor SyncService {
                 ack: ack
             )
         }
+    }
+
+    private static func isPermanentActivationFailure(_ error: Error) -> Bool {
+        if error is ReleaseVerificationError || error is ReleaseCacheError {
+            return true
+        }
+        if let apiError = error as? APIClientError {
+            switch apiError {
+            case .objectHashMismatch, .responseTooLarge:
+                return true
+            case .httpError(let statusCode, _):
+                return statusCode == 404 || statusCode == 410 || statusCode == 422
+            case .invalidBaseURL, .insecureBaseURL, .untrustedServerCertificate,
+                 .clockSkewTooLarge, .unauthenticated:
+                return false
+            }
+        }
+        return false
     }
 
     private static func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String] {

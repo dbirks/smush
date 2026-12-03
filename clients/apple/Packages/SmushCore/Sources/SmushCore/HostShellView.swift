@@ -458,7 +458,7 @@ public final class SmushHostController: ObservableObject {
     }
 
     @discardableResult
-    public func performSync() async -> SyncReport? {
+    public func performSync(bootTimeout: Duration? = nil) async -> SyncReport? {
         guard !isSafeMode else {
             syncStatus = "Sync disabled in Safe Mode"
             return nil
@@ -492,7 +492,8 @@ public final class SmushHostController: ObservableObject {
                 },
                 activeAppId: { [weak self] in
                     self?.activeAppId
-                }
+                },
+                bootTimeout: bootTimeout
             )
             await refreshCachedApps()
             lastSyncAt = Date()

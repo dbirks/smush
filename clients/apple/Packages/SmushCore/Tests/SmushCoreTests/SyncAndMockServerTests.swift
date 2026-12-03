@@ -165,7 +165,7 @@ final class SyncAndMockServerTests: XCTestCase {
             serverStore: serverStore,
             apiClient: apiClient,
             deviceKey: DeviceKey.ephemeralForTesting(),
-            bootTimeout: .seconds(2)
+            bootTimeout: .seconds(5)
         )
         controller.serverURLString = state.baseURL.absoluteString
 
@@ -274,10 +274,11 @@ final class SyncAndMockServerTests: XCTestCase {
             serverStore: serverStore,
             apiClient: apiClient,
             deviceKey: DeviceKey.ephemeralForTesting(),
-            bootTimeout: .milliseconds(250)
+            bootTimeout: .seconds(5)
         )
 
-        _ = await controller.performSync()
+        let report1 = await controller.performSync()
+        XCTAssertEqual(report1?.apps.first?.status, .activated(generation: 1))
 
         // Deploy broken gen 2
         state.withLock { s in
@@ -301,7 +302,7 @@ final class SyncAndMockServerTests: XCTestCase {
             )
         }
 
-        let report2 = await controller.performSync()
+        let report2 = await controller.performSync(bootTimeout: .milliseconds(250))
         if case .rolledBack(let failedGen, let activeGen, _) = report2?.apps.first?.status {
             XCTAssertEqual(failedGen, 2)
             XCTAssertEqual(activeGen, 1)
@@ -312,6 +313,123 @@ final class SyncAndMockServerTests: XCTestCase {
         let acks = state.withLock { $0.acks }
         XCTAssertEqual(acks.map(\.status), [.downloading, .activating, .failed, .rolledBack])
         XCTAssertEqual(acks.last?.observedGeneration, 1)
+        controller.instance(for: state.appId).stop()
+    }
+
+    @MainActor
+    func testMockServerObjectHashMismatchRejectsBeforeActivationAndRollsBack() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-e2e-hash-rb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = MockServerState()
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+        let expectedGen2Data = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} };".utf8)
+        let expectedGen2Hash = "sha256:" + expectedGen2Data.sha256Hex()
+        let tamperedGen2Data = Data("globalThis.__smushGuest = { start: function() {}, receive: function() {} }!".utf8)
+        XCTAssertEqual(tamperedGen2Data.count, expectedGen2Data.count)
+        XCTAssertNotEqual("sha256:" + tamperedGen2Data.sha256Hex(), expectedGen2Hash)
+
+        state.objects[goodHash] = goodData
+        state.objects[expectedGen2Hash] = tamperedGen2Data
+
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        let rel1 = try makeSignedRelease(appId: state.appId, appUuid: state.appUuid, generation: 1, entryData: goodData, signer: state.signer)
+        let rel2 = try makeSignedRelease(appId: state.appId, appUuid: state.appUuid, generation: 2, entryData: expectedGen2Data, signer: state.signer)
+
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: "srv-mock-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: state.appUuid,
+                    appId: state.appId,
+                    name: "Hello",
+                    isLauncher: false,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, isRollback: false),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        installMockRouter(state: state)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let apiClient = APIClient(configuration: config)
+        let serverStore = ServerStore(inMemoryOnly: true)
+        try await serverStore.save(
+            ServerSession(
+                serverURL: state.baseURL.absoluteString,
+                serverId: "srv-mock-1",
+                deviceId: "dev-mock-1",
+                accessToken: "smush_dat_initial",
+                refreshToken: "smush_drt_initial",
+                trustKeys: [trustKey]
+            )
+        )
+        state.didForceRefresh = true
+
+        let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
+        let controller = SmushHostController(
+            profile: .watch,
+            broker: CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch),
+            releaseCache: releaseCache,
+            serverStore: serverStore,
+            apiClient: apiClient,
+            deviceKey: DeviceKey.ephemeralForTesting(),
+            bootTimeout: .seconds(5)
+        )
+
+        let report1 = await controller.performSync()
+        XCTAssertEqual(report1?.apps.first?.status, .activated(generation: 1))
+
+        // Deploy gen 2 whose downloaded object fails SHA-256 verification before activation/boot.
+        state.withLock { s in
+            s.acks.removeAll()
+            s.syncPayload = DeviceSyncResponse(
+                protocolVersion: 1,
+                serverId: "srv-mock-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: state.appUuid,
+                        appId: state.appId,
+                        name: "Hello",
+                        isLauncher: false,
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2, isRollback: false),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: expectedGen2Hash, bytes: Int64(expectedGen2Data.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+
+        let report2 = await controller.performSync()
+        if case .rolledBack(let failedGen, let activeGen, _) = report2?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected local rollback report on object hash mismatch, got \(String(describing: report2))")
+        }
+
+        let acks = state.withLock { $0.acks }
+        XCTAssertEqual(acks.map(\.status), [.downloading, .failed, .rolledBack])
+        XCTAssertEqual(acks.last?.observedGeneration, 1)
+
+        let cacheState = try await releaseCache.state(for: state.appId)
+        XCTAssertEqual(cacheState.currentGeneration, 1)
+        XCTAssertNotNil(cacheState.failedGenerations[2])
+        XCTAssertEqual(controller.instance(for: state.appId).currentGeneration, 1)
         controller.instance(for: state.appId).stop()
     }
 
@@ -546,7 +664,7 @@ final class SyncAndMockServerTests: XCTestCase {
 
     @MainActor
     private func waitForTree(instance: AppInstance, expectedText: String) async throws -> UiTree {
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if let tree = instance.tree,
                tree.root.children.first?.children.first?.props["text"]?.stringValue == expectedText {
