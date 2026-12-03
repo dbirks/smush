@@ -96,7 +96,13 @@ smoke() { # start the built binary from an empty data dir and check it serves th
   rm -rf "$home"; rm -f "$log"
 }
 
+third_party_fresh() { # docs/THIRD-PARTY.md must match the dependency tree (same check as the security workflow)
+  node scripts/license-audit.mjs --markdown | diff -u docs/THIRD-PARTY.md - >/dev/null || {
+    echo 'docs/THIRD-PARTY.md is stale; run: node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md'; return 1; }
+}
+
 step fmt           check_gofmt
+step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts
 step test-engine   make test-engine
