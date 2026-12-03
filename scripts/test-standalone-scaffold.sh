@@ -87,13 +87,18 @@ for (let i = 0; i < lines.length; i++) {
     continue;
   }
   if (section === "packages") {
-    const m = /^  '?(@smush\/[^':]+)@([^':]+)'?:/.exec(line);
+    // pnpm keys file: dependencies with the full spec in the key itself, e.g.
+    //   '@smush/protocol@file:vendor/smush-sdk/protocol-0.1.0.tgz':
+    // so the version part may contain ':' — split on the '@' after the scope.
+    const m = /^  '(@smush\/[^']+)'?:\s*$/.exec(line) ?? /^  (@smush\/[^'\s]+)'?:\s*$/.exec(line);
     if (m) {
       foundSmush++;
-      const pkg = m[1];
-      const ver = m[2];
+      const key = m[1];
+      const sep = key.indexOf("@", 1); // skip the leading scope '@'
+      const pkg = sep < 0 ? key : key.slice(0, sep);
+      const ver = sep < 0 ? "" : key.slice(sep + 1);
       if (!ver.startsWith("file:")) {
-        console.error(`Expected file: resolution for ${pkg}, got ${ver}`);
+        console.error(`Expected file: resolution for ${pkg}, got ${ver || key}`);
         process.exit(1);
       }
       const next = lines[i + 1] ?? "";
@@ -133,7 +138,12 @@ step_pnpm_install() {
   (cd "$APP_DIR" && pnpm "${counter_args[@]}") || return 1
   verify_lockfile_file_deps "$APP_DIR" || return 1
 
-  (cd "$APP_REACT_DIR" && pnpm install --config.registry=https://registry.npmjs.org/) || return 1
+  # The react starter pulls react/react-reconciler from the registry. Install
+  # into the same store `smush build`'s offline dependency install will use
+  # (XDG_DATA_HOME/pnpm/store, see internal/build/deps.go) — pnpm would
+  # otherwise fall back to a different store when the project and the default
+  # store live on different filesystems, and the build would fail offline.
+  (cd "$APP_REACT_DIR" && pnpm install --config.registry=https://registry.npmjs.org/ --config.store-dir="$XDG_DATA_HOME/pnpm/store") || return 1
   verify_lockfile_file_deps "$APP_REACT_DIR" || return 1
 }
 
@@ -142,9 +152,30 @@ step_smush_build() {
     "$SMUSH_BIN" build --project "$APP_REACT_DIR" --json
 }
 
+# Run the scaffolded project's own tests if (and only if) the starter declares
+# an exact-version test toolchain in devDependencies. pnpm install (step 5)
+# installed that declared toolchain; standalone projects inherit nothing from
+# the monorepo root, so running `pnpm test` without it would only prove that
+# pnpm can print "command not found". Skip with an explicit message instead.
+run_project_tests() {
+  local dir="$1" label="$2"
+  local vitest_spec
+  vitest_spec=$(node -e 'const p=require(process.argv[1]);const v=(p.devDependencies||{}).vitest;process.stdout.write(v==null?"":String(v))' "$dir/package.json") || return 1
+  if [ -z "$vitest_spec" ]; then
+    printf 'SKIP %s tests: %s declares no test toolchain (no devDependencies.vitest); nothing to install or run\n' "$label" "$dir/package.json"
+    return 0
+  fi
+  if ! printf '%s' "$vitest_spec" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    printf 'FAIL %s tests: starter declares non-exact vitest spec %s\n' "$label" "$vitest_spec" >&2
+    return 1
+  fi
+  printf 'Running %s tests with declared vitest %s\n' "$label" "$vitest_spec"
+  (cd "$dir" && pnpm test)
+}
+
 step_project_tests() {
-  (cd "$APP_DIR" && pnpm test) &&
-    (cd "$APP_REACT_DIR" && pnpm test)
+  run_project_tests "$APP_DIR" "counter app" &&
+    run_project_tests "$APP_REACT_DIR" "react app"
 }
 
 run_step "1.sdk-pack" step_pack
