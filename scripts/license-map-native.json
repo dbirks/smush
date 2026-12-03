@@ -1,0 +1,231 @@
+{
+  "_about": [
+    "Checked-in license evidence for native (Android/Apple) dependency coordinates and build toolchains,",
+    "used by scripts/license-audit.mjs (M0-004). Every `spdx` value was read from the artifact's published",
+    "Maven POM <licenses> element at the URL in `pom` (Google Maven for androidx/*, Maven Central for the",
+    "rest), or from the upstream project's own license file for toolchain entries. `verified` is the date",
+    "of that manual check. Bump the version here only after re-fetching the POM: the audit fails when the",
+    "version declared in a Gradle file differs from the version recorded here.",
+    "Unknown coordinates fail the audit; add them here with fetched evidence, never by guess."
+  ],
+  "verified": "2026-12-03",
+  "maven": {
+    "androidx.activity:activity-compose": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/activity/activity-compose/1.13.0/activity-compose-1.13.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.13.0",
+      "scope": "runtime",
+      "purpose": "ComponentActivity host for the Compose app shell (clients/android/app)"
+    },
+    "androidx.compose:compose-bom": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/compose/compose-bom/2026.11.01/compose-bom-2026.11.01.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "2026.11.01",
+      "scope": "bom",
+      "purpose": "Gradle platform() import: version metadata for the Compose set, no code of its own"
+    },
+    "androidx.compose.material3:material3": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/compose/material3/material3/1.5.0/material3-1.5.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.5.0",
+      "scope": "runtime",
+      "bom": "androidx.compose:compose-bom",
+      "purpose": "Material 3 widgets in the Android UI (version resolved by the Compose BOM)"
+    },
+    "androidx.compose.material:material-icons-core": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/compose/material/material-icons-core/1.7.8/material-icons-core-1.7.8.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.7.8",
+      "scope": "runtime",
+      "bom": "androidx.compose:compose-bom",
+      "purpose": "Material icon set used by the Android UI (version resolved by the Compose BOM)"
+    },
+    "androidx.compose.ui:ui-test-junit4": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-junit4/1.13.0/ui-test-junit4-1.13.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.13.0",
+      "scope": "test",
+      "bom": "androidx.compose:compose-bom",
+      "purpose": "Compose UI assertion API, androidTestImplementation only (version resolved by the Compose BOM)"
+    },
+    "androidx.compose.ui:ui-test-manifest": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.0/ui-test-manifest-1.13.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.13.0",
+      "scope": "debug",
+      "bom": "androidx.compose:compose-bom",
+      "purpose": "Test activity manifest stub, debugImplementation (debug builds only)"
+    },
+    "androidx.test.ext:junit": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/test/ext/junit/1.3.0/junit-1.3.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.3.0",
+      "scope": "test",
+      "purpose": "AndroidJUnit4 glue, instrumented tests only (clients/android/gradle/libs.versions.toml)"
+    },
+    "androidx.test:runner": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/androidx/test/runner/1.7.0/runner-1.7.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.7.0",
+      "scope": "test",
+      "purpose": "Instrumented test runner, tests only (clients/android/gradle/libs.versions.toml)"
+    },
+    "com.google.crypto.tink:tink": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/com/google/crypto/tink/tink/1.24.0/tink-1.24.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.24.0",
+      "scope": "runtime",
+      "purpose": "AEAD primitives for the Android client's local credential vault"
+    },
+    "com.squareup.okhttp3:okhttp": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "5.5.1",
+      "scope": "runtime",
+      "purpose": "HTTPS transport for the Android client"
+    },
+    "com.android.tools.build:gradle": {
+      "spdx": "Apache-2.0",
+      "pom": "https://dl.google.com/android/maven2/com/android/tools/build/gradle/9.5.3/gradle-9.5.3.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "9.5.3",
+      "scope": "plugin",
+      "purpose": "Android Gradle plugin (com.android.application / com.android.library): build-time only"
+    },
+    "junit:junit": {
+      "spdx": "EPL-1.0",
+      "pom": "https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom",
+      "licenseText": "https://www.eclipse.org/legal/epl-v10.html",
+      "version": "4.13.2",
+      "scope": "test",
+      "purpose": "JVM unit tests in clients/android/core and :app; weak copyleft, never shipped in an APK"
+    },
+    "org.jetbrains.kotlin:kotlin-gradle-plugin": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/2.5.0/kotlin-gradle-plugin-2.5.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "2.5.0",
+      "scope": "plugin",
+      "purpose": "Kotlin Gradle plugin (jvm/serialization/compose ids): build-time only"
+    },
+    "org.jetbrains.kotlinx:kotlinx-serialization-json": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json/1.13.0/kotlinx-serialization-json-1.13.0.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "1.13.0",
+      "scope": "runtime",
+      "purpose": "JSON codec for the Smush wire protocol in clients/android/core"
+    }
+  },
+  "gradlePluginIds": {
+    "com.android.application": "com.android.tools.build:gradle",
+    "com.android.library": "com.android.tools.build:gradle",
+    "org.jetbrains.kotlin.jvm": "org.jetbrains.kotlin:kotlin-gradle-plugin",
+    "org.jetbrains.kotlin.plugin.serialization": "org.jetbrains.kotlin:kotlin-gradle-plugin",
+    "org.jetbrains.kotlin.plugin.compose": "org.jetbrains.kotlin:kotlin-gradle-plugin"
+  },
+  "toolchain": {
+    "gradle": {
+      "spdx": "Apache-2.0",
+      "name": "Gradle",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "source": "clients/android/gradle/wrapper/gradle-wrapper.properties distributionUrl",
+      "versionPolicy": "parsed",
+      "purpose": "Android build tool (build-time, not redistributed)"
+    },
+    "android-platform": {
+      "spdx": "NOASSERTION",
+      "name": "Android SDK platform",
+      "licenseText": "https://developer.android.com/studio/terms",
+      "source": "compileSdk in clients/android/*/build.gradle.kts",
+      "versionPolicy": "parsed",
+      "purpose": "compile-time SDK under the Android SDK Terms of Distribution; not redistributed"
+    },
+    "android-build-tools": {
+      "spdx": "NOASSERTION",
+      "name": "Android SDK build-tools",
+      "licenseText": "https://developer.android.com/studio/terms",
+      "source": "buildToolsVersion in clients/android/*/build.gradle.kts",
+      "versionPolicy": "parsed",
+      "purpose": "build-time tooling under the Android SDK Terms of Distribution; not redistributed"
+    },
+    "android-ndk": {
+      "spdx": "NOASSERTION",
+      "name": "Android NDK",
+      "licenseText": "https://developer.android.com/studio/terms",
+      "source": "ndkVersion in clients/android/quickjs/build.gradle.kts",
+      "versionPolicy": "parsed",
+      "purpose": "build-time native toolchain under the Android SDK Terms; not redistributed"
+    },
+    "cmake": {
+      "spdx": "BSD-3-Clause",
+      "name": "CMake",
+      "licenseText": "https://cmake.org/licence/",
+      "source": "externalNativeBuild cmake version in clients/android/quickjs/build.gradle.kts",
+      "versionPolicy": "parsed",
+      "purpose": "build-time native build generator; not redistributed"
+    },
+    "jdk": {
+      "spdx": "GPL-2.0-with-classpath-exception",
+      "name": "JDK (jvmToolchain)",
+      "licenseText": "https://openjdk.org/legal/gplv2+ce.html",
+      "source": "kotlin { jvmToolchain(N) } in clients/android/core/build.gradle.kts",
+      "versionPolicy": "parsed",
+      "purpose": "build-time JVM/KC compiler runtime under GPL-2.0 with Classpath Exception; not redistributed"
+    },
+    "swift-language-mode": {
+      "spdx": "Apache-2.0 WITH LLVM-exception",
+      "name": "Swift toolchain (SWIFT_VERSION)",
+      "licenseText": "https://swift.org/LICENSE.txt",
+      "source": "SWIFT_VERSION in clients/apple/project.yml",
+      "versionPolicy": "parsed",
+      "purpose": "build-time compiler under Apache-2.0 with LLVM exception; not redistributed"
+    },
+    "xcodegen": {
+      "spdx": "MIT",
+      "name": "XcodeGen",
+      "licenseText": "https://raw.githubusercontent.com/yonaskolb/XcodeGen/master/LICENSE.md",
+      "source": "release URL pinned in .github/workflows/apple-simulator.yml",
+      "versionPolicy": "parsed",
+      "purpose": "build-time xcodeproj generator (ADR-0005); not redistributed"
+    }
+  },
+  "appleSystem": {
+    "spdx": "NOASSERTION",
+    "licenseText": "https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html",
+    "note": "System frameworks and libraries are provided by watchOS/iOS/macOS and the Xcode toolchain under Apple's SDK license; Smush links them dynamically and does not redistribute them. Xcode itself is licensed separately by Apple.",
+    "frameworks": [
+      "AppKit", "Combine", "CoreGraphics", "CryptoKit", "Foundation", "ImageIO",
+      "Security", "SwiftUI", "UIKit", "WatchKit", "XCTest"
+    ],
+    "linkedLibraries": {
+      "sqlite3": {
+        "spdx": "blessing",
+        "licenseText": "https://sqlite.org/copyright.html",
+        "purpose": "Apple-system libsqlite3 linked by SmushCore (public-domain SQLite, OS-provided)"
+      }
+    },
+    "systemModules": {
+      "SQLite3": {
+        "spdx": "blessing",
+        "licenseText": "https://sqlite.org/copyright.html",
+        "purpose": "Apple-provided SQLite3 C module imported by SmushCore (public-domain SQLite, OS-provided)"
+      }
+    },
+    "firstPartyModules": ["CQuickJS", "SmushCore", "PackageDescription"]
+  },
+  "firstParty": {
+    "spdx": "Apache-2.0",
+    "purpose": "first-party Smush module"
+  }
+}

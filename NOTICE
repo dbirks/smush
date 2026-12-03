@@ -4,3 +4,72 @@ Copyright 2026 The Smush authors
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-party components and their licenses are listed in docs/THIRD-PARTY.md.
+
+# BEGIN generated section (node scripts/license-audit.mjs --notice --write; do not edit)
+
+Third-party components bundled or linked by Smush. SPDX identifiers only; copyright
+holders, full license texts and the complete transitive closures are in
+docs/THIRD-PARTY.md (generated from this same audit).
+
+Go modules directly required by the server binary (indirect and transitive requires are in docs/THIRD-PARTY.md):
+  - github.com/BurntSushi/toml v1.6.0 — MIT
+  - github.com/evanw/esbuild v0.28.2 — MIT
+  - github.com/fastschema/qjs v0.0.6 — MIT
+  - github.com/go-jose/go-jose/v4 v4.1.9 — Apache-2.0
+  - github.com/google/uuid v1.6.0 — BSD-3-Clause
+  - github.com/gowebpki/jcs v1.0.2 — Apache-2.0
+  - github.com/mattn/go-isatty v0.0.24 — MIT
+  - github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 — Apache-2.0
+  - github.com/spf13/cobra v1.10.2 — Apache-2.0
+  - golang.org/x/crypto v0.59.0 — BSD-3-Clause
+  - modernc.org/sqlite v1.64.0 — BSD-3-Clause
+
+Go modules required indirectly (still linked into the server binary):
+  - github.com/dustin/go-humanize v1.1.0 — MIT
+  - github.com/inconshreveable/mousetrap v1.1.0 — Apache-2.0
+  - github.com/ncruces/go-strftime v1.1.0 — MIT
+  - github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec — BSD-3-Clause
+  - github.com/spf13/pflag v1.0.9 — BSD-3-Clause
+  - github.com/tetratelabs/wazero v1.11.0 — Apache-2.0
+  - golang.org/x/sys v0.50.0 — BSD-3-Clause
+  - golang.org/x/text v0.44.0 — BSD-3-Clause
+  - modernc.org/libc v1.80.1 — BSD-3-Clause
+  - modernc.org/mathutil v1.7.1 — BSD-3-Clause
+  - modernc.org/memory v1.12.1 — BSD-3-Clause
+
+npm packages declared by workspace manifests (bundled into the web console and SDK builds):
+  - @jitl/quickjs-ng-wasmfile-release-sync 0.32.0 — MIT
+  - json-schema-to-typescript 16.0.0 — MIT
+  - quickjs-emscripten-core 0.32.0 — MIT
+  - react 19.3.1 — MIT
+  - react-dom 19.3.1 — MIT
+  - react-reconciler 0.34.0 — MIT
+  - tsx 4.23.15 — MIT
+
+Android (Gradle/Maven) dependencies shipped in the app:
+  - androidx.activity:activity-compose 1.13.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/activity/activity-compose/1.13.0/activity-compose-1.13.0.pom>
+  - androidx.compose.material:material-icons-core 1.7.8 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/material/material-icons-core/1.7.8/material-icons-core-1.7.8.pom>
+  - androidx.compose.material3:material3 1.5.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/material3/material3/1.5.0/material3-1.5.0.pom>
+  - androidx.compose.ui:ui-test-manifest 1.13.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.0/ui-test-manifest-1.13.0.pom>
+  - com.google.crypto.tink:tink 1.24.0 — Apache-2.0 <https://repo1.maven.org/maven2/com/google/crypto/tink/tink/1.24.0/tink-1.24.0.pom>
+  - com.squareup.okhttp3:okhttp 5.5.1 — Apache-2.0 <https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1.pom>
+  - org.jetbrains.kotlinx:kotlinx-serialization-json 1.13.0 — Apache-2.0 <https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json/1.13.0/kotlinx-serialization-json-1.13.0.pom>
+
+Apple system libraries and frameworks (platform-provided, linked dynamically, never redistributed):
+  - framework:AppKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:Combine os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:CoreGraphics os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:CryptoKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:Foundation os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:ImageIO os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:Security os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:SwiftUI os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:UIKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:WatchKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:XCTest os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - system:sqlite3 os-provided — blessing <https://sqlite.org/copyright.html>
+
+Embedded JavaScript engine:
+  - quickjs-ng 0.18.0 — MIT
+
+# END generated section

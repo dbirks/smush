@@ -1,32 +1,42 @@
 #!/usr/bin/env node
-// Dependency license audit + SBOM generation for Smush (T-02, AC-20, P-02).
+// Dependency license audit + SBOM generation for Smush (T-02, AC-20, P-02, M0-004).
 //
-//   node scripts/license-audit.mjs                 human report, exit 1 on disallowed licenses
-//   node scripts/license-audit.mjs --json          machine-readable report
-//   node scripts/license-audit.mjs --markdown      docs/THIRD-PARTY.md body
-//   node scripts/license-audit.mjs --sbom sbom.json  CycloneDX-ish SBOM (also audits)
+//   node scripts/license-audit.mjs                   human report, exit 1 on violations/staleness
+//   node scripts/license-audit.mjs --json            machine-readable report
+//   node scripts/license-audit.mjs --markdown        docs/THIRD-PARTY.md body
+//   node scripts/license-audit.mjs --notice          NOTICE generated section to stdout
+//   node scripts/license-audit.mjs --notice --write  rewrite the NOTICE generated section
+//   node scripts/license-audit.mjs --sbom sbom.json   CycloneDX-ish SBOM (also audits)
 //
-// Go: `go list -m -json all`, licenses read from LICENSE/COPYING files in the module cache
-// (missing dirs are fetched with `go mod download -json <mod>@<ver>`, which does not touch
-// go.mod/go.sum). No go-licenses dependency.
-// JS: `pnpm licenses list --json` plus the workspace manifests for direct-dependency scoping.
-// Engine: QuickJS-NG pin in engines/quickjs/VERSION.
+// Coverage (M0-004):
+//   Go      `go list -m -json all` + go.mod require parsing; license text read from the
+//           module cache, `// indirect` requires separated from direct ones.
+//   JS/TS   `pnpm licenses list --json` plus every workspace manifest for direct scoping.
+//   Android every coordinate in clients/android/**/build.gradle.kts and the version catalog,
+//           looked up in scripts/license-map-native.json (POM-verified SPDX + URL). An
+//           unmapped or re-versioned coordinate fails the audit.
+//   Apple   clients/apple/**/Package.swift dependencies/link settings plus the Swift module
+//           imports; anything not recorded as first-party, system-provided or in the map
+//           fails the audit.
+//   Engine  the *fetched* QuickJS-NG tree (engines/quickjs/src after scripts/fetch-quickjs.sh)
+//           must carry its MIT text; the `license=` field in engines/quickjs/VERSION is only
+//           cross-checked, never trusted. --require-engine-source turns "not fetched" into a
+//           failure (CI jobs that fetch the sources should set it).
+//
+// Entries we do not redistribute (test-only, Gradle plugins, build toolchains, OS-provided
+// frameworks) are recorded with their real license and a `recorded` verdict; the allow-list
+// gate applies to shipped components only. Stale docs/THIRD-PARTY.md or NOTICE generated
+// sections are reported as violations so the gate catches forgotten regenerations.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-
-const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
-
-// Licenses we distribute against. MPL-2.0 and BlueOak-1.0.0 are copyleft-weak/permissive
-// hybrids that are file-level or public-domain-like; they pass but are always annotated.
-// Copyleft families (GPL/AGPL/LGPL/SSPL) are always rejected; everything below the line is a
-// permissive or public-domain-like license we reviewed for this dependency set.
-const ALLOWED = new Set([
-  'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'BSD-1-Clause', 'ISC', '0BSD',
-  'Unlicense', 'MPL-2.0', 'BlueOak-1.0.0', 'Zlib', 'Python-2.0', 'PSF-2.0',
-]);
-const NOTE = new Set(['MPL-2.0', 'BlueOak-1.0.0', 'Unlicense', 'Python-2.0', 'PSF-2.0', 'Zlib']);
-const BANNED_HINTS = ['GPL', 'AGPL', 'LGPL', 'SSPL'];
+import { pathToFileURL } from 'node:url';
+import {
+  ALLOWED, NOTE, GO_PURPOSES, classifyEntry, detectLicenseText, jsonObjects, licenseCandidates, parseGoModRequires,
+} from './license-audit-lib.mjs';
+import {
+  collectAndroid, collectApple, collectToolchains, verifyEngineLicense,
+} from './license-audit-native.mjs';
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -38,7 +48,13 @@ const valueOf = (f) => {
 };
 const wantJson = has('--json');
 const wantMarkdown = has('--markdown');
+const wantNotice = has('--notice');
+const writeNotice = has('--write');
+const requireEngineSource = has('--require-engine-source');
 const sbomPath = valueOf('--sbom');
+
+export const NOTICE_BEGIN = '# BEGIN generated section (node scripts/license-audit.mjs --notice --write; do not edit)';
+export const NOTICE_END = '# END generated section';
 
 function run(cmd, cmdArgs, optional = false) {
   try {
@@ -49,86 +65,12 @@ function run(cmd, cmdArgs, optional = false) {
   }
 }
 
-// ---------- license text detection (Go modules) ----------
-
-const LICENSE_FILE_ORDER = [
-  /^license$/i, /^license\.(txt|md|rst)$/i, /^copying$/i, /^copying\.txt$/i, /^licence$/i,
-  /^licen[cs]e\..*$/i, /^copying\..*$/i, /^unlicen[cs]e$/i, /^copying left$/i,
-];
-
-function licenseCandidates(dir) {
-  let entries = [];
-  try { entries = fs.readdirSync(dir); } catch { return []; }
-  const found = [];
-  for (const re of LICENSE_FILE_ORDER) {
-    for (const e of entries) {
-      if (re.test(e) && fs.statSync(path.join(dir, e)).isFile()) found.push(path.join(dir, e));
-    }
-    if (found.length) return found; // most canonical name wins
-  }
-  return [];
-}
-
-function detectLicenseText(full) {
-  // The title block is decisive; whole-text scans false-positive because e.g. the MPL-2.0
-  // "Copyleft Compatibility" definition name-drops the GNU Affero GPL.
-  const header = detect(full.slice(0, 600), true);
-  return header === 'UNKNOWN' ? detect(full) : header;
-}
-
-function detect(text) {
-  const t = text.replace(/\s+/g, ' ');
-  const has = (re) => re.test(t);
-  if (has(/GNU AFFERO GENERAL PUBLIC LICENSE/i)) return 'AGPL-3.0-or-later';
-  if (has(/GNU LESSER GENERAL PUBLIC LICENSE|GNU LESSER\/LIBRARY GENERAL PUBLIC LICENSE/i)) return 'LGPL-2.1-or-later';
-  if (has(/GNU GENERAL PUBLIC LICENSE/i)) return has(/version 3/i) ? 'GPL-3.0-or-later' : 'GPL-2.0-or-later';
-  if (has(/SERVER SIDE PUBLIC LICENSE/i)) return 'SSPL-1.0';
-  if (has(/MOZILLA PUBLIC LICENSE[^.]{0,40}version 2\.0/i)) return 'MPL-2.0';
-  if (has(/MOZILLA PUBLIC LICENSE,? Version 1\.1/i)) return 'MPL-1.1';
-  if (has(/APACHE LICENSE[, ]+VERSION 2\.0|VERSION 2\.0, JANUARY 2004/i)) return 'Apache-2.0';
-  if (has(/free and unencumbered software released into the public domain/i)) return 'Unlicense';
-  if (has(/CC0 1\.0 UNIVERSAL|Creative Commons CC0 1\.0/i)) return 'CC0-1.0';
-  if (has(/BOOST SOFTWARE LICENSE/i)) return 'BSL-1.0';
-  if (has(/zlib\.org\/license|This software is provided .?as-is.? and any/i)) return 'Zlib';
-  if (has(/permission is hereby granted, free of charge/i)) return 'MIT';
-  if (has(/with or without fee is hereby granted/i)) {
-    return has(/provided that the above copyright notice/i) ? 'ISC' : '0BSD';
-  }
-  if (has(/neither the name of.{0,160}nor the names of|may not be used to endorse/i)) return 'BSD-3-Clause';
-  if (has(/redistributions? (of source code )?must (retain|reproduce)/i)) {
-    return has(/either the name of the copyright holders|redistributions of source code must retain/i) ? 'BSD-3-Clause' : 'BSD-2-Clause';
-  }
-  if (has(/MIT license|SPDX-License-Identifier: MIT/i)) return 'MIT';
-  if (has(/SPDX-License-Identifier: Apache-2\.0/i)) return 'Apache-2.0';
-  if (has(/SPDX-License-Identifier: BSD-3-Clause/i)) return 'BSD-3-Clause';
-  if (has(/SPDX-License-Identifier: BSD-2-Clause/i)) return 'BSD-2-Clause';
-  if (has(/SPDX-License-Identifier: ISC/i)) return 'ISC';
-  return 'UNKNOWN';
-}
-
-// Purpose strings for the notices file; unknown entries fall back to their role in the build list.
-const GO_PURPOSES = {
-  'github.com/BurntSushi/toml': 'smush.toml parsing',
-  'github.com/evanw/esbuild': 'Go-API bundler for app builds (ARCHITECTURE §8)',
-  'github.com/fastschema/qjs': 'QuickJS-NG Go binding (backend engine spike, ADR-0002)',
-  'github.com/go-jose/go-jose/v4': 'JWK thumbprints and DPoP JWS verification',
-  'github.com/google/uuid': 'UUIDv7 identifiers',
-  'github.com/gowebpki/jcs': 'RFC 8785 canonical manifest bytes',
-  'github.com/santhosh-tekuri/jsonschema/v6': 'wire-schema validation',
-  'github.com/spf13/cobra': 'CLI command tree',
-  'github.com/spf13/pflag': 'CLI flags (cobra dependency)',
-  'github.com/tetratelabs/wazero': 'WASM backend sandbox',
-  'golang.org/x/crypto': 'Argon2id password hashing',
-  'golang.org/x/sys': 'platform syscalls (pure Go)',
-  'golang.org/x/text': 'text/Unicode support (transitive)',
-  'modernc.org/sqlite': 'pure-Go SQLite driver (driver name "sqlite")',
-  'github.com/inconshreveable/mousetrap': 'cobra Windows helper (transitive)',
-};
-
+const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
 const goModCache = run('go', ['env', 'GOMODCACHE']).trim();
+const problems = []; // hard audit findings (unknown coordinate, stale output file, ...)
 
 function goModuleLicense(dir) {
-  const files = licenseCandidates(dir);
+  const files = licenseCandidates(dir, fs, path);
   for (const f of files) {
     const text = fs.readFileSync(f, 'utf8').slice(0, 200000);
     const id = detectLicenseText(text);
@@ -139,7 +81,7 @@ function goModuleLicense(dir) {
     const d = path.join(dir, rel);
     if (fs.existsSync(d)) {
       const ids = fs.readdirSync(d).map((f) => f.replace(/\.txt$/i, '')).filter((f) => /^[A-Za-z0-9.\-+]+$/.test(f));
-      for (const id of ids) if (ALLOWED.has(id) || BANNED_HINTS.some((b) => id.toUpperCase().includes(b))) return id;
+      for (const id of ids) if (ALLOWED.has(id) || id.toUpperCase().includes('GPL') || id.toUpperCase().includes('SSPL')) return id;
     }
   }
   return files.length ? 'UNKNOWN' : 'NO-LICENSE-FILE';
@@ -147,53 +89,16 @@ function goModuleLicense(dir) {
 
 // ---------- collect Go dependencies ----------
 
-function jsonObjects(raw) {
-  const out = [];
-  let depth = 0, start = -1, inStr = false, esc = false;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === '\\') esc = true;
-      else if (c === '"') inStr = false;
-      continue;
-    }
-    if (c === '"') { inStr = true; continue; }
-    if (c === '{') { if (depth === 0) start = i; depth++; continue; }
-    if (c === '}') {
-      depth--;
-      if (depth === 0 && start >= 0) { out.push(JSON.parse(raw.slice(start, i + 1))); start = -1; }
-      continue;
-    }
-  }
-  return out;
-}
-
-function goModRequires() {
-  const src = fs.readFileSync(path.join(repo, 'go.mod'), 'utf8');
-  const direct = new Map();
-  const block = /require\s*\(([^)]*)\)/g;
-  let m;
-  while ((m = block.exec(src))) {
-    for (const line of m[1].split('\n')) {
-      const t = line.trim();
-      if (!t || t.startsWith('//')) continue;
-      const [modPath, version, ...rest] = t.split(/\s+/);
-      const indirect = rest.join(' ').includes('indirect');
-      if (!direct.has(modPath)) direct.set(modPath, { version, indirect });
-    }
-  }
-  for (const one of src.matchAll(/^require\s+(\S+)\s+(\S+)/gm)) {
-    if (!direct.has(one[1])) direct.set(one[1], { version: one[2], indirect: false });
-  }
-  return direct;
-}
-
-function collectGo() {
+/**
+ * Build list entries with the go.mod require classification applied: `direct` means the
+ * module is required without `// indirect`; `declared` means it appears in the require
+ * block at all (indirect requires are still resolved, linked and shipped).
+ */
+export function collectGo() {
   const mainModule = run('go', ['list', '-m']).trim();
   const mods = jsonObjects(run('go', ['list', '-m', '-json', 'all']))
     .filter((m) => m.Path && m.Path !== mainModule && m.Version);
-  const declared = goModRequires();
+  const declared = parseGoModRequires(fs.readFileSync(path.join(repo, 'go.mod'), 'utf8'));
   const out = [];
   for (const m of mods) {
     let dir = m.Dir || '';
@@ -203,19 +108,25 @@ function collectGo() {
       dir = parsed?.Dir || '';
     }
     const license = dir ? goModuleLicense(dir) : 'NO-LICENSE-FILE';
-    const entry = {
+    const req = declared.get(m.Path);
+    const indirect = req ? req.indirect : Boolean(m.Indirect);
+    out.push({
       manager: 'go',
       name: m.Path,
       version: m.Version.replace(/^v/, ''),
       versionRaw: m.Version,
       license,
-      direct: declared.has(m.Path),
+      direct: Boolean(req) && !indirect,
+      declared: Boolean(req),
+      indirect,
       replaced: m.Replacement ? String(m.Replacement.Path) : '',
-      purpose: GO_PURPOSES[m.Path] || (m.Replace ? 'module replaced in go.mod' : m.Indirect ? 'indirect Go module' : 'Go dependency'),
+      purpose: GO_PURPOSES[m.Path] || (m.Replace ? 'module replaced in go.mod' : indirect ? 'indirect Go require (go.mod // indirect)' : 'Go dependency'),
+      redistributed: true,
+      scope: 'runtime',
+      scopeLabel: 'linked into the smush server/CLI binary',
       purl: `pkg:golang/${m.Path}${m.Version ? `@${m.Version}` : ''}`,
       cache: dir ? dir.replace(goModCache, '$GOMODCACHE') : '',
-    };
-    out.push(entry);
+    });
   }
   out.sort((a, b) => a.name.localeCompare(b.name));
   return out;
@@ -239,7 +150,7 @@ function workspaceManifests() {
   return found;
 }
 
-function collectJs() {
+export function collectJs() {
   // -r: every workspace project, not just the root manifest tree.
   const raw = run('pnpm', ['-r', 'licenses', 'list', '--json'], true);
   const byLicense = raw ? JSON.parse(raw) : {};
@@ -286,174 +197,389 @@ function collectJs() {
       : 'UNKNOWN'; // declared but not installed: run `make deps` before auditing
     installed.set(name, { manager: 'npm', name, version: [...rec.specs][0], license, description: '', purl: `pkg:npm/${name}` });
   }
-  const out = [...installed.values()].map((e) => ({
-    ...e,
-    direct: direct.has(e.name),
-    declaredIn: direct.get(e.name)?.declaredIn ?? [],
-  }));
+  const out = [...installed.values()].map((e) => {
+    const declaredIn = direct.get(e.name)?.declaredIn ?? [];
+    return {
+      ...e,
+      direct: direct.has(e.name),
+      declared: direct.has(e.name),
+      indirect: !direct.has(e.name),
+      declaredIn,
+      // runtime-declared packages can reach a shipped bundle; devDependencies cannot.
+      runtimeDeclared: declaredIn.some((s) => /\((dependencies|peerDependencies|optionalDependencies)\)$/.test(s)),
+      redistributed: true,
+      scope: 'runtime',
+      scopeLabel: 'npm dependency of the workspace install',
+    };
+  });
   out.sort((a, b) => a.name.localeCompare(b.name));
   return out;
 }
 
-function collectEngine() {
-  const f = path.join(repo, 'engines', 'quickjs', 'VERSION');
+// ---------- collect engine, Android, Apple ----------
+
+export function collectEngine(repoDir, engineProblems, requireSrc = requireEngineSource) {
+  const f = path.join(repoDir, 'engines', 'quickjs', 'VERSION');
   if (!fs.existsSync(f)) return null;
   const kv = Object.fromEntries(
     fs.readFileSync(f, 'utf8').split('\n').map((l) => l.match(/^(\w+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].trim()]),
   );
+  const src = verifyEngineLicense(repoDir, detectLicenseText, kv.name || 'quickjs-ng');
+  for (const p of src.problems) engineProblems.push(p);
+  if (src.missing) {
+    engineProblems.push(requireSrc
+      ? 'engines/quickjs/src is not fetched: run scripts/fetch-quickjs.sh (required here by --require-engine-source)'
+      : 'engines/quickjs/src is not fetched: license text unverified this run, run scripts/fetch-quickjs.sh (set --require-engine-source in jobs that fetch)');
+  }
+  const license = src.license || kv.license || 'UNKNOWN';
+  if (src.verified && kv.license && kv.license !== src.license) {
+    engineProblems.push(`engines/quickjs/VERSION license=${kv.license} disagrees with the fetched source (${src.license})`);
+  }
   return {
     manager: 'source',
+    licenseVerified: src.verified,
+    licenseEvidence: src.evidence,
     name: kv.name || 'quickjs-ng',
     version: (kv.tag || '').replace(/^v/, ''),
-    license: kv.license || 'UNKNOWN',
+    license,
     direct: true,
-    description: `embedded JS engine, ${kv.url || ''} (sha256-pinned, sources fetched not committed)`,
+    declared: true,
+    indirect: false,
+    redistributed: true,
+    scope: 'runtime',
+    scopeLabel: 'statically linked into the Apple and Android hosts and the preview WASM',
+    description: `embedded JS engine, ${kv.url || ''} (sha256-pinned, sources fetched not committed; `
+      + `license ${src.verified ? `verified in fetched source at ${src.evidence[0]}` : 'NOT verified against fetched source'})`,
     purl: `pkg:github/quickjs-ng/quickjs${kv.tag ? `@${kv.tag}` : ''}`,
   };
 }
 
-// ---------- classify ----------
-
-function normalize(expr) {
-  // "(MIT OR Apache-2.0)" / "ISC" / "BSD-3-Clause OR GPL-2.0" -> alternatives
-  return expr.replace(/^\(|\)$/g, '').split(/\s+OR\s+/i).map((s) => s.trim()).filter(Boolean);
+function collectNative(repoDir) {
+  const mapPath = path.join(repoDir, 'scripts', 'license-map-native.json');
+  if (!fs.existsSync(mapPath)) {
+    problems.push('scripts/license-map-native.json is missing (native dependency license evidence)');
+    return { entries: [], toolchains: [] };
+  }
+  const map = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
+  const and = collectAndroid(repoDir, map);
+  const apple = collectApple(repoDir, map);
+  const tools = collectToolchains(repoDir, map, [...and.toolchains, ...apple.toolchains]);
+  problems.push(...and.problems, ...apple.problems, ...tools.problems);
+  return { entries: [...and.entries, ...apple.entries, ...tools.entries] };
 }
 
-function classify(id) {
-  const alts = normalize(id || 'UNKNOWN');
-  const banned = alts.filter((a) => BANNED_HINTS.some((b) => a.toUpperCase().includes(b)));
-  if (banned.length) return { verdict: 'disallowed', reason: `copyleft/strong-copyleft license: ${banned.join(', ')}`, alts };
-  const allowed = alts.filter((a) => ALLOWED.has(a));
-  if (!allowed.length) return { verdict: 'disallowed', reason: `license not on the approved list: ${alts.join(', ') || 'UNKNOWN'}`, alts };
-  const note = allowed.some((a) => NOTE.has(a)) ? `reviewed exception: ${allowed.filter((a) => NOTE.has(a)).join(', ')}` : '';
-  return { verdict: 'allowed', reason: note, alts };
-}
+// ---------- audit ----------
 
-const go = collectGo();
-const js = collectJs();
-const engine = collectEngine();
-const all = [...go, ...js, ...(engine ? [engine] : [])];
-for (const e of all) {
-  const c = classify(e.license);
-  e.verdict = c.verdict;
-  e.reason = c.reason;
-  if (e.verdict === 'disallowed') e.note = c.reason;
+export function audit(repoDir, opts = {}) {
+  const requireSource = opts.requireEngineSource ?? requireEngineSource;
+  const engineProblems = [];
+  const go = collectGo();
+  const js = collectJs();
+  const engine = collectEngine(repoDir, engineProblems);
+  const native = collectNative(repoDir);
+  const all = [...go, ...js, ...(engine ? [engine] : []), ...native.entries];
+  for (const e of all) {
+    const c = classifyEntry(e);
+    e.verdict = c.verdict;
+    e.reason = c.reason;
+    if (e.verdict === 'disallowed') e.note = c.reason;
+  }
+  problems.push(...engineProblems);
+  const violations = all.filter((e) => e.verdict === 'disallowed').map((e) => ({ ...e, kind: 'license' }));
+  return { all, go, js, engine, native: native.entries, violations, requireSource };
 }
-
-const violations = all.filter((e) => e.verdict === 'disallowed');
-const notes = all.filter((e) => e.verdict === 'allowed' && e.reason);
-const counts = {};
-for (const e of all) counts[e.license] = (counts[e.license] || 0) + 1;
 
 const esc = (s) => String(s).replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
-const purpose = (e) => esc(e.description || e.purpose || (e.manager === 'go' && !e.direct ? 'transitive Go module' : ''));
+const purpose = (e) => esc(e.description || e.purpose || (e.manager === 'go' && e.indirect ? 'indirect Go require' : ''));
+const lic = (r) => `${r.license}${r.verdict === 'allowed' && r.reason ? ' (note)' : ''}${r.verdict === 'recorded' ? ' (recorded)' : ''}`;
 
-if (wantMarkdown) {
+function markdown(rep) {
   const lines = [];
   lines.push('# Third-party notices and license audit');
   lines.push('');
   lines.push('Generated by `node scripts/license-audit.mjs --markdown`. Do not edit by hand;');
-  lines.push('regenerate when dependencies change. The audit gate is `make license-audit`');
-  lines.push('(also run in `.github/workflows/security.yml`), which fails on copyleft or unknown licenses.');
+  lines.push('regenerate when dependencies change (the NOTICE generated section comes from');
+  lines.push('`node scripts/license-audit.mjs --notice --write`). The audit gate is `make license-audit`');
+  lines.push('(also run in `.github/workflows/security.yml`), which fails on disallowed or unknown');
+  lines.push('licenses, on native coordinates missing from `scripts/license-map-native.json`, and on');
+  lines.push('a stale copy of this file or of NOTICE.');
   lines.push('');
   lines.push('Approved licenses: MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, 0BSD, Unlicense,');
   lines.push('Zlib, Python-2.0/PSF-2.0, MPL-2.0 and BlueOak-1.0.0 (the last four are always annotated).');
-  lines.push('GPL, AGPL, LGPL and SSPL are rejected: they would force reciprocal source disclosure');
-  lines.push('on a self-hosted server binary we distribute as a single Go executable.');
+  lines.push('GPL, AGPL, LGPL and SSPL are rejected for anything we ship: they would force reciprocal');
+  lines.push('source disclosure on a self-hosted server binary we distribute as a single Go executable.');
   lines.push('');
-  const table = (title, rows, cols) => {
+  lines.push('Components we do not redistribute are listed with their real license and marked');
+  lines.push('*(recorded)*: Gradle plugins and build toolchains run at build time, `test`/`androidTest`');
+  lines.push('dependencies never reach an APK, and Apple system frameworks plus the OS `sqlite3` are');
+  lines.push('provided by watchOS/iOS/macOS and linked dynamically. Native license evidence is the');
+  lines.push('checked-in `scripts/license-map-native.json` (SPDX ids read from published Maven POMs).');
+  lines.push('');
+  const table = (title, rows, cols, intro = []) => {
     lines.push(`## ${title}`);
     lines.push('');
+    if (intro.length) { lines.push(...intro); lines.push(''); }
     if (!rows.length) { lines.push('_none_'); lines.push(''); return; }
     lines.push(`| ${cols.map((c) => c.head).join(' | ')} |`);
     lines.push(`| ${cols.map(() => '---').join(' | ')} |`);
     for (const r of rows) lines.push(`| ${cols.map((c) => esc(c.cell(r))).join(' | ')} |`);
     lines.push('');
   };
-  const lic = (r) => `${r.license}${r.verdict === 'allowed' && r.reason ? ' (note)' : ''}`;
-  table('Direct Go dependencies (`go.mod` require block)', go.filter((e) => e.direct), [
+  const scope = (r) => (r.manager === 'go' || r.manager === 'npm' ? 'shipped' : r.scopeLabel || r.scope);
+  table('Direct Go requires (`go.mod`, no `// indirect`)', rep.go.filter((e) => e.direct), [
     { head: 'Module', cell: (r) => r.name },
     { head: 'Version', cell: (r) => r.versionRaw },
     { head: 'License', cell: lic },
     { head: 'Purpose', cell: (r) => purpose(r) || '—' },
   ]);
-  table('Transitive Go modules in the build list', go.filter((e) => !e.direct), [
+  table('Indirect Go requires (`// indirect` in `go.mod`)', rep.go.filter((e) => e.declared && !e.direct), [
     { head: 'Module', cell: (r) => r.name },
     { head: 'Version', cell: (r) => r.versionRaw },
     { head: 'License', cell: lic },
-  ]);
-  table('Direct JS/TS dependencies (every workspace `package.json`)', js.filter((e) => e.direct), [
+    { head: 'Purpose', cell: (r) => purpose(r) || 'required module, imported transitively' },
+  ],
+  ['Still shipped: a `// indirect` require is part of the build list and gets linked into the',
+   'server binary whenever a first-party package imports it transitively.']);
+  table('Go modules in the build list, not required in `go.mod`', rep.go.filter((e) => !e.declared), [
+    { head: 'Module', cell: (r) => r.name },
+    { head: 'Version', cell: (r) => r.versionRaw },
+    { head: 'License', cell: lic },
+  ],
+  ['In the module graph but not required in go.mod (dependencies of test-only or tool packages);',
+   'shipped only if a built package imports them.']);
+  table('Direct JS/TS dependencies (every workspace `package.json`)', rep.js.filter((e) => e.direct), [
     { head: 'Package', cell: (r) => r.name },
     { head: 'Version', cell: (r) => r.version },
     { head: 'License', cell: lic },
     { head: 'Purpose', cell: (r) => purpose(r) || '—' },
     { head: 'Declared in', cell: (r) => r.declaredIn.join('<br>') || '—' },
   ]);
-  table('Transitive npm packages (resolved install)', js.filter((e) => !e.direct), [
+  table('Transitive npm packages (resolved install)', rep.js.filter((e) => !e.direct), [
     { head: 'Package', cell: (r) => r.name },
     { head: 'Version', cell: (r) => r.version },
     { head: 'License', cell: lic },
   ]);
-  if (engine) {
-    table('Embedded native/browser engine', [engine], [
+  const gradle = rep.native.filter((e) => e.manager === 'gradle');
+  table('Android Gradle dependencies (`clients/android/**/build.gradle.kts`, version catalog)', gradle, [
+    { head: 'Coordinate', cell: (r) => r.name },
+    { head: 'Version', cell: (r) => r.version },
+    { head: 'License', cell: lic },
+    { head: 'Scope', cell: scope },
+    { head: 'Evidence (POM)', cell: (r) => r.source || '—' },
+  ],
+  ['Declared versions must match `scripts/license-map-native.json`, which records the SPDX id',
+   'read from the artifact POM at the evidence URL (M0-004).']);
+  const apple = rep.native.filter((e) => e.manager === 'apple' || e.manager === 'spm' || e.manager === 'first-party');
+  table('Apple Swift package and platform dependencies (`clients/apple`)', apple, [
+    { head: 'Item', cell: (r) => r.name },
+    { head: 'Version', cell: (r) => r.version },
+    { head: 'License', cell: lic },
+    { head: 'Scope', cell: scope },
+    { head: 'Purpose', cell: (r) => purpose(r) || '—' },
+  ],
+  ['`clients/apple/Packages/SmushCore/Package.swift` declares no external SwiftPM package: the',
+   'client depends on the first-party CQuickJS target over the pinned amalgamation, on Apple',
+   'system frameworks, and on the OS-provided `sqlite3`. Adding an import of an unknown module',
+   'or a `.package(url:)` dependency fails this audit until it is recorded in the map.']);
+  const tools = rep.native.filter((e) => e.manager === 'toolchain');
+  table('Build toolchains (not redistributed)', tools, [
+    { head: 'Tool', cell: (r) => r.name },
+    { head: 'Version', cell: (r) => r.version },
+    { head: 'License', cell: lic },
+    { head: 'Declared in', cell: (r) => r.declaredIn.join('<br>') || '—' },
+  ]);
+  if (rep.engine) {
+    table('Embedded native/browser engine', [rep.engine], [
       { head: 'Component', cell: (r) => r.name },
       { head: 'Version', cell: (r) => r.version },
       { head: 'License', cell: lic },
       { head: 'Purpose', cell: (r) => purpose(r) },
     ]);
   }
-  lines.push(`Audit summary: ${all.length} components, ${violations.length} violations.`);
-  process.stdout.write(`${lines.join('\n')}\n`);
+  const recorded = rep.all.filter((e) => e.verdict === 'recorded');
+  lines.push(`Audit summary: ${rep.all.length} components (${rep.go.length} Go, ${rep.js.length} npm, `
+    + `${rep.native.length} native/toolchain${rep.engine ? ', 1 embedded engine' : ''}), `
+    + `${recorded.length} recorded-only, ${rep.violations.length} violations.`);
+  return `${lines.join('\n')}\n`;
 }
 
-if (wantJson) {
-  process.stdout.write(`${JSON.stringify({ generatedBy: 'scripts/license-audit.mjs', counts, violations, components: all }, null, 2)}\n`);
-}
-
-if (sbomPath) {
-  const sbom = {
-    bomFormat: 'CycloneDX',
-    specVersion: '1.6',
-    version: 1,
-    metadata: {
-      timestamp: new Date().toISOString(),
-      tools: [{ vendor: 'smush', name: 'license-audit.mjs', version: '1' }],
-      component: { type: 'application', name: 'smush', version: '0.1.0-dev', 'bom-ref': 'smush' },
-    },
-    components: all.map((e) => ({
-      type: 'library',
-      'bom-ref': e.purl,
-      name: e.name,
-      version: e.version,
-      purl: e.purl,
-      licenses: [{ license: { id: e.license } }],
-      properties: [
-        { name: 'smush:manager', value: e.manager },
-        { name: 'smush:direct', value: String(e.direct) },
-        { name: 'smush:audit', value: e.verdict },
-      ],
-    })),
-  };
-  const out = path.resolve(repo, sbomPath);
-  fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, `${JSON.stringify(sbom, null, 2)}\n`);
-  process.stderr.write(`sbom: wrote ${path.relative(repo, out)} (${all.length} components)\n`);
-}
-
-if (!wantJson && !wantMarkdown) {
-  process.stdout.write(`license audit: ${all.length} components (go ${go.length}, npm ${js.length}${engine ? ', engine 1' : ''})\n`);
-  for (const [lic, n] of Object.entries(counts).sort((a, b) => b[1] - a[1])) {
-    process.stdout.write(`  ${lic}: ${n}${NOTE.has(lic) ? '  (annotated)' : ''}\n`);
+export function renderNotice(rep) {
+  const shipped = rep.all.filter((e) => e.redistributed && e.verdict !== 'recorded' && e.manager !== 'first-party' && !e.firstParty);
+  const groups = [
+    ['Go modules directly required by the server binary (indirect and transitive requires are in docs/THIRD-PARTY.md)',
+      shipped.filter((e) => e.manager === 'go' && e.direct)],
+    ['Go modules required indirectly (still linked into the server binary)',
+      shipped.filter((e) => e.manager === 'go' && e.declared && !e.direct)],
+    ['npm packages declared by workspace manifests (bundled into the web console and SDK builds)',
+      shipped.filter((e) => e.manager === 'npm' && e.direct && e.runtimeDeclared)],
+    ['Android (Gradle/Maven) dependencies shipped in the app',
+      shipped.filter((e) => e.manager === 'gradle')],
+    ['Apple system libraries and frameworks (platform-provided, linked dynamically, never redistributed)',
+      rep.all.filter((e) => e.manager === 'apple')],
+    ['Embedded JavaScript engine',
+      shipped.filter((e) => e.manager === 'source')],
+  ];
+  const lines = [
+    NOTICE_BEGIN,
+    '',
+    'Third-party components bundled or linked by Smush. SPDX identifiers only; copyright',
+    'holders, full license texts and the complete transitive closures are in',
+    'docs/THIRD-PARTY.md (generated from this same audit).',
+    '',
+  ];
+  for (const [title, rows] of groups) {
+    if (!rows.length) continue;
+    lines.push(`${title}:`);
+    for (const e of rows) {
+      lines.push(`  - ${e.name} ${e.versionRaw || e.version} — ${e.license}${e.source ? ` <${e.source}>` : ''}`);
+    }
+    lines.push('');
   }
-  if (notes.length) {
-    process.stdout.write('annotated components:\n');
-    for (const e of notes.slice(0, 40)) process.stdout.write(`  ${e.name} ${e.version} — ${e.license}: ${e.reason}\n`);
+  lines.push(NOTICE_END);
+  return `${lines.join('\n')}\n`;
+}
+
+export function spliceNotice(text, block) {
+  const body = `${block.trimEnd()}\n`;
+  const b = text.indexOf(NOTICE_BEGIN);
+  const e = text.indexOf(NOTICE_END);
+  if (b >= 0 && e > b) {
+    const tail = text.slice(e + NOTICE_END.length).replace(/^[ \t]*\n/, '');
+    return `${text.slice(0, b)}${body}${tail}`;
   }
-  if (violations.length) {
-    process.stdout.write(`VIOLATIONS (${violations.length}):\n`);
-    for (const e of violations) process.stdout.write(`  ${e.manager} ${e.name} ${e.version} — ${e.license} (${e.reason})\n`);
+  return `${text.replace(/\s*$/, '')}\n\n${body}`;
+}
+
+export function checkFreshness(rep, stale, repoDir = repo) {
+  const mdPath = path.join(repoDir, 'docs', 'THIRD-PARTY.md');
+  const noticePath = path.join(repoDir, 'NOTICE');
+  const wantNotice = renderNotice(rep);
+  if (fs.existsSync(noticePath)) {
+    const cur = fs.readFileSync(noticePath, 'utf8');
+    const b = cur.indexOf(NOTICE_BEGIN);
+    if (b < 0 || cur.indexOf(NOTICE_END) < b) {
+      stale.push('NOTICE has no generated license section: run `node scripts/license-audit.mjs --notice --write`');
+    } else if (!writeNotice && wantNotice.trim() !== extractBlock(cur).trim()) {
+      stale.push('NOTICE generated section is stale: run `node scripts/license-audit.mjs --notice --write`');
+    }
   } else {
-    process.stdout.write('license audit: clean\n');
+    stale.push('NOTICE is missing');
   }
+  if (!fs.existsSync(mdPath)) {
+    stale.push('docs/THIRD-PARTY.md is missing: run `node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md`');
+  } else if (!wantMarkdown && !writeNotice && fs.readFileSync(mdPath, 'utf8') !== markdown(rep)) {
+    stale.push('docs/THIRD-PARTY.md is stale: run `node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md`');
+  }
+  return wantNotice;
 }
-process.exit(violations.length ? 1 : 0);
+
+export function extractBlock(text) {
+  const b = text.indexOf(NOTICE_BEGIN);
+  const e = text.indexOf(NOTICE_END);
+  return b >= 0 && e > b ? text.slice(b, e + NOTICE_END.length) : '';
+}
+
+// ---------- report ----------
+
+export function main(repoDir = repo) {
+  const stale = [];
+  const rep = audit(repoDir);
+  const violations = [...rep.violations];
+  const notes = rep.all.filter((e) => e.verdict === 'allowed' && e.reason);
+  const recorded = rep.all.filter((e) => e.verdict === 'recorded');
+  const counts = {};
+  for (const e of rep.all) counts[e.license] = (counts[e.license] || 0) + 1;
+
+  const wantNoticeText = checkFreshness(rep, stale, repoDir);
+  violations.push(...stale.map((s) => ({ manager: 'audit', name: s, version: '', license: '', reason: s, kind: 'freshness' })));
+  violations.push(...problems.map((s) => ({ manager: 'audit', name: s, version: '', license: '', reason: s, kind: 'mapping' })));
+
+  if (writeNotice) {
+    const p = path.join(repoDir, 'NOTICE');
+    fs.writeFileSync(p, spliceNotice(fs.readFileSync(p, 'utf8'), wantNoticeText));
+    process.stdout.write(`notice: rewrote generated section in ${path.relative(repo, p)}\n`);
+  }
+
+  if (wantMarkdown) {
+    process.stdout.write(markdown(rep));
+  }
+
+  if (wantNotice && !writeNotice) process.stdout.write(wantNoticeText);
+
+  if (wantJson) {
+    process.stdout.write(`${JSON.stringify({
+      generatedBy: 'scripts/license-audit.mjs',
+      counts,
+      problems: [...new Set([...problems, ...stale])],
+      violations,
+      components: rep.all,
+    }, null, 2)}\n`);
+  }
+
+  if (sbomPath) {
+    const sbom = {
+      bomFormat: 'CycloneDX',
+      specVersion: '1.6',
+      version: 1,
+      metadata: {
+        timestamp: new Date().toISOString(),
+        tools: [{ vendor: 'smush', name: 'license-audit.mjs', version: '2' }],
+        component: { type: 'application', name: 'smush', version: '0.1.0-dev', 'bom-ref': 'smush' },
+      },
+      components: rep.all.map((e) => ({
+        type: e.manager === 'source' ? 'application' : 'library',
+        'bom-ref': e.purl || `pkg:generic/${e.name}@${e.version}`,
+        name: e.name,
+        version: e.version,
+        purl: e.purl || undefined,
+        licenses: [{ license: { id: e.license } }],
+        properties: [
+          { name: 'smush:manager', value: e.manager },
+          { name: 'smush:direct', value: String(e.direct) },
+          { name: 'smush:redistributed', value: String(Boolean(e.redistributed)) },
+          { name: 'smush:audit', value: e.verdict },
+        ],
+      })),
+    };
+    const out = path.resolve(repo, sbomPath);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, `${JSON.stringify(sbom, null, 2)}\n`);
+    process.stderr.write(`sbom: wrote ${path.relative(repo, out)} (${rep.all.length} components)\n`);
+  }
+
+  if (!wantJson && !wantMarkdown && !wantNotice) {
+    process.stdout.write(`license audit: ${rep.all.length} components (go ${rep.go.length}, npm ${rep.js.length}, `
+      + `native ${rep.native.filter((e) => e.manager !== 'toolchain').length}, toolchain `
+      + `${rep.native.filter((e) => e.manager === 'toolchain').length}${rep.engine ? ', engine 1' : ''})\n`);
+    for (const [lic, n] of Object.entries(counts).sort((a, b) => b[1] - a[1])) {
+      process.stdout.write(`  ${lic}: ${n}${NOTE.has(lic) ? '  (annotated)' : ''}\n`);
+    }
+    if (notes.length) {
+      process.stdout.write('annotated shipped components:\n');
+      for (const e of notes.slice(0, 40)) process.stdout.write(`  ${e.name} ${e.version} — ${e.license}: ${e.reason}\n`);
+    }
+    if (recorded.length) {
+      process.stdout.write('recorded, not redistributed (build/test/platform):\n');
+      for (const e of recorded) process.stdout.write(`  [${e.scope}] ${e.name} ${e.version} — ${e.license}\n`);
+    }
+    if (rep.engine) {
+      process.stdout.write(`engine license text: ${rep.engine.license ? '' : 'NOT DETECTED '}${rep.engine.description}\n`);
+    }
+    if (violations.length) {
+      process.stdout.write(`VIOLATIONS (${violations.length}):\n`);
+      for (const e of violations) {
+      const line = e.kind === 'license'
+        ? `  [${e.manager}] ${e.name} ${e.version} — ${e.license}: ${e.reason}`
+        : `  [${e.kind}] ${e.reason}`;
+      process.stdout.write(`${line}\n`);
+    }
+    } else {
+      process.stdout.write('license audit: clean\n');
+    }
+  }
+    return violations.length ? 1 : 0;
+  }
+
+// Importable (see scripts/test-license-audit.mjs); only the CLI run reports and exits.
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) process.exit(main());
