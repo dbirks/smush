@@ -1,0 +1,35 @@
+{
+  "name": "@smush/react",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Custom React host renderer over the @smush/ui protocol for Smush apps (R-03, SDK-01, SDK-02, SDK-07).",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/ui": "workspace:*",
+    "react-reconciler": "0.34.0"
+  },
+  "peerDependencies": {
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-reconciler": "0.34.0",
+    "react": "19.3.1"
+  }
+}
