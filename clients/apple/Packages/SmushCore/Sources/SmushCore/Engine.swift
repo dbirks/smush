@@ -287,6 +287,14 @@ public final class Engine: @unchecked Sendable {
         }
     }
 
+    public func setSliceMs(_ sliceMs: UInt32) {
+        let box = self.box
+        queue.async {
+            guard !box.isDisposed, let raw = box.rawEngine else { return }
+            smush_engine_set_slice_ms(raw, sliceMs)
+        }
+    }
+
     public func disposeSync() {
         queue.sync {
             box.disposeOnQueue()

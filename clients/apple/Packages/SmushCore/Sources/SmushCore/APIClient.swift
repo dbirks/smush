@@ -625,8 +625,10 @@ public final class APIClient: @unchecked Sendable {
         hash: String,
         maxBytes: Int = 10_485_760
     ) async throws -> Data {
-        let escaped = hash.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? hash
-        let url = try endpointURL(baseURL: baseURL, path: "/api/v1/objects/\(escaped)")
+        guard !hash.isEmpty, !hash.contains("/"), !hash.contains("..") else {
+            throw APIClientError.invalidBaseURL
+        }
+        let url = try endpointURL(baseURL: baseURL, path: "/api/v1/objects/\(hash)")
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         try attachDPoPAuth(to: &req, key: key, method: "GET", url: url, accessToken: accessToken)

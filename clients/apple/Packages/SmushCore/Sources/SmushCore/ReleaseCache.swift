@@ -366,11 +366,8 @@ public actor ReleaseCache {
         }
         state.currentGeneration = manifest.generation
         state.highestSeenGeneration = max(state.highestSeenGeneration, manifest.generation)
-        state.bootAttempt = BootAttempt(
-            generation: manifest.generation,
-            startedAt: Date(),
-            status: .pending
-        )
+        // Clear any prior bootAttempt so beginBoot starts a fresh pending attempt when boot runs.
+        state.bootAttempt = nil
         try saveState(state, in: appDir)
         return manifest
     }
@@ -495,37 +492,59 @@ public actor ReleaseCache {
 
         let outcome: BootOutcome = await withTaskGroup(of: BootOutcome.self) { group in
             group.addTask {
-                await withCheckedContinuation { continuation in
-                    final class OnceBox: @unchecked Sendable {
-                        private var resumed = false
-                        private let lock = NSLock()
-                        let cont: CheckedContinuation<BootOutcome, Never>
-                        init(_ cont: CheckedContinuation<BootOutcome, Never>) { self.cont = cont }
-                        func resolve(_ value: BootOutcome) {
-                            lock.lock()
-                            defer { lock.unlock() }
-                            guard !resumed else { return }
-                            resumed = true
-                            cont.resume(returning: value)
+                final class OnceBox: @unchecked Sendable {
+                    private var result: BootOutcome?
+                    private var continuation: CheckedContinuation<BootOutcome, Never>?
+                    private let lock = NSLock()
+
+                    func attach(_ cont: CheckedContinuation<BootOutcome, Never>) {
+                        lock.lock()
+                        if let existing = result {
+                            continuation = nil
+                            lock.unlock()
+                            cont.resume(returning: existing)
+                            return
                         }
+                        continuation = cont
+                        lock.unlock()
                     }
 
-                    let box = OnceBox(continuation)
-                    Task { @MainActor in
-                        instance.load(
-                            bundleSource: candidate.entrySource,
-                            filename: "\(appId)@g\(generation).js",
-                            context: context,
-                            profile: profile,
-                            assetsBaseURL: candidate.assetsDir,
-                            onFirstHealthyCommit: {
-                                box.resolve(.healthy)
-                            },
-                            onFatalError: { reason in
-                                box.resolve(.failed(reason))
-                            }
-                        )
+                    func resolve(_ value: BootOutcome) {
+                        lock.lock()
+                        guard result == nil else {
+                            lock.unlock()
+                            return
+                        }
+                        result = value
+                        let cont = continuation
+                        continuation = nil
+                        lock.unlock()
+                        cont?.resume(returning: value)
                     }
+                }
+
+                let box = OnceBox()
+                return await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        box.attach(continuation)
+                        Task { @MainActor in
+                            instance.load(
+                                bundleSource: candidate.entrySource,
+                                filename: "\(appId)@g\(generation).js",
+                                context: context,
+                                profile: profile,
+                                assetsBaseURL: candidate.assetsDir,
+                                onFirstHealthyCommit: {
+                                    box.resolve(.healthy)
+                                },
+                                onFatalError: { reason in
+                                    box.resolve(.failed(reason))
+                                }
+                            )
+                        }
+                    }
+                } onCancel: {
+                    box.resolve(.failed("Boot cancelled"))
                 }
             }
 

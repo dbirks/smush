@@ -69,16 +69,26 @@ public final class AppInstance: ObservableObject {
                 }
             }
             self.engine = createdEngine
+            let useStartupSlice = (limits == nil)
+            if useStartupSlice {
+                createdEngine.setSliceMs(2000)
+            }
 
             Task { [weak self] in
                 do {
                     try await createdEngine.eval(source: bundleSource, filename: filename)
                     try await createdEngine.start()
+                    if useStartupSlice {
+                        createdEngine.setSliceMs(0)
+                    }
                     await MainActor.run {
                         guard let self, self.runId == activeRunId else { return }
                         self.memoryUsedBytes = createdEngine.memoryUsed()
                     }
                 } catch {
+                    if useStartupSlice {
+                        createdEngine.setSliceMs(0)
+                    }
                     await MainActor.run {
                         guard let self, self.runId == activeRunId else { return }
                         let message = error.localizedDescription

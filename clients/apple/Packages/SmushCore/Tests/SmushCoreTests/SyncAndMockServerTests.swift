@@ -473,7 +473,8 @@ final class SyncAndMockServerTests: XCTestCase {
             }
 
             if method == "GET", path.hasPrefix("/api/v1/objects/") {
-                let hash = String(path.dropFirst("/api/v1/objects/".count))
+                let rawHash = String(path.dropFirst("/api/v1/objects/".count))
+                let hash = rawHash.removingPercentEncoding ?? rawHash
                 if let objData = state.withLock({ $0.objects[hash] }) {
                     let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream"])!
                     return (resp, objData)
