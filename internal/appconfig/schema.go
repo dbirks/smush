@@ -1,0 +1,231 @@
+package appconfig
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/dbirks/smush/internal/httpx"
+)
+
+type FieldError struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+var aliasRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
+
+func parse(schema json.RawMessage) (map[string]any, error) {
+	var m map[string]any
+	if json.Unmarshal(schema, &m) != nil || m == nil {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "schema must be a JSON object")
+	}
+	if e := check(m, "$"); e != nil {
+		return nil, e
+	}
+	if m["type"] != "object" {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "root schema must be object")
+	}
+	return m, nil
+}
+func check(m map[string]any, path string) error {
+	allowed := map[string]bool{"type": true, "properties": true, "required": true, "default": true, "enum": true, "minLength": true, "maxLength": true, "minimum": true, "maximum": true, "x-smush-secret": true}
+	for k := range m {
+		if !allowed[k] {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "unsupported schema keyword %s at %s", k, path)
+		}
+	}
+	t, ok := m["type"].(string)
+	if !ok || (t != "object" && t != "string" && t != "number" && t != "integer" && t != "boolean") {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "invalid type at %s", path)
+	}
+	if v, ok := m["x-smush-secret"]; ok {
+		s, ok := v.(string)
+		if t != "string" || !ok || !aliasRE.MatchString(s) {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid secret annotation at %s", path)
+		}
+	}
+	for _, k := range []string{"minimum", "maximum", "minLength", "maxLength"} {
+		if v, ok := m[k]; ok {
+			n, yes := v.(float64)
+			if !yes || ((k == "minLength" || k == "maxLength") && (t != "string" || n < 0 || n != math.Trunc(n))) || ((k == "minimum" || k == "maximum") && t != "number" && t != "integer") {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid %s at %s", k, path)
+			}
+		}
+	}
+	if a, ok := m["enum"]; ok {
+		v, yes := a.([]any)
+		if !yes || len(v) == 0 {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid enum at %s", path)
+		}
+	}
+	if t == "object" {
+		props := map[string]any{}
+		if v, exists := m["properties"]; exists {
+			var ok bool
+			props, ok = v.(map[string]any)
+			if !ok {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid properties at %s", path)
+			}
+		}
+		for k, v := range props {
+			child, ok := v.(map[string]any)
+			if !ok {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid property %s", k)
+			}
+			if e := check(child, path+"."+k); e != nil {
+				return e
+			}
+		}
+		if v, exists := m["required"]; exists {
+			a, ok := v.([]any)
+			if !ok {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid required at %s", path)
+			}
+			for _, x := range a {
+				s, ok := x.(string)
+				if !ok || props[s] == nil {
+					return httpx.Errorf(httpx.CodeInvalidArgument, "invalid required property at %s", path)
+				}
+			}
+		}
+	} else if m["properties"] != nil || m["required"] != nil {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "object keywords on non-object at %s", path)
+	}
+	if v, ok := m["default"]; ok {
+		var errs []FieldError
+		validate(m, v, path, &errs)
+		if len(errs) > 0 {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid default at %s: %s", path, errs[0].Message)
+		}
+	}
+	return nil
+}
+func ValidateSchema(schema json.RawMessage) error { _, e := parse(schema); return e }
+func defaults(m map[string]any) map[string]any {
+	out := map[string]any{}
+	props, _ := m["properties"].(map[string]any)
+	for k, v := range props {
+		child := v.(map[string]any)
+		if d, ok := child["default"]; ok {
+			out[k] = clone(d)
+		} else if child["type"] == "object" {
+			nested := defaults(child)
+			if len(nested) > 0 {
+				out[k] = nested
+			}
+		}
+	}
+	return out
+}
+func Defaults(schema json.RawMessage) (map[string]any, error) {
+	m, e := parse(schema)
+	if e != nil {
+		return nil, e
+	}
+	return defaults(m), nil
+}
+func clone(v any) any { b, _ := json.Marshal(v); var out any; _ = json.Unmarshal(b, &out); return out }
+func validate(m map[string]any, v any, path string, errs *[]FieldError) {
+	add := func(s string) { *errs = append(*errs, FieldError{path, s}) }
+	switch m["type"] {
+	case "object":
+		o, ok := v.(map[string]any)
+		if !ok {
+			add("must be an object")
+			return
+		}
+		props, _ := m["properties"].(map[string]any)
+		for k := range o {
+			if _, ok := props[k]; !ok {
+				*errs = append(*errs, FieldError{path + "." + k, "unknown property"})
+			}
+		}
+		if req, ok := m["required"].([]any); ok {
+			for _, x := range req {
+				k := x.(string)
+				if _, ok := o[k]; !ok {
+					*errs = append(*errs, FieldError{path + "." + k, "is required"})
+				}
+			}
+		}
+		for k, x := range o {
+			if p, ok := props[k].(map[string]any); ok {
+				validate(p, x, path+"."+k, errs)
+			}
+		}
+	case "string":
+		s, ok := v.(string)
+		if !ok {
+			add("must be a string")
+			return
+		}
+		if _, secret := m["x-smush-secret"]; secret && !aliasRE.MatchString(s) {
+			add("must be an opaque alias")
+		}
+		if n, ok := m["minLength"].(float64); ok && utf8.RuneCountInString(s) < int(n) {
+			add("is too short")
+		}
+		if n, ok := m["maxLength"].(float64); ok && utf8.RuneCountInString(s) > int(n) {
+			add("is too long")
+		}
+	case "number", "integer":
+		n, ok := number(v)
+		if !ok || (m["type"] == "integer" && n != math.Trunc(n)) {
+			add("must be a " + m["type"].(string))
+			return
+		}
+		if x, ok := m["minimum"].(float64); ok && n < x {
+			add("is below minimum")
+		}
+		if x, ok := m["maximum"].(float64); ok && n > x {
+			add("is above maximum")
+		}
+	case "boolean":
+		if _, ok := v.(bool); !ok {
+			add("must be a boolean")
+			return
+		}
+	}
+	if a, ok := m["enum"].([]any); ok {
+		found := false
+		for _, x := range a {
+			if reflect.DeepEqual(x, v) {
+				found = true
+			}
+		}
+		if !found {
+			add("must match an enum value")
+		}
+	}
+}
+func number(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	case int:
+		return float64(n), true
+	case json.Number:
+		x, e := n.Float64()
+		return x, e == nil
+	}
+	return 0, false
+}
+func Validate(schema json.RawMessage, values map[string]any) []FieldError {
+	m, e := parse(schema)
+	if e != nil {
+		return []FieldError{{"$", e.Error()}}
+	}
+	var errs []FieldError
+	validate(m, values, "$", &errs)
+	sort.Slice(errs, func(i, j int) bool { return strings.Compare(errs[i].Path, errs[j].Path) < 0 })
+	return errs
+}
+func invalid(errs []FieldError) error {
+	return &httpx.Problem{Code: httpx.CodeInvalidArgument, Message: fmt.Sprintf("invalid configuration: %d field error(s)", len(errs)), Details: map[string]any{"fields": errs}}
+}
