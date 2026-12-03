@@ -354,6 +354,112 @@ public struct DeviceAckRequest: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Device Debug Session DTOs (internal/debugsess)
+
+public struct DebugCommandEnvelope: Codable, Sendable, Equatable {
+    public let id: String
+    public let sessionId: String
+    public let kind: String
+    public let args: [String: JSONValue]
+    public let appId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sessionId
+        case kind
+        case args
+        case appId
+    }
+
+    public init(
+        id: String,
+        sessionId: String,
+        kind: String,
+        args: [String: JSONValue] = [:],
+        appId: String? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.kind = kind
+        self.args = args
+        self.appId = appId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        if c.contains(.args), (try? c.decodeNil(forKey: .args)) == false {
+            self.args = try c.decode([String: JSONValue].self, forKey: .args)
+        } else {
+            self.args = [:]
+        }
+        self.appId = try c.decodeIfPresent(String.self, forKey: .appId)
+    }
+}
+
+public struct DebugCommandResultPayload: Codable, Sendable, Equatable {
+    public let commandId: String
+    public let ok: Bool
+    public let result: JSONValue?
+    public let error: SmushError?
+
+    enum CodingKeys: String, CodingKey {
+        case commandId
+        case ok
+        case result
+        case error
+    }
+
+    public static func success(commandId: String, result: JSONValue = .object([:])) -> DebugCommandResultPayload {
+        DebugCommandResultPayload(commandId: commandId, ok: true, result: result, error: nil)
+    }
+
+    public static func failure(commandId: String, error: SmushError) -> DebugCommandResultPayload {
+        DebugCommandResultPayload(commandId: commandId, ok: false, result: nil, error: error)
+    }
+
+    private init(commandId: String, ok: Bool, result: JSONValue?, error: SmushError?) {
+        self.commandId = commandId
+        self.ok = ok
+        self.result = result
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let commandId = try c.decode(String.self, forKey: .commandId)
+        let ok = try c.decode(Bool.self, forKey: .ok)
+        if ok {
+            let res = try c.decodeIfPresent(JSONValue.self, forKey: .result) ?? .null
+            self.init(commandId: commandId, ok: true, result: res, error: nil)
+        } else {
+            let err = try c.decode(SmushError.self, forKey: .error)
+            self.init(commandId: commandId, ok: false, result: nil, error: err)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(commandId, forKey: .commandId)
+        try c.encode(ok, forKey: .ok)
+        if ok {
+            try c.encode(result ?? .null, forKey: .result)
+        } else {
+            try c.encode(error, forKey: .error)
+        }
+    }
+}
+
+public struct DebugResultAcceptedResponse: Codable, Sendable, Equatable {
+    public let accepted: Bool
+
+    public init(accepted: Bool) {
+        self.accepted = accepted
+    }
+}
+
 // MARK: - Errors, TLS SPKI Pinning & Redirect Guard
 
 public enum APIClientError: Error, LocalizedError, Sendable, Equatable {
@@ -1113,6 +1219,83 @@ public final class APIClient: @unchecked Sendable {
             return req
         }
         try validateHTTP(http, data: data)
+    }
+
+    public func fetchNextDebugCommand(
+        baseURL: URL,
+        key: DeviceKey,
+        accessToken: String,
+        waitSeconds: Int? = nil
+    ) async throws -> DebugCommandEnvelope? {
+        var queryItems: [URLQueryItem] = []
+        if let waitSeconds {
+            let bounded = min(max(waitSeconds, 0), 25)
+            queryItems.append(URLQueryItem(name: "wait", value: String(bounded)))
+        }
+        let url = try endpointURL(baseURL: baseURL, path: "/api/v1/device/debug/next", queryItems: queryItems)
+        let (data, http) = try await executeWithDPoP(
+            method: "GET",
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            return req
+        }
+        if http.statusCode == 404 {
+            return nil
+        }
+        try validateHTTP(http, data: data)
+        return try JSONDecoder().decode(DebugCommandEnvelope.self, from: data)
+    }
+
+    @discardableResult
+    public func postDebugCommandResult(
+        baseURL: URL,
+        key: DeviceKey,
+        accessToken: String,
+        sessionId: String,
+        payload: DebugCommandResultPayload
+    ) async throws -> DebugResultAcceptedResponse {
+        guard Self.isSafePathSegment(sessionId) else {
+            throw APIClientError.invalidBaseURL
+        }
+        let url = try endpointURL(baseURL: baseURL, path: "/api/v1/debug/sessions/\(sessionId)/results")
+        let encodedBody = try JSONEncoder().encode(payload)
+        guard encodedBody.count <= 2 * 1024 * 1024 else {
+            throw APIClientError.httpError(
+                statusCode: 413,
+                problem: SmushError(code: .QUOTA, message: "Debug result exceeds 2 MiB limit", retryable: false)
+            )
+        }
+        let (data, http) = try await executeWithDPoP(
+            method: "POST",
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            req.httpBody = encodedBody
+            return req
+        }
+        try validateHTTP(http, data: data)
+        return try JSONDecoder().decode(DebugResultAcceptedResponse.self, from: data)
+    }
+
+    private static func isSafePathSegment(_ segment: String) -> Bool {
+        !segment.isEmpty
+            && !segment.contains("/")
+            && !segment.contains("\\")
+            && !segment.contains("..")
+            && !segment.contains("?")
+            && !segment.contains("#")
     }
 
     public func downloadObject(

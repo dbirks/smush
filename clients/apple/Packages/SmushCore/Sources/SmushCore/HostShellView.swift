@@ -72,6 +72,11 @@ public final class SmushHostController: ObservableObject {
     @Published public var isPairing: Bool = false
     @Published public var pairedServerURL: String?
     @Published public private(set) var deviceKeyError: String?
+    @Published public private(set) var remoteDebuggingEnabled: Bool = false
+
+    public var isRemoteDebuggingActive: Bool {
+        remoteDebuggingEnabled && !isSafeMode && pairedServerURL != nil
+    }
 
     public let profile: TreeProfile
     public let broker: CapabilityBroker
@@ -81,7 +86,9 @@ public final class SmushHostController: ObservableObject {
     public let deviceKey: DeviceKey?
     public let tokenCoordinator: TokenRefreshCoordinator
     public let syncService: SyncService
+    public let debugSessionClient: DebugSessionClient
 
+    private let remoteDebuggingStore: any RemoteDebuggingStore
     private var instances: [String: AppInstance] = [:]
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
@@ -95,7 +102,9 @@ public final class SmushHostController: ObservableObject {
         apiClient: APIClient = APIClient(),
         deviceKey: DeviceKey? = nil,
         deviceKeyLoader: () throws -> DeviceKey = { try DeviceKey.loadOrCreate() },
-        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
+        remoteDebuggingStore: (any RemoteDebuggingStore)? = nil,
+        debugConfiguration: DebugSessionClient.Configuration = .default
     ) {
         let resolvedBroker = broker ?? CapabilityBroker(profile: profile)
         var resolvedKey: DeviceKey?
@@ -120,6 +129,7 @@ public final class SmushHostController: ObservableObject {
         self.deviceKey = resolvedKey
         self.deviceKeyError = resolvedKeyError
         self.tokenCoordinator = coordinator
+        self.remoteDebuggingStore = remoteDebuggingStore ?? UserDefaultsRemoteDebuggingStore()
         self.syncService = SyncService(
             apiClient: apiClient,
             serverStore: serverStore,
@@ -129,6 +139,24 @@ public final class SmushHostController: ObservableObject {
             profile: profile,
             bootTimeout: bootTimeout
         )
+        self.debugSessionClient = DebugSessionClient(
+            apiClient: apiClient,
+            serverStore: serverStore,
+            tokenCoordinator: coordinator,
+            deviceKey: resolvedKey,
+            configuration: debugConfiguration
+        )
+        self.debugSessionClient.setTargetProvider { [weak self] in
+            guard let self else {
+                return DebugTargetState(isSafeMode: true, profile: profile, appId: nil, instance: nil)
+            }
+            return DebugTargetState(
+                isSafeMode: self.isSafeMode,
+                profile: self.profile,
+                appId: self.activeAppId,
+                instance: self.activeInstance
+            )
+        }
         if let resolvedKeyError {
             self.pairingStatus = "Device key error: \(resolvedKeyError)"
             self.syncStatus = "Device key error: \(resolvedKeyError)"
@@ -163,7 +191,7 @@ public final class SmushHostController: ObservableObject {
         Task {
             await refreshCachedApps()
             if let session = try? await serverStore.load() {
-                self.pairedServerURL = session.serverURL
+                self.pairedServerURL = session.isPaired ? session.serverURL : nil
                 self.serverURLString = session.serverURL
                 self.observedServerSPKIPin = session.serverSPKIPin
                 if let pin = session.serverSPKIPin, let url = URL(string: session.serverURL) {
@@ -173,6 +201,7 @@ public final class SmushHostController: ObservableObject {
                    let deviceId = session.deviceId, !deviceId.isEmpty {
                     await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
                 }
+                await self.restoreRemoteDebuggingPreference(for: session)
             }
             if let demo = options.demoName {
                 self.launchDemo(name: demo, from: bundle)
@@ -208,6 +237,7 @@ public final class SmushHostController: ObservableObject {
         syncTask = nil
         isPairing = false
         isSyncing = false
+        debugSessionClient.setEnabled(false)
         for instance in instances.values {
             instance.stop()
         }
@@ -222,13 +252,51 @@ public final class SmushHostController: ObservableObject {
 
     public func exitSafeMode() {
         isSafeMode = false
+        Task {
+            await restoreRemoteDebuggingPreference()
+        }
     }
 
     public func returnToLauncher() {
+        debugSessionClient.invalidateRefs()
         activeInstance?.sendLifecycle(.suspend)
         activeAppId = nil
         activeInstance = nil
         activeSheet = nil
+    }
+
+    public func setRemoteDebuggingEnabled(_ enabled: Bool) async {
+        guard let session = try? await serverStore.load(), session.isPaired else {
+            remoteDebuggingEnabled = false
+            debugSessionClient.setEnabled(false)
+            return
+        }
+        if pairedServerURL == nil {
+            pairedServerURL = session.serverURL
+        }
+        let key = DebugSessionClient.serverKey(for: session)
+        remoteDebuggingStore.setEnabled(enabled, forServerKey: key)
+        remoteDebuggingEnabled = enabled
+        debugSessionClient.setEnabled(enabled && !isSafeMode)
+    }
+
+    public func restoreRemoteDebuggingPreference() async {
+        let session = try? await serverStore.load()
+        await restoreRemoteDebuggingPreference(for: session)
+    }
+
+    private func restoreRemoteDebuggingPreference(for session: ServerSession?) async {
+        guard let session, session.isPaired else {
+            pairedServerURL = nil
+            remoteDebuggingEnabled = false
+            debugSessionClient.setEnabled(false)
+            return
+        }
+        pairedServerURL = session.serverURL
+        let key = DebugSessionClient.serverKey(for: session)
+        let saved = remoteDebuggingStore.isEnabled(forServerKey: key)
+        remoteDebuggingEnabled = saved
+        debugSessionClient.setEnabled(saved && !isSafeMode)
     }
 
     public func refreshCachedApps() async {
@@ -345,6 +413,7 @@ public final class SmushHostController: ObservableObject {
         if let prevId = activeAppId, prevId != appId {
             instances[prevId]?.sendLifecycle(.suspend)
         }
+        debugSessionClient.invalidateRefs()
         let targetInstance = instance(for: appId)
         activeAppId = appId
         activeInstance = targetInstance
@@ -370,6 +439,7 @@ public final class SmushHostController: ObservableObject {
         if let prevId = activeAppId, prevId != appId {
             instances[prevId]?.sendLifecycle(.suspend)
         }
+        debugSessionClient.invalidateRefs()
         let targetInstance = instance(for: appId)
         activeAppId = appId
         activeInstance = targetInstance
@@ -527,6 +597,7 @@ public final class SmushHostController: ObservableObject {
                     self.pairedServerURL = baseURL.absoluteString
                     self.pairingStatus = "Paired as \(approved.deviceId)"
                     self.isPairing = false
+                    await self.restoreRemoteDebuggingPreference(for: session)
                     return true
 
                 case .denied(let msg):
@@ -657,6 +728,9 @@ public final class SmushHostController: ObservableObject {
     public func wipeAllLocalData() async {
         pairingTask?.cancel()
         syncTask?.cancel()
+        debugSessionClient.setEnabled(false)
+        remoteDebuggingEnabled = false
+        remoteDebuggingStore.clearAll()
         for instance in instances.values {
             instance.stop()
         }
@@ -698,8 +772,13 @@ public struct TrustedHostRootView: View {
 
     public var body: some View {
         NavigationStack {
-            mainContent
-                .toolbar {
+            VStack(spacing: 0) {
+                if controller.isRemoteDebuggingActive {
+                    RemoteDebuggingBannerView()
+                }
+                mainContent
+            }
+            .toolbar {
                     ToolbarItem(placement: toolbarPlacement) {
                         Button {
                             controller.activeSheet = .menu
@@ -849,6 +928,22 @@ private struct TrustedMenuView: View {
                 controller.activeSheet = .version
             }
             .accessibilityIdentifier("menu-version")
+
+            Section("Developer") {
+                Toggle(
+                    "Remote debugging",
+                    isOn: Binding(
+                        get: { controller.remoteDebuggingEnabled },
+                        set: { enabled in
+                            Task {
+                                await controller.setRemoteDebuggingEnabled(enabled)
+                            }
+                        }
+                    )
+                )
+                .disabled(controller.isSafeMode || controller.pairedServerURL == nil)
+                .accessibilityIdentifier("menu-remote-debugging")
+            }
 
             if let activeAppId = controller.activeAppId {
                 Section("Storage") {
@@ -1143,6 +1238,7 @@ private struct DiagnosticsView: View {
                     value: controller.deviceKey?.formattedFingerprint ?? (controller.deviceKeyError ?? "Unavailable")
                 )
                 LabeledContent("Sync", value: controller.syncStatus)
+                LabeledContent("Remote Debugging", value: controller.isRemoteDebuggingActive ? "On" : "Off")
             }
 
             if let active = controller.activeInstance {
@@ -1200,5 +1296,22 @@ private struct VersionView: View {
             LabeledContent("Storage", value: "SQLite3")
         }
         .navigationTitle("Version")
+    }
+}
+
+private struct RemoteDebuggingBannerView: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "ant.fill")
+                .font(.caption2)
+            Text("Remote debugging on")
+                .font(.caption.weight(.semibold))
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .background(Color.orange)
+        .accessibilityIdentifier("remote-debugging-banner")
     }
 }

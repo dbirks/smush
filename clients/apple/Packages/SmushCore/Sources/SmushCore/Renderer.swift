@@ -5,6 +5,17 @@ import UIKit
 import AppKit
 #endif
 
+private struct SmushStaticSnapshotRenderKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var smushIsStaticSnapshotRender: Bool {
+        get { self[SmushStaticSnapshotRenderKey.self] }
+        set { self[SmushStaticSnapshotRenderKey.self] = newValue }
+    }
+}
+
 private enum RendererLayout {
     #if os(watchOS)
     static let rootHorizontalPadding: CGFloat = 4
@@ -16,6 +27,7 @@ private enum RendererLayout {
 }
 
 private struct RootScrollContainer<Content: View>: View {
+    @Environment(\.smushIsStaticSnapshotRender) private var isStaticSnapshotRender
     let content: Content
 
     init(@ViewBuilder content: () -> Content) {
@@ -23,14 +35,20 @@ private struct RootScrollContainer<Content: View>: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: RendererLayout.defaultStackSpacing) {
-                content
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, RendererLayout.rootHorizontalPadding)
+        let inner = VStack(alignment: .leading, spacing: RendererLayout.defaultStackSpacing) {
+            content
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, RendererLayout.rootHorizontalPadding)
+
+        if isStaticSnapshotRender {
+            inner
+        } else {
+            ScrollView {
+                inner
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
     }
 }
 
@@ -73,6 +91,7 @@ public struct UiTreeView: View {
 }
 
 public struct UiNodeView: View {
+    @Environment(\.smushIsStaticSnapshotRender) private var isStaticSnapshotRender
     public let node: UiNode
     public let instanceId: String
     public let revision: Int
@@ -130,11 +149,24 @@ public struct UiNodeView: View {
             }
 
         case KnownUiNodeType.ScrollView.rawValue:
-            let axis: Axis.Set = node.props["axis"]?.stringValue == "horizontal" ? .horizontal : .vertical
-            ScrollView(axis) {
-                childViews
+            let isHorizontal = node.props["axis"]?.stringValue == "horizontal"
+            if isStaticSnapshotRender {
+                if isHorizontal {
+                    HStack(alignment: .top, spacing: RendererLayout.defaultStackSpacing) {
+                        childViews
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: RendererLayout.defaultStackSpacing) {
+                        childViews
+                    }
+                }
+            } else {
+                let axis: Axis.Set = isHorizontal ? .horizontal : .vertical
+                ScrollView(axis) {
+                    childViews
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollBounceBehavior(.basedOnSize)
 
         case KnownUiNodeType.Text.rawValue:
             let text = node.props["text"]?.stringValue ?? ""
@@ -354,8 +386,8 @@ public struct UiNodeView: View {
     @ViewBuilder
     private var listView: some View {
         let endHandler = node.props["onEndReached"]?.stringValue
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
+        if isStaticSnapshotRender {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(node.children) { child in
                     UiNodeView(
                         node: child,
@@ -365,25 +397,40 @@ public struct UiNodeView: View {
                         onEvent: onEvent
                     )
                 }
-                if let endHandler {
-                    Color.clear
-                        .frame(height: 1)
-                        .onAppear {
-                            onEvent(
-                                UiEvent(
-                                    instanceId: instanceId,
-                                    revision: revision,
-                                    nodeId: node.id,
-                                    eventType: .endReached,
-                                    handlerId: endHandler
-                                )
-                            )
-                        }
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(node.children) { child in
+                        UiNodeView(
+                            node: child,
+                            instanceId: instanceId,
+                            revision: revision,
+                            assetsBaseURL: assetsBaseURL,
+                            onEvent: onEvent
+                        )
+                    }
+                    if let endHandler {
+                        Color.clear
+                            .frame(height: 1)
+                            .onAppear {
+                                onEvent(
+                                    UiEvent(
+                                        instanceId: instanceId,
+                                        revision: revision,
+                                        nodeId: node.id,
+                                        eventType: .endReached,
+                                        handlerId: endHandler
+                                    )
+                                )
+                            }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
     }
 
     @ViewBuilder
