@@ -129,6 +129,9 @@ extension OutboxStore {
 public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
     private let lock = NSLock()
     private var rows: [String: OutboxItem] = [:]
+    // Insertion order, the in-memory equivalent of SQLite's rowid tie-break.
+    private var order: [String: UInt64] = [:]
+    private var nextOrder: UInt64 = 0
 
     public init() {}
 
@@ -136,16 +139,22 @@ public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
         lock.lock()
         defer { lock.unlock() }
         var staged = rows
+        var stagedOrder = order
+        var stagedNext = nextOrder
         let tx = MemoryTransaction(
             readAll: {
                 staged.values.sorted { lhs, rhs in
                     if lhs.createdAtMs != rhs.createdAtMs {
                         return lhs.createdAtMs < rhs.createdAtMs
                     }
-                    return lhs.id < rhs.id
+                    return (stagedOrder[lhs.id] ?? 0) < (stagedOrder[rhs.id] ?? 0)
                 }
             },
             writeItem: { item in
+                if stagedOrder[item.id] == nil {
+                    stagedOrder[item.id] = stagedNext
+                    stagedNext += 1
+                }
                 staged[item.id] = item
             },
             removeItem: { id in
@@ -157,6 +166,8 @@ public final class InMemoryOutboxStore: @unchecked Sendable, OutboxStore {
         )
         let result = try block(tx)
         rows = staged
+        order = stagedOrder.filter { staged[$0.key] != nil }
+        nextOrder = stagedNext
         return result
     }
 
