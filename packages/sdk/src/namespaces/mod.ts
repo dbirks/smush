@@ -1,0 +1,20 @@
+/** SDK namespaces, one file per namespace (K-01). */
+export { device } from "./device.js";
+export { capabilities } from "./capabilities.js";
+export { config } from "./config.js";
+export { ui } from "./ui.js";
+export { navigation } from "./navigation.js";
+export { apps } from "./apps.js";
+export { storage } from "./storage.js";
+export { db } from "./db.js";
+export { files } from "./files.js";
+export { voice } from "./voice.js";
+export { connections } from "./connections.js";
+export { backend } from "./backend.js";
+export { jobs } from "./jobs.js";
+export { ai } from "./ai.js";
+export { outbox } from "./outbox.js";
+export { haptics } from "./haptics.js";
+export { notifications } from "./notifications.js";
+export { permissions } from "./permissions.js";
+export { log } from "./log.js";
