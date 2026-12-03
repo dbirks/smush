@@ -20,7 +20,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
       - run: scripts/fetch-quickjs.sh
       - working-directory: clients/android
-        run: ./gradlew :core:test :app:assembleDebug :quickjs:assembleDebug
+        run: ./gradlew :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :quickjs:assembleDebug
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -114,13 +114,12 @@ jobs:
             -resultBundlePath build/SmushCoreTests.xcresult \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Run SmushCore engine tests on watchOS Simulator
+      - name: Run all SmushCoreTests on watchOS Simulator
         working-directory: clients/apple/Packages/SmushCore
         run: |
           xcodebuild test \
             -scheme SmushCore \
-            -only-testing:SmushCoreTests/EngineTests \
-            -only-testing:SmushCoreTests/SDKBundleTests \
+            -only-testing:SmushCoreTests \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
