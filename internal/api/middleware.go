@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,8 +243,8 @@ func (s *Server) authorizeRoute(r *http.Request, rt httpx.Route, actor *httpx.Ac
 		if actor.Kind != httpx.ActorAdmin {
 			return httpx.Errorf(httpx.CodeForbidden, "admin authentication required")
 		}
-		if rt.Scope != "" && !actor.HasScope(rt.Scope) {
-			return httpx.Errorf(httpx.CodeForbidden, "missing required scope %q", rt.Scope)
+		if err := s.authorizeAdminScope(r, rt, actor); err != nil {
+			return err
 		}
 	case httpx.AuthDevice:
 		if actor.Kind == httpx.ActorAnonymous {
@@ -256,10 +257,11 @@ func (s *Server) authorizeRoute(r *http.Request, rt httpx.Route, actor *httpx.Ac
 		if actor.Kind == httpx.ActorAnonymous {
 			return httpx.Errorf(httpx.CodeUnauthenticated, "authentication required")
 		}
-		if actor.Kind == httpx.ActorAdmin && rt.Scope != "" && !actor.HasScope(rt.Scope) {
-			return httpx.Errorf(httpx.CodeForbidden, "missing required scope %q", rt.Scope)
-		}
-		if actor.Kind != httpx.ActorAdmin && actor.Kind != httpx.ActorDevice {
+		if actor.Kind == httpx.ActorAdmin {
+			if err := s.authorizeAdminScope(r, rt, actor); err != nil {
+				return err
+			}
+		} else if actor.Kind != httpx.ActorDevice {
 			return httpx.Errorf(httpx.CodeForbidden, "unsupported actor")
 		}
 	default:
@@ -281,6 +283,51 @@ func (s *Server) authorizeRoute(r *http.Request, rt httpx.Route, actor *httpx.Ac
 	}
 
 	return nil
+}
+
+func (s *Server) authorizeAdminScope(r *http.Request, rt httpx.Route, actor *httpx.Actor) error {
+	if isPreviewRestricted(actor) {
+		if rt.Method == http.MethodGet && rt.Pattern == "/auth/me" {
+			return nil // the console shell identifies the session on mount
+		}
+		if !isPreviewDriverRoute(rt) {
+			return httpx.Errorf(httpx.CodeForbidden, "preview session cannot access this route")
+		}
+		if !actor.Session || s.auth == nil {
+			return httpx.Errorf(httpx.CodeForbidden, "preview session not allowed")
+		}
+		boundID, ok := s.auth.PreviewSessionID(r)
+		if !ok || boundID == "" || boundID != r.PathValue("id") {
+			return httpx.Errorf(httpx.CodeForbidden, "preview session not allowed")
+		}
+		return nil
+	}
+	if rt.Scope != "" && !actor.HasScope(rt.Scope) {
+		return httpx.Errorf(httpx.CodeForbidden, "missing required scope %q", rt.Scope)
+	}
+	return nil
+}
+
+func isPreviewRestricted(actor *httpx.Actor) bool {
+	if actor == nil || actor.Kind != httpx.ActorAdmin || actor.HasScope("admin") {
+		return false
+	}
+	return slices.Contains(actor.Scopes, auth.ScopePreview)
+}
+
+func isPreviewDriverRoute(rt httpx.Route) bool {
+	if rt.Root {
+		return false
+	}
+	switch rt.Method + " " + rt.Pattern {
+	case http.MethodGet + " /preview/sessions/{id}",
+		http.MethodGet + " /preview/sessions/{id}/bundle",
+		http.MethodGet + " /preview/sessions/{id}/driver-next",
+		http.MethodGet + " /preview/sessions/{id}/next",
+		http.MethodPost + " /preview/sessions/{id}/results":
+		return true
+	}
+	return false
 }
 
 func hasAppIDParam(pattern string) bool {

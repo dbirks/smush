@@ -106,6 +106,9 @@ func (s *Service) session(ctx context.Context, id, origin string) (Session, erro
 		return v, err
 	}
 	if status != "active" || !s.now().Before(expiry) {
+		if s.auth != nil {
+			_ = s.auth.RevokePreviewSessions(ctx, id)
+		}
 		return v, httpx.Errorf(httpx.CodeNotFound, "preview session not found")
 	}
 	v.ConsoleURL = origin + "/#/preview/" + v.ID
@@ -118,11 +121,35 @@ func origin(r *http.Request) string {
 	}
 	return scheme + "://" + r.Host
 }
-func allowed(r *http.Request, v Session) error {
-	if !httpx.ActorFrom(r.Context()).AllowsApp(v.AppID) {
+func (s *Service) allowedDev(r *http.Request, v Session) error {
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.HasScope("dev") {
+		return httpx.Errorf(httpx.CodeForbidden, "missing required scope \"dev\"")
+	}
+	if !actor.AllowsApp(v.AppID) {
 		return httpx.Errorf(httpx.CodeNotFound, "preview session not found")
 	}
 	return nil
+}
+func (s *Service) allowedDriver(r *http.Request, v Session) error {
+	actor := httpx.ActorFrom(r.Context())
+	if actor.HasScope("dev") {
+		if !actor.AllowsApp(v.AppID) {
+			return httpx.Errorf(httpx.CodeNotFound, "preview session not found")
+		}
+		return nil
+	}
+	if actor.HasScope(auth.ScopePreview) {
+		if !actor.Session || s.auth == nil {
+			return httpx.Errorf(httpx.CodeForbidden, "preview session not allowed")
+		}
+		boundID, ok := s.auth.PreviewSessionID(r)
+		if !ok || boundID != v.ID || !actor.AllowsApp(v.AppID) {
+			return httpx.Errorf(httpx.CodeForbidden, "preview session not allowed")
+		}
+		return nil
+	}
+	return httpx.Errorf(httpx.CodeForbidden, "missing required scope \"dev\"")
 }
 func Routes(d *httpx.Deps) []httpx.Route {
 	s := New(d.DB, d.Now)
@@ -147,6 +174,10 @@ func (s *Service) Routes() []httpx.Route {
 	}
 }
 func (s *Service) create(w http.ResponseWriter, r *http.Request) error {
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.HasScope("dev") {
+		return httpx.Errorf(httpx.CodeForbidden, "missing required scope \"dev\"")
+	}
 	var in struct {
 		AppID      string `json:"appId"`
 		Generation int    `json:"generation"`
@@ -158,7 +189,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) error {
 	if in.AppID == "" || (in.Profile != "watch" && in.Profile != "iphone" && in.Profile != "android") || in.Generation < 0 {
 		return httpx.Errorf(httpx.CodeInvalidArgument, "invalid app, generation or profile")
 	}
-	if !httpx.ActorFrom(r.Context()).AllowsApp(in.AppID) {
+	if !actor.AllowsApp(in.AppID) {
 		return httpx.Errorf(httpx.CodeNotFound, "app not found")
 	}
 	var gen int
@@ -192,7 +223,7 @@ func (s *Service) get(w http.ResponseWriter, r *http.Request) error {
 	if e != nil {
 		return e
 	}
-	if e = allowed(r, v); e != nil {
+	if e = s.allowedDriver(r, v); e != nil {
 		return e
 	}
 	return httpx.WriteJSON(w, 200, v)
@@ -202,13 +233,25 @@ func (s *Service) close(w http.ResponseWriter, r *http.Request) error {
 	if e != nil {
 		return e
 	}
-	if e = allowed(r, v); e != nil {
+	if e = s.allowedDev(r, v); e != nil {
 		return e
 	}
 	_, e = s.db.ExecContext(r.Context(), `UPDATE preview_sessions SET status='closed' WHERE id=?`, v.ID)
+	s.mu.Lock()
+	for k, t := range s.tokens {
+		if t.session == v.ID {
+			delete(s.tokens, k)
+		}
+	}
+	s.mu.Unlock()
 	s.signal(v.ID)
 	if e != nil {
 		return e
+	}
+	if s.auth != nil {
+		if e = s.auth.RevokePreviewSessions(r.Context(), v.ID); e != nil {
+			return e
+		}
 	}
 	return httpx.WriteJSON(w, 200, map[string]bool{"closed": true})
 }
@@ -258,7 +301,7 @@ func (s *Service) command(w http.ResponseWriter, r *http.Request) error {
 	if e != nil {
 		return e
 	}
-	if e = allowed(r, v); e != nil {
+	if e = s.allowedDev(r, v); e != nil {
 		return e
 	}
 	var in struct {
@@ -333,7 +376,7 @@ func (s *Service) poll(w http.ResponseWriter, r *http.Request, driver bool) erro
 	if e != nil {
 		return e
 	}
-	if e = allowed(r, v); e != nil {
+	if e = s.allowedDriver(r, v); e != nil {
 		return e
 	}
 	wait := 25
@@ -382,7 +425,7 @@ func (s *Service) result(w http.ResponseWriter, r *http.Request) error {
 	if e != nil {
 		return e
 	}
-	if e = allowed(r, v); e != nil {
+	if e = s.allowedDriver(r, v); e != nil {
 		return e
 	}
 	var in struct {
@@ -428,13 +471,12 @@ func (s *Service) issueDriverToken(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	if err = allowed(r, v); err != nil {
+	if err = s.allowedDev(r, v); err != nil {
 		return err
 	}
 	actor := httpx.ActorFrom(r.Context())
-	// Session rows cannot represent app restrictions; never broaden an app-scoped token.
-	if actor == nil || actor.Kind != httpx.ActorAdmin || actor.ID == "" || len(actor.AppIDs) != 0 {
-		return httpx.Errorf(httpx.CodeForbidden, "unrestricted admin actor required")
+	if actor == nil || actor.Kind != httpx.ActorAdmin || actor.ID == "" {
+		return httpx.Errorf(httpx.CodeForbidden, "admin actor required")
 	}
 	var raw [32]byte
 	if _, err = rand.Read(raw[:]); err != nil {
@@ -486,7 +528,7 @@ func (s *Service) redeemDriverToken(w http.ResponseWriter, r *http.Request) erro
 	if remaining := exp.Sub(s.now()); remaining < ttl {
 		ttl = remaining
 	}
-	cookie, csrf, err := s.auth.MintSession(r.Context(), token.admin, []string{"dev"}, ttl)
+	cookie, csrf, err := s.auth.MintPreviewSession(r.Context(), token.admin, v.AppID, v.ID, ttl)
 	if err != nil {
 		return err
 	}
@@ -499,7 +541,7 @@ func (s *Service) bundle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err = allowed(r, v); err != nil {
+	if err = s.allowedDriver(r, v); err != nil {
 		return err
 	}
 	if s.bundles == nil {
