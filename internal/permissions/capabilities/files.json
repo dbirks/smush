@@ -1,0 +1,380 @@
+{
+  "namespace": "files",
+  "description": "App-private sandboxed file access with relative paths only (K-03).",
+  "methods": [
+    {
+      "id": "files.read",
+      "version": 1,
+      "grant": "storage.files",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          },
+          "encoding": {
+            "enum": [
+              "utf8",
+              "base64"
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          },
+          "encoding": {
+            "enum": [
+              "utf8",
+              "base64"
+            ]
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 1400000
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modifiedAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          }
+        },
+        "required": [
+          "path",
+          "encoding",
+          "data",
+          "sizeBytes"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "limits": {
+        "maxFileBytes": 1048576
+      },
+      "description": "Read one app-relative file as UTF-8 text or base64.",
+      "examples": [
+        {
+          "args": {
+            "path": "notes/2026-02.txt"
+          },
+          "result": {
+            "path": "notes/2026-02.txt",
+            "encoding": "utf8",
+            "data": "idea: retry bridge\n",
+            "sizeBytes": 20
+          }
+        }
+      ]
+    },
+    {
+      "id": "files.write",
+      "version": 1,
+      "grant": "storage.files",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          },
+          "data": {
+            "type": "string",
+            "maxLength": 1400000
+          },
+          "encoding": {
+            "enum": [
+              "utf8",
+              "base64"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "created": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "sizeBytes"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "DENIED",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxFileBytes": 1048576,
+        "maxAppBytes": 20971520
+      },
+      "description": "Write or replace one app-relative file atomically from UTF-8 text or base64 data.",
+      "examples": [
+        {
+          "args": {
+            "path": "notes/2026-02.txt",
+            "data": "idea: retry bridge\n"
+          },
+          "result": {
+            "path": "notes/2026-02.txt",
+            "sizeBytes": 20,
+            "created": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "files.list",
+      "version": 1,
+      "grant": "storage.files",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "dir": {
+            "type": "string",
+            "pattern": "^$|^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,254}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+              "maxLength": 256,
+              "not": {
+                "pattern": "\\.\\."
+              },
+              "description": "App-relative path; absolute paths and '..' are rejected."
+            },
+            "kind": {
+              "enum": [
+                "file",
+                "dir"
+              ]
+            },
+            "sizeBytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "modifiedAt": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+              "maxLength": 40,
+              "description": "UTC RFC 3339 timestamp."
+            }
+          },
+          "required": [
+            "path",
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        "maxItems": 2000
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List entries under one app-relative directory, defaulting to the sandbox root.",
+      "examples": [
+        {
+          "args": {
+            "dir": "notes"
+          },
+          "result": [
+            {
+              "path": "notes/2026-02.txt",
+              "kind": "file",
+              "sizeBytes": 20
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files.remove",
+      "version": 1,
+      "grant": "storage.files",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$",
+            "maxLength": 256,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "description": "App-relative path; absolute paths and '..' are rejected."
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "deleted"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Delete one app-relative file; removing an absent file succeeds.",
+      "examples": [
+        {
+          "args": {
+            "path": "notes/2026-02.txt"
+          },
+          "result": {
+            "path": "notes/2026-02.txt",
+            "deleted": true
+          }
+        }
+      ]
+    }
+  ]
+}

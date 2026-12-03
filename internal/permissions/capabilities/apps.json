@@ -1,0 +1,86 @@
+{
+  "namespace": "apps",
+  "description": "Launcher-scoped inventory of installed apps; never exposes other apps' private data.",
+  "methods": [
+    {
+      "id": "apps.listInstalled",
+      "version": 1,
+      "grant": "launcher",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "query",
+      "offline": "works",
+      "timeoutMs": 5000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "appId": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$",
+              "maxLength": 128
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "icon": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_./-]{1,255}$",
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "appId",
+            "name",
+            "generation"
+          ],
+          "additionalProperties": false
+        },
+        "maxItems": 256
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List installed apps with id, display name, active generation and optional icon reference.",
+      "examples": [
+        {
+          "args": {},
+          "result": [
+            {
+              "appId": "com.example.idea-inbox",
+              "name": "Idea Inbox",
+              "generation": 14
+            },
+            {
+              "appId": "com.example.timer",
+              "name": "Timer",
+              "generation": 3,
+              "icon": "assets/timer.png"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,474 @@
+{
+  "namespace": "jobs",
+  "description": "Durable server job queue scoped to the submitting app; submission is queued while offline (J-01).",
+  "methods": [
+    {
+      "id": "jobs.submit",
+      "version": 1,
+      "grant": "jobs.submit",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "mutation",
+      "offline": "queued",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.:-]{0,63}$",
+            "maxLength": 64
+          },
+          "input": {
+            "$ref": "#/$defs/jsonValue"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{8,64}$",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "type",
+          "input",
+          "idempotencyKey"
+        ],
+        "additionalProperties": false,
+        "$defs": {
+          "jsonValue": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "maxLength": 262144
+              },
+              {
+                "type": "array",
+                "maxItems": 1024,
+                "items": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              },
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/jsonValue"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "queued_local",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          },
+          "duplicate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "CONFLICT",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "QUOTA",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxInputBytes": 262144,
+        "maxPerHour": 200
+      },
+      "description": "Submit a job of a declared type with an idempotency key so retries never duplicate work.",
+      "examples": [
+        {
+          "args": {
+            "type": "entries.summarize",
+            "input": {
+              "day": "2026-02-03"
+            },
+            "idempotencyKey": "idem-0002"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001",
+            "state": "queued"
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.get",
+      "version": 1,
+      "grant": "jobs.submit",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "query",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "type": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.:-]{0,63}$",
+            "maxLength": 64
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "queued_local",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          },
+          "updatedAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          },
+          "error": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "state",
+          "attempts",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Fetch one job's state, attempt count and result metadata by id.",
+      "examples": [
+        {
+          "args": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001",
+            "type": "entries.summarize",
+            "state": "succeeded",
+            "attempts": 1,
+            "createdAt": "2026-02-03T07:00:00Z",
+            "updatedAt": "2026-02-03T07:00:12Z"
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.list",
+      "version": 1,
+      "grant": "jobs.submit",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "query",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "enum": [
+              "queued",
+              "queued_local",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "type": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_.:-]{0,63}$",
+                  "maxLength": 64
+                },
+                "state": {
+                  "enum": [
+                    "queued",
+                    "queued_local",
+                    "running",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "blocked"
+                  ]
+                },
+                "attempts": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "createdAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+                  "maxLength": 40,
+                  "description": "UTC RFC 3339 timestamp."
+                },
+                "updatedAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+                  "maxLength": 40,
+                  "description": "UTC RFC 3339 timestamp."
+                },
+                "nextAttemptAt": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+                  "maxLength": 40,
+                  "description": "UTC RFC 3339 timestamp."
+                },
+                "error": {
+                  "type": "string",
+                  "maxLength": 2048
+                }
+              },
+              "required": [
+                "id",
+                "type",
+                "state",
+                "attempts",
+                "createdAt",
+                "updatedAt"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 200
+          },
+          "nextCursor": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "List this app's jobs, optionally filtered by state, newest first with a cursor.",
+      "examples": [
+        {
+          "args": {
+            "state": "running",
+            "limit": 10
+          },
+          "result": {
+            "jobs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.cancel",
+      "version": 1,
+      "grant": "jobs.submit",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "server",
+      "interaction": "mutation",
+      "offline": "unavailable",
+      "timeoutMs": 30000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "queued_local",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "blocked"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "CONFLICT",
+        "DENIED",
+        "UNAVAILABLE",
+        "OFFLINE",
+        "TIMEOUT",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": true,
+      "description": "Request cancellation of a queued or running job owned by this app.",
+      "examples": [
+        {
+          "args": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001",
+            "state": "cancelled"
+          }
+        }
+      ]
+    }
+  ]
+}

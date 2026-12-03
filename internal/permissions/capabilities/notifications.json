@@ -1,0 +1,152 @@
+{
+  "namespace": "notifications",
+  "description": "Local notifications with OS permission and a per-app rate limit; no push in V1.",
+  "methods": [
+    {
+      "id": "notifications.request",
+      "version": 1,
+      "grant": "notifications",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 192
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "scheduledAt": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+            "maxLength": 40,
+            "description": "UTC RFC 3339 timestamp."
+          }
+        },
+        "required": [
+          "id",
+          "scheduledAt"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "UNAVAILABLE",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": true,
+      "consent": "os-notifications",
+      "idempotent": false,
+      "limits": {
+        "maxPerHour": 10,
+        "maxTitleBytes": 192,
+        "maxBodyBytes": 1024
+      },
+      "description": "Request one local notification now or at a future time after OS permission is granted.",
+      "examples": [
+        {
+          "args": {
+            "title": "Idea inbox",
+            "body": "1 entry needs a decision",
+            "at": "2026-02-03T18:00:00Z"
+          },
+          "result": {
+            "id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000003",
+            "scheduledAt": "2026-02-03T18:00:00Z"
+          }
+        }
+      ]
+    },
+    {
+      "id": "notifications.permission",
+      "version": 1,
+      "grant": "notifications",
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "user-initiated",
+      "offline": "works",
+      "timeoutMs": 130000,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "enum": [
+              "granted",
+              "denied",
+              "prompt",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "DENIED",
+        "UNAVAILABLE",
+        "CANCELLED",
+        "INTERNAL"
+      ],
+      "sensitive": true,
+      "consent": "os-notifications",
+      "idempotent": false,
+      "description": "Ask the operating system for notification permission and report the resulting state.",
+      "examples": [
+        {
+          "args": {},
+          "result": {
+            "status": "granted"
+          }
+        }
+      ]
+    }
+  ]
+}

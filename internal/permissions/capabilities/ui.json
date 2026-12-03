@@ -1,0 +1,172 @@
+{
+  "namespace": "ui",
+  "description": "In-app modal alert and transient toast; tree mounting is handled by the UI protocol, not by a bridge method.",
+  "methods": [
+    {
+      "id": "ui.alert",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "user-initiated",
+      "offline": "works",
+      "timeoutMs": 130000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "buttons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "minItems": 1,
+            "maxItems": 3
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 2
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "dismissed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "index",
+          "dismissed"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "UNAVAILABLE",
+        "CANCELLED",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "description": "Show a short app-local alert with up to three buttons and resolve with the chosen index.",
+      "examples": [
+        {
+          "args": {
+            "title": "Delete entry?",
+            "buttons": [
+              "Cancel",
+              "Delete"
+            ]
+          },
+          "result": {
+            "index": 1,
+            "label": "Delete",
+            "dismissed": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "ui.toast",
+      "version": 1,
+      "grant": null,
+      "targets": [
+        "watchos",
+        "ios",
+        "android",
+        "preview"
+      ],
+      "location": "device",
+      "interaction": "mutation",
+      "offline": "works",
+      "timeoutMs": 10000,
+      "input": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "kind": {
+            "enum": [
+              "info",
+              "success",
+              "warning",
+              "failure"
+            ]
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "shown": {
+            "type": "boolean"
+          },
+          "simulated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shown"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        "INVALID_ARGUMENT",
+        "UNAVAILABLE",
+        "QUOTA",
+        "INTERNAL"
+      ],
+      "sensitive": false,
+      "idempotent": false,
+      "limits": {
+        "maxMessageBytes": 512,
+        "maxPerMinute": 12
+      },
+      "description": "Show a brief non-blocking app-local toast describing an outcome.",
+      "examples": [
+        {
+          "args": {
+            "message": "Saved",
+            "kind": "success"
+          },
+          "result": {
+            "shown": true
+          }
+        }
+      ]
+    }
+  ]
+}
