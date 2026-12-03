@@ -32,3 +32,10 @@ clients/apple/.build/
 # per-worker scratch
 .work-*/
 engines/quickjs/src/
+# embedded console placeholders (real assets copied by `make web`)
+!internal/web/dist/
+internal/web/dist/*
+!internal/web/dist/.keep
+!internal/web/preview/
+internal/web/preview/*
+!internal/web/preview/.keep
