@@ -1,0 +1,6 @@
+schema = 1
+id = "template.hello"
+name = "Hello"
+entry = "src/main.js"
+entry_kind = "script"
+targets = ["preview"]

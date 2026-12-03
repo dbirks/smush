@@ -1,0 +1,7 @@
+schema = 1
+id = "dev.smush.example.hello"
+name = "hello"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["watchos", "ios", "android", "preview"]
+capabilities = []

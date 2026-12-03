@@ -1,0 +1,19 @@
+{
+  "name": "@smush-examples/hello",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush example app: hello (EX-01).",
+  "dependencies": {
+    "@smush/sdk": "workspace:*",
+    "@smush/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/testing": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

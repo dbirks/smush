@@ -1,0 +1,20 @@
+{
+  "name": "@smush-examples/backend-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush example app: backend-demo (EX-01).",
+  "dependencies": {
+    "@smush/sdk": "workspace:*",
+    "@smush/ui": "workspace:*",
+    "@smush/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/testing": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

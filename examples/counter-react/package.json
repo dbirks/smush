@@ -1,0 +1,22 @@
+{
+  "name": "@smush-examples/counter-react",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush example app: counter-react (EX-01).",
+  "dependencies": {
+    "@smush/sdk": "workspace:*",
+    "@smush/ui": "workspace:*",
+    "@smush/react": "workspace:*",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/testing": "workspace:*",
+    "@types/react": "19.3.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

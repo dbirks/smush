@@ -1,0 +1,13 @@
+{
+  "dictation": [
+    { "cancelled": false, "source": "typed", "text": "Cache rendered tiles per watch face" },
+    { "cancelled": false, "source": "typed", "text": "Ship a homelab battery widget" },
+    { "cancelled": true, "source": "typed", "text": "" }
+  ],
+  "ideas": [
+    { "text": "Cache rendered tiles per watch face", "status": "captured" },
+    { "text": "Ship a homelab battery widget", "status": "captured" }
+  ],
+  "outbox": { "status": "queued_local" },
+  "haptics": { "played": true, "simulated": true }
+}

@@ -201,6 +201,173 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@24.19.4)(jsdom@31.0.1)(vite@8.4.1(@types/node@24.19.4)(esbuild@0.28.2)(tsx@4.23.15))
 
+  examples/backend-demo:
+    dependencies:
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/server':
+        specifier: workspace:*
+        version: link:../../packages/server
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+
+  examples/counter:
+    dependencies:
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+
+  examples/counter-react:
+    dependencies:
+      '@smush/react':
+        specifier: workspace:*
+        version: link:../../packages/react
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+      '@types/react':
+        specifier: 19.3.3
+        version: 19.3.3
+
+  examples/hello:
+    dependencies:
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+
+  examples/homelab:
+    dependencies:
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+
+  examples/idea-inbox:
+    dependencies:
+      '@smush/react':
+        specifier: workspace:*
+        version: link:../../packages/react
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+      '@types/react':
+        specifier: 19.3.3
+        version: 19.3.3
+
+  examples/launcher:
+    dependencies:
+      '@smush/react':
+        specifier: workspace:*
+        version: link:../../packages/react
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+      '@types/react':
+        specifier: 19.3.3
+        version: 19.3.3
+
+  examples/research:
+    dependencies:
+      '@smush/react':
+        specifier: workspace:*
+        version: link:../../packages/react
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+      '@types/react':
+        specifier: 19.3.3
+        version: 19.3.3
+
   packages/client:
     dependencies:
       '@smush/protocol':

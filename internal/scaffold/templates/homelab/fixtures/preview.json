@@ -1,0 +1,17 @@
+{
+  "config": {
+    "values": { "refreshSeconds": 5 },
+    "aliases": { "apiToken": "homelab-token" }
+  },
+  "connections": [
+    { "alias": "heater", "methods": ["GET"], "pathPrefixes": ["/status"] },
+    { "alias": "lamp", "methods": ["GET", "POST"], "pathPrefixes": ["/status"] }
+  ],
+  "connectionResponse": {
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "bodyText": "{\"on\":true,\"mode\":\"eco\"}",
+    "truncated": false
+  },
+  "dictation": { "cancelled": true, "source": "typed", "text": "" }
+}

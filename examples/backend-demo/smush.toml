@@ -1,0 +1,11 @@
+schema = 1
+id = "dev.smush.example.backend-demo"
+name = "backend-demo"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["watchos", "ios", "android", "preview"]
+capabilities = ["backend"]
+
+[backend]
+kind = "wasm-js"
+entry = "backend/handler.ts"

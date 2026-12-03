@@ -1,0 +1,8 @@
+{
+  "installed": [
+    { "appId": "dev.smush.example.hello", "name": "Hello", "generation": 1 },
+    { "appId": "dev.smush.example.counter", "name": "Counter", "generation": 3 },
+    { "appId": "dev.smush.example.idea-inbox", "name": "Idea Inbox", "generation": 2 }
+  ],
+  "openResult": { "opened": true }
+}

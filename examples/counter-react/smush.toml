@@ -1,0 +1,7 @@
+schema = 1
+id = "dev.smush.example.counter-react"
+name = "counter-react"
+entry = "src/main.tsx"
+entry_kind = "react"
+targets = ["watchos", "ios", "android", "preview"]
+capabilities = ["storage.local"]

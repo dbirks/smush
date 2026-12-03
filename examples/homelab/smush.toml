@@ -1,0 +1,8 @@
+schema = 1
+id = "dev.smush.example.homelab"
+name = "homelab"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["watchos", "ios", "android", "preview"]
+capabilities = ["connections"]
+config_schema = "config.schema.json"

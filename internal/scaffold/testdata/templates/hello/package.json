@@ -1,0 +1,5 @@
+{
+  "name": "smush-template-hello",
+  "private": true,
+  "dependencies": { "@smush/sdk": "workspace:*" }
+}

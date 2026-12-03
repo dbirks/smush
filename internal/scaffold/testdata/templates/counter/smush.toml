@@ -1,0 +1,12 @@
+# Counter starter: local JS state plus persistence.
+schema = 1
+id = "template.counter"
+name = "Counter"
+entry = "src/main.ts"
+entry_kind = "script"
+targets = ["watchos", "ios", "android", "preview"]
+minimum_runtime = "1.0.0"
+capabilities = ["storage.local"]
+
+[storage]
+schema_version = 1

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "homelab settings",
+  "type": "object",
+  "properties": {
+    "refreshSeconds": {
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 3600,
+      "default": 30,
+      "description": "Seconds between status polls while the app is in the foreground."
+    },
+    "apiToken": {
+      "type": "string",
+      "default": "",
+      "x-smush-secret": "homelab-token",
+      "description": "Secret alias only: the host injects it into brokered requests for this connection; the app never reads its value."
+    }
+  },
+  "required": ["refreshSeconds"],
+  "additionalProperties": false
+}

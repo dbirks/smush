@@ -1,0 +1,10 @@
+{
+  "deviceInfo": {
+    "platform": "watchos",
+    "screenClass": "compact",
+    "runtimeVersion": "0.1.0",
+    "sdkVersion": "0.1.0",
+    "locale": "en-US"
+  },
+  "greeting": "Hello from Smush"
+}

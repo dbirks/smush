@@ -1,0 +1,8 @@
+{
+  "seed": { "seq": 0 },
+  "requests": [
+    { "method": "POST", "path": "/notes", "body": { "text": "Buy more watch bands" } },
+    { "method": "GET", "path": "/notes" }
+  ],
+  "expected": { "createdId": "note-0001", "noteCount": 1 }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@smush-examples/homelab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush example app: homelab (EX-01).",
+  "dependencies": {
+    "@smush/sdk": "workspace:*",
+    "@smush/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/testing": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

@@ -1,0 +1,10 @@
+schema = 1
+id = "dev.smush.example.idea-inbox"
+name = "idea-inbox"
+entry = "src/main.tsx"
+entry_kind = "react"
+targets = ["watchos", "ios", "android", "preview"]
+# Every capability this app calls, in the grantable form the permission service
+# accepts (grant name or method id). `haptics.play` and `log.*` need no grant at
+# all (registry grant: null), so declaring them would fail grant validation.
+capabilities = ["storage.db", "voice.dictate", "outbox", "jobs.submit"]
