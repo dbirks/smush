@@ -201,6 +201,22 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@24.19.4)(jsdom@31.0.1)(vite@8.4.1(@types/node@24.19.4)(esbuild@0.28.2)(tsx@4.23.15))
 
+  examples/a2ui:
+    dependencies:
+      '@smush/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@smush/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+    devDependencies:
+      '@smush/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@smush/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
+
   examples/backend-demo:
     dependencies:
       '@smush/sdk':

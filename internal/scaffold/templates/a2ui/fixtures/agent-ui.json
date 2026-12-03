@@ -1,0 +1,94 @@
+{
+  "version": "1.0",
+  "createSurface": {
+    "surfaceId": "assistant-reply",
+    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+    "sendDataModel": false,
+    "dataModel": {
+      "prompt": "Pick the next thing to do, then press Submit.",
+      "answer": "",
+      "echo": "Nothing submitted yet.",
+      "topics": ["Water the plants", "Check the homelab", "Call the bike shop"],
+      "titles": ["Where is this from?", "What happens to my text?"]
+    },
+    "components": [
+      {
+        "id": "root",
+        "component": "Column",
+        "align": "stretch",
+        "children": ["prompt", "answer-card", "topics", "about-tabs"]
+      },
+      {
+        "id": "prompt",
+        "component": "Text",
+        "text": { "@path": "/prompt" },
+        "variant": "headline"
+      },
+      {
+        "id": "answer-card",
+        "component": "Card",
+        "child": "answer-body"
+      },
+      {
+        "id": "answer-body",
+        "component": "Column",
+        "align": "stretch",
+        "children": ["answer-label", "answer-field", "submit-button", "echo"]
+      },
+      {
+        "id": "answer-label",
+        "component": "Text",
+        "text": "Your answer",
+        "variant": "caption"
+      },
+      {
+        "id": "answer-field",
+        "component": "TextField",
+        "label": "Your answer",
+        "placeholder": "One line",
+        "value": { "@path": "/answer" }
+      },
+      {
+        "id": "submit-text",
+        "component": "Text",
+        "text": "Submit"
+      },
+      {
+        "id": "submit-button",
+        "component": "Button",
+        "child": "submit-text",
+        "variant": "primary",
+        "action": {
+          "event": {
+            "name": "submit",
+            "context": { "answer": { "@path": "/answer" } }
+          }
+        }
+      },
+      {
+        "id": "echo",
+        "component": "Text",
+        "text": { "@path": "/echo" },
+        "variant": "body",
+        "@accessibility": { "label": "Last submitted answer", "live": "polite" }
+      },
+      {
+        "id": "topics",
+        "component": "List",
+        "direction": "vertical",
+        "children": ["topic-0", "topic-1", "topic-2"]
+      },
+      { "id": "topic-0", "component": "Text", "text": { "@path": "/topics/0" } },
+      { "id": "topic-1", "component": "Text", "text": { "@path": "/topics/1" } },
+      { "id": "topic-2", "component": "Text", "text": { "@path": "/topics/2" } },
+      {
+        "id": "about-tabs",
+        "component": "Tabs",
+        "titles": { "@path": "/titles" },
+        "children": ["tab-about", "tab-privacy"]
+      },
+      { "id": "tab-about", "component": "Text", "text": "The agent wrote this layout; Smush only rendered it." },
+      { "id": "tab-privacy", "component": "Text", "text": "Your text stays in this app's memory." }
+    ]
+  }
+}

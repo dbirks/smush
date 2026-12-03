@@ -1,0 +1,19 @@
+{
+  "name": "@smush-examples/a2ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush example app: a2ui (EX-01, AC-24).",
+  "dependencies": {
+    "@smush/sdk": "workspace:*",
+    "@smush/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@smush/runtime": "workspace:*",
+    "@smush/testing": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}
