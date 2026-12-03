@@ -5,6 +5,35 @@ import UIKit
 import AppKit
 #endif
 
+private enum RendererLayout {
+    #if os(watchOS)
+    static let rootHorizontalPadding: CGFloat = 4
+    static let defaultStackSpacing: CGFloat = 4
+    #else
+    static let rootHorizontalPadding: CGFloat = 16
+    static let defaultStackSpacing: CGFloat = 8
+    #endif
+}
+
+private struct RootScrollContainer<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: RendererLayout.defaultStackSpacing) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, RendererLayout.rootHorizontalPadding)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+}
+
 public struct UiTreeView: View {
     public let tree: UiTree
     public let assetsBaseURL: URL?
@@ -21,13 +50,25 @@ public struct UiTreeView: View {
     }
 
     public var body: some View {
-        UiNodeView(
-            node: tree.root,
-            instanceId: tree.instanceId,
-            revision: tree.revision,
-            assetsBaseURL: assetsBaseURL,
-            onEvent: onEvent
-        )
+        if tree.root.type == KnownUiNodeType.Screen.rawValue {
+            UiNodeView(
+                node: tree.root,
+                instanceId: tree.instanceId,
+                revision: tree.revision,
+                assetsBaseURL: assetsBaseURL,
+                onEvent: onEvent
+            )
+        } else {
+            RootScrollContainer {
+                UiNodeView(
+                    node: tree.root,
+                    instanceId: tree.instanceId,
+                    revision: tree.revision,
+                    assetsBaseURL: assetsBaseURL,
+                    onEvent: onEvent
+                )
+            }
+        }
     }
 }
 
@@ -70,7 +111,7 @@ public struct UiNodeView: View {
         case KnownUiNodeType.VStack.rawValue:
             VStack(
                 alignment: horizontalAlignment(node.props["alignment"]?.stringValue),
-                spacing: cgFloat(node.props["spacing"]) ?? 8
+                spacing: cgFloat(node.props["spacing"]) ?? RendererLayout.defaultStackSpacing
             ) {
                 childViews
             }
@@ -78,7 +119,7 @@ public struct UiNodeView: View {
         case KnownUiNodeType.HStack.rawValue:
             HStack(
                 alignment: verticalAlignment(node.props["alignment"]?.stringValue),
-                spacing: cgFloat(node.props["spacing"]) ?? 8
+                spacing: cgFloat(node.props["spacing"]) ?? RendererLayout.defaultStackSpacing
             ) {
                 childViews
             }
@@ -98,8 +139,14 @@ public struct UiNodeView: View {
         case KnownUiNodeType.Text.rawValue:
             let text = node.props["text"]?.stringValue ?? ""
             let lineLimit = node.props["lineLimit"]?.intValue
-            Text(text)
-                .lineLimit(lineLimit)
+            if node.props["style"]?.objectValue?["textAlign"] == nil {
+                Text(text)
+                    .lineLimit(lineLimit)
+                    .multilineTextAlignment(.leading)
+            } else {
+                Text(text)
+                    .lineLimit(lineLimit)
+            }
 
         case KnownUiNodeType.Button.rawValue:
             buttonView
@@ -184,10 +231,9 @@ public struct UiNodeView: View {
 
     @ViewBuilder
     private var screenView: some View {
-        let content = VStack(alignment: .leading, spacing: 8) {
+        let content = RootScrollContainer {
             childViews
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
 
         if let title = node.props["title"]?.stringValue, !title.isEmpty {
             content.navigationTitle(title)
@@ -224,6 +270,20 @@ public struct UiNodeView: View {
                 )
             )
         } label: {
+            buttonLabel(labelText: labelText, iconName: iconName)
+        }
+        .disabled(disabled || handlerId == nil)
+
+        if roleName == "primary" {
+            btn.buttonStyle(.borderedProminent)
+        } else {
+            btn
+        }
+    }
+
+    @ViewBuilder
+    private func buttonLabel(labelText: String, iconName: String?) -> some View {
+        let labelContent = Group {
             if !node.children.isEmpty {
                 childViews
             } else {
@@ -237,13 +297,11 @@ public struct UiNodeView: View {
                 }
             }
         }
-        .disabled(disabled || handlerId == nil)
-
-        if roleName == "primary" {
-            btn.buttonStyle(.borderedProminent)
-        } else {
-            btn
-        }
+        #if os(watchOS)
+        labelContent.frame(maxWidth: .infinity)
+        #else
+        labelContent
+        #endif
     }
 
     @ViewBuilder
@@ -335,12 +393,8 @@ public struct UiNodeView: View {
 
         if !node.children.isEmpty {
             NavigationLink {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        childViews
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
+                RootScrollContainer {
+                    childViews
                 }
                 .navigationTitle(label)
                 .onAppear {
@@ -800,20 +854,16 @@ private struct SmushModalView: View {
                 }
             }) {
                 NavigationStack {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(node.children) { child in
-                                UiNodeView(
-                                    node: child,
-                                    instanceId: instanceId,
-                                    revision: revision,
-                                    assetsBaseURL: assetsBaseURL,
-                                    onEvent: onEvent
-                                )
-                            }
+                    RootScrollContainer {
+                        ForEach(node.children) { child in
+                            UiNodeView(
+                                node: child,
+                                instanceId: instanceId,
+                                revision: revision,
+                                assetsBaseURL: assetsBaseURL,
+                                onEvent: onEvent
+                            )
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
                     }
                     .navigationTitle(title)
                     .toolbar {
