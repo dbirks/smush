@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r1001",
+  "method": "storage.get",
+  "methodVersion": 1,
+  "args": {
+    "key": "counter"
+  }
+}

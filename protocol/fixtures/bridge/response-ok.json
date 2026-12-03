@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r1001",
+  "ok": true,
+  "result": {
+    "found": true,
+    "value": 7
+  }
+}

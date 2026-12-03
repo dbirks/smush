@@ -1,0 +1,40 @@
+{
+  "protocol": 1,
+  "instanceId": "inst_fixture_hello",
+  "revision": 1,
+  "root": {
+    "id": "root",
+    "type": "Screen",
+    "props": {
+      "title": "Hello"
+    },
+    "children": [
+      {
+        "id": "stack",
+        "type": "VStack",
+        "props": {
+          "spacing": 8,
+          "alignment": "leading"
+        },
+        "children": [
+          {
+            "id": "title",
+            "type": "Text",
+            "props": {
+              "text": "Hello, Smush"
+            },
+            "children": []
+          },
+          {
+            "id": "body",
+            "type": "Text",
+            "props": {
+              "text": "This fixture is the smallest valid commit tree."
+            },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}

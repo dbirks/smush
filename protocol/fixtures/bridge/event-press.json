@@ -1,0 +1,7 @@
+{
+  "instanceId": "inst_fixture_counter",
+  "revision": 5,
+  "nodeId": "plus",
+  "eventType": "press",
+  "handlerId": "h2"
+}

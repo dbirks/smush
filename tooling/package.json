@@ -1,0 +1,18 @@
+{
+  "name": "@smush/tooling",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush code generation: protocol schemas -> TypeScript types, capability docs and drift check.",
+  "scripts": {
+    "sdk:generate": "tsx src/generate.ts",
+    "sdk:check": "tsx src/check.ts",
+    "sdk:pack": "echo 'sdk:pack not implemented yet' && exit 1",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "json-schema-to-typescript": "16.0.0",
+    "tsx": "4.23.15"
+  }
+}

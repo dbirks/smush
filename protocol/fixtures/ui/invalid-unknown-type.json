@@ -1,0 +1,22 @@
+{
+  "protocol": 1,
+  "instanceId": "inst_fixture_unknown",
+  "revision": 1,
+  "root": {
+    "id": "root",
+    "type": "Screen",
+    "props": {
+      "title": "Nope"
+    },
+    "children": [
+      {
+        "id": "web",
+        "type": "WebView",
+        "props": {
+          "url": "https://example.invalid"
+        },
+        "children": []
+      }
+    ]
+  }
+}

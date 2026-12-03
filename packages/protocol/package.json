@@ -1,0 +1,19 @@
+{
+  "name": "@smush/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smush wire protocol: schema-derived types, constants and dependency-free validators (runs inside QuickJS).",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

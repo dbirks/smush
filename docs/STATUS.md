@@ -109,7 +109,7 @@ Every claim links the commit, the command that was run and the artifact. Mocks a
 | N-03 | not started | |
 | N-04 | not started | |
 | O-01 | not started | |
-| PKG-01 | not started | |
+| PKG-01 | partial | pnpm workspace has tooling + packages/protocol with exact pins; `pnpm install` clean, root `pnpm sdk:generate`/`sdk:check` run (sdk:pack is a stub). `pnpm exec eslint packages/protocol tooling` -> rc=0 |
 | PKG-02 | not started | |
 | PKG-03 | not started | |
 | PKG-04 | not started | |
@@ -122,12 +122,12 @@ Every claim links the commit, the command that was run and the artifact. Mocks a
 | S-02 | not started | |
 | S-03 | not started | |
 | S-04 | not started | |
-| SDK-01 | not started | |
+| SDK-01 | partial | @smush/protocol: schema-derived types + constants + dependency-free validateTree/validateEvent/validateBridgeRequest/validateBridgeResponse/safeJson; `pnpm --filter @smush/protocol test` -> Tests 52 passed (52) |
 | SDK-02 | not started | |
-| SDK-03 | not started | |
+| SDK-03 | partial | generator reads protocol/capabilities/*.json (0..n namespaces), emits generated/capabilities.ts + protocol/capabilities/catalog.json; duplicate ids / invalid JSON fail `pnpm sdk:check` (rc=1) |
 | SDK-04 | not started | |
 | SDK-05 | not started | |
-| SDK-06 | not started | |
+| SDK-06 | partial (generation) | `pnpm sdk:generate` writes docs/sdk/capabilities.md + catalog.json from the same inputs; `pnpm sdk:check` -> 4 generated files up to date; rest of docs/sdk still to write |
 | SDK-07 | not started | |
 | SEC-01 | not started | |
 | SEC-02 | not started | |

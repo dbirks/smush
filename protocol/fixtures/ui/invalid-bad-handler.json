@@ -1,0 +1,23 @@
+{
+  "protocol": 1,
+  "instanceId": "inst_fixture_badhandler",
+  "revision": 1,
+  "root": {
+    "id": "root",
+    "type": "Screen",
+    "props": {
+      "title": "Bad handler"
+    },
+    "children": [
+      {
+        "id": "go",
+        "type": "Button",
+        "props": {
+          "label": "Go",
+          "onPress": "handler-1"
+        },
+        "children": []
+      }
+    ]
+  }
+}

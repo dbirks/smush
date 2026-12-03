@@ -1,0 +1,97 @@
+{
+  "protocol": 1,
+  "instanceId": "inst_fixture_counter",
+  "revision": 4,
+  "root": {
+    "id": "root",
+    "type": "Screen",
+    "props": {
+      "title": "Counter"
+    },
+    "children": [
+      {
+        "id": "col",
+        "type": "VStack",
+        "props": {
+          "spacing": 12
+        },
+        "children": [
+          {
+            "id": "label",
+            "type": "Text",
+            "props": {
+              "text": "Count: 4",
+              "style": {
+                "fontSize": "title",
+                "textAlign": "center"
+              }
+            },
+            "children": []
+          },
+          {
+            "id": "row",
+            "type": "HStack",
+            "props": {
+              "spacing": 8,
+              "alignment": "center"
+            },
+            "children": [
+              {
+                "id": "minus",
+                "type": "Button",
+                "props": {
+                  "label": "-",
+                  "role": "default",
+                  "onPress": "h1"
+                },
+                "children": []
+              },
+              {
+                "id": "spacer",
+                "type": "Spacer",
+                "props": {},
+                "children": []
+              },
+              {
+                "id": "plus",
+                "type": "Button",
+                "props": {
+                  "label": "+",
+                  "role": "primary",
+                  "onPress": "h2"
+                },
+                "children": []
+              }
+            ]
+          },
+          {
+            "id": "reset",
+            "type": "Button",
+            "props": {
+              "label": "Reset",
+              "role": "destructive",
+              "disabled": false,
+              "onPress": "h3"
+            },
+            "children": []
+          },
+          {
+            "id": "divider",
+            "type": "Divider",
+            "props": {},
+            "children": []
+          },
+          {
+            "id": "progress",
+            "type": "Progress",
+            "props": {
+              "value": 0.4,
+              "label": "40%"
+            },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}

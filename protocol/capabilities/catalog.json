@@ -1,0 +1,850 @@
+[
+  {
+    "description": "Send a bounded message list to a configured provider alias and return one assistant reply.",
+    "grant": "ai.chat",
+    "id": "ai.chat",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List configured provider aliases with the capability flags this app may rely on.",
+    "grant": "ai.chat",
+    "id": "ai.models",
+    "interaction": "query",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List installed apps with id, display name, active generation and optional icon reference.",
+    "grant": "launcher",
+    "id": "apps.listInstalled",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Send one request to this app's own backend route, optionally idempotent via a caller key.",
+    "grant": "backend",
+    "id": "backend.request",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Return the safe registry subset for one method or one namespace; never leaks other apps' scope.",
+    "grant": null,
+    "id": "capabilities.describe",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Report evaluated availability as separate supported/configured/granted/online/available flags.",
+    "grant": null,
+    "id": "capabilities.status",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Read validated nonsecret configuration values for this app install, served from cache offline.",
+    "grant": null,
+    "id": "config.get",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List safe connection aliases, allowed methods and path prefixes granted to this app.",
+    "grant": "connections",
+    "id": "connections.list",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Issue one brokered HTTP request to a granted connection alias; credentials never reach the device.",
+    "grant": "connections",
+    "id": "connections.request",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Describe every collection this app declared, with fields, types, indexes and primary key.",
+    "grant": "storage.db",
+    "id": "db.collections",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Declare a new versioned collection with typed fields, optional indexes and a primary key.",
+    "grant": "storage.db",
+    "id": "db.createCollection",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Delete one record by primary key; deleting an absent record succeeds.",
+    "grant": "storage.db",
+    "id": "db.delete",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Insert one validated record into a collection and return its primary key.",
+    "grant": "storage.db",
+    "id": "db.insert",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination.",
+    "grant": "storage.db",
+    "id": "db.query",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Apply a batch of insert/update/delete operations atomically in one SQLite transaction.",
+    "grant": "storage.db",
+    "id": "db.transaction",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Apply a partial patch to one record by primary key.",
+    "grant": "storage.db",
+    "id": "db.update",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List the capability targets and protocol versions this host advertises for the running app.",
+    "grant": null,
+    "id": "device.capabilities",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Report minimal non-identifying platform and device-class information for the active host.",
+    "grant": null,
+    "id": "device.info",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List entries under one app-relative directory, defaulting to the sandbox root.",
+    "grant": "storage.files",
+    "id": "files.list",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Read one app-relative file as UTF-8 text or base64.",
+    "grant": "storage.files",
+    "id": "files.read",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Delete one app-relative file; removing an absent file succeeds.",
+    "grant": "storage.files",
+    "id": "files.remove",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Write or replace one app-relative file atomically from UTF-8 text or base64 data.",
+    "grant": "storage.files",
+    "id": "files.write",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Play one bounded haptic pattern; preview hosts return a simulated acknowledgement.",
+    "grant": null,
+    "id": "haptics.play",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Request cancellation of a queued or running job owned by this app.",
+    "grant": "jobs.submit",
+    "id": "jobs.cancel",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Fetch one job's state, attempt count and result metadata by id.",
+    "grant": "jobs.submit",
+    "id": "jobs.get",
+    "interaction": "query",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List this app's jobs, optionally filtered by state, newest first with a cursor.",
+    "grant": "jobs.submit",
+    "id": "jobs.list",
+    "interaction": "query",
+    "location": "server",
+    "offline": "unavailable",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Submit a job of a declared type with an idempotency key so retries never duplicate work.",
+    "grant": "jobs.submit",
+    "id": "jobs.submit",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "queued",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Append a debug-level message and optional structured data to this app's log ring.",
+    "grant": null,
+    "id": "log.debug",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Append an error-level message and optional structured data to this app's log ring.",
+    "grant": null,
+    "id": "log.error",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Append an info-level message and optional structured data to this app's log ring.",
+    "grant": null,
+    "id": "log.info",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Append a warning-level message and optional structured data to this app's log ring.",
+    "grant": null,
+    "id": "log.warn",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Hand off to another installed app through the launcher (requires the launcher grant).",
+    "grant": "launcher",
+    "id": "navigation.openApp",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Pop the top screen of this app's navigation stack.",
+    "grant": null,
+    "id": "navigation.pop",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Push one declared screen of this app onto the navigation stack.",
+    "grant": null,
+    "id": "navigation.push",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Replace the top screen of this app's navigation stack with another declared screen.",
+    "grant": null,
+    "id": "navigation.replace",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Ask the operating system for notification permission and report the resulting state.",
+    "grant": "notifications",
+    "id": "notifications.permission",
+    "interaction": "user-initiated",
+    "location": "device",
+    "offline": "works",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Request one local notification now or at a future time after OS permission is granted.",
+    "grant": "notifications",
+    "id": "notifications.request",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Cancel an unsent outbox item; delivered items cannot be recalled.",
+    "grant": "outbox",
+    "id": "outbox.cancel",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Persist an operation and payload in the local outbox before returning, replaying it online.",
+    "grant": "outbox",
+    "id": "outbox.enqueue",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Retry one outbox item now without rewriting its captured payload.",
+    "grant": "outbox",
+    "id": "outbox.retry",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Report outbox items, all or one, with attempts and next retry time.",
+    "grant": "outbox",
+    "id": "outbox.status",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Prompt the user or operating system for one capability; requests for permissions itself are denied.",
+    "grant": null,
+    "id": "permissions.request",
+    "interaction": "user-initiated",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Report the OS/user approval state for one capability without prompting.",
+    "grant": null,
+    "id": "permissions.status",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Remove one app-scoped key; deleting an absent key succeeds.",
+    "grant": "storage.local",
+    "id": "storage.delete",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Read one app-scoped value by key, reporting absence rather than erroring.",
+    "grant": "storage.local",
+    "id": "storage.get",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "List app-scoped keys, optionally filtered by prefix, in ascending order with a cursor.",
+    "grant": "storage.local",
+    "id": "storage.keys",
+    "interaction": "query",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Store one JSON value under an app-scoped key, overwriting any previous value.",
+    "grant": "storage.local",
+    "id": "storage.set",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Apply a batch of set/delete operations atomically, all committing or none.",
+    "grant": "storage.local",
+    "id": "storage.transaction",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Show a short app-local alert with up to three buttons and resolve with the chosen index.",
+    "grant": null,
+    "id": "ui.alert",
+    "interaction": "user-initiated",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Show a brief non-blocking app-local toast describing an outcome.",
+    "grant": null,
+    "id": "ui.toast",
+    "interaction": "mutation",
+    "location": "device",
+    "offline": "works",
+    "sensitive": false,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Present the platform dictation UI and return the transcript, typed fallback, or a cancellation.",
+    "grant": "voice",
+    "id": "voice.dictate",
+    "interaction": "user-initiated",
+    "location": "device",
+    "offline": "platform-dependent",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Capture microphone audio to an app-owned opaque handle for later server transcription.",
+    "grant": "voice",
+    "id": "voice.record",
+    "interaction": "user-initiated",
+    "location": "device",
+    "offline": "platform-dependent",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  },
+  {
+    "description": "Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.",
+    "grant": "voice",
+    "id": "voice.transcribe",
+    "interaction": "mutation",
+    "location": "server",
+    "offline": "queued",
+    "sensitive": true,
+    "targets": [
+      "watchos",
+      "ios",
+      "android",
+      "preview"
+    ],
+    "version": 1
+  }
+]

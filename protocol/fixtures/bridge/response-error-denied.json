@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "requestId": "r1002",
+  "ok": false,
+  "error": {
+    "code": "DENIED",
+    "message": "grant storage.local is not granted to this app",
+    "retryable": false
+  }
+}
