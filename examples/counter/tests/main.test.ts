@@ -25,7 +25,13 @@ describe('counter example', () => {
     const host = await bootScript(main, { fakes: storage.fakes });
     try {
       expect(propsOf(host, 'count')['text']).toBe(String(data.initialCount));
-      expect(host.tree()?.root.type).toBe('VStack');
+      // Same shell as every other example: Screen → centred VStack, testIds intact.
+      const root = host.tree()?.root;
+      expect(root?.type).toBe('Screen');
+      expect(root?.props['title']).toBe('Counter');
+      expect(root?.children[0]?.type).toBe('VStack');
+      expect(root?.children[0]?.props['alignment']).toBe('center');
+      expect(propsOf(host, 'count')['style']).toMatchObject({ fontSize: 'largeTitle' });
     } finally {
       host.dispose();
     }

@@ -115,6 +115,22 @@ describe('idea-inbox example', () => {
     }
   });
 
+  it('says Saved; submitted when the outbox reports the entry as delivered', async () => {
+    const db = fakeIdeas();
+    const host = await boot({
+      db,
+      dictation: ['Deliver this idea'],
+      extra: { 'outbox.enqueue': () => ({ id: '3f2a1b6c-0d0e-4a5b-8c9d-000000000001', status: 'delivered' }) },
+    });
+    try {
+      host.tap('capture');
+      await settle(6);
+      expect(propsOf(host, 'status')['text']).toBe('Saved; submitted');
+    } finally {
+      host.dispose();
+    }
+  });
+
   it('reports Cancelled and writes nothing when dictation is cancelled', async () => {
     const data = fixture<InboxFixture>();
     const db = fakeIdeas();
@@ -150,6 +166,59 @@ describe('idea-inbox example', () => {
       expect(propsOf(host, 'status')['text']).toBe('Not saved: QUOTA');
       expect(methods(host)).not.toContain('haptics.play');
       expect(methods(host)).not.toContain('outbox.enqueue');
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('reports Saved; sync failed: <code> when the row is in but the outbox call fails', async () => {
+    const db = fakeIdeas();
+    const host = await boot({
+      db,
+      dictation: ['Stored but not queued'],
+      extra: {
+        'outbox.enqueue': () => {
+          // DENIED is what the preview answers when the outbox grant is off (AC-11 copy).
+          throw Object.assign(new Error('outbox grant is off'), { code: 'DENIED' });
+        },
+      },
+    });
+    try {
+      host.tap('capture');
+      await settle(6);
+      expect(propsOf(host, 'status')['text']).toBe('Saved; sync failed: DENIED');
+      // The insert and the success haptic both happened: nothing claims the row is missing.
+      expect(methods(host)).toContain('db.insert');
+      expect(methods(host)).toContain('haptics.play');
+      expect(db.rows[0]).toMatchObject({ text: 'Stored but not queued', status: 'captured' });
+      expect(propsOf(host, 'status')['text']).not.toMatch(/Not saved/);
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('reports Saved; sync failed: <code> when the refresh after the queue fails', async () => {
+    const db = fakeIdeas();
+    let queries = 0;
+    const host = await boot({
+      db: {
+        ...db,
+        fakes: {
+          ...db.fakes,
+          'db.query': () => {
+            queries += 1;
+            if (queries > 1) throw Object.assign(new Error('query failed'), { code: 'INTERNAL' });
+            return { records: [], truncated: false };
+          },
+        },
+      },
+      dictation: ['Stored, list stale'],
+    });
+    try {
+      host.tap('capture');
+      await settle(6);
+      expect(queries).toBe(2);
+      expect(propsOf(host, 'status')['text']).toBe('Saved; sync failed: INTERNAL');
     } finally {
       host.dispose();
     }

@@ -6,6 +6,7 @@ import { deviceMethods } from "./device.js";
 import { hapticsMethods } from "./haptics.js";
 import { createJobQueue, createJobsMethods } from "./jobs.js";
 import { logMethods } from "./log.js";
+import { createOutboxMethods, createOutboxStore } from "./outbox.js";
 import { permissionsMethods } from "./permissions.js";
 import { remoteAndMiscMethods } from "./remote.js";
 import { createStorageMethods, createStorageStore } from "./storage.js";
@@ -24,6 +25,7 @@ export function createProviderRegistry(): ProviderRegistry {
   const storage = createStorageStore();
   const db = createDbStore();
   const jobs = createJobQueue();
+  const outbox = createOutboxStore();
 
   const methods = new Map<string, MethodMetadata>();
   const register = (list: MethodMetadata[]) => {
@@ -38,6 +40,7 @@ export function createProviderRegistry(): ProviderRegistry {
   register(createDbMethods(db));
   register(voiceMethods);
   register(createJobsMethods(jobs));
+  register(createOutboxMethods(outbox, jobs));
   register(hapticsMethods);
   register(permissionsMethods);
   register(configMethods);
@@ -75,6 +78,7 @@ export function createProviderRegistry(): ProviderRegistry {
       storage.reset();
       db.reset();
       jobs.reset();
+      outbox.reset();
     },
     listMethods() {
       return Array.from(methods.values());

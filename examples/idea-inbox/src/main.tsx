@@ -9,7 +9,9 @@ import type { ReactElement } from 'react';
  * start → make sure the `ideas` collection exists → tap → dictate → insert →
  * success haptic → durable outbox entry for the `research` job. Acknowledgement
  * is never presented as remote completion: the offline case says
- * `Saved; queued`, the accepted case says `Saved; submitted`.
+ * `Saved; queued`, the accepted case says `Saved; submitted`. A failure before
+ * the insert says `Not saved: CODE`; a failure after it says
+ * `Saved; sync failed: CODE` — the row is on the device either way.
  */
 
 const COLLECTION = 'ideas';
@@ -46,6 +48,9 @@ export default function IdeaInbox(): ReactElement {
     if (busy.current) return;
     busy.current = true;
     setStatus('Dictating…');
+    // `saved` decides the failure copy: before the insert nothing was saved, after
+    // it the row is in the local database and only the queue/refresh leg failed.
+    let saved = false;
     try {
       const spoken = await voice.dictate({ mode: 'capture' });
       if (spoken.cancelled) {
@@ -58,13 +63,13 @@ export default function IdeaInbox(): ReactElement {
         return;
       }
       const ideaId = await db.insert(COLLECTION, { text, status: 'captured' });
+      saved = true;
       setStatus('Saved');
       await haptics.play('success');
       setStatus(await queueResearch(ideaId, text));
       await refresh(setIdeas);
     } catch (err: unknown) {
-      // Failure is reported before any success haptic: nothing was saved.
-      setStatus(`Not saved: ${codeOf(err)}`);
+      setStatus(saved ? `Saved; sync failed: ${codeOf(err)}` : `Not saved: ${codeOf(err)}`);
     } finally {
       busy.current = false;
     }
@@ -123,7 +128,7 @@ async function queueResearch(ideaId: string, text: string): Promise<string> {
   return entry.status === 'delivered' ? 'Saved; submitted' : 'Saved; queued';
 }
 
-/** Registry error codes surface as `Not saved: CODE` (SDK-04). */
+/** Registry error codes surface as `Not saved: CODE` / `Saved; sync failed: CODE` (SDK-04). */
 function codeOf(err: unknown): string {
   return typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: unknown }).code) : 'INTERNAL';
 }

@@ -2,9 +2,10 @@ import { ui, node } from '@smush/ui';
 import { storage } from '@smush/sdk';
 
 /**
- * Counter (EX-01, SDK-02): the raw-TypeScript model, verbatim from the spec
- * snippet (plus `testId` props so tests and the preview driver can find the
- * two nodes). State lives in `storage.local`, so it survives restarts.
+ * Counter (EX-01, SDK-02): the raw-TypeScript model (plus `testId` props so tests
+ * and the preview driver can find the two nodes), laid out like every other
+ * example: `Screen` → centred `VStack`. State lives in `storage.local`, so it
+ * survives restarts.
  */
 export default async function main() {
   let count = (await storage.get<number>('count')) ?? 0;
@@ -16,9 +17,11 @@ export default async function main() {
     render();
   }
   function render() {
-    root.render(node('VStack', { spacing: 8 }, [
-      node('Text', { text: String(count), key: 'count', testId: 'count', style: { fontSize: 'title' } }),
-      node('Button', { label: 'Increment', onPress: increment, key: 'increment', testId: 'increment' }),
+    root.render(node('Screen', { title: 'Counter' }, [
+      node('VStack', { spacing: 12, alignment: 'center' }, [
+        node('Text', { text: String(count), key: 'count', testId: 'count', style: { fontSize: 'largeTitle' } }),
+        node('Button', { label: 'Increment', onPress: increment, key: 'increment', testId: 'increment' }),
+      ]),
     ]));
   }
   render();

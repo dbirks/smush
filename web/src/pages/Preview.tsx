@@ -4,6 +4,8 @@ import { buildPreviewUrl, createPreview, type DebugCommand, type PreviewControll
 
 type Command = { id: string; command: string; args?: Record<string, unknown> };
 type Bundle = { bundle: string; manifest: PreviewManifest & { requestedCapabilities?: string[] } };
+// SimSettings.permissions accepts the registry states; the panel only offers the two a tester can set.
+type GrantState = 'granted' | 'denied';
 // W-02 preview profiles (approximate CSS px, not a simulator).
 const SIZES: Record<PreviewProfile, { width: number; height: number }> = { watch: { width: 184, height: 224 }, iphone: { width: 390, height: 844 }, android: { width: 412, height: 915 } };
 // Preview runs against fake providers (SEC-03), so the signed requested capabilities start granted;
@@ -20,6 +22,10 @@ export function Preview({ id }: { id: string }) {
   const [origin, setOrigin] = useState('');
   const [data, setData] = useState<Bundle>();
   const [logs, setLogs] = useState<string[]>([]);
+  // W-02 simulation controls (same SimSettings the CLI sends as a `simulate` command).
+  const [transcript, setTranscript] = useState('');
+  const [offline, setOffline] = useState(false);
+  const [permissions, setPermissions] = useState<Record<string, GrantState>>({});
   const [error, setError] = useState('');
   const base = `/preview/sessions/${encodeURIComponent(id)}`;
   useEffect(() => {
@@ -61,5 +67,49 @@ export function Preview({ id }: { id: string }) {
     return () => { stopped = true; ready.current = false; controller.current = null; c.dispose(); };
   }, [base, origin, data]);
   useEffect(() => { if (ready.current && controller.current && data) controller.current.load({ ...data, profile }); }, [profile, data]);
-  return <section><h1>Preview</h1>{error && <p role="alert">{error}</p>}<label>Device <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select></label> <button onClick={() => controller.current?.reset()}>Reset</button><div style={{ margin: '1rem 0', width: SIZES[profile].width, height: SIZES[profile].height, boxSizing: 'content-box', border: '12px solid #222', borderRadius: 28, overflow: 'hidden' }}>{origin && <iframe ref={frame} title="App preview" sandbox="allow-scripts" src={buildPreviewUrl(origin)} style={{ width:'100%', height:'100%', border:0 }}/>}</div><h2>Logs</h2><pre style={{ fontFamily:'monospace', fontSize:12, maxHeight:240, overflow:'auto' }}>{logs.join('\n')}</pre></section>;
+  const grants = data ? data.manifest.grants ?? [] : [];
+  const simulate = (setting: SimSettings) => { controller.current?.simulate(setting); };
+  const setGrant = (grant: string, state: GrantState) => {
+    // Permissions merge: one select never wipes the other grants' simulated state.
+    const next = { ...permissions, [grant]: state };
+    setPermissions(next);
+    simulate({ permissions: next });
+  };
+  return (
+    <section>
+      <h1>Preview</h1>
+      {error && <p role="alert">{error}</p>}
+      <label>Device <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select></label>{' '}
+      <button onClick={() => controller.current?.reset()}>Reset</button>
+      <div style={{ margin: '1rem 0', width: SIZES[profile].width, height: SIZES[profile].height, boxSizing: 'content-box', border: '12px solid #222', borderRadius: 28, overflow: 'hidden' }}>
+        {origin && <iframe ref={frame} title="App preview" sandbox="allow-scripts" src={buildPreviewUrl(origin)} style={{ width: '100%', height: '100%', border: 0 }} />}
+      </div>
+      {data && (
+        <fieldset>
+          <legend>Simulate</legend>
+          <p>The preview runs fake providers on approximate profile sizes; it is not a simulator.</p>
+          <div>
+            <label htmlFor="preview-transcript">Transcript</label>{' '}
+            <input id="preview-transcript" type="text" value={transcript} placeholder="Dictated text" onChange={e => setTranscript(e.target.value)} />{' '}
+            <button onClick={() => simulate({ dictationText: transcript === '' ? null : transcript })}>Set</button>
+          </div>
+          <div>
+            <label htmlFor="preview-offline">Offline</label>{' '}
+            <input id="preview-offline" type="checkbox" checked={offline} onChange={e => { const next = e.target.checked; setOffline(next); simulate({ offline: next }); }} />
+          </div>
+          {grants.map(grant => (
+            <div key={grant}>
+              <label htmlFor={`preview-grant-${grant}`}>{grant}</label>{' '}
+              <select id={`preview-grant-${grant}`} value={permissions[grant] ?? 'granted'} onChange={e => setGrant(grant, e.target.value as GrantState)}>
+                <option value="granted">Granted</option>
+                <option value="denied">Denied</option>
+              </select>
+            </div>
+          ))}
+        </fieldset>
+      )}
+      <h2>Logs</h2>
+      <pre style={{ fontFamily: 'monospace', fontSize: 12, maxHeight: 240, overflow: 'auto' }}>{logs.join('\n')}</pre>
+    </section>
+  );
 }
