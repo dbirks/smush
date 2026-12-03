@@ -18,39 +18,59 @@ HTTP API by hand.
    backend, storage), `package.json`, the entry source and the tests. Never
    assume a capability is available because it exists in the SDK.
 2. **Read the SDK surface you intend to use:** `smush sdk describe --json`
-   (all namespaces) or `smush sdk describe <capability> --target <watchos|ios|android|preview> --json`.
-   See `references/sdk.md` for how to read the catalog.
+   (all methods) or `smush sdk describe <method-id> --target <watchos|ios|android|preview> --json`.
+   The argument is a method id (`storage.get`), not the grant name you put in
+   `smush.toml` (`storage.local`); passing a grant returns `NOT_FOUND`. See
+   `references/sdk.md` for how to read the catalog.
 3. **Scaffold if new:** `smush init <dir> --template counter --app-id com.example.counter --json`,
-   then `smush sdk install --project <dir>` to fill `vendor/smush-sdk/` and
-   `smush deps install --project <dir> --locked`.
+   then `smush sdk pack --output <kit>` (source checkout, `--output` required) and
+   `smush sdk install --kit <kit> --project <dir>` to fill `vendor/smush-sdk/`, then
+   `pnpm install --ignore-workspace` in the project to create `pnpm-lock.yaml`.
+   Before any of this the CLI must be logged in to a running instance:
+   `smush serve` prints a one-time bootstrap token on stderr, and
+   `printf '%s\n' "$TOKEN" | smush login --server URL --bootstrap` saves the URL.
+   See `docs/AGENT-WORKFLOW.md` for the whole sequence.
 4. **Edit** the source. Keep layouts per-target (watch is tiny; see Rules).
-5. **Install locked deps:** `smush deps install --project <dir> --locked`.
+5. **Install locked deps:** `smush deps install --project <dir> --locked` (this is
+   `pnpm install --frozen-lockfile --offline`; it needs the lockfile from step 3).
 6. **Build:** `smush build --project <dir> --json`. Fix every reported
    diagnostic before continuing; `smush apps validate --project <dir> --json`
    checks the manifest without bundling.
 7. **Preview:** `smush preview start <app-id> --profile watch --json` (capture
-   the returned session id), then inspect the rendered tree semantically:
+   the returned session id). Outside a Smush checkout with no `$DISPLAY`, headless
+   preview needs `SMUSH_REPO` pointing at one, or pass `--headless=false` and open
+   `consoleUrl` in a browser. Inspect the rendered tree semantically:
    `smush ui snapshot --session <SESSION> --json`,
    `smush ui tap <element-id> --session <SESSION>`,
-   `smush ui input <element-id> --text 'Example idea' --session <SESSION>`,
+   `smush ui input <element-id> 'Example idea' --session <SESSION>`,
    `smush ui scroll <element-id> --direction down --session <SESSION>`,
    `smush ui screenshot --session <SESSION> --output ./preview.png`,
-   `smush ui logs --session <SESSION> --limit 50 --json`.
-   A snapshot plus one interaction plus a screenshot is the minimum evidence
-   that an interactive change works.
-8. **Fix, then run the project tests** (`pnpm test` in the project, or the
-   command its README documents). Report real output; never claim a check you
-   did not run.
+   `smush ui logs --session <SESSION> --json`.
+   Refs come from the latest snapshot only; an older ref is refused with
+   `take a new snapshot`. Do not pass `--timeout-ms` to `ui wait` for text that
+   may be absent — it detaches the preview page. Omit it and take the default
+   timeout. A snapshot plus one interaction plus a screenshot is the minimum
+   evidence that an interactive change works.
+8. **Fix, then run the project tests.** A project inside this checkout: `pnpm
+   --filter <pkg> test`. A standalone scaffold: `pnpm test` / `pnpm typecheck`
+   fail with `vitest: command not found` / `tsc: command not found` because the
+   starter declares no test toolchain of its own (its `tsconfig.json` also
+   extends `../../tsconfig.base.json`); add the exact-version dev dependencies or
+   say plainly that the tests were not run. Report real output; never claim a
+   check you did not run.
 9. **Deploy only to an explicitly selected device.** List devices first:
    `smush devices list --json`. Then
-   `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json`
-   (or `smush apps deploy --project <dir> --device <DEVICE_ID> --json` if the
-   project README documents that form). Never broadcast to every device, and
-   never treat a simulator result as hardware evidence.
+   `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json`, or
+   `smush deploy <project-dir> --device <DEVICE_ID> --json` to build, upload and
+   target in one step. `smush deploy <project-dir>` with no `--device`/`--all`
+   uploads a generation for `smush preview start` and targets nothing. Never
+   broadcast to every device, and never treat a simulator result as hardware
+   evidence.
 10. **Verify the ack:** `smush deploy status <app-id> --device <DEVICE_ID> --json`
-    and `smush devices capabilities <DEVICE_ID> --json`. If the deployment is
-    not acknowledged, read `smush logs --app <app-id> --limit 100 --json`
-    before retrying.
+    (`smush devices capabilities <DEVICE_ID> --json` is not served yet and returns
+    `UNAVAILABLE`). If the deployment is not acknowledged, read
+    `smush logs --app <app-id> --device <DEVICE_ID> --json` (there is no
+    `--limit`; filter by `--since`/`--level`) before retrying.
 11. Finish with `smush doctor --json` if anything looked environment-related,
     and report: files changed, commands run, observed output, what is untested.
 
