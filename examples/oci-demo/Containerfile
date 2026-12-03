@@ -1,0 +1,9 @@
+FROM docker.io/library/golang:1.27 AS build
+WORKDIR /src
+COPY main.go .
+RUN CGO_ENABLED=0 go build -o /demo main.go
+FROM scratch
+COPY --from=build /demo /demo
+USER 65534:65534
+EXPOSE 8080
+ENTRYPOINT ["/demo"]
