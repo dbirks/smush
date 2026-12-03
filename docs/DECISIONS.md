@@ -34,3 +34,12 @@ implemented with go-jose for JOSE primitives. Labelled "restricted first-party p
 
 ## ADR-0007 TypeScript 6.0.3 rather than 7.x
 Status: accepted. typescript-eslint 8.74 supports TS < 6.1. Revisit when it supports 7.x.
+
+## ADR-0009 Build containment trusts only the project, the SDK kit and first-party @smush packages
+Status: accepted. Context: M2-001 requires every bundled file to resolve inside the authorized project, but in the monorepo
+`examples/*/node_modules/@smush/*` are pnpm workspace symlinks to `packages/*`, and outside it the local SDK kit is unpacked into
+`vendor/smush-sdk`. Decision: trusted roots are the project root, the SDK kit dir, and the real path of `node_modules/@smush/<name>` for
+`<name>` in {sdk, ui, react, runtime, protocol} whose `package.json` name matches. Everything else outside the project is rejected;
+`@smush/testing` is never trusted (M2-003). Consequences: examples build in-repo and out-of-repo the same way; a malicious package cannot
+pose as first-party by directory name alone because the package name is checked, but a tampered first-party package on disk is trusted
+(lockfile integrity, M2-002, is the control for that).
