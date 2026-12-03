@@ -1,23 +1,22 @@
 # Smush Release Checklist (Local / Private Only — P-18)
 
 > [!WARNING]
-> **Release classification: PROTOTYPE — NOT PRODUCTION-READY.**
-> Do not treat any build from this revision (`2d15ce4`) as production-ready or externally distributable until all CI gates pass, all Critical/High threat-model findings are fixed and re-reviewed (`SEC-04`, `T-03`), and **physical hardware tests pass** on watchOS, iOS, and Android (`AC-19`). Nothing is published externally without separate authorization (`P-18`).
+> **Release classification: prototype, not production-ready.** Spec M9 requires physical watch evidence or this classification. Physical watchOS, iOS and Android tests and signing remain owner-run and unchecked. Open Critical/High trust-boundary findings also block release under SEC-04. No external publication without separate authorization (P-18).
 
----
+## Release gates
 
-## Release Gate Checklist (State at `2d15ce4`)
-
-- [ ] **`make verify` green from a fresh clone** — `scripts/verify.sh` (`fmt`, `test-go`, `test-ts`, `test-engine`, `build`, `test-e2e`, `smoke`) has not yet been recorded green on `HEAD` (scoped Go/TS subsets and the 15-case C shim ASan/UBSan harness passed in `docs/reviews/M2-review.md`).
-- [ ] **All CI workflows green** — no recorded green CI runs yet for `.github/workflows/linux-core.yml`, `.github/workflows/security.yml`, `.github/workflows/android.yml`, `.github/workflows/apple-simulator.yml`, or `.github/workflows/oci-integration.yml`.
-- [ ] **Server domain packages complete & wired** — `pairing`, `devices`, `snapshots`, and `backend/wasm` are not yet committed at `2d15ce4`, and `jobs`/`releases`/`permissions`/`snapshots`/`backend` HTTP routes are still `TODO` in `internal/api/wire.go`.
-- [ ] **`docs/STATUS.md` complete for all P0 acceptance tests (`AC-01`..`AC-30`)** — rows currently read `not started` (aside from partial `PKG-01`/`SDK-01`/`SDK-03`/`SDK-06`).
-- [ ] **Threat model clean: zero open Critical/High findings (`SEC-04`)** — `docs/THREAT-MODEL.md` is updated to `2d15ce4`, but **5 High findings remain open** (`M1-R-002`, `M1-R-003`/`M2-001`, `M1-R-005`/`M2-002`, `M1-B2-001`, `M1-B2-002`) alongside open Medium/Low findings (`M1-R-007`..`017`, `M1-B2-006`..`008`, `M2-003`..`008`).
-- [x] **License & notice files present** — `LICENSE`, `NOTICE`, and `docs/THIRD-PARTY.md` exist in `HEAD` (refreshed in commit `5958979`).
-- [ ] **License audit, `govulncheck`, and `pnpm audit` pass in CI** — `scripts/license-audit.mjs` and `.github/workflows/security.yml` must pass on `HEAD` with `docs/THIRD-PARTY.md` drift-free.
-- [ ] **`gitleaks` clean on full history** — run `scripts/secret-scan.sh` and `.github/workflows/security.yml` `gitleaks` job against full git history.
-- [ ] **SBOM + binary checksums archived** — collect `dist/sbom.json`, `dist/license-audit.json` (`.github/workflows/security.yml` `license-and-sbom`), and `out/SHA256SUMS.txt` (`.github/workflows/linux-core.yml` `build-binaries`) for local artifacts.
-- [ ] **Physical watchOS, iOS, and Android hardware tests recorded (`AC-04`, `AC-05`, `AC-10`, `AC-19`)** — **BLOCKED (owner-run)**; release must remain labelled **"prototype, not production-ready"** until hardware evidence is recorded in `docs/STATUS.md`.
+- [x] **Recorded Linux core verification** — run 47091883166 passed `make verify` on commit `a7c5d05`; see `docs/TEST-MATRIX.md`. This is historical CI evidence, not a green run on current HEAD or a fresh-clone claim.
+- [x] **Recorded Android build and emulator tests** — run 47091883095 on `a7c5d05`; `android-instrumentation-reports`. Emulator evidence only.
+- [x] **Recorded hosted Apple simulator tests** — run 47089630188 on `3bd3f8b`; `apple-simulator-results`. Simulator evidence only; one core test skipped according to `docs/STATUS.md`.
+- [ ] **Current revision and full CI gates** — rerun Linux core, Android and Apple on the release commit; obtain green security and OCI integration workflows. The cited runs do not establish current HEAD or physical-device behavior.
+- [ ] **Server completion and acceptance** — `24e0392` wires releases and sync; `2f9dcb8` wires jobs, permissions and snapshots. Pairing, devices and backend WASM are not in the committed baseline; complete and verify them and outstanding acceptance rows in `docs/STATUS.md`.
+- [ ] **Threat model: zero open Critical/High findings and independent re-review** — see `docs/THREAT-MODEL.md` findings register, including open server, build, native and M8 findings. A fix commit alone is not re-review evidence.
+- [x] **License and notice files present** — `LICENSE`, `NOTICE`, and `docs/THIRD-PARTY.md` refreshed in `5958979`.
+- [ ] **License audit, `govulncheck`, and `pnpm audit` pass in security CI** — obtain and record a green security run for the release commit and verify notice drift.
+- [ ] **`gitleaks` clean on full history** — run `scripts/secret-scan.sh` and the full-history security job; resolve M9-001 and M9-002 before relying on scan/log evidence.
+- [ ] **SBOM and binary checksums archived** — collect `dist/sbom.json`, `dist/license-audit.json`, and `out/SHA256SUMS.txt` from the release-commit CI artifacts and record run IDs.
+- [ ] **Apple signed archives and physical watchOS/iOS verification** — owner follows steps 1–2 below and records commit, hardware, OS, TLS, connectivity, offline, voice and recovery results in `docs/STATUS.md`.
+- [ ] **Android signed APK and physical Android verification** — owner follows step 3 below and records commit, hardware, OS, LAN enrollment, counter and offline results in `docs/STATUS.md`.
 
 ---
 
@@ -56,7 +55,7 @@ No signing team, certificates, or provisioning profiles exist in this environmen
 4. Export/install locally onto your paired iPhone and Apple Watch via Xcode Organizer / `devicectl` (personal development / internal-only per `P-18`).
 
 ### 2. Physical Apple Watch & iPhone LAN Verification (`AC-04`, `AC-05`, `AC-10`, `AC-21`, `AC-22`)
-1. Provision a LAN HTTPS certificate for the Smush host (both `clients/apple/Watch/Info.plist` and `clients/apple/Phone/Info.plist` set `NSAllowsArbitraryLoads = false` and `NSAllowsLocalNetworking = true`, so TLS validation is never bypassed). Trust the local CA root on both iPhone and Apple Watch (`Settings -> General -> About -> Certificate Trust Settings`).
+1. Provision a LAN HTTPS certificate for the Smush host and trust its local CA root on both iPhone and Apple Watch (`Settings -> General -> About -> Certificate Trust Settings`). Both Apple plist files disable arbitrary loads; the first-use pinning issue NATIVE-002 remains open, so supply and verify an out-of-band server SPKI pin when pairing.
 2. Start the server on your LAN host:
    ```bash
    smush serve --listen <LAN_IP>:8443 --tls-cert <cert.pem> --tls-key <key.pem> --public-url https://<LAN_HOST>:8443
