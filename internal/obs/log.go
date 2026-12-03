@@ -1,0 +1,123 @@
+// Package obs supplies redacted logging, app log storage and metrics.
+package obs
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"regexp"
+
+	"github.com/dbirks/smush/internal/httpx"
+)
+
+var secretKey = regexp.MustCompile(`(?i)(token|secret|password|authorization|cookie|dpop|key|prompt|audio)`)
+var secretValue = regexp.MustCompile(`(?i)(smush_adm_\S+|Bearer\s+\S+|DPoP\s+\S+)`)
+
+func redact(s string) string { return secretValue.ReplaceAllString(s, "[redacted]") }
+func clean(a slog.Attr) slog.Attr {
+	if secretKey.MatchString(a.Key) {
+		return slog.String(a.Key, "[redacted]")
+	}
+	a.Value = a.Value.Resolve()
+	switch a.Value.Kind() {
+	case slog.KindString:
+		a.Value = slog.StringValue(redact(a.Value.String()))
+	case slog.KindGroup:
+		g := a.Value.Group()
+		for i := range g {
+			g[i] = clean(g[i])
+		}
+		a.Value = slog.GroupValue(g...)
+	case slog.KindAny:
+		b, e := json.Marshal(a.Value.Any())
+		if e != nil {
+			a.Value = slog.StringValue("[redacted]")
+			break
+		}
+		var v any
+		if json.Unmarshal(b, &v) != nil {
+			a.Value = slog.StringValue("[redacted]")
+			break
+		}
+		a.Value = slog.AnyValue(cleanAny(v))
+	}
+	return a
+}
+func cleanAny(v any) any {
+	switch x := v.(type) {
+	case string:
+		return redact(x)
+	case map[string]any:
+		for k, v := range x {
+			if secretKey.MatchString(k) {
+				x[k] = "[redacted]"
+			} else {
+				x[k] = cleanAny(v)
+			}
+		}
+	case []any:
+		for i := range x {
+			x[i] = cleanAny(x[i])
+		}
+	}
+	return v
+}
+
+type handler struct {
+	h         slog.Handler
+	sensitive bool
+}
+
+func (h handler) Enabled(ctx context.Context, l slog.Level) bool { return h.h.Enabled(ctx, l) }
+func (h handler) Handle(ctx context.Context, r slog.Record) error {
+	nr := slog.NewRecord(r.Time, r.Level, redact(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		if h.sensitive {
+			a = slog.String(a.Key, "[redacted]")
+		} else {
+			a = clean(a)
+		}
+		nr.AddAttrs(a)
+		return true
+	})
+	return h.h.Handle(ctx, nr)
+}
+func (h handler) WithAttrs(as []slog.Attr) slog.Handler {
+	out := make([]slog.Attr, len(as))
+	for i, a := range as {
+		if h.sensitive {
+			out[i] = slog.String(a.Key, "[redacted]")
+		} else {
+			out[i] = clean(a)
+		}
+	}
+	return handler{h: h.h.WithAttrs(out), sensitive: h.sensitive}
+}
+func (h handler) WithGroup(name string) slog.Handler {
+	return handler{h: h.h.WithGroup(name), sensitive: h.sensitive || secretKey.MatchString(name)}
+}
+func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
+	return slog.New(handler{h: slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})})
+}
+
+type idsKey struct{}
+
+func WithIDs(ctx context.Context, attrs ...slog.Attr) context.Context {
+	old, _ := ctx.Value(idsKey{}).([]slog.Attr)
+	all := append([]slog.Attr(nil), old...)
+	all = append(all, attrs...)
+	return context.WithValue(ctx, idsKey{}, all)
+}
+func Logger(ctx context.Context) *slog.Logger {
+	l := slog.Default()
+	if id := httpx.RequestID(ctx); id != "" {
+		l = l.With("requestId", id)
+	}
+	attrs, _ := ctx.Value(idsKey{}).([]slog.Attr)
+	args := make([]any, len(attrs))
+	for i, a := range attrs {
+		args[i] = a
+	}
+	return l.With(args...)
+}
