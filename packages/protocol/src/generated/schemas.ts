@@ -333,6 +333,18 @@ export interface ReleaseManifest {
      * OCI image pinned by digest
      */
     image?: string;
+    /**
+     * Durable job types this backend handles (J-01). The bundle exports a handler for each under `jobs`; the server rejects submissions of undeclared types.
+     *
+     * @maxItems 32
+     */
+    jobs?: {
+      type: string;
+      /**
+       * May a started attempt whose outcome is unknown (crash, timeout, lease expiry) be re-run? false settles it as unknown_outcome (J-01: never replay ambiguous side effects).
+       */
+      safeToRetry?: boolean;
+    }[];
   } | null;
   sourceObject?: Hash;
   createdAt: string;
@@ -385,6 +397,18 @@ export interface SmushToml {
     entry?: string;
     image?: string;
     connection?: string;
+    /**
+     * Durable job types this backend handles (J-01). The bundle exports a handler for each under `jobs`; the server rejects submissions of undeclared types.
+     *
+     * @maxItems 32
+     */
+    jobs?: {
+      type: string;
+      /**
+       * May a started attempt whose outcome is unknown (crash, timeout, lease expiry) be re-run? false settles it as unknown_outcome (J-01: never replay ambiguous side effects).
+       */
+      safe_to_retry?: boolean;
+    }[];
   };
   storage?: {
     schema_version?: number;
@@ -1169,6 +1193,29 @@ export const schemas = {
               "maxLength": 256,
               "type": "string"
             },
+            "jobs": {
+              "description": "Durable job types this backend handles (J-01). The bundle exports a handler for each under `jobs`; the server rejects submissions of undeclared types.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "safeToRetry": {
+                    "default": false,
+                    "description": "May a started attempt whose outcome is unknown (crash, timeout, lease expiry) be re-run? false settles it as unknown_outcome (J-01: never replay ambiguous side effects).",
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
             "kind": {
               "enum": [
                 "none",
@@ -1345,6 +1392,29 @@ export const schemas = {
             },
             "image": {
               "type": "string"
+            },
+            "jobs": {
+              "description": "Durable job types this backend handles (J-01). The bundle exports a handler for each under `jobs`; the server rejects submissions of undeclared types.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "safe_to_retry": {
+                    "default": false,
+                    "description": "May a started attempt whose outcome is unknown (crash, timeout, lease expiry) be re-run? false settles it as unknown_outcome (J-01: never replay ambiguous side effects).",
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              "maxItems": 32,
+              "type": "array"
             },
             "kind": {
               "enum": [
