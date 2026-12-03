@@ -1,13 +1,19 @@
-# Test matrix
+# Smush Test Matrix (T-01, T-02, AC-19)
 
-| Layer | Command | Where | Status |
-|---|---|---|---|
-| Go unit + race | `go test ./...` · `go test -race ./...` | linux-core CI, local | pending |
-| TS typecheck/lint/unit | `pnpm typecheck` · `pnpm lint` · `pnpm test` | linux-core CI, local | pending |
-| Protocol drift | `pnpm sdk:check` | linux-core CI | pending |
-| Browser E2E | `pnpm test:e2e` | linux-core CI | pending |
-| Android unit + emulator | `make test-android` | android CI | pending |
-| Apple simulator | `make test-apple` | apple-simulator CI (hosted macOS) | pending |
-| OCI | `make test-oci` | oci-integration CI | pending |
-| Security | gitleaks, govulncheck, pnpm audit, license audit | security CI | pending |
-| Physical devices | owner-run checklist | owner hardware | blocked (owner) |
+Statuses below reflect **only observed evidence** in `docs/STATUS.md` and `docs/reviews/` against committed code (`2d15ce4`). Any suite without a full recorded pass on `HEAD` is marked **not yet green**.
+
+| Layer | Where it runs | Command | CI Workflow / Job | Status |
+|---|---|---|---|---|
+| **Go unit / race** | local Linux, linux-core CI | `go vet ./...` · `go test ./...` · `CGO_ENABLED=1 go test -race ./...` (`make test-go` via `scripts/verify.sh`) | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (partial package subsets passed in `docs/reviews/M1-core-review.md`, `docs/reviews/M1-batch2-review.md`, `docs/reviews/M2-review.md`; full `go test -race ./...` across `HEAD` not yet recorded) |
+| **Go integration** | local Linux, linux-core CI | `CGO_ENABLED=1 go test -race ./internal/api/... ./internal/sdkkit/...` and `make verify` binary smoke (`scripts/verify.sh`) | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (`internal/api` passed at `6301937` in `docs/reviews/M1-core-review.md`; `pairing`/`devices`/`snapshots`/`backend/wasm` routes & binary smoke test not yet recorded green on `HEAD`) |
+| **TS unit** | local Linux, linux-core CI | `pnpm typecheck && pnpm lint && pnpm test` (`make test-ts` via `scripts/verify.sh`) | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (`protocol`, `ui`, `react`, `preview`, `runtime`, `tooling`, `client`, `server`, `testing`, `web` Vitest suites passed in `docs/reviews/M1-batch2-review.md` and `docs/reviews/M2-review.md`; full `make test-ts` on `2d15ce4` incl. expanded `web/test/pages.test.tsx` not yet recorded) |
+| **Conformance fixtures** | local Linux, linux-core CI | `pnpm sdk:check` · `pnpm --filter @smush/protocol test` · `go test ./internal/releases/...` · `make -C engines/quickjs/shim test` | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (`pnpm sdk:check` & `@smush/protocol` noted partial in `docs/STATUS.md`; releases & C shim passed in reviews; `log`/`ready`/`fatal`/`lifecycle` fixtures still open per `M2-008` in `docs/reviews/M2-review.md`) |
+| **Browser E2E** | local Linux, linux-core CI | `pnpm test:e2e` (`web/e2e/console.spec.ts` via `make test-e2e`) and `pnpm --filter @smush/preview test:e2e` (`packages/preview/e2e/preview.spec.ts`) | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (explicitly unrun in `docs/reviews/M1-core-review.md` and `docs/reviews/M2-review.md`) |
+| **C shim + sanitizers** | local Linux, linux-core CI | `scripts/fetch-quickjs.sh && make -C engines/quickjs/shim test` (`make test-engine`, ASan + UBSan + `-O2`) | `.github/workflows/linux-core.yml` (`verify`) | **not yet green** (`15 cases, 0 failed checks` under ASan/UBSan recorded in `docs/reviews/M2-review.md`; CI `verify` job run not yet recorded) |
+| **Android JVM** | local Linux (Android SDK), android CI | `scripts/fetch-quickjs.sh && cd clients/android && ./gradlew :core:test :app:assembleDebug :quickjs:assembleDebug` (`make test-android`) | `.github/workflows/android.yml` (`build`) | **not yet green** (commit `21210e8` noted local `:app:assembleDebug`; CI `build` job + `:core:test` pass not recorded in `docs/STATUS.md` or reviews) |
+| **Android instrumented** | android CI (KVM emulator API 35 x86_64) | `scripts/fetch-quickjs.sh && cd clients/android && ./gradlew connectedDebugAndroidTest` | `.github/workflows/android.yml` (`emulator`) | **not yet green** (no emulator run recorded in `docs/STATUS.md` or reviews) |
+| **Apple XCTest** | apple-simulator CI (hosted `macos-26` + Xcode 26.6) | `./scripts/fetch-quickjs.sh && ./clients/apple/scripts/sync-engine.sh && cd clients/apple && xcodegen generate && xcodebuild test -project Smush.xcodeproj -scheme SmushPhone -only-testing:SmushCoreTests -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" CODE_SIGNING_ALLOWED=NO` | `.github/workflows/apple-simulator.yml` (`apple-simulators`) | **not yet green** (no hosted macOS simulator run recorded in `docs/STATUS.md` or reviews; skipped on Linux) |
+| **Apple UI tests** | apple-simulator CI (hosted `macos-26` + Xcode 26.6) | `xcodebuild test -project Smush.xcodeproj -scheme SmushWatch -only-testing:SmushWatchUITests ...` & `-scheme SmushPhone -only-testing:SmushPhoneUITests ...` (`CODE_SIGNING_ALLOWED=NO`) | `.github/workflows/apple-simulator.yml` (`apple-simulators`) | **not yet green** (no watchOS/iOS UI test run or screenshot artifacts recorded in `docs/STATUS.md` or reviews) |
+| **OCI integration** | local Linux (rootless Podman), oci CI | `go test -tags oci ./internal/backend/oci/...` (`make test-oci`) | `.github/workflows/oci-integration.yml` (`oci`) | **not yet green** (explicitly not run in `docs/reviews/M1-core-review.md`; no `oci` CI run recorded) |
+| **Security & supply chain** | local Linux, security CI | `scripts/secret-scan.sh` · `gitleaks git --config .gitleaks.toml` · `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` · `pnpm audit --prod --audit-level high` · `node scripts/license-audit.mjs` | `.github/workflows/security.yml` (`gitleaks`, `govulncheck`, `js-advisories`, `license-and-sbom`) | **not yet green** (no CI run recorded in `docs/STATUS.md` or reviews) |
+| **Physical hardware (watchOS / iOS / Android)** | **owner hardware** (not in CI) | Owner-run LAN TLS, pairing, Hello/Counter, voice capture, offline outbox checklist (`docs/RELEASE-CHECKLIST.md`) | _none (owner-run)_ | **blocked (owner)** — no physical watch/iPhone/Android devices or Apple/Android signing credentials in this environment |
