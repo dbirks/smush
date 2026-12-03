@@ -45,17 +45,27 @@ class MainActivity : ComponentActivity() {
         val repository = remember { HostRepository(this) { tree, rendered ->
             runOnUiThread { candidate = tree to rendered }
         } }
-        var apps by remember { mutableStateOf(repository.installed()) }
+        var apps by remember { mutableStateOf(repository.installedWithRoles()) }
+        val recovery = remember {
+            val prefs = getSharedPreferences("launcher-recovery", MODE_PRIVATE)
+            LauncherRecovery({ prefs.getInt("failures", 0) }, { check(prefs.edit().putInt("failures", it).commit()) })
+        }
         var selected by remember { mutableStateOf<String?>(null) }
         var syncStatus by remember { mutableStateOf("") }
         var syncing by remember { mutableStateOf(false) }
+        val launcher = apps.firstOrNull { it.isLauncher }
+        fun openLauncherOrApps() {
+            if (launcher != null && recovery.mayAutoLaunch) { selected = launcher.id; screen = "App" }
+            else screen = "Apps"
+        }
+        LaunchedEffect(Unit) { if (!safe && demo == null) openLauncherOrApps() }
         fun sync() {
             if (syncing) return
             syncing = true
             thread {
                 val result = runCatching { repository.sync() }
                 runOnUiThread {
-                    apps = repository.installed()
+                    apps = repository.installedWithRoles()
                     syncStatus = result.exceptionOrNull()?.message ?: "Sync complete"
                     syncing = false
                     candidate = null
@@ -85,7 +95,7 @@ class MainActivity : ComponentActivity() {
                     "Apps" -> ShellColumn {
                         Text("Apps", style = MaterialTheme.typography.headlineSmall)
                         if (apps.isEmpty()) Text("No installed apps")
-                        apps.forEach { (id, name) -> Button(onClick = { selected = id; screen = "App" }) { Text(name) } }
+                        apps.forEach { app -> Button(onClick = { selected = app.id; screen = "App" }) { Text(app.name) } }
                         Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
                         if (syncStatus.isNotEmpty()) Text(syncStatus)
                     }
@@ -93,10 +103,17 @@ class MainActivity : ComponentActivity() {
                         Text("Safe mode", style = MaterialTheme.typography.headlineSmall)
                         Text("No installed apps")
                     }
-                    "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it, onBack = { screen = "Apps" }) } ?: ShellColumn { Text("Release unavailable") } }
+                    "App" -> selected?.let { id -> repository.bundle(id)?.let { source ->
+                        val isLauncher = apps.any { it.id == id && it.isLauncher }
+                        AppInstance(id, source, onBack = { if (isLauncher) screen = "Apps" else openLauncherOrApps() },
+                            onBoot = if (isLauncher) ({ recovery.begin() }) else null,
+                            onHealthy = if (isLauncher) ({ recovery.healthy() }) else null,
+                            onFailure = if (isLauncher) ({ fatal -> recovery.failed(fatal) }) else null,
+                            onRecovery = { screen = "Apps" })
+                    } ?: ShellColumn { Text("Release unavailable"); Button(onClick = { screen = "Apps" }) { Text("Apps") } } }
                     "Wipe app data" -> ShellColumn {
                         Text("Wipe local app data", style = MaterialTheme.typography.headlineSmall)
-                        apps.forEach { (id, name) -> Button(onClick = { repository.wipe(id); syncStatus = "Wiped $name" }) { Text("Wipe $name") } }
+                        apps.forEach { app -> Button(onClick = { repository.wipe(app.id); syncStatus = "Wiped ${app.name}" }) { Text("Wipe ${app.name}") } }
                         if (syncStatus.isNotEmpty()) Text(syncStatus)
                     }
                     "Sync" -> ShellColumn {
@@ -173,18 +190,21 @@ class MainActivity : ComponentActivity() {
         val source = remember(name) { assets.open("$name.js").bufferedReader().use { it.readText() } }
         AppInstance("demo:$name", source)
     }
-    @Composable fun AppInstance(appId: String, source: String, onBack: () -> Unit = {}) {
+    @Composable fun AppInstance(appId: String, source: String, onBack: () -> Unit = {},
+        onBoot: (() -> Unit)? = null, onHealthy: (() -> Unit)? = null,
+        onFailure: ((Boolean) -> Boolean)? = null, onRecovery: () -> Unit = {}) {
         var attempt by remember(appId, source) { mutableIntStateOf(0) }
         key(appId, source, attempt) {
-            RunningApp(appId, source, onRetry = { attempt++ }, onBack = onBack)
+            RunningApp(appId, source, onRetry = { attempt++ }, onBack = onBack, onBoot = onBoot, onHealthy = onHealthy, onFailure = onFailure, onRecovery = onRecovery)
         }
     }
-    @Composable private fun RunningApp(appId: String, source: String, onRetry: () -> Unit, onBack: () -> Unit) {
+    @Composable private fun RunningApp(appId: String, source: String, onRetry: () -> Unit, onBack: () -> Unit,
+        onBoot: (() -> Unit)?, onHealthy: (() -> Unit)?, onFailure: ((Boolean) -> Boolean)?, onRecovery: () -> Unit) {
         var tree by remember { mutableStateOf<UiTree?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         val active = remember { AtomicBoolean(true) }
         val activity = this
-        fun fail(message: String) { activity.runOnUiThread { if (active.get()) error = message } }
+        fun fail(message: String) { activity.runOnUiThread { if (active.get() && error == null) error = message } }
         val storage = remember(appId) { AppStorage(this, appId) }
         val repository = remember(appId) { HostRepository(this) }
         lateinit var dispatcher: HostBridge
@@ -204,6 +224,7 @@ class MainActivity : ComponentActivity() {
         } }
         dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId)) { response -> runCatching { engine.deliver(response) } } }
         DisposableEffect(engine) {
+            onBoot?.invoke()
             engine.setSliceMs(QuickJsEngine.STARTUP_SLICE_MS)
                 .thenCompose { engine.eval(source) }
                 .thenCompose { engine.start() }
@@ -216,11 +237,22 @@ class MainActivity : ComponentActivity() {
             delay(2000)
             if (tree == null && error == null) error = "App did not render a valid UI within 2 seconds"
         }
+        var bootComplete by remember { mutableStateOf(false) }
+        var failureHandled by remember { mutableStateOf(false) }
+        LaunchedEffect(error) {
+            if (error != null && !failureHandled && onFailure != null) {
+                failureHandled = true
+                if (onFailure(error != "App did not render a valid UI within 2 seconds")) onRecovery()
+                else onRetry()
+            }
+        }
         val failure = error
         if (failure != null) {
             FatalErrorView(message = failure, onRetry = onRetry, onBack = onBack)
         } else {
-            tree?.let { current -> RenderTree(current, asset = { repository.asset(appId, it) }) { node, type, handler, payload ->
+            tree?.let { current ->
+                SideEffect { if (!bootComplete) { bootComplete = true; onHealthy?.invoke() } }
+                RenderTree(current, asset = { repository.asset(appId, it) }) { node, type, handler, payload ->
                 val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
                 runCatching { engine.deliver(event.toString()).exceptionally { fail(it.message ?: "App event failed"); null } }
                     .onFailure { fail(it.message ?: "App event failed") }

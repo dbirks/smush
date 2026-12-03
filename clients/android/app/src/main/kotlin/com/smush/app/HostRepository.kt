@@ -186,6 +186,31 @@ class HostRepository internal constructor(
             }.filterNotNull().toList()
         }.sortedBy { it.second }
     }
+    data class InstalledApp(val id: String, val name: String, val isLauncher: Boolean)
+
+    fun installedWithRoles(): List<InstalledApp> = installed().map { (id, name) ->
+        val roleFile = rolePath(id)
+        val launcher = runCatching { Json.parseToJsonElement(String(java.nio.file.Files.readAllBytes(roleFile), Charsets.UTF_8)).jsonObject["isLauncher"]?.jsonPrimitive?.boolean ?: false }.getOrDefault(false)
+        InstalledApp(id, name, launcher)
+    }
+    private fun rolePath(id: String): Path {
+        val name = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
+        return deps.filesDir().resolve("releases").resolve(name).resolve("launcher-journal.json")
+    }
+    private fun saveLauncherRole(id: String, isLauncher: Boolean) {
+        val path = rolePath(id)
+        java.nio.file.Files.createDirectories(path.parent)
+        val temp = java.nio.file.Files.createTempFile(path.parent, ".launcher-", ".tmp")
+        try {
+            java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+                val bytes = buildJsonObject { put("isLauncher", isLauncher) }.toString().toByteArray()
+                val buffer = java.nio.ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+            java.nio.file.Files.move(temp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { java.nio.file.Files.deleteIfExists(temp) }
+    }
     fun recoverOnStartup() {
         val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return
         val root = deps.filesDir().resolve("releases")
@@ -275,7 +300,11 @@ class HostRepository internal constructor(
             val deployment = app.getValue("deployment").jsonObject
             val sequence = deployment.getValue("sequence").jsonPrimitive.long
             val releaseCache = cache(id, verifier)
-            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) continue
+            val isLauncher = app["isLauncher"]?.jsonPrimitive?.booleanOrNull ?: false
+            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
+                if (releaseCache.current() != null) saveLauncherRole(id, isLauncher)
+                continue
+            }
             val generation = deployment.getValue("desiredGeneration").jsonPrimitive.long
             fun ack(status: String, detail: String? = null) {
                 authorized { token -> api.ack(token, buildJsonObject {
@@ -313,6 +342,7 @@ class HostRepository internal constructor(
                     start.get(deps.bootTimeoutMs, TimeUnit.MILLISECONDS)
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
+                saveLauncherRole(id, isLauncher)
                     generations[id] = generation
                 } finally { dispatcher.close(); engine.close(); storage.close() }
             } catch (e: Exception) {
