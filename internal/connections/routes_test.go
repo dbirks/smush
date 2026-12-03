@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/testutil"
 )
 
@@ -35,7 +37,13 @@ func TestRoutesAdminAndDeviceFlow(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	routes := Routes(reg, broker)
+	routes := Routes(reg, broker, RouteDeps{
+		Authorizer:  testAuthorizer(true),
+		Deployments: func(context.Context, string, string) (bool, error) { return true, nil },
+		Requested: func(context.Context, string) ([]string, string, error) {
+			return []string{"connections.request"}, "ios", nil
+		},
+	})
 	byKey := map[string]httpx.Route{}
 	for _, r := range routes {
 		byKey[r.Method+" "+r.Pattern] = r
@@ -155,4 +163,82 @@ func adminRequest(method, target, body string, scopes []string) (*httptest.Respo
 	}
 	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorAdmin, ID: "admin-1", Scopes: scopes}))
 	return httptest.NewRecorder(), req
+}
+
+type testAuthorizer bool
+
+func (a testAuthorizer) Authorize(_ context.Context, _, _, _ string, _ []string, method string, version int) (permissions.Decision, error) {
+	return permissions.Decision{Allowed: bool(a) && method == "connections.request" && version == 1}, nil
+}
+func TestDeviceAuthorizationFailsClosed(t *testing.T) {
+	req := httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+	req.SetPathValue("id", "app-1")
+	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorDevice, ID: "device"}))
+	good := RouteDeps{Authorizer: testAuthorizer(true), Deployments: func(context.Context, string, string) (bool, error) { return true, nil }, Requested: func(context.Context, string) ([]string, string, error) {
+		return []string{"connections.request"}, "ios", nil
+	}}
+	cases := []RouteDeps{{}, {Authorizer: testAuthorizer(false), Deployments: good.Deployments, Requested: good.Requested}, {Authorizer: good.Authorizer, Deployments: func(context.Context, string, string) (bool, error) { return false, nil }, Requested: good.Requested}, {Authorizer: good.Authorizer, Deployments: good.Deployments}}
+	for _, d := range cases {
+		h := &handlers{deps: d}
+		if errCode(h.request(httptest.NewRecorder(), req)) != httpx.CodeDenied {
+			t.Fatal("device call did not fail closed")
+		}
+	}
+}
+
+func TestDeviceGrantIntersection(t *testing.T) {
+	for _, state := range []string{"allowed", "not requested", "denied", "expired", "revoked"} {
+		t.Run(state, func(t *testing.T) {
+			db := testutil.DB(t)
+			clock := testutil.NewClock()
+			_, err := db.Exec(`INSERT INTO apps (id,app_key,slug,display_name,status,created_at,updated_at) VALUES ('app-1','fake.app','fake','Fake','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := permissions.LoadEmbedded()
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth := permissions.New(db, registry, nil, clock.Now)
+			decision := "allow"
+			if state == "denied" {
+				decision = "deny"
+			}
+			var expires *time.Time
+			if state == "expired" {
+				now := clock.Now()
+				expires = &now
+			}
+			grant, err := auth.Grant(context.Background(), "app-1", nil, "connections", decision, nil, expires, "fake-admin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == "revoked" {
+				if err := auth.Revoke(context.Background(), grant.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requested := []string{"connections"}
+			if state == "not requested" {
+				requested = nil
+			}
+			d := RouteDeps{Authorizer: auth, Deployments: func(context.Context, string, string) (bool, error) { return true, nil }, Requested: func(context.Context, string) ([]string, string, error) { return requested, "ios", nil }}
+			req := httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+			req.SetPathValue("id", "app-1")
+			req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorDevice, ID: "device"}))
+			// A successful authorization reaches the broker, which is deliberately absent in this test;
+			// use a malformed body to stop before it is invoked.
+			if state == "allowed" {
+				req.Body = io.NopCloser(strings.NewReader("{"))
+			}
+			err = (&handlers{deps: d}).request(httptest.NewRecorder(), req)
+			if state == "allowed" {
+				if errCode(err) != httpx.CodeInvalidArgument {
+					t.Fatalf("allowed: %v", err)
+				}
+			} else if errCode(err) != httpx.CodeDenied {
+				t.Fatalf("%s: %v", state, err)
+			}
+		})
+	}
 }

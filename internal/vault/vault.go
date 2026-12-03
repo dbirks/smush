@@ -46,6 +46,23 @@ func Open(db *sql.DB, dataDir string, now func() time.Time) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A committed rotation may precede the durable VERSION update. Its key was synced first.
+	if keys.envPath == "" {
+		var max sql.NullInt64
+		if err := db.QueryRow(`SELECT MAX(key_version) FROM secrets`).Scan(&max); err != nil {
+			return nil, err
+		}
+		if max.Valid && int(max.Int64) > keys.active {
+			n := int(max.Int64)
+			if _, err := keys.loadFile(keys.pathFor(n), n); err != nil {
+				return nil, err
+			}
+			if err := keys.writeVersion(n); err != nil {
+				return nil, err
+			}
+			keys.active = n
+		}
+	}
 	return &Vault{db: db, keys: keys, now: now}, nil
 }
 
@@ -291,5 +308,13 @@ func (v *Vault) Rotate(ctx context.Context) error {
 			return httpx.Errorf(httpx.CodeInternal, "vault: rotation update failed")
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// The key file is durable before the DB commit; startup completes this marker on interruption.
+	if err := v.keys.writeVersion(newKey.num); err != nil {
+		return err
+	}
+	v.keys.active = newKey.num
+	return nil
 }

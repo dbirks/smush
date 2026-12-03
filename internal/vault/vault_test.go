@@ -512,3 +512,40 @@ func TestConcurrentSetResolveRotate(t *testing.T) {
 		}
 	}
 }
+
+func TestRotationRecoveryAfterInterruptedStages(t *testing.T) {
+	ctx := context.Background()
+	for _, stage := range []string{"key-created", "database-committed"} {
+		t.Run(stage, func(t *testing.T) {
+			v, dir := openTestVault(t)
+			if _, err := v.Set(ctx, "test.secret", []byte("fake-value")); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "key-created" {
+				if _, err := v.keys.rotate(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := v.Rotate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := v.keys.writeVersion(1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recovered, err := Open(v.db, dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(mustResolve(t, recovered, "test.secret")); got != "fake-value" {
+				t.Fatal(got)
+			}
+			if err := recovered.Rotate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(mustResolve(t, recovered, "test.secret")); got != "fake-value" {
+				t.Fatal(got)
+			}
+		})
+	}
+}

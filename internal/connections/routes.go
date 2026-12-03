@@ -1,15 +1,33 @@
 package connections
 
 import (
+	"context"
 	"net/http"
+
+	"github.com/dbirks/smush/internal/permissions"
 
 	"github.com/dbirks/smush/internal/httpx"
 )
 
 // Routes returns the connection endpoints. Admin scope "admin" manages the registry; devices and
 // dev-scoped tokens may only broker requests through aliases granted to their app.
-func Routes(reg *Registry, broker *Broker) []httpx.Route {
-	h := &handlers{reg: reg, broker: broker}
+type Authorizer interface {
+	Authorize(context.Context, string, string, string, []string, string, int) (permissions.Decision, error)
+}
+type DeploymentCheck func(context.Context, string, string) (bool, error)
+type RequestedLookup func(context.Context, string) ([]string, string, error)
+type RouteDeps struct {
+	Authorizer  Authorizer
+	Deployments DeploymentCheck
+	Requested   RequestedLookup
+}
+
+func Routes(reg *Registry, broker *Broker, deps ...RouteDeps) []httpx.Route {
+	var d RouteDeps
+	if len(deps) > 0 {
+		d = deps[0]
+	}
+	h := &handlers{reg: reg, broker: broker, deps: d}
 	return []httpx.Route{
 		{Method: http.MethodGet, Pattern: "/admin/connections", Auth: httpx.AuthAdmin, Scope: "admin", Handler: h.list},
 		{Method: http.MethodPost, Pattern: "/admin/connections", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 64 << 10, Handler: h.upsert},
@@ -22,6 +40,7 @@ func Routes(reg *Registry, broker *Broker) []httpx.Route {
 type handlers struct {
 	reg    *Registry
 	broker *Broker
+	deps   RouteDeps
 }
 
 func (h *handlers) list(w http.ResponseWriter, r *http.Request) error {
@@ -69,6 +88,33 @@ func (h *handlers) request(w http.ResponseWriter, r *http.Request) error {
 	appID := r.PathValue("id")
 	if err := requireApp(r, appID); err != nil {
 		return err
+	}
+	if actor := httpx.ActorFrom(r.Context()); actor.Kind == httpx.ActorDevice {
+		d := h.deps
+		if d.Deployments == nil || d.Authorizer == nil || d.Requested == nil {
+			return httpx.Errorf(httpx.CodeDenied, "capability authorization unavailable")
+		}
+		ok, err := d.Deployments(r.Context(), actor.ID, appID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return httpx.Errorf(httpx.CodeDenied, "device deployment unavailable")
+		}
+		requested, platform, err := d.Requested(r.Context(), appID)
+		if err != nil {
+			return err
+		}
+		if platform == "" {
+			return httpx.Errorf(httpx.CodeDenied, "device platform unavailable")
+		}
+		decision, err := d.Authorizer.Authorize(r.Context(), appID, actor.ID, platform, requested, "connections.request", 1)
+		if err != nil {
+			return err
+		}
+		if !decision.Allowed {
+			return httpx.Errorf(httpx.CodeDenied, "connection capability denied")
+		}
 	}
 	var req Request
 	if err := httpx.DecodeJSON(r, &req); err != nil {

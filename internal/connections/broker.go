@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -194,11 +196,12 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 	hreq.Header.Del("Authorization")
 	hreq.Host = "" // transport derives Host from the registered origin
 
+	var secret []byte
 	if c.SecretName != "" {
 		if b.Secrets == nil {
 			return nil, httpx.Errorf(httpx.CodeInternal, "secret resolution is not configured")
 		}
-		secret, err := b.Secrets.Resolve(ctx, c.SecretName)
+		secret, err = b.Secrets.Resolve(ctx, c.SecretName)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +220,7 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 	dur := b.now().Sub(start)
 	if err != nil {
 		// Log only safe metadata: never the URL query, never a header, never the secret.
-		b.Log.Info("connection request failed", "alias", c.Alias, "app", appID, "method", method, "path", cleanPath, "ms", dur.Milliseconds())
+		b.Log.Info("connection request failed", "alias", c.Alias, "app", appID, "method", method, "pathLength", len(cleanPath), "ms", dur.Milliseconds())
 		var p *httpx.Problem
 		if errors.As(err, &p) {
 			return nil, p
@@ -236,17 +239,20 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 	if len(resp.Header.Get("Location")) > 0 && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		// Redirects are never followed (SEC-02: no redirect escape), so the secret cannot leak to a
 		// second origin. The caller sees the redirect status without the Location header.
-		b.Log.Info("connection response", "alias", c.Alias, "app", appID, "method", method, "path", cleanPath,
+		b.Log.Info("connection response", "alias", c.Alias, "app", appID, "method", method, "pathLength", len(cleanPath),
 			"status", resp.StatusCode, "ms", dur.Milliseconds(), "redirect", true)
-		return &Response{Status: resp.StatusCode, Headers: filterHeaders(resp.Header), Truncated: false}, nil
+		return &Response{Status: resp.StatusCode, Headers: scrubHeaders(filterHeaders(resp.Header), secret), Truncated: false}, nil
 	}
 
 	data, truncated, err := readLimited(resp.Body, c.MaxBytes)
 	if err != nil {
 		return nil, httpx.Errorf(httpx.CodeUnavailable, "connection %q: could not read response", alias)
 	}
-	out := &Response{Status: resp.StatusCode, Headers: filterHeaders(resp.Header), Truncated: truncated}
+	data = scrubBytes(data, secret)
+	out := &Response{Status: resp.StatusCode, Headers: scrubHeaders(filterHeaders(resp.Header), secret), Truncated: truncated}
 	switch {
+	case truncated && len(secret) > 0:
+		out.BodyText = "[redacted]"
 	case truncated:
 		// A partial document cannot be replayed as structured JSON: hand back the raw prefix.
 		out.BodyText = textOrBase64(data)
@@ -256,9 +262,9 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 		}
 		out.Body = json.RawMessage(data)
 	default:
-		out.BodyText = textOrBase64(data)
+		out.BodyText = string(scrubBytes([]byte(textOrBase64(data)), secret))
 	}
-	b.Log.Info("connection response", "alias", c.Alias, "app", appID, "method", method, "path", cleanPath,
+	b.Log.Info("connection response", "alias", c.Alias, "app", appID, "method", method, "pathLength", len(cleanPath),
 		"status", resp.StatusCode, "ms", dur.Milliseconds(), "bytes", len(data), "truncated", truncated)
 	return out, nil
 }
@@ -303,7 +309,7 @@ func checkPath(raw string, prefixes []string) (string, error) {
 	if err != nil {
 		return "", httpx.Errorf(httpx.CodeDenied, "path contains invalid percent-encoding")
 	}
-	if strings.ContainsAny(decoded, "\\") || strings.Contains(decoded, "..") {
+	if !utf8.ValidString(decoded) || strings.ContainsAny(decoded, "\\?#") || strings.Contains(decoded, "..") || strings.IndexFunc(decoded, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return "", httpx.Errorf(httpx.CodeDenied, "path contains traversal")
 	}
 	cleaned := path.Clean(decoded)
@@ -434,4 +440,46 @@ func textOrBase64(data []byte) string {
 		return string(data)
 	}
 	return "binary response (" + strconv.Itoa(len(data)) + " bytes, base64): " + base64.StdEncoding.EncodeToString(data)
+}
+
+// scrubBytes removes the injected credential and common wire encodings before serialization.
+func scrubBytes(data, secret []byte) []byte {
+	if len(secret) == 0 {
+		return data
+	}
+	variants := []string{string(secret), base64.StdEncoding.EncodeToString(secret), base64.RawStdEncoding.EncodeToString(secret), base64.URLEncoding.EncodeToString(secret), base64.RawURLEncoding.EncodeToString(secret), hex.EncodeToString(secret), strings.ToUpper(hex.EncodeToString(secret)), url.QueryEscape(string(secret)), url.PathEscape(string(secret)), urlEncode(string(secret))}
+	// Percent escapes are case-insensitive; both spellings occur in URLs.
+	for _, encodedURL := range []string{url.QueryEscape(string(secret)), url.PathEscape(string(secret)), urlEncode(string(secret))} {
+		b := []byte(encodedURL)
+		for i := 0; i+2 < len(b); i++ {
+			if b[i] == '%' {
+				for j := i + 1; j <= i+2; j++ {
+					if b[j] >= 'A' && b[j] <= 'F' {
+						b[j] += 'a' - 'A'
+					}
+				}
+				i += 2
+			}
+		}
+		variants = append(variants, string(b))
+	}
+	// JSON serializers may escape credential characters before reflection.
+	encoded, _ := json.Marshal(string(secret))
+	if len(encoded) >= 2 {
+		variants = append(variants, string(encoded[1:len(encoded)-1]))
+	}
+	// Longer encodings must be replaced before their substrings.
+	sort.Slice(variants, func(i, j int) bool { return len(variants[i]) > len(variants[j]) })
+	for _, v := range variants {
+		if v != "" {
+			data = bytes.ReplaceAll(data, []byte(v), []byte("[redacted]"))
+		}
+	}
+	return data
+}
+func scrubHeaders(headers map[string]string, secret []byte) map[string]string {
+	for k, v := range headers {
+		headers[k] = string(scrubBytes([]byte(v), secret))
+	}
+	return headers
 }

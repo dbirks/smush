@@ -2,11 +2,14 @@ package connections
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -91,7 +94,7 @@ func TestBrokerRejectsTraversalAndBadPolicy(t *testing.T) {
 	}
 
 	traversal := []string{
-		"/api/../admin",
+		"/api/../admin", "/api?token=private", "/api#private", "/api%3Fsecret", "/api%23secret", "/api/\nsecret",
 		"/api/%2e%2e/admin",
 		"/api/%2E%2E/admin",
 		`/api\..\admin`,
@@ -437,5 +440,35 @@ func TestQueryAndHeadersForwarded(t *testing.T) {
 	}
 	if !json.Valid(resp.Body) {
 		t.Fatalf("json body = %q", resp.Body)
+	}
+}
+
+func TestBrokerScrubsReflectedCredential(t *testing.T) {
+	secret := "fake+secret/value"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Etag", r.Header.Get("Authorization"))
+		w.Header().Set("Set-Cookie", secret)
+		w.WriteHeader(500)
+		fmt.Fprint(w, r.Header.Get("Authorization"), " ", url.QueryEscape(secret), " ", base64.StdEncoding.EncodeToString([]byte(secret)), " ", hex.EncodeToString([]byte(secret)))
+	}))
+	defer upstream.Close()
+	b, reg := newTestBroker(t, &fakeResolver{value: []byte(secret)})
+	_, err := reg.Upsert(context.Background(), grantConn(Connection{Origin: upstream.URL, AllowPrivate: true, AllowedCIDRs: []string{"127.0.0.0/8"}, SecretName: "test.secret", Inject: Inject{Header: "Authorization", Format: "Bearer {secret}"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(out)
+	for _, v := range []string{secret, url.QueryEscape(secret), base64.StdEncoding.EncodeToString([]byte(secret)), hex.EncodeToString([]byte(secret)), "Set-Cookie"} {
+		if strings.Contains(string(encoded), v) {
+			t.Fatalf("credential leaked: %s", encoded)
+		}
+	}
+	if out.Status != 500 || !strings.Contains(out.BodyText, "[redacted]") {
+		t.Fatalf("unexpected response: %+v", out)
 	}
 }

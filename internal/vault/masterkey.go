@@ -86,14 +86,31 @@ func newKeyRing(dataDir string) (*keyRing, error) {
 		if err != nil {
 			return nil, err
 		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".master-key-") {
+				if err := os.Remove(filepath.Join(k.dir, entry.Name())); err != nil {
+					return nil, err
+				}
+			}
+		}
+		entries, err = os.ReadDir(k.dir)
+		if err != nil {
+			return nil, err
+		}
 		if len(entries) != 0 {
-			return nil, fmt.Errorf("keyring has files but no VERSION; restore the keyring from backup")
-		}
-		if _, err := k.createKeyFile(k.pathFor(1)); err != nil {
-			return nil, err
-		}
-		if err := k.writeVersion(1); err != nil {
-			return nil, err
+			if _, err := k.loadFile(k.pathFor(1), 1); err != nil {
+				return nil, fmt.Errorf("keyring has files but no VERSION: %w", err)
+			}
+			if err := k.writeVersion(1); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := k.createKeyFile(k.pathFor(1)); err != nil {
+				return nil, err
+			}
+			if err := k.writeVersion(1); err != nil {
+				return nil, err
+			}
 		}
 	}
 	active, err := k.readVersion()
@@ -170,18 +187,36 @@ func (k *keyRing) createKeyFile(path string) ([]byte, error) {
 	}
 	enc := append([]byte(base64.StdEncoding.EncodeToString(raw)), '\n')
 	zero(raw)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if _, err := os.Stat(path); err == nil {
+		return nil, fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	f, err := os.CreateTemp(k.dir, ".master-key-*")
 	if err != nil {
 		return nil, fmt.Errorf("create master key file %s: %w", path, err)
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	if _, err := f.Write(enc); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("write master key file %s: %w", path, err)
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("write master key file %s: %w", path, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return nil, err
+	}
+	if err := syncDir(k.dir); err != nil {
+		return nil, err
 	}
 	return enc, nil
 }
@@ -215,6 +250,11 @@ func (k *keyRing) writeFileAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("secure %s: %w", path, err)
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("write %s: %w", path, err)
@@ -223,7 +263,16 @@ func (k *keyRing) writeFileAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
-	return nil
+	return syncDir(k.dir)
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // rotate creates key version active+1 and returns it. Not supported for the env key source.
@@ -232,17 +281,17 @@ func (k *keyRing) rotate() (*keyVersion, error) {
 		return nil, fmt.Errorf("key rotation is not supported with SMUSH_MASTER_KEY_FILE; replace the mounted key and re-encrypt via an offline tool")
 	}
 	next := k.active + 1
-	if _, err := k.createKeyFile(k.pathFor(next)); err != nil {
+	if _, err := os.Stat(k.pathFor(next)); errors.Is(err, fs.ErrNotExist) {
+		if _, err := k.createKeyFile(k.pathFor(next)); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
 	cv, err := k.loadFile(k.pathFor(next), next)
 	if err != nil {
 		return nil, err
 	}
-	if err := k.writeVersion(next); err != nil {
-		return nil, err
-	}
-	k.active = next
 	return cv, nil
 }
 
