@@ -39,7 +39,7 @@ public actor SyncService {
     private let apiClient: APIClient
     private let serverStore: ServerStore
     private let releaseCache: ReleaseCache
-    private let deviceKey: DeviceKey
+    private let deviceKey: DeviceKey?
     private let tokenCoordinator: TokenRefreshCoordinator
     private let profile: TreeProfile
     private let bootTimeout: Duration
@@ -48,7 +48,7 @@ public actor SyncService {
         apiClient: APIClient,
         serverStore: ServerStore,
         releaseCache: ReleaseCache,
-        deviceKey: DeviceKey,
+        deviceKey: DeviceKey?,
         tokenCoordinator: TokenRefreshCoordinator = TokenRefreshCoordinator(),
         profile: TreeProfile,
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout
@@ -66,6 +66,10 @@ public actor SyncService {
         instanceProvider: @MainActor @Sendable (String) -> AppInstance,
         activeAppId: @MainActor @Sendable () -> String?
     ) async throws -> SyncReport {
+        guard let deviceKey else {
+            throw DeviceKeyError.persistenceUnavailable("Persistent device identity key is unavailable")
+        }
+
         let sync = try await tokenCoordinator.executeWithRefresh(
             apiClient: apiClient,
             serverStore: serverStore,
@@ -74,11 +78,18 @@ public actor SyncService {
             try await apiClient.syncDevice(baseURL: baseURL, key: deviceKey, accessToken: accessToken)
         }
 
-        guard let session = await serverStore.load() else {
+        guard var session = try await serverStore.load() else {
             throw APIClientError.unauthenticated("Not paired with a server")
         }
 
-        // Verify strictly against the trust root pinned during enrollment (A-03).
+        // Apply any authenticated signing-key rotation chain before trusting new keys (A-03, NATIVE-007).
+        if !sync.rotations.isEmpty {
+            let rotatedTrustKeys = try ReleaseVerifier.applyRotationChain(sync.rotations, to: session.trustKeys)
+            session.trustKeys = rotatedTrustKeys
+            try await serverStore.save(session)
+        }
+
+        // Verify strictly against the pinned trust root (enrollment + verified rotations).
         let trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: session.trustKeys)
         guard !trustedKeys.isEmpty else {
             throw ReleaseVerificationError.untrustedKey(keyId: "no-pinned-trust-root")
@@ -87,8 +98,22 @@ public actor SyncService {
         let targetName = profile == .watch ? "watchos" : "ios"
         let deviceId = session.deviceId ?? "local-device"
         var outcomes: [SyncAppOutcome] = []
+        var syncedAppIds: Set<String> = []
 
         for app in sync.apps {
+            syncedAppIds.insert(app.appId)
+
+            // Always process and persist grants independently of deployment state (NATIVE-001).
+            let granted = parseGrants(from: sync.grants, appId: app.appId, appUuid: app.appUuid)
+            try await releaseCache.setGrants(granted, for: app.appId)
+            let appInstance = await instanceProvider(app.appId)
+            let grantedSet = Set(granted)
+            let broker = await MainActor.run {
+                appInstance.updateGrantedCapabilities(grantedSet)
+                return appInstance.broker
+            }
+            await broker.setGrants(grantedSet, for: app.appId)
+
             let existingState = try? await releaseCache.state(for: app.appId)
             if let existingState {
                 if app.deployment.sequence < existingState.highestSeenSequence {
@@ -126,7 +151,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Downloading generation \(app.deployment.desiredGeneration)"
                 )
-                try await sendAck(downloadingAck)
+                try await sendAck(downloadingAck, deviceKey: deviceKey)
 
                 // Verify Ed25519 signature over raw UTF-8 manifest bytes BEFORE parsing or downloading objects (A-03).
                 let manifest = try ReleaseVerifier.verify(
@@ -181,9 +206,8 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
-                try await sendAck(activatingAck)
+                try await sendAck(activatingAck, deviceKey: deviceKey)
 
-                let granted = parseGrants(from: sync.grants, appId: app.appId, appUuid: app.appUuid)
                 try await releaseCache.stageAndActivate(
                     signedRelease: release,
                     objects: downloadedObjects,
@@ -198,19 +222,19 @@ public actor SyncService {
                     grantedCapabilities: granted
                 )
 
-                let instance = await instanceProvider(app.appId)
                 let report = try await releaseCache.bootWithWatchdogReport(
                     appId: app.appId,
-                    into: instance,
+                    into: appInstance,
                     profile: profile,
                     deviceId: deviceId,
-                    bootTimeout: bootTimeout
+                    bootTimeout: bootTimeout,
+                    trustedKeys: trustedKeys
                 )
 
                 let currentlyActive = await activeAppId()
                 if currentlyActive != nil && currentlyActive != app.appId {
                     await MainActor.run {
-                        instance.sendLifecycle(.suspend)
+                        appInstance.sendLifecycle(.suspend)
                     }
                 }
 
@@ -221,7 +245,7 @@ public actor SyncService {
                         observedGeneration: cached.manifest.generation,
                         detail: "Healthy on generation \(cached.manifest.generation)"
                     )
-                    try await sendAck(healthyAck)
+                    try await sendAck(healthyAck, deviceKey: deviceKey)
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -235,13 +259,13 @@ public actor SyncService {
                         observedGeneration: failedGen,
                         detail: reason
                     )
-                    try await sendAck(failedAck)
+                    try await sendAck(failedAck, deviceKey: deviceKey)
                     let rolledBackAck = try ackMachine.transition(
                         to: .rolledBack,
                         observedGeneration: fallback.manifest.generation,
                         detail: "Rolled back locally to generation \(fallback.manifest.generation): \(reason)"
                     )
-                    try await sendAck(rolledBackAck)
+                    try await sendAck(rolledBackAck, deviceKey: deviceKey)
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -259,7 +283,7 @@ public actor SyncService {
                         observedGeneration: failedGen,
                         detail: reason
                     )
-                    try await sendAck(failedAck)
+                    try await sendAck(failedAck, deviceKey: deviceKey)
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -273,7 +297,7 @@ public actor SyncService {
                         observedGeneration: nil,
                         detail: "No runnable release after activation"
                     )
-                    try await sendAck(failedAck)
+                    try await sendAck(failedAck, deviceKey: deviceKey)
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -287,7 +311,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: error.localizedDescription
                 ) {
-                    try? await sendAck(failedAck)
+                    try? await sendAck(failedAck, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -298,10 +322,24 @@ public actor SyncService {
             }
         }
 
+        // Ensure cached apps omitted from sync.apps also have their grants reconciled (default deny).
+        for cachedAppId in await releaseCache.listCachedApps() where !syncedAppIds.contains(cachedAppId) {
+            let cachedUuid = (try? await releaseCache.state(for: cachedAppId))?.appUuid ?? ""
+            let granted = parseGrants(from: sync.grants, appId: cachedAppId, appUuid: cachedUuid)
+            try? await releaseCache.setGrants(granted, for: cachedAppId)
+            let appInstance = await instanceProvider(cachedAppId)
+            let grantedSet = Set(granted)
+            let broker = await MainActor.run {
+                appInstance.updateGrantedCapabilities(grantedSet)
+                return appInstance.broker
+            }
+            await broker.setGrants(grantedSet, for: cachedAppId)
+        }
+
         return SyncReport(serverId: sync.serverId, serverTime: sync.serverTime, apps: outcomes)
     }
 
-    private func sendAck(_ ack: DeviceAckRequest) async throws {
+    private func sendAck(_ ack: DeviceAckRequest, deviceKey: DeviceKey) async throws {
         try await tokenCoordinator.executeWithRefresh(
             apiClient: apiClient,
             serverStore: serverStore,
@@ -316,21 +354,39 @@ public actor SyncService {
         }
     }
 
-    private func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String]? {
-        guard !grants.isEmpty else { return nil }
-        var matched: [String] = []
+    private func parseGrants(from grants: [JSONValue], appId: String, appUuid: String) -> [String] {
+        guard !grants.isEmpty else { return [] }
+        var granted: Set<String> = []
+        var denied: Set<String> = []
+
         for item in grants {
             guard let obj = item.objectValue else { continue }
             let targetAppId = obj["appId"]?.stringValue
             let targetAppUuid = obj["appUuid"]?.stringValue
             let matchesApp = (targetAppId == appId)
-                || (targetAppUuid?.caseInsensitiveCompare(appUuid) == .orderedSame)
-            if matchesApp {
-                if let cap = obj["capability"]?.stringValue ?? obj["grant"]?.stringValue {
-                    matched.append(cap)
-                }
+                || (!appUuid.isEmpty && targetAppUuid?.caseInsensitiveCompare(appUuid) == .orderedSame)
+            guard matchesApp else { continue }
+
+            if let revokedAt = obj["revokedAt"]?.stringValue, !revokedAt.isEmpty {
+                continue
+            }
+            guard let cap = obj["capability"]?.stringValue ?? obj["grant"]?.stringValue, !cap.isEmpty else {
+                continue
+            }
+            guard let decision = obj["decision"]?.stringValue else {
+                continue
+            }
+
+            switch decision {
+            case "granted":
+                granted.insert(cap)
+            case "denied", "deny", "revoked":
+                denied.insert(cap)
+            default:
+                continue
             }
         }
-        return matched.isEmpty ? nil : matched
+
+        return Array(granted.subtracting(denied)).sorted()
     }
 }

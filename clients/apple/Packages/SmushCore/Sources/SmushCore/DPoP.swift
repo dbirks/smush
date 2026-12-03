@@ -132,7 +132,8 @@ public enum DPoP {
         expectedAccessToken: String? = nil,
         requireNoAccessTokenHash: Bool = false,
         now: Date? = nil,
-        maxSkew: TimeInterval = 60
+        maxSkew: TimeInterval = 60,
+        expectedNonce: String? = nil
     ) throws -> VerifiedProof {
         let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3,
@@ -192,6 +193,9 @@ public enum DPoP {
             }
         } else if requireNoAccessTokenHash, let ath = claims.ath, !ath.isEmpty {
             throw DPoPError.claimMismatch("ath must be omitted when no access token is presented")
+        }
+        if let expectedNonce, claims.nonce != expectedNonce {
+            throw DPoPError.claimMismatch("nonce expected \(expectedNonce), got \(claims.nonce ?? "<nil>")")
         }
 
         return VerifiedProof(

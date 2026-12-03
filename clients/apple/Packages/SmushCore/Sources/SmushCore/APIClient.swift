@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Security
 
 // MARK: - Pairing DTOs (go-pairing-devices)
 
@@ -247,6 +249,7 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
     public let serverId: String
     public let serverTime: String
     public let trustRoot: [TrustKey]
+    public let rotations: [RotationStatement]
     public let apps: [DeviceSyncApp]
     public let grants: [JSONValue]
     public let configVersion: Int
@@ -256,6 +259,8 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         case serverId
         case serverTime
         case trustRoot
+        case rotations
+        case rotationStatements
         case apps
         case grants
         case configVersion
@@ -268,12 +273,14 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         trustRoot: [TrustKey],
         apps: [DeviceSyncApp],
         grants: [JSONValue] = [],
-        configVersion: Int = 0
+        configVersion: Int = 0,
+        rotations: [RotationStatement] = []
     ) {
         self.protocolVersion = protocolVersion
         self.serverId = serverId
         self.serverTime = serverTime
         self.trustRoot = trustRoot
+        self.rotations = rotations
         self.apps = apps
         self.grants = grants
         self.configVersion = configVersion
@@ -285,9 +292,30 @@ public struct DeviceSyncResponse: Codable, Sendable, Equatable {
         self.serverId = try c.decode(String.self, forKey: .serverId)
         self.serverTime = try c.decode(String.self, forKey: .serverTime)
         self.trustRoot = try c.decodeIfPresent([TrustKey].self, forKey: .trustRoot) ?? []
+        if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .rotations) {
+            self.rotations = r
+        } else if let r = try c.decodeIfPresent([RotationStatement].self, forKey: .rotationStatements) {
+            self.rotations = r
+        } else {
+            self.rotations = []
+        }
         self.apps = try c.decodeIfPresent([DeviceSyncApp].self, forKey: .apps) ?? []
         self.grants = try c.decodeIfPresent([JSONValue].self, forKey: .grants) ?? []
         self.configVersion = try c.decodeIfPresent(Int.self, forKey: .configVersion) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(protocolVersion, forKey: .protocolVersion)
+        try c.encode(serverId, forKey: .serverId)
+        try c.encode(serverTime, forKey: .serverTime)
+        try c.encode(trustRoot, forKey: .trustRoot)
+        if !rotations.isEmpty {
+            try c.encode(rotations, forKey: .rotations)
+        }
+        try c.encode(apps, forKey: .apps)
+        try c.encode(grants, forKey: .grants)
+        try c.encode(configVersion, forKey: .configVersion)
     }
 }
 
@@ -323,10 +351,13 @@ public struct DeviceAckRequest: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Errors & Redirect Guard
+// MARK: - Errors, TLS SPKI Pinning & Redirect Guard
 
 public enum APIClientError: Error, LocalizedError, Sendable, Equatable {
     case invalidBaseURL
+    case insecureBaseURL(String)
+    case untrustedServerCertificate(String)
+    case clockSkewTooLarge(offsetSeconds: Int)
     case httpError(statusCode: Int, problem: SmushError?)
     case responseTooLarge
     case objectHashMismatch
@@ -336,6 +367,12 @@ public enum APIClientError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .invalidBaseURL:
             return "Invalid server URL"
+        case .insecureBaseURL(let msg):
+            return msg
+        case .untrustedServerCertificate(let msg):
+            return msg
+        case .clockSkewTooLarge(let offsetSeconds):
+            return "Server clock differs by \(offsetSeconds)s (exceeds maximum 300s skew)"
         case .httpError(let statusCode, let problem):
             if let problem {
                 return "HTTP \(statusCode) [\(problem.code.rawValue)]: \(problem.message)"
@@ -362,8 +399,319 @@ public enum APIClientError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Blocks cross-origin redirects so DPoP credentials are never sent to another origin (A-02).
-private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+public enum ServerTrustEvaluationResult: Sendable, Equatable {
+    case allow(observedPin: String)
+    case performDefaultHandling
+    case reject(String)
+}
+
+public enum CertificateSPKI {
+    /// Extracts the SHA-256 of the X.509 SubjectPublicKeyInfo from a `SecCertificate`,
+    /// formatted as `sha256:<base64>`.
+    public static func pin(for certificate: SecCertificate) -> String? {
+        guard let digest = digest(for: certificate) else { return nil }
+        return formatPin(digest: digest)
+    }
+
+    public static func digest(for certificate: SecCertificate) -> Data? {
+        let certDER = SecCertificateCopyData(certificate) as Data
+        guard let spkiDER = extractSPKIDER(fromCertificateDER: certDER) else {
+            return nil
+        }
+        return Data(SHA256.hash(data: spkiDER))
+    }
+
+    public static func formatPin(digest: Data) -> String {
+        "sha256:" + digest.base64EncodedString()
+    }
+
+    public static func digest(fromPin pin: String) -> Data? {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let value: String
+        if trimmed.lowercased().hasPrefix("sha256:") {
+            value = String(trimmed.dropFirst("sha256:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            value = trimmed
+        }
+        if value.count == 64, let hexData = decodeHex(value), hexData.count == 32 {
+            return hexData
+        }
+        if let b64Data = Data(base64Encoded: value), b64Data.count == 32 {
+            return b64Data
+        }
+        if let b64URLData = Data(base64URLEncoded: value), b64URLData.count == 32 {
+            return b64URLData
+        }
+        return nil
+    }
+
+    /// Extracts the raw DER SubjectPublicKeyInfo TLV from a DER-encoded X.509 Certificate.
+    static func extractSPKIDER(fromCertificateDER data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        guard let certTLV = readTLV(in: bytes, at: 0), certTLV.tag == 0x30 else {
+            return nil
+        }
+        guard let tbsTLV = readTLV(in: bytes, at: certTLV.contentRange.lowerBound), tbsTLV.tag == 0x30 else {
+            return nil
+        }
+
+        var cursor = tbsTLV.contentRange.lowerBound
+        let tbsEnd = tbsTLV.contentRange.upperBound
+
+        // Optional explicit version [0] (tag 0xA0)
+        if cursor < tbsEnd, let first = readTLV(in: bytes, at: cursor), first.tag == 0xA0 {
+            cursor = first.totalRange.upperBound
+        }
+
+        // Skip serialNumber, signature, issuer, validity, subject (5 fields).
+        for _ in 0..<5 {
+            guard cursor < tbsEnd, let element = readTLV(in: bytes, at: cursor) else {
+                return nil
+            }
+            cursor = element.totalRange.upperBound
+        }
+
+        // 6th element is SubjectPublicKeyInfo (SEQUENCE 0x30).
+        guard cursor < tbsEnd,
+              let spki = readTLV(in: bytes, at: cursor),
+              spki.tag == 0x30,
+              spki.totalRange.upperBound <= tbsEnd else {
+            return nil
+        }
+        return data.subdata(in: spki.totalRange)
+    }
+
+    private struct DER_TLV {
+        let tag: UInt8
+        let totalRange: Range<Int>
+        let contentRange: Range<Int>
+    }
+
+    private static func readTLV(in bytes: [UInt8], at offset: Int) -> DER_TLV? {
+        guard offset >= 0, offset < bytes.count else { return nil }
+        let tag = bytes[offset]
+        var idx = offset + 1
+        guard idx < bytes.count else { return nil }
+
+        let lenByte = bytes[idx]
+        idx += 1
+        let length: Int
+        if lenByte & 0x80 == 0 {
+            length = Int(lenByte)
+        } else {
+            let numBytes = Int(lenByte & 0x7F)
+            guard numBytes >= 1, numBytes <= 4, numBytes <= bytes.count - idx else {
+                return nil
+            }
+            var acc = 0
+            for _ in 0..<numBytes {
+                acc = (acc << 8) | Int(bytes[idx])
+                idx += 1
+            }
+            length = acc
+        }
+        guard length >= 0, length <= bytes.count - idx else { return nil }
+        return DER_TLV(
+            tag: tag,
+            totalRange: offset..<(idx + length),
+            contentRange: idx..<(idx + length)
+        )
+    }
+
+    private static func decodeHex(_ hex: String) -> Data? {
+        let chars = Array(hex)
+        guard chars.count % 2 == 0 else { return nil }
+        var out = Data()
+        out.reserveCapacity(chars.count / 2)
+        var i = 0
+        while i < chars.count {
+            let pair = String(chars[i..<(i + 2)])
+            guard let byte = UInt8(pair, radix: 16) else { return nil }
+            out.append(byte)
+            i += 2
+        }
+        return out
+    }
+}
+
+private final class APIClientState: @unchecked Sendable {
+    static let maxClockSkewSeconds: TimeInterval = 300
+
+    private let lock = NSLock()
+    private var pinnedDigests: [String: Data] = [:]
+    private var bootstrapOrigins: Set<String> = []
+    private var lastTrustErrors: [String: String] = [:]
+    private var clockOffsetSeconds: TimeInterval = 0
+    private var latestNonces: [String: String] = [:]
+
+    func originKey(for url: URL) -> String? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "https",
+              let host = comps.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let port = comps.port ?? 443
+        return "https://\(host):\(port)"
+    }
+
+    func originKey(host: String, port: Int) -> String {
+        let effectivePort = port > 0 ? port : 443
+        return "https://\(host.lowercased()):\(effectivePort)"
+    }
+
+    func pinServerSPKI(_ pin: String, for baseURL: URL) throws {
+        guard let origin = originKey(for: baseURL) else {
+            throw APIClientError.invalidBaseURL
+        }
+        guard let digest = CertificateSPKI.digest(fromPin: pin) else {
+            throw APIClientError.untrustedServerCertificate("Invalid SPKI SHA-256 pin format")
+        }
+        lock.lock()
+        pinnedDigests[origin] = digest
+        bootstrapOrigins.remove(origin)
+        lastTrustErrors.removeValue(forKey: origin)
+        lock.unlock()
+    }
+
+    func clearPinnedServerSPKI(for baseURL: URL?) {
+        lock.lock()
+        if let baseURL, let origin = originKey(for: baseURL) {
+            pinnedDigests.removeValue(forKey: origin)
+            bootstrapOrigins.remove(origin)
+            lastTrustErrors.removeValue(forKey: origin)
+        } else if baseURL == nil {
+            pinnedDigests.removeAll()
+            bootstrapOrigins.removeAll()
+            lastTrustErrors.removeAll()
+        }
+        lock.unlock()
+    }
+
+    func pinnedServerSPKI(for baseURL: URL) -> String? {
+        guard let origin = originKey(for: baseURL) else { return nil }
+        lock.lock()
+        let digest = pinnedDigests[origin]
+        lock.unlock()
+        return digest.map(CertificateSPKI.formatPin(digest:))
+    }
+
+    func beginPairingBootstrap(for baseURL: URL, expectedPin: String?) throws {
+        guard let origin = originKey(for: baseURL) else {
+            throw APIClientError.invalidBaseURL
+        }
+        if let expectedPin, !expectedPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try pinServerSPKI(expectedPin, for: baseURL)
+            return
+        }
+        lock.lock()
+        pinnedDigests.removeValue(forKey: origin)
+        bootstrapOrigins.insert(origin)
+        lastTrustErrors.removeValue(forKey: origin)
+        lock.unlock()
+    }
+
+    func clearTrustError(for url: URL) {
+        guard let origin = originKey(for: url) else { return }
+        lock.lock()
+        lastTrustErrors.removeValue(forKey: origin)
+        lock.unlock()
+    }
+
+    func takeTrustError(for url: URL) -> String? {
+        guard let origin = originKey(for: url) else { return nil }
+        lock.lock()
+        let err = lastTrustErrors.removeValue(forKey: origin)
+        lock.unlock()
+        return err
+    }
+
+    func evaluateServerTrust(_ trust: SecTrust, host: String, port: Int) -> ServerTrustEvaluationResult {
+        let origin = originKey(host: host, port: port)
+        let chain = (SecTrustCopyCertificateChain(trust) as? [SecCertificate]) ?? []
+        guard let leaf = chain.first,
+              let actualDigest = CertificateSPKI.digest(for: leaf) else {
+            let msg = "Unable to extract server certificate SPKI for \(host)"
+            lock.lock()
+            lastTrustErrors[origin] = msg
+            lock.unlock()
+            return .reject(msg)
+        }
+
+        let actualPin = CertificateSPKI.formatPin(digest: actualDigest)
+
+        lock.lock()
+        if let expectedDigest = pinnedDigests[origin] {
+            if expectedDigest == actualDigest {
+                lastTrustErrors.removeValue(forKey: origin)
+                lock.unlock()
+                return .allow(observedPin: actualPin)
+            } else {
+                let expectedPin = CertificateSPKI.formatPin(digest: expectedDigest)
+                let msg = "Server certificate SPKI mismatch for \(host): expected \(expectedPin), got \(actualPin)"
+                lastTrustErrors[origin] = msg
+                lock.unlock()
+                return .reject(msg)
+            }
+        }
+
+        if bootstrapOrigins.remove(origin) != nil {
+            pinnedDigests[origin] = actualDigest
+            lastTrustErrors.removeValue(forKey: origin)
+            lock.unlock()
+            return .allow(observedPin: actualPin)
+        }
+
+        lock.unlock()
+        return .performDefaultHandling
+    }
+
+    func dpopContext(for url: URL) -> (clockOffset: TimeInterval, nonce: String?) {
+        let origin = originKey(for: url)
+        lock.lock()
+        let offset = clockOffsetSeconds
+        let nonce = origin.flatMap { latestNonces[$0] }
+        lock.unlock()
+        return (offset, nonce)
+    }
+
+    func currentOffset() -> TimeInterval {
+        lock.lock()
+        let offset = clockOffsetSeconds
+        lock.unlock()
+        return offset
+    }
+
+    func setNonce(_ nonce: String, for url: URL) {
+        guard let origin = originKey(for: url), !nonce.isEmpty else { return }
+        lock.lock()
+        latestNonces[origin] = nonce
+        lock.unlock()
+    }
+
+    func updateClockOffset(serverDate: Date, localNow: Date) throws -> Bool {
+        let offset = serverDate.timeIntervalSince(localNow)
+        guard abs(offset) <= Self.maxClockSkewSeconds else {
+            throw APIClientError.clockSkewTooLarge(offsetSeconds: Int(offset.rounded()))
+        }
+        lock.lock()
+        let previous = clockOffsetSeconds
+        clockOffsetSeconds = offset
+        lock.unlock()
+        return abs(offset - previous) > 15
+    }
+}
+
+/// Blocks cross-origin/non-HTTPS redirects and enforces pinned server SPKI SHA-256 certificates (A-02, NATIVE-002).
+private final class APIClientDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, Sendable {
+    private let state: APIClientState
+
+    init(state: APIClientState) {
+        self.state = state
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -380,18 +728,65 @@ private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate
         completionHandler(request)
     }
 
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(
+            challenge,
+            requestURL: task.currentRequest?.url ?? task.originalRequest?.url,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, requestURL: nil, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        requestURL: URL?,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        let host = requestURL?.host ?? challenge.protectionSpace.host
+        let port = requestURL?.port ?? (challenge.protectionSpace.port > 0 ? challenge.protectionSpace.port : 443)
+        switch state.evaluateServerTrust(serverTrust, host: host, port: port) {
+        case .allow:
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        case .performDefaultHandling:
+            completionHandler(.performDefaultHandling, nil)
+        case .reject:
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
     static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
         guard let ca = URLComponents(url: a, resolvingAgainstBaseURL: false),
               let cb = URLComponents(url: b, resolvingAgainstBaseURL: false),
               let sa = ca.scheme?.lowercased(),
               let sb = cb.scheme?.lowercased(),
+              sa == "https",
+              sb == "https",
               let ha = ca.host?.lowercased(),
-              let hb = cb.host?.lowercased() else {
+              let hb = cb.host?.lowercased(),
+              !ha.isEmpty, !hb.isEmpty else {
             return false
         }
-        let pa = ca.port ?? (sa == "https" ? 443 : 80)
-        let pb = cb.port ?? (sb == "https" ? 443 : 80)
-        return sa == sb && ha == hb && pa == pb
+        let pa = ca.port ?? 443
+        let pb = cb.port ?? 443
+        return ha == hb && pa == pb
     }
 }
 
@@ -408,10 +803,14 @@ public actor TokenRefreshCoordinator {
         key: DeviceKey,
         operation: @Sendable (_ baseURL: URL, _ accessToken: String) async throws -> T
     ) async throws -> T {
-        guard var session = await serverStore.load(),
+        guard var session = try await serverStore.load(),
               let baseURL = URL(string: session.serverURL),
               var accessToken = session.accessToken else {
             throw APIClientError.unauthenticated("Not paired with a server")
+        }
+
+        if let pin = session.serverSPKIPin, !pin.isEmpty {
+            try apiClient.pinServerSPKI(pin, for: baseURL)
         }
 
         if let expiresAt = session.accessTokenExpiresAt,
@@ -424,9 +823,12 @@ public actor TokenRefreshCoordinator {
         do {
             return try await operation(baseURL, accessToken)
         } catch let err as APIClientError where err.isUnauthenticated {
-            guard let latest = await serverStore.load(),
+            guard let latest = try await serverStore.load(),
                   let latestBase = URL(string: latest.serverURL) else {
                 throw err
+            }
+            if let pin = latest.serverSPKIPin, !pin.isEmpty {
+                try apiClient.pinServerSPKI(pin, for: latestBase)
             }
             // If another task already rotated while we were in flight, retry with the new token first.
             if let newerToken = latest.accessToken, newerToken != accessToken {
@@ -466,14 +868,14 @@ public actor TokenRefreshCoordinator {
             } else {
                 updated.accessTokenExpiresAt = nil
             }
-            await serverStore.save(updated)
+            try await serverStore.save(updated)
             return updated
         } catch let err as APIClientError where err.isUnauthenticated {
             var cleared = session
             cleared.accessToken = nil
             cleared.refreshToken = nil
             cleared.accessTokenExpiresAt = nil
-            await serverStore.save(cleared)
+            try await serverStore.save(cleared)
             throw APIClientError.unauthenticated("Device session revoked or expired; please re-pair")
         }
     }
@@ -483,12 +885,49 @@ public actor TokenRefreshCoordinator {
 
 public final class APIClient: @unchecked Sendable {
     private let session: URLSession
-    private let redirectDelegate: SameOriginRedirectDelegate
+    private let delegate: APIClientDelegate
+    private let state: APIClientState
+    private let nowProvider: @Sendable () -> Date
 
-    public init(configuration: URLSessionConfiguration = .ephemeral) {
-        let delegate = SameOriginRedirectDelegate()
-        self.redirectDelegate = delegate
+    public init(
+        configuration: URLSessionConfiguration = .ephemeral,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        let state = APIClientState()
+        let delegate = APIClientDelegate(state: state)
+        self.state = state
+        self.delegate = delegate
+        self.nowProvider = nowProvider
         self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
+    public var currentClockOffsetSeconds: TimeInterval {
+        state.currentOffset()
+    }
+
+    public func pinServerSPKI(_ pin: String, for baseURL: URL) throws {
+        try state.pinServerSPKI(pin, for: baseURL)
+    }
+
+    public func clearPinnedServerSPKI(for baseURL: URL? = nil) {
+        state.clearPinnedServerSPKI(for: baseURL)
+    }
+
+    public func pinnedServerSPKI(for baseURL: URL) -> String? {
+        state.pinnedServerSPKI(for: baseURL)
+    }
+
+    public func beginPairingBootstrap(for baseURL: URL, expectedPin: String? = nil) throws {
+        _ = try endpointURL(baseURL: baseURL, path: "/api/v1/enrollments")
+        try state.beginPairingBootstrap(for: baseURL, expectedPin: expectedPin)
+    }
+
+    public func evaluateServerTrust(_ trust: SecTrust, host: String, port: Int = 443) -> ServerTrustEvaluationResult {
+        state.evaluateServerTrust(trust, host: host, port: port)
     }
 
     public func fetchServerInfo(baseURL: URL) async throws -> ServerInfoResponse {
@@ -525,16 +964,19 @@ public final class APIClient: @unchecked Sendable {
         deviceCode: String
     ) async throws -> EnrollmentPollResult {
         let url = try endpointURL(baseURL: baseURL, path: "/api/v1/enrollments/poll")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let proof = try DPoP.makeProof(key: key, method: "POST", url: url)
-        req.setValue(proof, forHTTPHeaderField: "DPoP")
-        req.httpBody = try JSONEncoder().encode(EnrollmentPollRequest(deviceCode: deviceCode))
-
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIClientError.httpError(statusCode: -1, problem: nil)
+        let encodedBody = try JSONEncoder().encode(EnrollmentPollRequest(deviceCode: deviceCode))
+        let (data, http) = try await executeWithDPoP(
+            method: "POST",
+            url: url,
+            key: key,
+            accessToken: nil
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            req.httpBody = encodedBody
+            return req
         }
 
         if (200...299).contains(http.statusCode) {
@@ -581,13 +1023,22 @@ public final class APIClient: @unchecked Sendable {
         refreshToken: String
     ) async throws -> TokenRefreshResponse {
         let url = try endpointURL(baseURL: baseURL, path: "/api/v1/auth/refresh")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let proof = try DPoP.makeProof(key: key, method: "POST", url: url)
-        req.setValue(proof, forHTTPHeaderField: "DPoP")
-        req.httpBody = try JSONEncoder().encode(TokenRefreshRequest(refreshToken: refreshToken))
-        return try await sendJSON(req, decode: TokenRefreshResponse.self)
+        let encodedBody = try JSONEncoder().encode(TokenRefreshRequest(refreshToken: refreshToken))
+        let (data, http) = try await executeWithDPoP(
+            method: "POST",
+            url: url,
+            key: key,
+            accessToken: nil
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            req.httpBody = encodedBody
+            return req
+        }
+        try validateHTTP(http, data: data)
+        return try JSONDecoder().decode(TokenRefreshResponse.self, from: data)
     }
 
     public func syncDevice(
@@ -596,10 +1047,20 @@ public final class APIClient: @unchecked Sendable {
         accessToken: String
     ) async throws -> DeviceSyncResponse {
         let url = try endpointURL(baseURL: baseURL, path: "/api/v1/device/sync")
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        try attachDPoPAuth(to: &req, key: key, method: "GET", url: url, accessToken: accessToken)
-        return try await sendJSON(req, decode: DeviceSyncResponse.self)
+        let (data, http) = try await executeWithDPoP(
+            method: "GET",
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            return req
+        }
+        try validateHTTP(http, data: data)
+        return try JSONDecoder().decode(DeviceSyncResponse.self, from: data)
     }
 
     public func ackDevice(
@@ -609,13 +1070,22 @@ public final class APIClient: @unchecked Sendable {
         ack: DeviceAckRequest
     ) async throws {
         let url = try endpointURL(baseURL: baseURL, path: "/api/v1/device/ack")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        try attachDPoPAuth(to: &req, key: key, method: "POST", url: url, accessToken: accessToken)
-        req.httpBody = try JSONEncoder().encode(ack)
-        let (data, response) = try await session.data(for: req)
-        try validateHTTP(response, data: data)
+        let encodedBody = try JSONEncoder().encode(ack)
+        let (data, http) = try await executeWithDPoP(
+            method: "POST",
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            req.httpBody = encodedBody
+            return req
+        }
+        try validateHTTP(http, data: data)
     }
 
     public func downloadObject(
@@ -629,11 +1099,19 @@ public final class APIClient: @unchecked Sendable {
             throw APIClientError.invalidBaseURL
         }
         let url = try endpointURL(baseURL: baseURL, path: "/api/v1/objects/\(hash)")
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        try attachDPoPAuth(to: &req, key: key, method: "GET", url: url, accessToken: accessToken)
-        let (data, response) = try await session.data(for: req)
-        try validateHTTP(response, data: data)
+        let (data, http) = try await executeWithDPoP(
+            method: "GET",
+            url: url,
+            key: key,
+            accessToken: accessToken
+        ) { proof in
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(proof, forHTTPHeaderField: "DPoP")
+            return req
+        }
+        try validateHTTP(http, data: data)
         guard data.count <= maxBytes else {
             throw APIClientError.responseTooLarge
         }
@@ -644,21 +1122,71 @@ public final class APIClient: @unchecked Sendable {
         return data
     }
 
-    private func attachDPoPAuth(
-        to req: inout URLRequest,
-        key: DeviceKey,
+    private func executeWithDPoP(
         method: String,
         url: URL,
-        accessToken: String
-    ) throws {
-        let proof = try DPoP.makeProof(key: key, method: method, url: url, accessToken: accessToken)
-        req.setValue("DPoP \(accessToken)", forHTTPHeaderField: "Authorization")
-        req.setValue(proof, forHTTPHeaderField: "DPoP")
+        key: DeviceKey,
+        accessToken: String?,
+        buildRequest: (_ proof: String) throws -> URLRequest
+    ) async throws -> (Data, HTTPURLResponse) {
+        let initialCtx = state.dpopContext(for: url)
+        let firstProof = try DPoP.makeProof(
+            key: key,
+            method: method,
+            url: url,
+            accessToken: accessToken,
+            nonce: initialCtx.nonce,
+            issuedAt: nowProvider().addingTimeInterval(initialCtx.clockOffset)
+        )
+        let firstReq = try buildRequest(firstProof)
+        let (data, http) = try await performRequest(firstReq)
+        let clockAdjusted = try updateClockOffset(from: http)
+
+        let challengeNonce = http.value(forHTTPHeaderField: "DPoP-Nonce")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let challengeNonce, !challengeNonce.isEmpty {
+            state.setNonce(challengeNonce, for: url)
+        }
+
+        if http.statusCode == 401 {
+            let isNonceChallenge = isDPoPNonceChallenge(http: http, data: data)
+                && challengeNonce != nil
+                && !(challengeNonce?.isEmpty ?? true)
+            if isNonceChallenge || clockAdjusted {
+                let retryCtx = state.dpopContext(for: url)
+                let retryProof = try DPoP.makeProof(
+                    key: key,
+                    method: method,
+                    url: url,
+                    accessToken: accessToken,
+                    nonce: challengeNonce ?? retryCtx.nonce,
+                    issuedAt: nowProvider().addingTimeInterval(retryCtx.clockOffset)
+                )
+                let retryReq = try buildRequest(retryProof)
+                let (retryData, retryHttp) = try await performRequest(retryReq)
+                _ = try updateClockOffset(from: retryHttp)
+                if let nextNonce = retryHttp.value(forHTTPHeaderField: "DPoP-Nonce")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !nextNonce.isEmpty {
+                    state.setNonce(nextNonce, for: url)
+                }
+                return (retryData, retryHttp)
+            }
+        }
+
+        return (data, http)
     }
 
     private func endpointURL(baseURL: URL, path: String) throws -> URL {
         guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              comps.scheme != nil, comps.host != nil else {
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            throw APIClientError.invalidBaseURL
+        }
+        guard scheme == "https" else {
+            throw APIClientError.insecureBaseURL("HTTPS is required for all server endpoints (got \(scheme)://)")
+        }
+        guard comps.user == nil && comps.password == nil else {
             throw APIClientError.invalidBaseURL
         }
         let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
@@ -671,10 +1199,78 @@ public final class APIClient: @unchecked Sendable {
         return url
     }
 
+    private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if let url = request.url {
+            state.clearTrustError(for: url)
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw APIClientError.httpError(statusCode: -1, problem: nil)
+            }
+            return (data, http)
+        } catch {
+            if let url = request.url, let trustErr = state.takeTrustError(for: url) {
+                throw APIClientError.untrustedServerCertificate(trustErr)
+            }
+            throw error
+        }
+    }
+
     private func sendJSON<T: Decodable>(_ request: URLRequest, decode type: T.Type) async throws -> T {
-        let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        let (data, http) = try await performRequest(request)
+        _ = try updateClockOffset(from: http)
+        try validateHTTP(http, data: data)
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    @discardableResult
+    private func updateClockOffset(from response: HTTPURLResponse) throws -> Bool {
+        guard let dateHeader = response.value(forHTTPHeaderField: "Date"),
+              let serverDate = Self.parseHTTPDate(dateHeader) else {
+            return false
+        }
+        return try state.updateClockOffset(serverDate: serverDate, localNow: nowProvider())
+    }
+
+    private static func parseHTTPDate(_ value: String) -> Date? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                return date
+            }
+        }
+        return nil
+    }
+
+    private func isDPoPNonceChallenge(http: HTTPURLResponse, data: Data) -> Bool {
+        if let wwwAuth = http.value(forHTTPHeaderField: "WWW-Authenticate"),
+           wwwAuth.localizedCaseInsensitiveContains("use_dpop_nonce") {
+            return true
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = obj["error"] as? [String: Any] {
+            if let code = err["code"] as? String,
+               code.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
+                return true
+            }
+            if let details = err["details"] as? [String: Any],
+               let reason = details["reason"] as? String,
+               reason.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
+                return true
+            }
+        }
+        return false
     }
 
     private func decodeProblem(from data: Data) -> SmushError? {

@@ -60,6 +60,37 @@ public struct CachedRelease: Sendable, Equatable {
     }
 }
 
+private enum BootWatchdogOutcome: Sendable {
+    case healthy
+    case failed(String)
+}
+
+private actor BootResumeBox {
+    private var result: BootWatchdogOutcome?
+    private var continuation: CheckedContinuation<BootWatchdogOutcome, Never>?
+
+    func attach(_ cont: CheckedContinuation<BootWatchdogOutcome, Never>) {
+        if let existing = result {
+            cont.resume(returning: existing)
+            return
+        }
+        continuation = cont
+    }
+
+    func resolve(_ value: BootWatchdogOutcome) {
+        guard result == nil else { return }
+        result = value
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(returning: value)
+        }
+    }
+
+    var isResolved: Bool {
+        result != nil
+    }
+}
+
 public actor ReleaseCache {
     public static let defaultBootTimeout: Duration = .seconds(2)
 
@@ -179,7 +210,12 @@ public actor ReleaseCache {
         }
     }
 
+    private struct AppGrantsState: Codable, Sendable, Equatable {
+        var grantedCapabilities: [String]
+    }
+
     private let baseDirectory: URL
+    private var cachedTrustedKeys: [String: Curve25519.Signing.PublicKey] = [:]
 
     public init(baseDirectory: URL? = nil) {
         if let baseDirectory {
@@ -194,6 +230,30 @@ public actor ReleaseCache {
     public func state(for appId: String) throws -> AppReleaseState {
         let appDir = try validatedAppDirectory(appId)
         return try loadState(in: appDir)
+    }
+
+    public func setGrants(_ capabilities: [String], for appId: String) throws {
+        let appDir = try validatedAppDirectory(appId)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try saveGrants(capabilities, in: appDir)
+    }
+
+    public func grants(for appId: String) throws -> [String] {
+        let appDir = try validatedAppDirectory(appId)
+        return try loadGrants(in: appDir)
+    }
+
+    public func listQuarantinedGenerations(for appId: String) throws -> [String] {
+        let appDir = try validatedAppDirectory(appId)
+        let quarantineDir = appDir.appendingPathComponent("quarantine", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: quarantineDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return entries.map(\.lastPathComponent).sorted()
     }
 
     public func listCachedApps() -> [String] {
@@ -215,7 +275,15 @@ public actor ReleaseCache {
                 return nil
             }
             let manifestName: String? = state.currentGeneration.flatMap { gen in
-                try? loadRelease(appDir: appDir, generation: gen, state: state).manifest.displayName
+                let manifestURL = appDir
+                    .appendingPathComponent("generations", isDirectory: true)
+                    .appendingPathComponent("\(gen)", isDirectory: true)
+                    .appendingPathComponent("manifest.json")
+                guard let data = try? Data(contentsOf: manifestURL),
+                      let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: data) else {
+                    return nil
+                }
+                return manifest.displayName
             }
             let name = state.displayName ?? manifestName ?? appId
             let lastFailure = state.failedGenerations
@@ -250,6 +318,7 @@ public actor ReleaseCache {
     }
 
     public func wipeAll() throws {
+        cachedTrustedKeys.removeAll()
         let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
         if FileManager.default.fileExists(atPath: appsRoot.path) {
             try FileManager.default.removeItem(at: appsRoot)
@@ -272,6 +341,9 @@ public actor ReleaseCache {
         isLauncher: Bool = false,
         grantedCapabilities: [String]? = nil
     ) throws -> ReleaseManifest {
+        for (keyId, key) in trustedKeys {
+            cachedTrustedKeys[keyId] = key
+        }
         let manifest = try ReleaseVerifier.verify(
             signedRelease: signedRelease,
             trustedKeys: trustedKeys,
@@ -362,7 +434,7 @@ public actor ReleaseCache {
             state.activeDeploymentSequence = sequence
         }
         if let grantedCapabilities {
-            state.grantedCapabilities = grantedCapabilities
+            try saveGrants(grantedCapabilities, in: appDir)
         }
         state.currentGeneration = manifest.generation
         state.highestSeenGeneration = max(state.highestSeenGeneration, manifest.generation)
@@ -372,10 +444,28 @@ public actor ReleaseCache {
         return manifest
     }
 
+    private struct BeginBootResult {
+        let candidate: CachedRelease?
+        let initialFailure: (generation: Int, reason: String)?
+    }
+
     /// Starts a boot attempt for the current generation. If the previous boot attempt is still
     /// `.pending` (indicating an unclean crash before `ui.commit`), marks it failed and rolls back
-    /// to `previousGeneration`.
-    public func beginBoot(appId: String) throws -> CachedRelease? {
+    /// to `previousGeneration`. Always re-verifies signature and hashes before returning a release;
+    /// quarantines corrupted generations and falls back to a verified previous generation.
+    public func beginBoot(
+        appId: String,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil,
+        expectedTarget: String? = nil
+    ) throws -> CachedRelease? {
+        try beginBootInternal(appId: appId, trustedKeys: trustedKeys, expectedTarget: expectedTarget).candidate
+    }
+
+    private func beginBootInternal(
+        appId: String,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil,
+        expectedTarget: String? = nil
+    ) throws -> BeginBootResult {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
 
@@ -389,16 +479,34 @@ public actor ReleaseCache {
             try saveState(state, in: appDir)
         }
 
-        guard let gen = state.currentGeneration else {
-            return nil
+        let keys = try resolveTrustedKeys(trustedKeys)
+        var firstFailure: (generation: Int, reason: String)?
+
+        while let gen = state.currentGeneration {
+            do {
+                let release = try verifyAndLoadRelease(
+                    appDir: appDir,
+                    appId: appId,
+                    generation: gen,
+                    state: state,
+                    trustedKeys: keys,
+                    expectedTarget: expectedTarget
+                )
+                if state.bootAttempt == nil || state.bootAttempt?.generation != gen {
+                    state.bootAttempt = BootAttempt(generation: gen, startedAt: Date(), status: .pending)
+                    try saveState(state, in: appDir)
+                }
+                return BeginBootResult(candidate: release, initialFailure: firstFailure)
+            } catch {
+                let reason = "Integrity check failed: \(error.localizedDescription)"
+                if firstFailure == nil {
+                    firstFailure = (gen, reason)
+                }
+                try quarantineGeneration(appDir: appDir, generation: gen, reason: reason, state: &state)
+            }
         }
 
-        if state.bootAttempt == nil || state.bootAttempt?.generation != gen {
-            state.bootAttempt = BootAttempt(generation: gen, startedAt: Date(), status: .pending)
-            try saveState(state, in: appDir)
-        }
-
-        return try loadRelease(appDir: appDir, generation: gen, state: state)
+        return BeginBootResult(candidate: nil, initialFailure: firstFailure)
     }
 
     public func markCommitSucceeded(appId: String, generation: Int) throws {
@@ -415,7 +523,13 @@ public actor ReleaseCache {
     }
 
     @discardableResult
-    public func markBootFailed(appId: String, generation: Int, reason: String) throws -> CachedRelease? {
+    public func markBootFailed(
+        appId: String,
+        generation: Int,
+        reason: String,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil,
+        expectedTarget: String? = nil
+    ) throws -> CachedRelease? {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
         state.failedGenerations[generation] = reason
@@ -430,11 +544,29 @@ public actor ReleaseCache {
         guard let fallbackGen = state.currentGeneration else {
             return nil
         }
-        return try loadRelease(appDir: appDir, generation: fallbackGen, state: state)
+        let keys = try resolveTrustedKeys(trustedKeys)
+        do {
+            return try verifyAndLoadRelease(
+                appDir: appDir,
+                appId: appId,
+                generation: fallbackGen,
+                state: state,
+                trustedKeys: keys,
+                expectedTarget: expectedTarget
+            )
+        } catch {
+            let integrityReason = "Integrity check failed on fallback generation \(fallbackGen): \(error.localizedDescription)"
+            try quarantineGeneration(appDir: appDir, generation: fallbackGen, reason: integrityReason, state: &state)
+            return nil
+        }
     }
 
     @discardableResult
-    public func rollbackToPrevious(appId: String) throws -> CachedRelease? {
+    public func rollbackToPrevious(
+        appId: String,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil,
+        expectedTarget: String? = nil
+    ) throws -> CachedRelease? {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
         guard let prev = state.previousGeneration else { return nil }
@@ -442,7 +574,22 @@ public actor ReleaseCache {
         state.previousGeneration = nil
         state.bootAttempt = nil
         try saveState(state, in: appDir)
-        return try loadRelease(appDir: appDir, generation: prev, state: state)
+
+        let keys = try resolveTrustedKeys(trustedKeys)
+        do {
+            return try verifyAndLoadRelease(
+                appDir: appDir,
+                appId: appId,
+                generation: prev,
+                state: state,
+                trustedKeys: keys,
+                expectedTarget: expectedTarget
+            )
+        } catch {
+            let integrityReason = "Integrity check failed on previous generation \(prev): \(error.localizedDescription)"
+            try quarantineGeneration(appDir: appDir, generation: prev, reason: integrityReason, state: &state)
+            return nil
+        }
     }
 
     public func bootWithWatchdog(
@@ -450,34 +597,51 @@ public actor ReleaseCache {
         into instance: AppInstance,
         profile: TreeProfile,
         deviceId: String = "local-device",
-        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
     ) async throws -> CachedRelease? {
         let report = try await bootWithWatchdogReport(
             appId: appId,
             into: instance,
             profile: profile,
             deviceId: deviceId,
-            bootTimeout: bootTimeout
+            bootTimeout: bootTimeout,
+            trustedKeys: trustedKeys
         )
         return report.activeRelease
     }
 
     /// Boots `appId` into `instance` and enforces the 2-second boot-attempt watchdog:
     /// if the candidate does not post a valid `ui.commit` within `bootTimeout`, or posts `fatal`,
-    /// marks it failed and falls back to `previousGeneration`.
+    /// marks it failed and falls back to a verified `previousGeneration`.
     public func bootWithWatchdogReport(
         appId: String,
         into instance: AppInstance,
         profile: TreeProfile,
         deviceId: String = "local-device",
-        bootTimeout: Duration = ReleaseCache.defaultBootTimeout
+        bootTimeout: Duration = ReleaseCache.defaultBootTimeout,
+        trustedKeys: [String: Curve25519.Signing.PublicKey]? = nil
     ) async throws -> BootReport {
-        guard let candidate = try beginBoot(appId: appId) else {
+        let expectedTarget = profile == .watch ? "watchos" : "ios"
+        let bootStart = try beginBootInternal(
+            appId: appId,
+            trustedKeys: trustedKeys,
+            expectedTarget: expectedTarget
+        )
+        guard let candidate = bootStart.candidate else {
+            await MainActor.run {
+                instance.stop()
+            }
+            if let initialFailure = bootStart.initialFailure {
+                return BootReport(outcome: .failed(failedGeneration: initialFailure.generation, reason: initialFailure.reason))
+            }
             return BootReport(outcome: .none)
         }
 
         let generation = candidate.manifest.generation
         let granted = resolvedCapabilities(for: candidate)
+        let broker = await MainActor.run { instance.broker }
+        await broker.setGrants(granted, for: appId)
         let context = CapabilityBroker.AppContext(
             appId: appId,
             deviceId: deviceId,
@@ -485,49 +649,16 @@ public actor ReleaseCache {
             grantedCapabilities: granted
         )
 
-        enum BootOutcome: Sendable {
-            case healthy
-            case failed(String)
-        }
-
-        let outcome: BootOutcome = await withTaskGroup(of: BootOutcome.self) { group in
+        let outcome: BootWatchdogOutcome = await withTaskGroup(of: BootWatchdogOutcome.self) { group in
             group.addTask {
-                final class OnceBox: @unchecked Sendable {
-                    private var result: BootOutcome?
-                    private var continuation: CheckedContinuation<BootOutcome, Never>?
-                    private let lock = NSLock()
-
-                    func attach(_ cont: CheckedContinuation<BootOutcome, Never>) {
-                        lock.lock()
-                        if let existing = result {
-                            continuation = nil
-                            lock.unlock()
-                            cont.resume(returning: existing)
-                            return
-                        }
-                        continuation = cont
-                        lock.unlock()
-                    }
-
-                    func resolve(_ value: BootOutcome) {
-                        lock.lock()
-                        guard result == nil else {
-                            lock.unlock()
-                            return
-                        }
-                        result = value
-                        let cont = continuation
-                        continuation = nil
-                        lock.unlock()
-                        cont?.resume(returning: value)
-                    }
-                }
-
-                let box = OnceBox()
+                let box = BootResumeBox()
                 return await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
-                        box.attach(continuation)
+                        Task {
+                            await box.attach(continuation)
+                        }
                         Task { @MainActor in
+                            guard !(await box.isResolved) else { return }
                             instance.load(
                                 bundleSource: candidate.entrySource,
                                 filename: "\(appId)@g\(generation).js",
@@ -535,22 +666,26 @@ public actor ReleaseCache {
                                 profile: profile,
                                 assetsBaseURL: candidate.assetsDir,
                                 onFirstHealthyCommit: {
-                                    box.resolve(.healthy)
+                                    Task { await box.resolve(.healthy) }
                                 },
                                 onFatalError: { reason in
-                                    box.resolve(.failed(reason))
+                                    Task { await box.resolve(.failed(reason)) }
                                 }
                             )
                         }
                     }
                 } onCancel: {
-                    box.resolve(.failed("Boot cancelled"))
+                    Task { await box.resolve(.failed("Boot cancelled")) }
                 }
             }
 
             group.addTask {
-                try? await Task.sleep(for: bootTimeout)
-                return .failed("Boot timeout exceeded \(bootTimeout)")
+                do {
+                    try await Task.sleep(for: bootTimeout)
+                    return .failed("Boot timeout exceeded \(bootTimeout)")
+                } catch {
+                    return .failed("Boot cancelled")
+                }
             }
 
             let first = await group.next() ?? .failed("Boot cancelled")
@@ -561,18 +696,35 @@ public actor ReleaseCache {
         switch outcome {
         case .healthy:
             try markCommitSucceeded(appId: appId, generation: generation)
+            if let initialFailure = bootStart.initialFailure {
+                return BootReport(
+                    outcome: .rolledBack(
+                        failedGeneration: initialFailure.generation,
+                        reason: initialFailure.reason,
+                        fallback: candidate
+                    )
+                )
+            }
             return BootReport(outcome: .healthy(candidate))
 
         case .failed(let reason):
             await MainActor.run {
                 instance.stop()
             }
-            if let fallback = try markBootFailed(appId: appId, generation: generation, reason: reason) {
+            if let fallback = try markBootFailed(
+                appId: appId,
+                generation: generation,
+                reason: reason,
+                trustedKeys: trustedKeys,
+                expectedTarget: expectedTarget
+            ) {
+                let fallbackGranted = resolvedCapabilities(for: fallback)
+                await broker.setGrants(fallbackGranted, for: appId)
                 let fallbackContext = CapabilityBroker.AppContext(
                     appId: appId,
                     deviceId: deviceId,
                     generation: fallback.manifest.generation,
-                    grantedCapabilities: resolvedCapabilities(for: fallback)
+                    grantedCapabilities: fallbackGranted
                 )
                 await MainActor.run {
                     instance.load(
@@ -590,19 +742,83 @@ public actor ReleaseCache {
     }
 
     private func resolvedCapabilities(for release: CachedRelease) -> Set<String> {
-        if !release.grantedCapabilities.isEmpty {
-            return Set(release.grantedCapabilities)
-        }
-        return Set(release.manifest.requestedCapabilities)
+        Set(release.grantedCapabilities)
     }
 
-    private func loadRelease(appDir: URL, generation: Int, state: AppReleaseState? = nil) throws -> CachedRelease {
+    private func resolveTrustedKeys(
+        _ override: [String: Curve25519.Signing.PublicKey]?
+    ) throws -> [String: Curve25519.Signing.PublicKey] {
+        let keys = override ?? cachedTrustedKeys
+        guard !keys.isEmpty else {
+            throw ReleaseVerificationError.untrustedKey(keyId: "no-trusted-keys")
+        }
+        return keys
+    }
+
+    private func verifyAndLoadRelease(
+        appDir: URL,
+        appId: String,
+        generation: Int,
+        state: AppReleaseState?,
+        trustedKeys: [String: Curve25519.Signing.PublicKey],
+        expectedTarget: String?
+    ) throws -> CachedRelease {
         let genDir = appDir
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
-        let manifestData = try Data(contentsOf: genDir.appendingPathComponent("manifest.json"))
-        let manifest = try JSONDecoder().decode(ReleaseManifest.self, from: manifestData)
+
+        let signedData = try Data(contentsOf: genDir.appendingPathComponent("signed-release.json"))
+        let signedRelease = try JSONDecoder().decode(SignedRelease.self, from: signedData)
+
+        let diskManifestData = try Data(contentsOf: genDir.appendingPathComponent("manifest.json"))
+        guard diskManifestData == Data(signedRelease.manifest.utf8) else {
+            throw ReleaseVerificationError.invalidManifestJSON("Cached manifest.json does not match signed envelope")
+        }
+
+        let manifest = try ReleaseVerifier.verify(
+            signedRelease: signedRelease,
+            trustedKeys: trustedKeys,
+            expectedTarget: expectedTarget
+        )
+        guard manifest.appId == appId else {
+            throw ReleaseVerificationError.invalidManifestFields(
+                "Cached manifest appId '\(manifest.appId)' does not match '\(appId)'"
+            )
+        }
+        guard manifest.generation == generation else {
+            throw ReleaseVerificationError.invalidManifestFields(
+                "Cached manifest generation \(manifest.generation) does not match \(generation)"
+            )
+        }
+        if let expectedUuid = state?.appUuid,
+           manifest.appUuid.caseInsensitiveCompare(expectedUuid) != .orderedSame {
+            throw ReleaseVerificationError.invalidManifestFields(
+                "Cached manifest appUuid '\(manifest.appUuid)' does not match '\(expectedUuid)'"
+            )
+        }
+
         let entryData = try Data(contentsOf: genDir.appendingPathComponent("entry.js"))
+        try ReleaseVerifier.verifyObject(
+            data: entryData,
+            expectedHash: manifest.entryObject,
+            expectedBytes: manifest.entryBytes
+        )
+
+        let assetsRoot = genDir.appendingPathComponent("assets", isDirectory: true)
+        for asset in manifest.assets {
+            guard isSafeRelativePath(asset.path) else {
+                throw ReleaseCacheError.invalidAssetPath(asset.path)
+            }
+            let assetURL = assetsRoot.appendingPathComponent(asset.path, isDirectory: false)
+            let assetData = try Data(contentsOf: assetURL)
+            try ReleaseVerifier.verifyObject(
+                data: assetData,
+                expectedHash: asset.hash,
+                expectedBytes: asset.bytes
+            )
+        }
+
+        let currentGrants = try loadGrants(in: appDir)
         let entrySource = String(decoding: entryData, as: UTF8.self)
         return CachedRelease(
             manifest: manifest,
@@ -611,9 +827,51 @@ public actor ReleaseCache {
             appUuid: state?.appUuid ?? manifest.appUuid,
             displayName: state?.displayName ?? manifest.displayName,
             isLauncher: state?.isLauncher ?? false,
-            grantedCapabilities: state?.grantedCapabilities ?? [],
+            grantedCapabilities: currentGrants,
             deploymentSequence: state?.activeDeploymentSequence
         )
+    }
+
+    private func quarantineGeneration(
+        appDir: URL,
+        generation: Int,
+        reason: String,
+        state: inout AppReleaseState
+    ) throws {
+        let genDir = appDir
+            .appendingPathComponent("generations", isDirectory: true)
+            .appendingPathComponent("\(generation)", isDirectory: true)
+        if FileManager.default.fileExists(atPath: genDir.path) {
+            let quarantineRoot = appDir.appendingPathComponent("quarantine", isDirectory: true)
+            try FileManager.default.createDirectory(at: quarantineRoot, withIntermediateDirectories: true)
+            let dest = quarantineRoot.appendingPathComponent("\(generation)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.moveItem(at: genDir, to: dest)
+        }
+
+        state.failedGenerations[generation] = reason
+        if state.currentGeneration == generation {
+            state.currentGeneration = state.previousGeneration
+            state.previousGeneration = nil
+            state.bootAttempt = nil
+        } else if state.previousGeneration == generation {
+            state.previousGeneration = nil
+        }
+        try saveState(state, in: appDir)
+    }
+
+    private func loadGrants(in appDir: URL) throws -> [String] {
+        let url = appDir.appendingPathComponent("grants.json")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return []
+        }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(AppGrantsState.self, from: data).grantedCapabilities
+    }
+
+    private func saveGrants(_ capabilities: [String], in appDir: URL) throws {
+        let url = appDir.appendingPathComponent("grants.json")
+        let data = try JSONEncoder().encode(AppGrantsState(grantedCapabilities: capabilities))
+        try data.write(to: url, options: .atomic)
     }
 
     private func loadState(in appDir: URL) throws -> AppReleaseState {

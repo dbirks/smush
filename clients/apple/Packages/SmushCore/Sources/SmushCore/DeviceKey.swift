@@ -76,18 +76,55 @@ public struct ECJWK: Codable, Sendable, Equatable {
 
 public enum DeviceKeyError: Error, LocalizedError, Sendable, Equatable {
     case invalidPublicKey
+    case invalidPrivateKey
     case signingFailed(String)
     case keychainError(OSStatus)
+    case persistenceUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidPublicKey:
             return "Invalid P-256 public key"
+        case .invalidPrivateKey:
+            return "Stored P-256 device identity key is invalid"
         case .signingFailed(let msg):
             return "P-256 signing failed: \(msg)"
         case .keychainError(let status):
             return "Keychain error status: \(status)"
+        case .persistenceUnavailable(let msg):
+            return "Persistent device identity unavailable: \(msg)"
         }
+    }
+}
+
+public protocol KeychainAccessing: Sendable {
+    func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: AnyObject?)
+    func add(_ attributes: [String: Any]) -> OSStatus
+    func update(_ query: [String: Any], attributesToUpdate: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+public struct SystemKeychainAccess: KeychainAccessing {
+    public static let shared = SystemKeychainAccess()
+
+    public init() {}
+
+    public func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: AnyObject?) {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as AnyObject?)
+    }
+
+    public func add(_ attributes: [String: Any]) -> OSStatus {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    public func update(_ query: [String: Any], attributesToUpdate: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+    }
+
+    public func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
     }
 }
 
@@ -139,20 +176,25 @@ public final class DeviceKey: @unchecked Sendable {
         return try! DeviceKey(backing: .software(priv), storageKind: .ephemeralSoftware, publicKey: priv.publicKey)
     }
 
-    public static func loadOrCreate(tag: String = "dev.smush.device-key") throws -> DeviceKey {
+    public static func loadOrCreate(
+        tag: String = "dev.smush.device-key",
+        keychain: any KeychainAccessing = SystemKeychainAccess.shared
+    ) throws -> DeviceKey {
         #if !targetEnvironment(simulator)
         if SecureEnclave.isAvailable {
-            if let seKey = try? loadOrCreateSecureEnclaveKey(tag: tag) {
-                return seKey
+            do {
+                return try loadOrCreateSecureEnclaveKey(tag: tag, keychain: keychain)
+            } catch let error as DeviceKeyError {
+                if case .keychainError(let status) = error, status == errSecInteractionNotAllowed {
+                    throw error
+                }
+                // Fall back to Keychain-backed software key if Secure Enclave is unavailable/unentitled,
+                // never to an ephemeral key.
             }
         }
         #endif
 
-        if let kcKey = try? loadOrCreateKeychainSoftwareKey(account: tag) {
-            return kcKey
-        }
-
-        return ephemeralForTesting()
+        return try loadOrCreateKeychainSoftwareKey(account: tag, keychain: keychain)
     }
 
     /// Signs `data` with ES256 (ECDSA P-256 + SHA-256) and returns the 64-byte raw `r || s` signature.
@@ -191,7 +233,10 @@ public final class DeviceKey: @unchecked Sendable {
         return ECJWK(x: x, y: y)
     }
 
-    private static func loadOrCreateSecureEnclaveKey(tag: String) throws -> DeviceKey {
+    private static func loadOrCreateSecureEnclaveKey(
+        tag: String,
+        keychain: any KeychainAccessing
+    ) throws -> DeviceKey {
         let tagData = Data(tag.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
@@ -200,13 +245,14 @@ public final class DeviceKey: @unchecked Sendable {
             kSecReturnRef as String: true
         ]
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let (status, item) = keychain.copyMatching(query)
         let secKey: SecKey
-        if status == errSecSuccess, let existing = item {
-            // Safe cast for SecKey CFTypeRef returned by SecItemCopyMatching.
+        if status == errSecSuccess,
+           let existing = item,
+           CFGetTypeID(existing) == SecKeyGetTypeID() {
+            // Safe cast guarded by CoreFoundation SecKeyGetTypeID check.
             secKey = (existing as! SecKey)
-        } else {
+        } else if status == errSecItemNotFound {
             var accessError: Unmanaged<CFError>?
             guard let access = SecAccessControlCreateWithFlags(
                 kCFAllocatorDefault,
@@ -237,6 +283,8 @@ public final class DeviceKey: @unchecked Sendable {
                 )
             }
             secKey = created
+        } else {
+            throw DeviceKeyError.keychainError(status)
         }
 
         var pubError: Unmanaged<CFError>?
@@ -248,7 +296,10 @@ public final class DeviceKey: @unchecked Sendable {
         return try DeviceKey(backing: .secureEnclave(secKey), storageKind: .secureEnclave, publicKey: p256Pub)
     }
 
-    private static func loadOrCreateKeychainSoftwareKey(account: String) throws -> DeviceKey {
+    private static func loadOrCreateKeychainSoftwareKey(
+        account: String,
+        keychain: any KeychainAccessing
+    ) throws -> DeviceKey {
         let service = "dev.smush.device-key.software"
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -257,22 +308,20 @@ public final class DeviceKey: @unchecked Sendable {
             kSecReturnData as String: true
         ]
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let rawData = item as? Data,
-           let privKey = try? P256.Signing.PrivateKey(rawRepresentation: rawData) {
+        let (status, item) = keychain.copyMatching(query)
+        if status == errSecSuccess {
+            guard let rawData = item as? Data,
+                  let privKey = try? P256.Signing.PrivateKey(rawRepresentation: rawData) else {
+                throw DeviceKeyError.invalidPrivateKey
+            }
             return try DeviceKey(backing: .software(privKey), storageKind: .keychainSoftware, publicKey: privKey.publicKey)
+        }
+        guard status == errSecItemNotFound else {
+            throw DeviceKeyError.keychainError(status)
         }
 
         let privKey = P256.Signing.PrivateKey()
         let rawData = privKey.rawRepresentation
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -280,7 +329,7 @@ public final class DeviceKey: @unchecked Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: rawData
         ]
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = keychain.add(addQuery)
         guard addStatus == errSecSuccess else {
             throw DeviceKeyError.keychainError(addStatus)
         }

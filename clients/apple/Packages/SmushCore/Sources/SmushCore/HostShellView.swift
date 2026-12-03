@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -63,18 +64,21 @@ public final class SmushHostController: ObservableObject {
 
     // Pairing state
     @Published public var serverURLString: String = "https://smush.local:8443"
+    @Published public var expectedServerSPKIPin: String = ""
+    @Published public private(set) var observedServerSPKIPin: String?
     @Published public var pairingPhrase: String?
     @Published public var pairingHint: String?
     @Published public var pairingStatus: String = "Enter your Smush server URL to pair."
     @Published public var isPairing: Bool = false
     @Published public var pairedServerURL: String?
+    @Published public private(set) var deviceKeyError: String?
 
     public let profile: TreeProfile
     public let broker: CapabilityBroker
     public let releaseCache: ReleaseCache
     public let serverStore: ServerStore
     public let apiClient: APIClient
-    public let deviceKey: DeviceKey
+    public let deviceKey: DeviceKey?
     public let tokenCoordinator: TokenRefreshCoordinator
     public let syncService: SyncService
 
@@ -90,10 +94,22 @@ public final class SmushHostController: ObservableObject {
         serverStore: ServerStore = ServerStore(),
         apiClient: APIClient = APIClient(),
         deviceKey: DeviceKey? = nil,
+        deviceKeyLoader: () throws -> DeviceKey = { try DeviceKey.loadOrCreate() },
         bootTimeout: Duration = ReleaseCache.defaultBootTimeout
     ) {
         let resolvedBroker = broker ?? CapabilityBroker(profile: profile)
-        let resolvedKey = deviceKey ?? (try? DeviceKey.loadOrCreate()) ?? DeviceKey.ephemeralForTesting()
+        var resolvedKey: DeviceKey?
+        var resolvedKeyError: String?
+        if let deviceKey {
+            resolvedKey = deviceKey
+        } else {
+            do {
+                resolvedKey = try deviceKeyLoader()
+            } catch {
+                resolvedKey = nil
+                resolvedKeyError = error.localizedDescription
+            }
+        }
         let coordinator = TokenRefreshCoordinator()
 
         self.profile = profile
@@ -102,6 +118,7 @@ public final class SmushHostController: ObservableObject {
         self.serverStore = serverStore
         self.apiClient = apiClient
         self.deviceKey = resolvedKey
+        self.deviceKeyError = resolvedKeyError
         self.tokenCoordinator = coordinator
         self.syncService = SyncService(
             apiClient: apiClient,
@@ -112,6 +129,10 @@ public final class SmushHostController: ObservableObject {
             profile: profile,
             bootTimeout: bootTimeout
         )
+        if let resolvedKeyError {
+            self.pairingStatus = "Device key error: \(resolvedKeyError)"
+            self.syncStatus = "Device key error: \(resolvedKeyError)"
+        }
     }
 
     public func instance(for appId: String) -> AppInstance {
@@ -141,9 +162,13 @@ public final class SmushHostController: ObservableObject {
 
         Task {
             await refreshCachedApps()
-            if let session = await serverStore.load() {
+            if let session = try? await serverStore.load() {
                 self.pairedServerURL = session.serverURL
                 self.serverURLString = session.serverURL
+                self.observedServerSPKIPin = session.serverSPKIPin
+                if let pin = session.serverSPKIPin, let url = URL(string: session.serverURL) {
+                    try? apiClient.pinServerSPKI(pin, for: url)
+                }
             }
             if let demo = options.demoName {
                 self.launchDemo(name: demo, from: bundle)
@@ -159,7 +184,7 @@ public final class SmushHostController: ObservableObject {
             activeInstance?.sendLifecycle(.resume)
             guard !isSafeMode, LaunchOptions.fromEnvironment().demoName == nil else { return }
             Task {
-                guard let session = await serverStore.load(), session.isPaired else { return }
+                guard let session = try? await serverStore.load(), session.isPaired else { return }
                 if let lastSyncAt, Date().timeIntervalSince(lastSyncAt) < 5 {
                     return
                 }
@@ -255,18 +280,35 @@ public final class SmushHostController: ObservableObject {
            targetInstance.tree != nil {
             let latestGen = (try? await releaseCache.state(for: appId))?.currentGeneration
             if latestGen == targetInstance.currentGeneration {
+                if let currentGrants = try? await releaseCache.grants(for: appId) {
+                    let grantedSet = Set(currentGrants)
+                    targetInstance.updateGrantedCapabilities(grantedSet)
+                    await broker.setGrants(grantedSet, for: appId)
+                }
                 targetInstance.sendLifecycle(.resume)
                 return
             }
         }
 
-        let deviceId = (await serverStore.load())?.deviceId ?? "local-device"
+        let session: ServerSession?
+        let trustedKeys: [String: Curve25519.Signing.PublicKey]?
+        do {
+            session = try await serverStore.load()
+            trustedKeys = try session.map { try ReleaseVerifier.pinnedKeyMap(pinned: $0.trustKeys) }
+        } catch {
+            syncStatus = "Failed to load trust root: \(error.localizedDescription)"
+            activeAppId = nil
+            activeInstance = nil
+            return
+        }
+        let deviceId = session?.deviceId ?? "local-device"
         do {
             let report = try await releaseCache.bootWithWatchdogReport(
                 appId: appId,
                 into: targetInstance,
                 profile: profile,
-                deviceId: deviceId
+                deviceId: deviceId,
+                trustedKeys: trustedKeys
             )
             await refreshCachedApps()
             switch report.outcome {
@@ -276,6 +318,8 @@ public final class SmushHostController: ObservableObject {
                 syncStatus = "Gen \(failedGen) failed (\(reason)); rolled back to gen \(fallback.manifest.generation)"
             case .failed(_, let reason):
                 syncStatus = "Failed to launch \(appId): \(reason)"
+                activeAppId = nil
+                activeInstance = nil
             case .none:
                 syncStatus = "No healthy release for \(appId)"
                 activeAppId = nil
@@ -298,32 +342,49 @@ public final class SmushHostController: ObservableObject {
 
     @discardableResult
     public func performPairing() async -> Bool {
-        guard let baseURL = URL(string: serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
+        guard let deviceKey else {
+            pairingStatus = deviceKeyError ?? "Persistent device identity key unavailable"
+            return false
+        }
+
+        let trimmedURL = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let baseURL = URL(string: trimmedURL),
               let scheme = baseURL.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              baseURL.host != nil else {
-            pairingStatus = "Invalid server URL"
+              let host = baseURL.host, !host.isEmpty else {
+            pairingStatus = "Invalid server URL (must start with https://)"
+            return false
+        }
+        guard scheme == "https" else {
+            pairingStatus = "HTTPS is required for all server endpoints (http:// is not allowed)"
             return false
         }
 
         isPairing = true
         pairingPhrase = nil
         pairingHint = nil
+        observedServerSPKIPin = nil
         pairingStatus = "Contacting server..."
 
         let platform = profile == .watch ? "watchos" : "ios"
         let label = profile == .watch ? "Apple Watch" : "iPhone"
+        let expectedPin = expectedServerSPKIPin.trimmingCharacters(in: .whitespacesAndNewlines)
 
         do {
+            try apiClient.beginPairingBootstrap(
+                for: baseURL,
+                expectedPin: expectedPin.isEmpty ? nil : expectedPin
+            )
             let start = try await apiClient.startEnrollment(
                 baseURL: baseURL,
                 key: deviceKey,
                 label: label,
                 platform: platform
             )
+            let pinnedSPKI = apiClient.pinnedServerSPKI(for: baseURL) ?? (expectedPin.isEmpty ? nil : expectedPin)
+            self.observedServerSPKIPin = pinnedSPKI
             self.pairingPhrase = start.userPhrase
             self.pairingHint = start.verificationHint
-            self.pairingStatus = "Approve phrase on server, polling..."
+            self.pairingStatus = "Verify phrase and server certificate fingerprint, polling..."
 
             var pollInterval = max(1, start.interval)
             while !Task.isCancelled {
@@ -343,9 +404,10 @@ public final class SmushHostController: ObservableObject {
                         accessToken: approved.accessToken,
                         refreshToken: approved.refreshToken,
                         accessTokenExpiresAt: expiresAt,
-                        trustKeys: approved.trustRoot
+                        trustKeys: approved.trustRoot,
+                        serverSPKIPin: self.observedServerSPKIPin
                     )
-                    await serverStore.save(session)
+                    try await serverStore.save(session)
                     self.pairedServerURL = baseURL.absoluteString
                     self.pairingStatus = "Paired as \(approved.deviceId)"
                     self.isPairing = false
@@ -401,12 +463,24 @@ public final class SmushHostController: ObservableObject {
             syncStatus = "Sync disabled in Safe Mode"
             return nil
         }
+        guard deviceKey != nil else {
+            syncStatus = deviceKeyError ?? "Persistent device identity key unavailable"
+            return nil
+        }
         guard !isSyncing else { return nil }
         isSyncing = true
         defer { isSyncing = false }
 
-        guard let session = await serverStore.load(), session.isPaired else {
-            syncStatus = "Not paired with a server"
+        do {
+            guard let session = try await serverStore.load(), session.isPaired else {
+                syncStatus = "Not paired with a server"
+                return nil
+            }
+            if let pin = session.serverSPKIPin, let baseURL = URL(string: session.serverURL) {
+                try apiClient.pinServerSPKI(pin, for: baseURL)
+            }
+        } catch {
+            syncStatus = "Sync failed: \(error.localizedDescription)"
             return nil
         }
 
@@ -475,11 +549,13 @@ public final class SmushHostController: ObservableObject {
         pairedServerURL = nil
         pairingPhrase = nil
         pairingHint = nil
+        observedServerSPKIPin = nil
         lastSyncAt = nil
 
+        apiClient.clearPinnedServerSPKI()
         try? await broker.wipeAllStorage()
         try? await releaseCache.wipeAll()
-        await serverStore.wipeCredentials()
+        try? await serverStore.wipeCredentials()
         await refreshCachedApps()
         syncStatus = "Wiped all local app data and credentials"
         pairingStatus = "Enter your Smush server URL to pair."
@@ -757,6 +833,15 @@ private struct NativeAppsListView: View {
 
     var body: some View {
         List {
+            if let keyErr = controller.deviceKeyError {
+                Section("Identity Key Error") {
+                    Text(keyErr)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("device-key-error-banner")
+                }
+            }
+
             if !controller.installedApps.isEmpty {
                 Section("Installed Apps") {
                     ForEach(controller.installedApps) { summary in
@@ -829,6 +914,15 @@ private struct PairingView: View {
 
     var body: some View {
         Form {
+            if let keyErr = controller.deviceKeyError {
+                Section("Identity Key Error") {
+                    Text(keyErr)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("pair-key-error")
+                }
+            }
+
             Section("Server") {
                 TextField("https://smush.local:8443", text: $controller.serverURLString)
                     #if os(iOS) || os(watchOS)
@@ -836,6 +930,13 @@ private struct PairingView: View {
                     #endif
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("pair-server-url")
+
+                TextField("Server SPKI sha256 (optional)", text: $controller.expectedServerSPKIPin)
+                    #if os(iOS) || os(watchOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("pair-expected-spki")
 
                 if controller.isPairing {
                     Button("Cancel Pairing", role: .destructive) {
@@ -845,6 +946,7 @@ private struct PairingView: View {
                     Button("Start Pairing") {
                         controller.startPairing()
                     }
+                    .disabled(controller.deviceKey == nil)
                     .accessibilityIdentifier("pair-start-button")
                 }
             }
@@ -854,6 +956,12 @@ private struct PairingView: View {
                     Text(phrase)
                         .font(.headline)
                         .accessibilityIdentifier("pair-word-phrase")
+                    if let spki = controller.observedServerSPKIPin {
+                        Text("Server Cert SPKI: \(spki)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("pair-server-spki")
+                    }
                     if let hint = controller.pairingHint {
                         Text(hint)
                             .font(.caption2)
@@ -863,12 +971,19 @@ private struct PairingView: View {
             }
 
             Section("Device Key Fingerprint") {
-                Text(controller.deviceKey.formattedFingerprint)
-                    .font(.caption)
-                    .accessibilityIdentifier("pair-key-fingerprint")
-                Text(controller.deviceKey.thumbprint)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if let key = controller.deviceKey {
+                    Text(key.formattedFingerprint)
+                        .font(.caption)
+                        .accessibilityIdentifier("pair-key-fingerprint")
+                    Text(key.thumbprint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(controller.deviceKeyError ?? "Persistent device identity key unavailable")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("pair-key-fingerprint-error")
+                }
             }
 
             Section("Status") {
@@ -897,8 +1012,11 @@ private struct DiagnosticsView: View {
                 LabeledContent("Safe Mode", value: controller.isSafeMode ? "Yes" : "No")
                 LabeledContent("Active App", value: controller.activeAppId ?? "Launcher")
                 LabeledContent("Instances", value: "\(controller.allInstances().count)")
-                LabeledContent("Key Backing", value: controller.deviceKey.storageKind.rawValue)
-                LabeledContent("Fingerprint", value: controller.deviceKey.formattedFingerprint)
+                LabeledContent("Key Backing", value: controller.deviceKey?.storageKind.rawValue ?? "Unavailable")
+                LabeledContent(
+                    "Fingerprint",
+                    value: controller.deviceKey?.formattedFingerprint ?? (controller.deviceKeyError ?? "Unavailable")
+                )
                 LabeledContent("Sync", value: controller.syncStatus)
             }
 

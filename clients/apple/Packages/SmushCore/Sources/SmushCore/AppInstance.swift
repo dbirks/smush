@@ -30,9 +30,22 @@ public final class AppInstance: ObservableObject {
 
     public var currentAppId: String? { currentContext?.appId }
     public var currentGeneration: Int? { currentContext?.generation }
+    public var currentGrantedCapabilities: Set<String> { currentContext?.grantedCapabilities ?? [] }
 
     public init(broker: CapabilityBroker = CapabilityBroker()) {
         self.broker = broker
+    }
+
+    public func updateGrantedCapabilities(_ capabilities: Set<String>) {
+        guard let existing = currentContext else { return }
+        currentContext = CapabilityBroker.AppContext(
+            appId: existing.appId,
+            deviceId: existing.deviceId,
+            generation: existing.generation,
+            platform: existing.platform,
+            screenClass: existing.screenClass,
+            grantedCapabilities: capabilities
+        )
     }
 
     public func load(

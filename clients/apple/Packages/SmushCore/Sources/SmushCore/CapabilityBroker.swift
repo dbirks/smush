@@ -68,6 +68,7 @@ public actor CapabilityBroker {
     public let baseDirectory: URL
     public let maxStorageBytes: Int
     private var databases: [String: AppStorageDB] = [:]
+    private var liveGrants: [String: Set<String>] = [:]
     private var logRing: [LogEntry] = []
     private let maxLogEntries = 200
 
@@ -105,10 +106,23 @@ public actor CapabilityBroker {
         return try db.totalStoredBytes()
     }
 
+    public func setGrants(_ capabilities: Set<String>, for appId: String) {
+        liveGrants[appId] = capabilities
+    }
+
+    public func clearGrants(for appId: String) {
+        liveGrants.removeValue(forKey: appId)
+    }
+
+    public func currentGrants(for appId: String) -> Set<String>? {
+        liveGrants[appId]
+    }
+
     public func wipeStorage(appId: String) throws {
         guard isSafeAppId(appId) else {
             throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
         }
+        liveGrants.removeValue(forKey: appId)
         if let db = databases.removeValue(forKey: appId) {
             db.close()
         }
@@ -119,6 +133,7 @@ public actor CapabilityBroker {
     }
 
     public func wipeAllStorage() throws {
+        liveGrants.removeAll()
         for db in databases.values {
             db.close()
         }
@@ -182,16 +197,21 @@ public actor CapabilityBroker {
         }
     }
 
+    private func effectiveGrants(for context: AppContext) -> Set<String> {
+        liveGrants[context.appId] ?? context.grantedCapabilities
+    }
+
     private func isStorageGranted(context: AppContext) -> Bool {
-        context.grantedCapabilities.contains("storage.local")
-            || context.grantedCapabilities.contains("storage")
+        let grants = effectiveGrants(for: context)
+        return grants.contains("storage.local") || grants.contains("storage")
     }
 
     private func isGranted(method: String, grants: [String], context: AppContext) -> Bool {
-        if context.grantedCapabilities.contains(method) {
+        let effective = effectiveGrants(for: context)
+        if effective.contains(method) {
             return true
         }
-        return grants.contains { context.grantedCapabilities.contains($0) }
+        return grants.contains { effective.contains($0) }
     }
 
     private func denied(_ requestId: String, grant: String) -> BridgeResponse {

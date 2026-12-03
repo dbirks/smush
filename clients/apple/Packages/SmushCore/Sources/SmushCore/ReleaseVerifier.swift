@@ -12,6 +12,7 @@ public enum ReleaseVerificationError: Error, LocalizedError, Sendable, Equatable
     case incompatibleTarget(expected: String, actual: [String])
     case objectHashMismatch(expected: String, actual: String)
     case objectSizeMismatch(expected: Int64, actual: Int64)
+    case invalidRotationStatement(String)
 
     public var errorDescription: String? {
         switch self {
@@ -35,11 +36,15 @@ public enum ReleaseVerificationError: Error, LocalizedError, Sendable, Equatable
             return "Object hash mismatch: expected \(expected), got \(actual)"
         case .objectSizeMismatch(let expected, let actual):
             return "Object byte count mismatch: expected \(expected), got \(actual)"
+        case .invalidRotationStatement(let msg):
+            return "Invalid key rotation statement: \(msg)"
         }
     }
 }
 
 public enum ReleaseVerifier {
+    public static let rotationStatementType = "smush.key-rotation"
+
     public static func publicKey(fromBase64 base64: String) throws -> Curve25519.Signing.PublicKey {
         guard let raw = Data(base64Encoded: base64), raw.count == 32 else {
             throw ReleaseVerificationError.invalidPublicKey
@@ -71,6 +76,130 @@ public enum ReleaseVerifier {
             return [:]
         }
         return try buildKeyMap(from: pinned)
+    }
+
+    /// Verifies an ordered chain of old-key-signed rotation statements (A-03) against `pinnedKeys`,
+    /// returning the updated pinned `TrustKey` list on full chain success.
+    /// Rejects the entire chain if any statement fails signature, key-ID, schema, or timestamp checks.
+    public static func applyRotationChain(
+        _ statements: [RotationStatement],
+        to pinnedKeys: [TrustKey]
+    ) throws -> [TrustKey] {
+        guard !statements.isEmpty else {
+            return pinnedKeys
+        }
+
+        var orderedIds: [String] = []
+        var keysById: [String: TrustKey] = [:]
+        var publicKeys: [String: Curve25519.Signing.PublicKey] = [:]
+
+        for key in pinnedKeys {
+            if keysById[key.keyId] == nil {
+                orderedIds.append(key.keyId)
+            }
+            keysById[key.keyId] = key
+            if key.status != "revoked" {
+                publicKeys[key.keyId] = try publicKey(fromBase64: key.publicKey)
+            }
+        }
+
+        let allowedFields: Set<String> = ["type", "newKeyId", "newPublicKey", "previousKeyId", "notBefore"]
+        for stmt in statements {
+            guard !stmt.statementBytes.isEmpty else {
+                throw ReleaseVerificationError.invalidRotationStatement("empty rotation statement")
+            }
+            guard let sigData = Data(base64Encoded: stmt.signature), sigData.count == 64 else {
+                throw ReleaseVerificationError.invalidSignatureEncoding
+            }
+
+            let rawObject: [String: JSONValue]
+            let payload: RotationPayload
+            do {
+                rawObject = try JSONDecoder().decode([String: JSONValue].self, from: stmt.statementBytes)
+                for field in rawObject.keys where !allowedFields.contains(field) {
+                    throw ReleaseVerificationError.invalidRotationStatement("unexpected field '\(field)'")
+                }
+                payload = try JSONDecoder().decode(RotationPayload.self, from: stmt.statementBytes)
+            } catch let err as ReleaseVerificationError {
+                throw err
+            } catch {
+                throw ReleaseVerificationError.invalidRotationStatement(error.localizedDescription)
+            }
+
+            guard payload.type == rotationStatementType else {
+                throw ReleaseVerificationError.invalidRotationStatement("unsupported type '\(payload.type)'")
+            }
+            guard !payload.previousKeyId.isEmpty, !payload.newKeyId.isEmpty else {
+                throw ReleaseVerificationError.invalidRotationStatement("missing keyId")
+            }
+            guard payload.newKeyId != payload.previousKeyId else {
+                throw ReleaseVerificationError.invalidRotationStatement("newKeyId must differ from previousKeyId")
+            }
+            guard isValidRFC3339Timestamp(payload.notBefore) else {
+                throw ReleaseVerificationError.invalidRotationStatement("invalid notBefore timestamp '\(payload.notBefore)'")
+            }
+
+            guard let previousPub = publicKeys[payload.previousKeyId] else {
+                throw ReleaseVerificationError.untrustedKey(keyId: payload.previousKeyId)
+            }
+            guard previousPub.isValidSignature(sigData, for: stmt.statementBytes) else {
+                throw ReleaseVerificationError.invalidSignature
+            }
+
+            let newPub = try publicKey(fromBase64: payload.newPublicKey)
+            let derivedId = keyId(for: newPub)
+            guard payload.newKeyId == derivedId else {
+                throw ReleaseVerificationError.invalidRotationStatement(
+                    "newKeyId '\(payload.newKeyId)' does not match newPublicKey thumbprint '\(derivedId)'"
+                )
+            }
+
+            if let existingNew = keysById[payload.newKeyId], existingNew.status == "revoked" {
+                throw ReleaseVerificationError.invalidRotationStatement("cannot rotate to revoked key '\(payload.newKeyId)'")
+            }
+            if let existingNew = keysById[payload.newKeyId], existingNew.publicKey != payload.newPublicKey {
+                throw ReleaseVerificationError.invalidRotationStatement("conflicting public key for '\(payload.newKeyId)'")
+            }
+
+            if let prev = keysById[payload.previousKeyId], prev.status != "revoked" {
+                keysById[payload.previousKeyId] = TrustKey(
+                    keyId: prev.keyId,
+                    publicKey: prev.publicKey,
+                    status: "retired"
+                )
+            }
+
+            if let existingNew = keysById[payload.newKeyId] {
+                if existingNew.status != "retired" {
+                    keysById[payload.newKeyId] = TrustKey(
+                        keyId: payload.newKeyId,
+                        publicKey: payload.newPublicKey,
+                        status: "active"
+                    )
+                }
+            } else {
+                orderedIds.append(payload.newKeyId)
+                keysById[payload.newKeyId] = TrustKey(
+                    keyId: payload.newKeyId,
+                    publicKey: payload.newPublicKey,
+                    status: "active"
+                )
+            }
+            publicKeys[payload.newKeyId] = newPub
+        }
+
+        return orderedIds.compactMap { keysById[$0] }
+    }
+
+    private static func isValidRFC3339Timestamp(_ value: String) -> Bool {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if withFrac.date(from: value) != nil {
+            return true
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: value) != nil
     }
 
     /// Verifies the detached Ed25519 signature over the raw UTF-8 bytes of `signedRelease.manifest`

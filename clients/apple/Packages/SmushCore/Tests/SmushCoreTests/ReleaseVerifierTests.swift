@@ -86,6 +86,112 @@ final class ReleaseVerifierTests: XCTestCase {
             XCTAssertThrowsError(try ReleaseVerifier.validateManifest(badManifest, expectedTarget: "watchos"))
         }
     }
+
+    func testRotationChainVerifiesAndPinsNewKeys() throws {
+        let key1 = Curve25519.Signing.PrivateKey()
+        let key2 = Curve25519.Signing.PrivateKey()
+        let key3 = Curve25519.Signing.PrivateKey()
+
+        let id1 = ReleaseVerifier.keyId(for: key1.publicKey)
+        let id2 = ReleaseVerifier.keyId(for: key2.publicKey)
+        let id3 = ReleaseVerifier.keyId(for: key3.publicKey)
+
+        let pinnedInitial = [
+            TrustKey(keyId: id1, publicKey: key1.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        ]
+
+        let stmt1 = try makeRotationStatement(oldKey: key1, newKey: key2, notBefore: "2026-12-03T01:00:00Z")
+        let stmt2 = try makeRotationStatement(oldKey: key2, newKey: key3, notBefore: "2026-12-03T02:00:00Z")
+
+        // Also verify decoding from Go's raw-JSON-object wire format (`json.RawMessage`).
+        let wireJSON = """
+        [
+          {"statement": \(String(decoding: stmt1.statementBytes, as: UTF8.self)), "signature": "\(stmt1.signature)"},
+          {"statement": \(String(decoding: stmt2.statementBytes, as: UTF8.self)), "signature": "\(stmt2.signature)"}
+        ]
+        """
+        let decodedChain = try JSONDecoder().decode([RotationStatement].self, from: Data(wireJSON.utf8))
+
+        let updatedTrustKeys = try ReleaseVerifier.applyRotationChain(decodedChain, to: pinnedInitial)
+        XCTAssertEqual(updatedTrustKeys.count, 3)
+        XCTAssertEqual(updatedTrustKeys.first { $0.keyId == id1 }?.status, "retired")
+        XCTAssertEqual(updatedTrustKeys.first { $0.keyId == id2 }?.status, "retired")
+        XCTAssertEqual(updatedTrustKeys.first { $0.keyId == id3 }?.status, "active")
+
+        let keyMap = try ReleaseVerifier.pinnedKeyMap(pinned: updatedTrustKeys)
+        XCTAssertNotNil(keyMap[id1])
+        XCTAssertNotNil(keyMap[id2])
+        XCTAssertNotNil(keyMap[id3])
+    }
+
+    func testTamperedOrUntrustedRotationChainIsRejectedAtomically() throws {
+        let key1 = Curve25519.Signing.PrivateKey()
+        let key2 = Curve25519.Signing.PrivateKey()
+        let key3 = Curve25519.Signing.PrivateKey()
+        let rogueKey = Curve25519.Signing.PrivateKey()
+
+        let id1 = ReleaseVerifier.keyId(for: key1.publicKey)
+        let id2 = ReleaseVerifier.keyId(for: key2.publicKey)
+        let id3 = ReleaseVerifier.keyId(for: key3.publicKey)
+
+        let pinnedInitial = [
+            TrustKey(keyId: id1, publicKey: key1.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        ]
+
+        let validStmt1 = try makeRotationStatement(oldKey: key1, newKey: key2, notBefore: "2026-12-03T01:00:00Z")
+        let rogueStmt = try makeRotationStatement(oldKey: rogueKey, newKey: key3, notBefore: "2026-12-03T02:00:00Z")
+
+        XCTAssertThrowsError(try ReleaseVerifier.applyRotationChain([validStmt1, rogueStmt], to: pinnedInitial)) { err in
+            XCTAssertEqual(err as? ReleaseVerificationError, .untrustedKey(keyId: ReleaseVerifier.keyId(for: rogueKey.publicKey)))
+        }
+
+        // Tampered payload signed with invalid signature
+        let tamperedPayload = RotationPayload(
+            newKeyId: id3,
+            newPublicKey: key3.publicKey.rawRepresentation.base64EncodedString(),
+            previousKeyId: id1,
+            notBefore: "2026-12-03T02:00:00Z"
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let tamperedBytes = try encoder.encode(tamperedPayload)
+        let badSigStmt = RotationStatement(statementBytes: tamperedBytes, signature: validStmt1.signature)
+        XCTAssertThrowsError(try ReleaseVerifier.applyRotationChain([badSigStmt], to: pinnedInitial)) { err in
+            XCTAssertEqual(err as? ReleaseVerificationError, .invalidSignature)
+        }
+
+        // Mismatched newKeyId
+        let mismatchedPayload = RotationPayload(
+            newKeyId: "wrong-key-id",
+            newPublicKey: key2.publicKey.rawRepresentation.base64EncodedString(),
+            previousKeyId: id1,
+            notBefore: "2026-12-03T01:00:00Z"
+        )
+        let mismatchedBytes = try encoder.encode(mismatchedPayload)
+        let mismatchedSig = try key1.signature(for: mismatchedBytes).base64EncodedString()
+        let mismatchedStmt = RotationStatement(statementBytes: mismatchedBytes, signature: mismatchedSig)
+        XCTAssertThrowsError(try ReleaseVerifier.applyRotationChain([mismatchedStmt], to: pinnedInitial))
+        _ = id2
+    }
+
+    private func makeRotationStatement(
+        oldKey: Curve25519.Signing.PrivateKey,
+        newKey: Curve25519.Signing.PrivateKey,
+        notBefore: String
+    ) throws -> RotationStatement {
+        let payload = RotationPayload(
+            type: ReleaseVerifier.rotationStatementType,
+            newKeyId: ReleaseVerifier.keyId(for: newKey.publicKey),
+            newPublicKey: newKey.publicKey.rawRepresentation.base64EncodedString(),
+            previousKeyId: ReleaseVerifier.keyId(for: oldKey.publicKey),
+            notBefore: notBefore
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let canonical = try encoder.encode(payload)
+        let sig = try oldKey.signature(for: canonical)
+        return RotationStatement(statementBytes: canonical, signature: sig.base64EncodedString())
+    }
 }
 
 private extension Data {

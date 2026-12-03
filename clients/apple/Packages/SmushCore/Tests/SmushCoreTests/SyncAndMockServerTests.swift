@@ -173,7 +173,7 @@ final class SyncAndMockServerTests: XCTestCase {
         let paired = await controller.performPairing()
         XCTAssertTrue(paired)
         XCTAssertNotNil(controller.pairingPhrase)
-        let session = await serverStore.load()
+        let session = try await serverStore.load()
         XCTAssertEqual(session?.deviceId, "dev-mock-1")
         XCTAssertEqual(session?.trustKeys, [trustKey])
 
@@ -184,7 +184,7 @@ final class SyncAndMockServerTests: XCTestCase {
 
         let ackStatuses = state.withLock { $0.acks.map(\.status) }
         XCTAssertEqual(ackStatuses, [.downloading, .activating, .healthy])
-        let finalSession = await serverStore.load()
+        let finalSession = try await serverStore.load()
         XCTAssertEqual(finalSession?.accessToken, "smush_dat_rotated")
         XCTAssertEqual(finalSession?.refreshToken, "smush_drt_rotated")
 
@@ -254,7 +254,7 @@ final class SyncAndMockServerTests: XCTestCase {
         config.protocolClasses = [MockURLProtocol.self]
         let apiClient = APIClient(configuration: config)
         let serverStore = ServerStore(inMemoryOnly: true)
-        await serverStore.save(
+        try await serverStore.save(
             ServerSession(
                 serverURL: state.baseURL.absoluteString,
                 serverId: "srv-mock-1",

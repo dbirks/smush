@@ -529,6 +529,71 @@ public struct TrustKey: Codable, Sendable, Equatable {
     }
 }
 
+public struct RotationPayload: Codable, Sendable, Equatable {
+    public let type: String
+    public let newKeyId: String
+    public let newPublicKey: String
+    public let previousKeyId: String
+    public let notBefore: String
+
+    public init(
+        type: String = "smush.key-rotation",
+        newKeyId: String,
+        newPublicKey: String,
+        previousKeyId: String,
+        notBefore: String
+    ) {
+        self.type = type
+        self.newKeyId = newKeyId
+        self.newPublicKey = newPublicKey
+        self.previousKeyId = previousKeyId
+        self.notBefore = notBefore
+    }
+}
+
+public struct RotationStatement: Codable, Sendable, Equatable {
+    public let statementBytes: Data
+    public let signature: String
+
+    enum CodingKeys: String, CodingKey {
+        case statement
+        case signature
+    }
+
+    public init(statementBytes: Data, signature: String) {
+        self.statementBytes = statementBytes
+        self.signature = signature
+    }
+
+    public init(statement: String, signature: String) {
+        self.statementBytes = Data(statement.utf8)
+        self.signature = signature
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.signature = try c.decode(String.self, forKey: .signature)
+        if let rawString = try? c.decode(String.self, forKey: .statement) {
+            self.statementBytes = Data(rawString.utf8)
+        } else {
+            let value = try c.decode(JSONValue.self, forKey: .statement)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            self.statementBytes = try encoder.encode(value)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let value = try? JSONDecoder().decode(JSONValue.self, from: statementBytes) {
+            try c.encode(value, forKey: .statement)
+        } else {
+            try c.encode(String(decoding: statementBytes, as: UTF8.self), forKey: .statement)
+        }
+        try c.encode(signature, forKey: .signature)
+    }
+}
+
 // MARK: - Guest <-> Host Envelope (§6.1)
 
 public enum LifecyclePhase: String, Codable, Sendable, Equatable {
