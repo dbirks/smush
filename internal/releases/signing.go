@@ -147,6 +147,36 @@ type RotationStatement struct {
 	Signature string          `json:"signature"`
 }
 
+// MarshalJSON encodes the signed bytes as a JSON string, without changing them.
+func (r RotationStatement) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Statement string `json:"statement"`
+		Signature string `json:"signature"`
+	}{string(r.Statement), r.Signature})
+}
+
+// UnmarshalJSON also accepts rotation records written before the wire format used a string.
+func (r *RotationStatement) UnmarshalJSON(data []byte) error {
+	var v struct {
+		Statement json.RawMessage `json:"statement"`
+		Signature string          `json:"signature"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Statement) > 0 && v.Statement[0] == '"' {
+		var statement string
+		if err := json.Unmarshal(v.Statement, &statement); err != nil {
+			return err
+		}
+		r.Statement = json.RawMessage(statement)
+	} else {
+		r.Statement = v.Statement
+	}
+	r.Signature = v.Signature
+	return nil
+}
+
 // RotationStatements returns the committed rotation chain in chronological order.
 // Orphaned files from interrupted transactions are ignored.
 func (s *Signer) RotationStatements(ctx context.Context) ([]RotationStatement, error) {

@@ -241,3 +241,47 @@ func (s *Service) SyncGrants(ctx context.Context, appID, deviceID string) ([]map
 	}
 	return out, nil
 }
+
+// DeviceGrants returns the effective live decisions for a device. A live deny
+// overrides an allow for the same app and capability.
+func (s *Service) DeviceGrants(ctx context.Context, deviceID string) ([]Grant, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app_id, capability, decision, expires_at FROM grants WHERE revoked_at IS NULL AND (device_id IS NULL OR device_id=?) ORDER BY app_id, capability`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Grant{}
+	indices := map[string]int{}
+	for rows.Next() {
+		var g Grant
+		var expiry sql.NullString
+		if err := rows.Scan(&g.AppID, &g.Capability, &g.Decision, &expiry); err != nil {
+			return nil, err
+		}
+		if expiry.Valid {
+			t, err := time.Parse(time.RFC3339Nano, expiry.String)
+			if err != nil {
+				return nil, err
+			}
+			if !t.After(s.now()) {
+				continue
+			}
+			g.ExpiresAt = &t
+		}
+		key := g.AppID + "\x00" + g.Capability
+		if i, ok := indices[key]; ok {
+			current := &out[i]
+			if current.Decision == "deny" && g.Decision == "allow" {
+				continue
+			}
+			if current.Decision == g.Decision && (current.ExpiresAt == nil || (g.ExpiresAt != nil && !g.ExpiresAt.After(*current.ExpiresAt))) {
+				continue
+			}
+			*current = g
+		} else {
+			indices[key] = len(out)
+			out = append(out, g)
+		}
+	}
+	return out, rows.Err()
+}

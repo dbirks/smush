@@ -146,17 +146,26 @@ func (s *SyncHandler) Sync(ctx context.Context, deviceID string) (map[string]any
 		trust = []TrustKey{}
 	}
 
+	rotations, err := s.signer.RotationStatements(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if rotations == nil {
+		rotations = []RotationStatement{}
+	}
+
 	apps, err := s.syncApps(ctx, deviceID)
 	if err != nil {
 		return nil, err
 	}
 
 	resp := map[string]any{
-		"protocol":   ProtocolVersion,
-		"serverId":   serverID,
-		"serverTime": formatTime(s.now()),
-		"trustRoot":  trust,
-		"apps":       apps,
+		"protocol":       ProtocolVersion,
+		"serverId":       serverID,
+		"serverTime":     formatTime(s.now()),
+		"trustRoot":      trust,
+		"trustRotations": rotations,
+		"apps":           apps,
 		// grants is published by internal/permissions through a SyncExtender;
 		// it is always an array so a client can iterate it unconditionally.
 		"grants":        []any{},

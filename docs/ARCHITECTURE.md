@@ -211,3 +211,18 @@ Apple: `clients/apple/project.yml` (XcodeGen, generated in CI), SwiftPM package 
 model), app targets `SmushWatch` (watchOS 10) and `SmushPhone` (iOS 17), SwiftUI.
 Android: `clients/android` Gradle (Kotlin DSL, version catalog), module `quickjs` (NDK CMake + JNI shim
 `smush_jni.c`), module `app` (Compose, minSdk 26). Both implement §6.1 and run the shared fixtures.
+
+### Device sync contract
+
+`GET /api/v1/device/sync` returns the authenticated device's live grants and
+chronological `trustRotations` in the device-sync v1 schema. Grant `appId` is
+`apps.id` (the UUID), and rotation `statement` is a string containing the exact
+canonical UTF-8 bytes signed by the previous key.
+
+### Outbox replay contract
+
+Replay targets are `POST /api/v1/providers/{alias}/chat?app=<apps.id>` and
+`POST /api/v1/apps/{id}/connections/{alias}/request`, where `{id}` is the
+`apps.id` UUID. Replays require an `Idempotency-Key` header and must return the
+stored response for the same key and body within 24 hours without calling the
+upstream again. Server enforcement for these two routes remains outstanding.

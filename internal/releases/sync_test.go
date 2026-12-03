@@ -1,6 +1,11 @@
 package releases
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"os"
 	"testing"
 	"time"
@@ -76,5 +81,73 @@ func TestSyncRollbackAndArtifactRetention(t *testing.T) {
 	}
 	if _, err := s.dep.Deploy(s.ctx, devWatch, app, 2, "test", false); err == nil {
 		t.Fatal("accepted deployment with missing artifact")
+	}
+}
+
+func TestDeviceSyncSchemaAndRotations(t *testing.T) {
+	s := newDeployStack(t)
+	s.devices()
+	app := testAppUUID()
+	insertApp(t, s.db, app, "com.example.schema")
+	s.generation(app, []string{"watchos"}, "first", "one")
+	if _, err := s.dep.Deploy(s.ctx, devWatch, app, 1, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.signer.Rotate(s.ctx); err != nil {
+		t.Fatal(err)
+	}
+	syncer := NewSync(s.db, s.store, s.signer, s.dep, s.objs, s.clk.Now)
+	syncer.UseExtender(func(_ context.Context, _ string, resp map[string]any) error {
+		resp["grants"] = []map[string]string{{"appId": app, "capability": "launcher", "decision": "allow"}}
+		return nil
+	})
+	payload, err := syncer.Sync(s.ctx, devWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaData, err := os.ReadFile("../../protocol/schemas/device-sync.v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := jsonschema.NewCompiler()
+	compiler.AssertFormat()
+	const schemaURL = "https://smush.local/schemas/device-sync.v1.json"
+	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := compiler.Compile(schemaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Validate(doc); err != nil {
+		t.Fatalf("response: %s\n%v", data, err)
+	}
+	var wire struct {
+		TrustRotations []struct {
+			Statement string `json:"statement"`
+			Signature string `json:"signature"`
+		} `json:"trustRotations"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	chain, err := s.signer.RotationStatements(s.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.TrustRotations) != 1 || wire.TrustRotations[0].Statement != string(chain[0].Statement) || wire.TrustRotations[0].Signature != chain[0].Signature {
+		t.Fatalf("rotation mismatch: %+v", wire)
 	}
 }

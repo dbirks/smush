@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/dbirks/smush/internal/appconfig"
 	"github.com/dbirks/smush/internal/audit"
@@ -46,6 +47,25 @@ func (s *Server) routeGroups() []routeGroup {
 		}
 		return dep.Status == releases.DeployHealthy, nil
 	}
+	syncer := releases.NewSync(s.db, gens, signer, deployer, s.objects, s.now)
+	syncer.UseExtender(func(ctx context.Context, deviceID string, resp map[string]any) error {
+		grants, err := s.permissions.DeviceGrants(ctx, deviceID)
+		if err != nil {
+			return err
+		}
+		type syncGrant struct {
+			AppID      string     `json:"appId"`
+			Capability string     `json:"capability"`
+			Decision   string     `json:"decision"`
+			ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+		}
+		out := make([]syncGrant, 0, len(grants))
+		for _, g := range grants {
+			out = append(out, syncGrant{g.AppID, g.Capability, g.Decision, g.ExpiresAt})
+		}
+		resp["grants"] = out
+		return nil
+	})
 	return []routeGroup{
 		{owner: "api", routes: s.ownRoutes()},
 		{owner: "auth", routes: s.auth.Routes()},
@@ -60,7 +80,7 @@ func (s *Server) routeGroups() []routeGroup {
 		// TODO(devices): wire internal/devices routes and DeviceAuthenticator once package has Go files.
 		{owner: "registry", routes: registry.Routes(registry.New(s.db, s.now))},
 		{owner: "releases", routes: releases.DeployRoutes(deployer, gens, s.objects)},
-		{owner: "releases", routes: releases.SyncRoutes(releases.NewSync(s.db, gens, signer, deployer, s.objects, s.now))},
+		{owner: "releases", routes: releases.SyncRoutes(syncer)},
 		// TODO(backend): wire internal/backend routes and job handlers once HTTP routes exist.
 		{owner: "preview", routes: previewSvc.Routes()},
 		{owner: "debugsess", routes: debugsess.Routes(deps)},
