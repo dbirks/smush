@@ -1,0 +1,441 @@
+package connections
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/testutil"
+)
+
+func errCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if p, ok := err.(*httpx.Problem); ok {
+		return p.Code
+	}
+	return "NON_PROBLEM:" + err.Error()
+}
+
+const fakeSecret = "fake-token-do-not-log-4f3d"
+
+type fakeResolver struct {
+	mu    sync.Mutex
+	calls []string
+	value []byte
+	err   error
+}
+
+func (f *fakeResolver) Resolve(_ context.Context, name string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, name)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.value, nil
+}
+
+func (f *fakeResolver) called() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// newTestBroker wires a registry on a temp DB and returns a helper that registers one connection.
+func newTestBroker(t *testing.T, secrets SecretResolver) (*Broker, *Registry) {
+	t.Helper()
+	reg := NewRegistry(testutil.DB(t), testutil.NewClock().Now)
+	log := slog.New(slog.NewTextHandler(&syncWriter{t: t}, nil))
+	b := NewBroker(reg, secrets, log)
+	return b, reg
+}
+
+type syncWriter struct{ t *testing.T }
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.t.Helper()
+	return len(p), nil
+}
+
+func grantConn(overrides Connection) Connection {
+	if overrides.Alias == "" {
+		overrides.Alias = "test-api"
+	}
+	if overrides.PathPrefixes == nil {
+		overrides.PathPrefixes = []string{"/api"}
+	}
+	if overrides.Methods == nil {
+		overrides.Methods = []string{"GET", "POST", "PUT", "DELETE", "PATCH"}
+	}
+	if overrides.AppIDs == nil {
+		overrides.AppIDs = []string{"app-1"}
+	}
+	return overrides
+}
+
+func TestBrokerRejectsTraversalAndBadPolicy(t *testing.T) {
+	b, reg := newTestBroker(t, &fakeResolver{value: []byte(fakeSecret)})
+	ctx := context.Background()
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Origin: "https://api.example.com", SecretName: "svc.token", Inject: Inject{Header: "Authorization", Format: "Bearer {secret}"}})); err != nil {
+		t.Fatal(err)
+	}
+
+	traversal := []string{
+		"/api/../admin",
+		"/api/%2e%2e/admin",
+		"/api/%2E%2E/admin",
+		`/api\..\admin`,
+		"/api%2F..%2Fadmin",
+		"/api/%2f..%2fadmin",
+		"/api/..%2fadmin",
+		"//evil.com/admin",
+		"/api/./../../admin",
+		"/api/.%2e/admin",
+		"/admin",
+		"api/data",
+		"/apix/../admin",
+	}
+	for _, p := range traversal {
+		_, err := b.Do(ctx, "app-1", "test-api", Request{Method: "GET", Path: p})
+		if code := errCode(err); code != httpx.CodeDenied {
+			t.Errorf("path %q: err = %v (%s), want DENIED", p, err, code)
+		}
+	}
+
+	// Method and app grants are enforced before any dialing.
+	if _, err := b.Do(ctx, "app-1", "test-api", Request{Method: "TRACE", Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+		t.Errorf("unlisted method: %v", err)
+	}
+	if _, err := b.Do(ctx, "app-2", "test-api", Request{Method: "GET", Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+		t.Errorf("ungranted app: %v", err)
+	}
+	if _, err := b.Do(ctx, "app-1", "test-api", Request{Method: "GET x", Path: "/api/x"}); errCode(err) != httpx.CodeInvalidArgument {
+		t.Errorf("junk method: %v", err)
+	}
+	if _, err := b.Do(ctx, "app-1", "missing", Request{Method: "GET", Path: "/api/x"}); errCode(err) != httpx.CodeNotFound {
+		t.Errorf("unknown alias: %v", err)
+	}
+
+	// Oversized request body is QUOTA, and the resolver was never consulted.
+	big, _ := json.Marshal(map[string]string{"k": strings.Repeat("x", 4096)})
+	conn := grantConn(Connection{Alias: "small", Origin: "https://api.example.com", MaxBytes: 128})
+	if _, err := reg.Upsert(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Do(ctx, "app-1", "small", Request{Method: "POST", Path: "/api/x", Body: big}); errCode(err) != httpx.CodeQuota {
+		t.Errorf("oversized body: %v", err)
+	}
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: "nopath", Origin: "https://api.example.com", PathPrefixes: []string{"/"}})); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"", "/", "//", "/a//b", `/a\b`} {
+		if _, err := b.Do(ctx, "app-1", "nopath", Request{Method: "GET", Path: p}); p != "/" && p != "" && errCode(err) != httpx.CodeDenied {
+			t.Errorf("path %q: %v", p, err)
+		}
+	}
+}
+
+func TestBrokerSecretInjectedOnlyToConfiguredOrigin(t *testing.T) {
+	var gotAuth, gotUserAuth, gotCookie, gotAccept, gotForwarded, gotBody string
+	var gotMethod string
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotMethod = r.Method
+		gotAuth = r.Header.Get("Authorization")
+		gotUserAuth = r.Header.Get("X-Caller-Auth")
+		gotCookie = r.Header.Get("Cookie")
+		gotAccept = r.Header.Get("Accept")
+		gotForwarded = r.Header.Get("X-Forwarded-For")
+		gotBody = r.Header.Get("X-Evil")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+
+	secrets := &fakeResolver{value: []byte(fakeSecret)}
+	b, reg := newTestBroker(t, secrets)
+	ctx := context.Background()
+	if _, err := reg.Upsert(ctx, grantConn(Connection{
+		Origin:       target.URL,
+		AllowPrivate: true,
+		AllowedCIDRs: []string{"127.0.0.0/8"},
+		SecretName:   "svc.token",
+		Inject:       Inject{Header: "Authorization", Format: "Bearer {secret}"},
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := b.Do(ctx, "app-1", "test-api", Request{
+		Method:  "POST",
+		Path:    "/api/items",
+		Query:   map[string]string{"q": "hello world"},
+		Headers: map[string]string{"Authorization": "Bearer caller-admin-token", "Cookie": "smush_session=admin", "X-Forwarded-For": "1.2.3.4", "Accept": "application/json", "X-Evil": "drop", "Content-Type": "application/json"},
+		Body:    json.RawMessage(`{"a":1}`),
+	})
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if resp.Status != http.StatusOK || !json.Valid(resp.Body) {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if hits != 1 || gotMethod != "POST" {
+		t.Fatalf("hits=%d method=%s", hits, gotMethod)
+	}
+	if gotAuth != "Bearer "+fakeSecret {
+		t.Fatalf("injected Authorization = %q", gotAuth)
+	}
+	if gotUserAuth != "" || gotCookie != "" || gotForwarded != "" {
+		t.Fatalf("caller headers leaked upstream: auth=%q cookie=%q forwarded=%q", gotUserAuth, gotCookie, gotForwarded)
+	}
+	if gotAccept != "application/json" {
+		t.Fatalf("Accept not forwarded: %q", gotAccept)
+	}
+
+	// A redirect to another origin must not be followed: the second server never sees the secret.
+	secondSawAuth := "unset"
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondSawAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("second-server"))
+	}))
+	defer second.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL+"/leak", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	if _, err := reg.Upsert(ctx, grantConn(Connection{
+		Alias:        "redirect",
+		Origin:       redirector.URL,
+		AllowPrivate: true,
+		AllowedCIDRs: []string{"127.0.0.0/8"},
+		SecretName:   "svc.token",
+		Inject:       Inject{Header: "Authorization", Format: "Bearer {secret}"},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = b.Do(ctx, "app-1", "redirect", Request{Method: "GET", Path: "/api/go"})
+	if err != nil {
+		t.Fatalf("redirect Do: %v", err)
+	}
+	if resp.Status != http.StatusFound {
+		t.Fatalf("redirect status = %d", resp.Status)
+	}
+	if _, ok := resp.Headers["Location"]; ok {
+		t.Fatal("redirect Location header must be withheld")
+	}
+	if secondSawAuth != "unset" {
+		t.Fatalf("redirect was followed; second server saw Authorization %q", secondSawAuth)
+	}
+
+	// Denials never mention the secret.
+	_, err = b.Do(ctx, "app-2", "test-api", Request{Method: "GET", Path: "/api/x"})
+	if err == nil || strings.Contains(err.Error(), fakeSecret) {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+	if gotBody != "" {
+		t.Fatalf("non-allowlisted caller header forwarded: %q", gotBody)
+	}
+}
+
+func TestBrokerDialPolicyApplies(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "hello")
+	}))
+	defer target.Close()
+
+	ctx := context.Background()
+	b, reg := newTestBroker(t, nil)
+
+	// Loopback without the opt-in is refused, even though the alias is granted.
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Origin: target.URL})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Do(ctx, "app-1", "test-api", Request{Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+		t.Fatalf("loopback without AllowPrivate: %v", err)
+	}
+
+	// With AllowPrivate but no explicit prefix, loopback is still refused.
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: "loose", Origin: target.URL, AllowPrivate: true})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Do(ctx, "app-1", "loose", Request{Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+		t.Fatalf("loopback without a CIDR: %v", err)
+	}
+
+	// AllowPrivate + 127.0.0.0/8 works (GET with no method specified defaults to GET).
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: "lan", Origin: target.URL, AllowPrivate: true, AllowedCIDRs: []string{"127.0.0.0/8"}, Methods: []string{"GET"}})); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := b.Do(ctx, "app-1", "lan", Request{Path: "/api/x"})
+	if err != nil {
+		t.Fatalf("loopback with policy: %v", err)
+	}
+	if resp.BodyText != "hello" || resp.Truncated {
+		t.Fatalf("resp = %+v", resp)
+	}
+
+	// The allowlist narrows even when AllowPrivate is set.
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: "wrong-cidr", Origin: target.URL, AllowPrivate: true, AllowedCIDRs: []string{"192.0.2.0/24"}})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Do(ctx, "app-1", "wrong-cidr", Request{Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+		t.Fatalf("loopback outside CIDR: %v", err)
+	}
+
+	// Cloud metadata is always refused, whatever the policy says.
+	for _, tc := range []struct{ alias, origin string }{
+		{"meta-v4", "http://169.254.169.254"},
+		{"meta-v6", "http://[fd00:ec2::254]"},
+	} {
+		if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: tc.alias, Origin: tc.origin, AllowPrivate: true, AllowedCIDRs: []string{"0.0.0.0/0", "::/0"}})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Do(ctx, "app-1", tc.alias, Request{Path: "/api/x"}); errCode(err) != httpx.CodeDenied {
+			t.Fatalf("metadata origin %s: err = %v, want DENIED", tc.origin, err)
+		}
+	}
+
+	// A closed port is UNAVAILABLE, not INTERNAL.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Alias: "dead", Origin: deadURL, AllowPrivate: true, AllowedCIDRs: []string{"127.0.0.0/8"}})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Do(ctx, "app-1", "dead", Request{Path: "/api/x"}); errCode(err) != httpx.CodeUnavailable {
+		t.Fatalf("closed port: %v", err)
+	}
+}
+
+func TestBrokerLimitsAndTimeout(t *testing.T) {
+	bigServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Set-Cookie", "admin=leak")
+		w.Header().Set("X-Internal", "leak")
+		_, _ = w.Write([]byte(strings.Repeat("A", 4096)))
+	}))
+	defer bigServer.Close()
+	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(600 * time.Millisecond)
+		_, _ = w.Write([]byte("late"))
+	}))
+	defer slowServer.Close()
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{not json"))
+	}))
+	defer badJSON.Close()
+	binServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0xff, 0xfe, 0x00, 0x01})
+	}))
+	defer binServer.Close()
+
+	ctx := context.Background()
+	b, reg := newTestBroker(t, nil)
+	up := func(c Connection) {
+		t.Helper()
+		c.AllowPrivate, c.AllowedCIDRs = true, []string{"127.0.0.0/8"}
+		if _, err := reg.Upsert(ctx, grantConn(c)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	up(Connection{Alias: "big", Origin: bigServer.URL, MaxBytes: 1000})
+	up(Connection{Alias: "slow", Origin: slowServer.URL, TimeoutMs: 100})
+	up(Connection{Alias: "badjson", Origin: badJSON.URL})
+	up(Connection{Alias: "bin", Origin: binServer.URL})
+
+	resp, err := b.Do(ctx, "app-1", "big", Request{Path: "/api/x"})
+	if err != nil {
+		t.Fatalf("big: %v", err)
+	}
+	if !resp.Truncated || len(resp.BodyText) != 1000 {
+		t.Fatalf("truncation failed: len=%d truncated=%v", len(resp.BodyText), resp.Truncated)
+	}
+	if _, ok := resp.Headers["Set-Cookie"]; ok {
+		t.Fatal("response cookies forwarded")
+	}
+	if _, ok := resp.Headers["X-Internal"]; ok {
+		t.Fatal("response headers not filtered")
+	}
+	if resp.Headers["Content-Type"] != "application/octet-stream" {
+		t.Fatalf("content-type dropped: %+v", resp.Headers)
+	}
+
+	_, err = b.Do(ctx, "app-1", "slow", Request{Path: "/api/x"})
+	if code := errCode(err); code != httpx.CodeTimeout {
+		t.Fatalf("slow server: err = %v (%s), want TIMEOUT", err, code)
+	}
+
+	if _, err := b.Do(ctx, "app-1", "badjson", Request{Path: "/api/x"}); errCode(err) != httpx.CodeUnavailable {
+		t.Fatalf("malformed JSON: %v", err)
+	}
+
+	resp, err = b.Do(ctx, "app-1", "bin", Request{Path: "/api/x"})
+	if err != nil {
+		t.Fatalf("bin: %v", err)
+	}
+	if !strings.HasPrefix(resp.BodyText, "binary response (4 bytes, base64)") {
+		t.Fatalf("binary body not described: %q", resp.BodyText)
+	}
+
+	// Request body over the connection limit is refused before dialing.
+	if _, err := b.Do(ctx, "app-1", "big", Request{Method: "POST", Path: "/api/x", Body: json.RawMessage(strings.Repeat("b", 1001))}); errCode(err) != httpx.CodeQuota {
+		t.Fatalf("oversized request: %v", err)
+	}
+}
+
+func TestQueryAndHeadersForwarded(t *testing.T) {
+	var rawQuery, gotCT, gotETagIn string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		gotCT = r.Header.Get("Content-Type")
+		gotETagIn = r.Header.Get("If-None-Match")
+		w.Header().Set("ETag", `"v7"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"n":1}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	b, reg := newTestBroker(t, nil)
+	if _, err := reg.Upsert(ctx, grantConn(Connection{Origin: srv.URL, AllowPrivate: true, AllowedCIDRs: []string{"127.0.0.0/8"}})); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := b.Do(ctx, "app-1", "test-api", Request{
+		Path:    "/api/search",
+		Query:   map[string]string{"q": "a b&c", "+tag": "x"},
+		Headers: map[string]string{"Content-Type": "application/json", "If-None-Match": `"v6"`, "Cookie": "session=admin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rawQuery, "q=a+b%26c") && !strings.Contains(rawQuery, "q=a%20b%26c") {
+		t.Fatalf("query not encoded: %q", rawQuery)
+	}
+	if !strings.Contains(rawQuery, "%2Btag=") {
+		t.Fatalf("query key not encoded: %q", rawQuery)
+	}
+	if gotCT != "application/json" || gotETagIn != `"v6"` {
+		t.Fatalf("safe headers dropped: ct=%q etag=%q", gotCT, gotETagIn)
+	}
+	if resp.Headers["Etag"] != `"v7"` || resp.Headers["Cache-Control"] != "no-store" {
+		t.Fatalf("allowed response headers dropped: %+v", resp.Headers)
+	}
+	if !json.Valid(resp.Body) {
+		t.Fatalf("json body = %q", resp.Body)
+	}
+}

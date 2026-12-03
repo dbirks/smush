@@ -1,0 +1,250 @@
+package vault
+
+import (
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+// keyLen is the XChaCha20-Poly1305 key size in bytes.
+const keyLen = chacha20poly1305.KeySize
+
+// keyRing holds the master keys of this instance, indexed by key version. The active version is the
+// highest one; Rotate adds a new version and re-encrypts all secrets with it.
+//
+// Key sources (SEC-01), in order:
+//  1. SMUSH_MASTER_KEY_FILE — path to a base64-encoded 32-byte key file (container bootstrap). The
+//     env source is pinned to version 1 and cannot be rotated in place.
+//  2. <dataDir>/keys/master.key — created 0600 on first run; rotated versions live in master.v<N>.key
+//     with the active version recorded in <dataDir>/keys/VERSION.
+//
+// Files readable by group or other are refused on unix; the remedy is spelled out in the error.
+type keyRing struct {
+	dir        string // keys directory ("" when the env source is used)
+	envPath    string // SMUSH_MASTER_KEY_FILE path ("" when unset)
+	active     int
+	envVersion *keyVersion
+	files      map[int]*keyVersion
+}
+
+type keyVersion struct {
+	num  int
+	path string
+	aead cipher.AEAD
+}
+
+// newKeyRing loads (or bootstraps) the master key set.
+func newKeyRing(dataDir string) (*keyRing, error) {
+	k := &keyRing{dir: filepath.Join(dataDir, "keys"), files: map[int]*keyVersion{}}
+	if envPath := os.Getenv("SMUSH_MASTER_KEY_FILE"); envPath != "" {
+		k.envPath = envPath
+	}
+	if k.envPath != "" {
+		cv, err := k.loadFile(k.envPath, 1)
+		if err != nil {
+			return nil, err
+		}
+		k.envVersion, k.active = cv, 1
+		return k, nil
+	}
+	if err := os.MkdirAll(k.dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create keys directory %s: %w", k.dir, err)
+	}
+	if err := os.Chmod(k.dir, 0o700); err != nil {
+		return nil, fmt.Errorf("secure keys directory %s: %w", k.dir, err)
+	}
+	if _, err := os.Stat(k.versionPath()); errors.Is(err, fs.ErrNotExist) {
+		if _, err := k.loadFile(k.pathFor(1), 1); err != nil {
+			return nil, err
+		}
+		if err := k.writeVersion(1); err != nil {
+			return nil, err
+		}
+	}
+	active, err := k.readVersion()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := k.loadFile(k.pathFor(active), active); err != nil {
+		return nil, err
+	}
+	k.active = active
+	return k, nil
+}
+
+func (k *keyRing) versionPath() string { return filepath.Join(k.dir, "VERSION") }
+
+// pathFor maps a key version to its file name: version 1 is master.key, later ones master.v<N>.key.
+func (k *keyRing) pathFor(version int) string {
+	if version <= 1 {
+		return filepath.Join(k.dir, "master.key")
+	}
+	return filepath.Join(k.dir, fmt.Sprintf("master.v%d.key", version))
+}
+
+func (k *keyRing) readVersion() (int, error) {
+	b, err := k.readGuarded(k.versionPath())
+	if err != nil {
+		return 0, fmt.Errorf("read key version file: %w", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid key version file %s", k.versionPath())
+	}
+	return n, nil
+}
+
+func (k *keyRing) writeVersion(n int) error {
+	return k.writeFileAtomic(k.versionPath(), []byte(strconv.Itoa(n)+"\n"))
+}
+
+// loadFile reads, decodes and caches one key file, creating it (0600, random 32 bytes) when missing.
+func (k *keyRing) loadFile(path string, version int) (*keyVersion, error) {
+	if cv, ok := k.files[version]; ok && cv.path == path {
+		return cv, nil
+	}
+	b, err := k.readGuarded(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		b, err = k.createKeyFile(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil {
+		return nil, fmt.Errorf("master key file %s is not valid base64: regenerate or restore it from backup", path)
+	}
+	if len(raw) != keyLen {
+		return nil, fmt.Errorf("master key file %s must contain %d key bytes, got %d", path, keyLen, len(raw))
+	}
+	aead, err := chacha20poly1305.NewX(raw)
+	zero(raw)
+	if err != nil {
+		return nil, fmt.Errorf("master key %s: %w", path, err)
+	}
+	cv := &keyVersion{num: version, path: path, aead: aead}
+	k.files[version] = cv
+	return cv, nil
+}
+
+// createKeyFile writes a fresh random key with an exclusive create and 0600 mode.
+func (k *keyRing) createKeyFile(path string) ([]byte, error) {
+	raw := make([]byte, keyLen)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generate master key: %w", err)
+	}
+	enc := append([]byte(base64.StdEncoding.EncodeToString(raw)), '\n')
+	zero(raw)
+	if err := os.WriteFile(path, enc, 0o600); err != nil {
+		return nil, fmt.Errorf("create master key file %s: %w", path, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, fmt.Errorf("secure master key file %s: %w", path, err)
+	}
+	return enc, nil
+}
+
+// readGuarded reads a key file, refusing group/other access on platforms with Unix permissions.
+func (k *keyRing) readGuarded(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if permTooOpen(fi.Mode()) {
+		return nil, fmt.Errorf("master key file %s is accessible to group or other; run: chmod 0600 %s", path, path)
+	}
+	return os.ReadFile(path)
+}
+
+// writeFileAtomic writes tmp then renames over path, with 0600 enforced after create.
+func (k *keyRing) writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("secure %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace %s: %w", path, err)
+	}
+	return nil
+}
+
+// rotate creates key version active+1 and returns it. Not supported for the env key source.
+func (k *keyRing) rotate() (*keyVersion, error) {
+	if k.envPath != "" {
+		return nil, fmt.Errorf("key rotation is not supported with SMUSH_MASTER_KEY_FILE; replace the mounted key and re-encrypt via an offline tool")
+	}
+	next := k.active + 1
+	cv, err := k.loadFile(k.pathFor(next), next)
+	if err != nil {
+		return nil, err
+	}
+	if err := k.writeVersion(next); err != nil {
+		return nil, err
+	}
+	k.active = next
+	return cv, nil
+}
+
+// get returns the AEAD for a key version, loading it on demand (old versions stay readable so
+// ciphertext produced before a crash can still be recovered until Rotate completes).
+func (k *keyRing) get(version int) (*keyVersion, error) {
+	if k.envVersion != nil && version == k.envVersion.num {
+		return k.envVersion, nil
+	}
+	if cv, ok := k.files[version]; ok {
+		return cv, nil
+	}
+	if k.envPath != "" {
+		return nil, fmt.Errorf("unknown master key version %d (env key source only has version 1)", version)
+	}
+	return k.loadFile(k.pathFor(version), version)
+}
+
+func (k *keyRing) current() *keyVersion {
+	if k.envVersion != nil {
+		return k.envVersion
+	}
+	return k.files[k.active]
+}
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// permTooOpen reports whether the Unix permission bits grant group or other any access. Windows and
+// other platforms without a Unix mode carry no such bits (Stat reports 0444/0666), so the check is
+// skipped there; the task scope is "refuse on unix".
+func permTooOpen(mode fs.FileMode) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "plan9" {
+		return false
+	}
+	return mode.IsRegular() && mode.Perm()&0o077 != 0
+}
