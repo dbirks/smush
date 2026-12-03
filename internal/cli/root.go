@@ -19,6 +19,11 @@ type App struct {
 	Server, Home         string
 	Client               func() (*Client, error)
 	input                io.Reader
+
+	// ran records that a command body started, so Execute can tell a Cobra usage error
+	// (unknown command/flag, missing required flag, bad argument count) from a command
+	// failure. CLI-01 requires every usage error to exit 2 (M1-R-012).
+	ran bool
 }
 
 func newRoot(app *App) *cobra.Command {
@@ -41,10 +46,7 @@ func newRoot(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			app.Server = cfg.PublicURL
-			if app.Server == "" {
-				app.Server = "http://" + cfg.Listen
-			}
+			app.Server = dashboardURLForServer(cfg)
 		}
 		return nil
 	}
@@ -64,11 +66,27 @@ func newRoot(app *App) *cobra.Command {
 	for _, f := range registry {
 		f(root, app)
 	}
-	wrapArgs(root)
+	wrapArgs(root, app)
 	return root
 }
 
-func wrapArgs(cmd *cobra.Command) {
+// wrapArgs walks the command tree once every command is registered: it turns argument
+// validator failures into usage ExitErrors (exit 2) and records that a command body ran, so
+// Execute can classify the remaining Cobra usage errors (M1-R-012).
+func wrapArgs(cmd *cobra.Command, app *App) {
+	if cmd.RunE != nil {
+		original := cmd.RunE
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			app.ran = true
+			return original(c, args)
+		}
+	} else if cmd.Run != nil {
+		original := cmd.Run
+		cmd.Run = func(c *cobra.Command, args []string) {
+			app.ran = true
+			original(c, args)
+		}
+	}
 	if cmd.Args != nil {
 		original := cmd.Args
 		cmd.Args = func(c *cobra.Command, args []string) error {
@@ -79,20 +97,24 @@ func wrapArgs(cmd *cobra.Command) {
 		}
 	}
 	for _, child := range cmd.Commands() {
-		wrapArgs(child)
+		wrapArgs(child, app)
 	}
 }
 
 func Execute() int {
 	app := &App{Out: os.Stdout, Err: os.Stderr, input: os.Stdin, NonInteractive: !isatty.IsTerminal(os.Stdin.Fd())}
-	root := newRoot(app)
+	return app.run(newRoot(app))
+}
+
+// run executes the command tree and maps the outcome to a process exit code. Anything Cobra
+// rejected before a command body ran is a usage error and exits 2 (CLI-01, M1-R-012); command
+// failures report their own Problem.
+func (app *App) run(root *cobra.Command) int {
 	err := root.Execute()
 	if err == nil {
 		return 0
 	}
-	// Cobra's argument and command errors are usage errors; command errors should use Problem.
-	var ee *ExitError
-	if !asExit(err, &ee) && problemFrom(err) == nil && strings.HasPrefix(err.Error(), "unknown command ") {
+	if usageError(err, app.ran) && problemFrom(err) == nil {
 		err = &ExitError{Problem: httpx.Errorf(httpx.CodeInvalidArgument, "%s", err), Usage: true}
 	}
 	app.printError(err)

@@ -28,6 +28,15 @@ type GCReport struct {
 	DryRun bool
 }
 
+// staleRow is one candidate row as the GC pass read it. deleteObject re-checks every
+// field before unlinking anything.
+type staleRow struct {
+	hash    string
+	age     time.Time      // newest of created_at/last_ref_at, used for the grace window
+	created string         // created_at as read by the pass
+	lastRef sql.NullString // last_ref_at as read by the pass
+}
+
 // GC removes unreferenced objects after grace, sweeps files that have no row (a
 // crash between write and insert) and drops tmp/ leftovers older than TmpStaleAfter.
 // Hashes in protect are never deleted, whatever their refcount or age: callers pass
@@ -44,19 +53,15 @@ func (s *Store) GC(ctx context.Context, grace time.Duration, protect map[string]
 	if err != nil {
 		return rep, fmt.Errorf("objects: gc query: %w", err)
 	}
-	type row struct {
-		hash string
-		age  time.Time
-	}
 	live := map[string]bool{}
-	var stale []row
+	var stale []staleRow
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			rows.Close()
 			return rep, err
 		}
 		var (
-			r         row
+			r         staleRow
 			refcount  int64
 			created   string
 			lastRefAt sql.NullString
@@ -66,6 +71,7 @@ func (s *Store) GC(ctx context.Context, grace time.Duration, protect map[string]
 			rows.Close()
 			return rep, fmt.Errorf("objects: gc scan: %w", err)
 		}
+		r.created, r.lastRef = created, lastRefAt
 		if age, err = parseTime(created); err != nil {
 			age = now // unparseable timestamp: treat as just written, retried next pass
 		}
@@ -104,8 +110,13 @@ func (s *Store) GC(ctx context.Context, grace time.Duration, protect map[string]
 			return rep, err
 		}
 		if !dryRun {
-			if err := s.deleteObject(ctx, r.hash); err != nil {
+			gone, err := s.deleteObject(ctx, r)
+			if err != nil {
 				return rep, err
+			}
+			if !gone {
+				rep.Kept++ // re-referenced or re-claimed during the pass
+				continue
 			}
 		}
 		rep.Deleted = append(rep.Deleted, r.hash)
@@ -120,13 +131,21 @@ func (s *Store) GC(ctx context.Context, grace time.Duration, protect map[string]
 		if !dryRun {
 			// the walk snapshot can be stale: a Put may have committed the row meanwhile
 			hash := s.hashOfPath(path)
+			unlock := s.lockHash(hash)
 			var one int
-			if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM objects WHERE hash = ?`, hash).Scan(&one); err == nil {
+			rowErr := s.db.QueryRowContext(ctx, `SELECT 1 FROM objects WHERE hash = ?`, hash).Scan(&one)
+			if rowErr == nil {
+				unlock()
 				continue
 			}
+			// Still unlink under the same hash mutex: Put claims its row before renaming,
+			// so holding the mutex here closes the window where it had claimed but not yet
+			// published (M1-R-007).
 			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				unlock()
 				return rep, fmt.Errorf("objects: gc remove %s: %w", path, err)
 			}
+			unlock()
 		}
 		rep.Orphans = append(rep.Orphans, s.rel(path))
 	}
@@ -147,28 +166,105 @@ func (s *Store) GC(ctx context.Context, grace time.Duration, protect map[string]
 	return rep, nil
 }
 
-// deleteObject removes the row first so a crash cannot leave an undeletable file
-// that still looks referenced, then the content. A row that was re-referenced during
-// the pass is left alone together with its file.
-func (s *Store) deleteObject(ctx context.Context, hash string) error {
-	if err := CheckHash(hash); err != nil {
-		return err
+// deleteObject removes one stale object. The row re-check, the DELETE and the unlink all
+// happen inside one IMMEDIATE write transaction while the per-hash mutex is held
+// (M1-R-007):
+//
+//   - refcount must still be 0, and created_at/last_ref_at must still be exactly what the
+//     pass read; a Put that re-claimed the row (or a Ref/Unref) changed at least one of
+//     them, so the object survives and is collected on a later pass.
+//   - unlinking inside the transaction means a concurrent Put, whose INSERT blocks on the
+//     write lock, can only claim the row after the file is already gone; it then renames
+//     its own temp file and republishes the object instead of returning a dangling row.
+//
+// A row whose file is already missing is still reclaimed, so "the objects table mirrors the
+// disk" holds again after the pass. The boolean reports whether anything was deleted.
+func (s *Store) deleteObject(ctx context.Context, r staleRow) (bool, error) {
+	if err := CheckHash(r.hash); err != nil {
+		return false, err
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM objects WHERE hash = ? AND refcount = 0`, hash)
+	unlock := s.lockHash(r.hash)
+	defer unlock()
+
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("objects: gc delete row: %w", err)
+		return false, fmt.Errorf("objects: gc conn: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("objects: gc rows affected: %w", err)
+	defer conn.Close()
+
+	if err := beginImmediate(ctx, conn); err != nil {
+		return false, fmt.Errorf("objects: gc begin: %w", err)
 	}
-	if n == 0 {
-		return nil // referenced again after the pass read it
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	var (
+		refcount  int64
+		created   string
+		lastRefAt sql.NullString
+	)
+	err = conn.QueryRowContext(ctx,
+		`SELECT refcount, created_at, last_ref_at FROM objects WHERE hash = ?`, r.hash).Scan(
+		&refcount, &created, &lastRefAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil // gone already; the orphan sweep will take the file
+	case err != nil:
+		return false, fmt.Errorf("objects: gc recheck: %w", err)
 	}
-	if err := os.Remove(s.Path(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("objects: gc delete file: %w", err)
+	if refcount != 0 || created != r.created || lastRefAt != r.lastRef {
+		return false, nil // referenced or re-claimed since the pass: leave it and its file alone
 	}
-	return nil
+	if _, err := conn.ExecContext(ctx, `DELETE FROM objects WHERE hash = ? AND refcount = 0`, r.hash); err != nil {
+		return false, fmt.Errorf("objects: gc delete row: %w", err)
+	}
+	if err := os.Remove(s.Path(r.hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("objects: gc delete file: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return false, fmt.Errorf("objects: gc commit: %w", err)
+	}
+	committed = true
+	return true, nil
+}
+
+// beginImmediate opens a write transaction, retrying a few times while the database is
+// busy so a contended GC pass waits rather than failing. The DSN busy_timeout already
+// blocks inside SQLite; the loop only covers the case where that wait expired.
+func beginImmediate(ctx context.Context, conn *sql.Conn) error {
+	var last error
+	for attempt := 0; attempt < 8; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if !isBusy(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 10 * time.Millisecond):
+		}
+	}
+	return last
+}
+
+// isBusy reports a SQLite SQLITE_BUSY style error that retrying can clear.
+func isBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is busy")
 }
 
 // orphanFiles lists files under sha256/ that have no live row and are older than grace.
@@ -177,6 +273,14 @@ func (s *Store) orphanFiles(live, protect map[string]bool, now time.Time, grace 
 	var out []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			// A bucket removed or a file unlinked mid-walk (another GC pass, a Put that
+			// failed and cleaned up): skip it, the next pass sees the settled state.
+			if errors.Is(err, fs.ErrNotExist) {
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			return err
 		}
 		if d.IsDir() {
@@ -195,6 +299,9 @@ func (s *Store) orphanFiles(live, protect map[string]bool, now time.Time, grace 
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
+			if errors.Is(ierr, fs.ErrNotExist) {
+				return nil // unlinked after the walk listed it
+			}
 			return fmt.Errorf("objects: gc stat %s: %w", path, ierr)
 		}
 		if now.Sub(info.ModTime().UTC()) <= grace {
@@ -226,6 +333,12 @@ func (s *Store) staleTmp(now time.Time) ([]string, error) {
 		}
 		info, ierr := e.Info()
 		if ierr != nil {
+			// A Put in this or another process renames its temp file away (or removes it
+			// after a failure) between the directory read and the stat: the entry is simply
+			// gone, not an error (M1-R-007 flake).
+			if errors.Is(ierr, fs.ErrNotExist) {
+				continue
+			}
 			return nil, fmt.Errorf("objects: gc tmp stat: %w", ierr)
 		}
 		if now.Sub(info.ModTime().UTC()) > TmpStaleAfter {

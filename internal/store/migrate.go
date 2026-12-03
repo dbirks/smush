@@ -51,19 +51,43 @@ func Migrations() ([]Migration, error) {
 	return out, nil
 }
 
-// Migrate applies every embedded migration that is not recorded in schema_migrations yet, each in its own
-// transaction, in lexical order. It is idempotent and refuses to run against a database that was migrated
-// by a newer binary (downgrade protection).
+// Migrate applies every embedded migration that is not recorded in schema_migrations yet, in lexical
+// order, and is idempotent. It refuses to run against a database that was migrated by a newer binary
+// (downgrade protection).
+//
+// The whole read-then-apply sequence runs inside one BEGIN IMMEDIATE transaction (M1-R-016): with the
+// default DEFERRED behaviour two processes that start at the same time both see an empty
+// schema_migrations and then race to create the same tables, so the loser failed with "table already
+// exists". Holding the write lock from the version check onwards makes the second starter block on the
+// busy timeout and then observe the recorded migrations and apply nothing. Note that this is still not
+// a substitute for config.Lock: only the schema is concurrency-safe, the rest of the instance is
+// single-writer by contract (S-02).
 func Migrate(ctx context.Context, db *sql.DB) error {
 	migs, err := Migrations()
 	if err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx,
-		`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
-		return fmt.Errorf("store: create schema_migrations: %w", err)
+	conn, err := connBusy(ctx, db)
+	if err != nil {
+		return MapError(fmt.Errorf("store: migration connection: %w", err))
 	}
-	applied, err := appliedVersions(ctx, db)
+	defer conn.Close()
+
+	if err := beginImmediate(ctx, conn); err != nil {
+		return MapError(fmt.Errorf("store: migrate begin: %w", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx,
+		`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		return MapError(fmt.Errorf("store: create schema_migrations: %w", err))
+	}
+	applied, err := appliedVersions(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -86,20 +110,18 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		if applied[m.Version] {
 			continue
 		}
-		err := Tx(ctx, db, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
-				return fmt.Errorf("store: apply migration %s: %w", m.Version, err)
-			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.Version, FormatTime(now)); err != nil {
-				return fmt.Errorf("store: record migration %s: %w", m.Version, err)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
+		if _, err := conn.ExecContext(ctx, m.SQL); err != nil {
+			return MapError(fmt.Errorf("store: apply migration %s: %w", m.Version, err))
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.Version, FormatTime(now)); err != nil {
+			return MapError(fmt.Errorf("store: record migration %s: %w", m.Version, err))
 		}
 	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return MapError(fmt.Errorf("store: migrate commit: %w", err))
+	}
+	committed = true
 	return nil
 }
 
@@ -107,19 +129,25 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 // newer than this binary, so migrating forward would corrupt it.
 var ErrUnknownMigration = errors.New("store: database has unknown migration version")
 
-func appliedVersions(ctx context.Context, db *sql.DB) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+// appliedVersions reads the recorded migration versions using q (a *sql.DB, *sql.Conn or *sql.Tx).
+func appliedVersions(ctx context.Context, q queryExec) (map[string]bool, error) {
+	applied := map[string]bool{}
+	rows, err := q.QueryContext(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+		return nil, MapError(fmt.Errorf("store: read schema_migrations: %w", err))
 	}
 	defer rows.Close()
-	out := map[string]bool{}
 	for rows.Next() {
 		var v string
 		if err := rows.Scan(&v); err != nil {
 			return nil, err
 		}
-		out[v] = true
+		applied[v] = true
 	}
-	return out, rows.Err()
+	return applied, rows.Err()
+}
+
+// queryExec is the read side of the driver interfaces this package uses.
+type queryExec interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }

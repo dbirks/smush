@@ -104,6 +104,14 @@ func TestValidateLoopbackAndLAN(t *testing.T) {
 		{"bad public url", Server{Listen: "127.0.0.1:8080", PreviewListen: "127.0.0.1:8081", PublicURL: "ftp://x"}, true},
 		{"public url creds", Server{Listen: "127.0.0.1:8080", PreviewListen: "127.0.0.1:8081", PublicURL: "https://a:b@host"}, true},
 		{"http public url dev", Server{Listen: "0.0.0.0:8080", PreviewListen: "0.0.0.0:8081", PublicURL: "http://10.0.0.54:8080", DevInsecureHTTP: true}, false},
+		// M1-R-010: the preview origin is held to the same rule as the control origin.
+		{"loopback listen, lan preview", Server{Listen: "127.0.0.1:8080", PreviewListen: "0.0.0.0:8081"}, true},
+		{"loopback listen, lan preview with tls", Server{Listen: "127.0.0.1:8443", PreviewListen: "10.0.0.54:8444", TLSCert: "c", TLSKey: "k"}, false},
+		{"loopback listen, lan preview dev insecure", Server{Listen: "127.0.0.1:8080", PreviewListen: "0.0.0.0:8081", DevInsecureHTTP: true}, false},
+		{"loopback listen, wildcard preview", Server{Listen: "127.0.0.1:8080", PreviewListen: ":8081"}, true},
+		{"loopback listen, ipv6 loopback preview", Server{Listen: "127.0.0.1:8080", PreviewListen: "[::1]:8081"}, false},
+		{"lan listen, loopback preview without tls", Server{Listen: "0.0.0.0:8443", PreviewListen: "127.0.0.1:8081"}, true},
+		{"bad preview listen", Server{Listen: "127.0.0.1:8080", PreviewListen: "nonsense"}, true},
 	} {
 		err := tc.srv.Validate()
 		if tc.wantErr && err == nil {
@@ -122,6 +130,21 @@ func TestValidateRemedyText(t *testing.T) {
 	}
 	msg := err.Error()
 	for _, want := range []string{"tls_cert", "tls_key", "dev_insecure_http"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q does not mention %s", msg, want)
+		}
+	}
+}
+
+// TestValidatePreviewRemedyText pins M1-R-010: a cleartext non-loopback preview bind is refused and
+// the error says which address and how to allow it.
+func TestValidatePreviewRemedyText(t *testing.T) {
+	err := Server{Listen: "127.0.0.1:8080", PreviewListen: "0.0.0.0:8081"}.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil, want an error for a cleartext non-loopback preview_listen")
+	}
+	msg := err.Error()
+	for _, want := range []string{"preview_listen", "0.0.0.0:8081", "tls_cert", "tls_key", "dev_insecure_http"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("error %q does not mention %s", msg, want)
 		}

@@ -131,7 +131,9 @@ func addServe(root *cobra.Command, app *App) {
 			dashURL := dashboardURLForServer(cfg)
 			fmt.Fprintf(app.Out, "Dashboard: %s\n", dashURL)
 			if !noOpen {
-				openBrowserIfAvailable(dashURL)
+				if err := openBrowserIfAvailable(dashURL); err != nil {
+					fmt.Fprintf(app.Err, "warning: %v\n", err)
+				}
 			}
 
 			return srv.Run(ctx)
@@ -159,11 +161,17 @@ func addServe(root *cobra.Command, app *App) {
 			if dashURL == "" {
 				dashURL = "http://" + config.DefaultListen
 			}
+			// Reject anything that is not a plain http(s) URL before it reaches the browser
+			// opener or the user's clipboard (M1-R-012): `smush dashboard --server file:///etc/passwd`
+			// must be a usage error, not an xdg-open invocation.
+			if err := validateBrowserURL(dashURL); err != nil {
+				return err
+			}
 			app.Print(map[string]any{"url": dashURL}, func(w io.Writer) {
 				fmt.Fprintln(w, dashURL)
 			})
 			if !dashNoOpen {
-				openBrowserIfAvailable(dashURL)
+				return openBrowserIfAvailable(dashURL)
 			}
 			return nil
 		},
@@ -217,9 +225,54 @@ func canOpenBrowser() bool {
 	}
 }
 
-func openBrowserIfAvailable(targetURL string) {
+// validateBrowserURL accepts only a plain http(s) URL with a host, no credentials and no
+// whitespace or control characters, and never an option-looking string: the value is passed as an
+// argument to xdg-open / open / rundll32 (M1-R-012).
+func validateBrowserURL(targetURL string) error {
+	if strings.TrimSpace(targetURL) != targetURL || targetURL == "" {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q", redactURL(targetURL))
+	}
+	if strings.HasPrefix(targetURL, "-") {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q starts with a dash", redactURL(targetURL))
+	}
+	for _, r := range targetURL {
+		if r <= 0x20 || r == 0x7f {
+			return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q contains whitespace or control characters",
+				redactURL(targetURL))
+		}
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q: %v", redactURL(targetURL), err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q must be http or https", redactURL(targetURL))
+	}
+	if u.Host == "" {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q has no host", redactURL(targetURL))
+	}
+	if u.User != nil {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "not a browser URL: %q must not contain credentials", redactURL(targetURL))
+	}
+	return nil
+}
+
+// redactURL bounds how much of an untrusted URL is echoed back in an error.
+func redactURL(s string) string {
+	if len(s) <= 120 {
+		return s
+	}
+	return s[:117] + "..."
+}
+
+// openBrowserIfAvailable opens targetURL in the desktop browser when this environment has one. It
+// never opens anything it cannot describe as an http(s) URL, and a failure to launch is not fatal.
+func openBrowserIfAvailable(targetURL string) error {
+	if err := validateBrowserURL(targetURL); err != nil {
+		return err
+	}
 	if !canOpenBrowser() {
-		return
+		return nil
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -231,4 +284,5 @@ func openBrowserIfAvailable(targetURL string) {
 		cmd = exec.Command("xdg-open", targetURL)
 	}
 	_ = cmd.Start()
+	return nil
 }

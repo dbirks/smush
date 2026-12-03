@@ -86,8 +86,9 @@ func LoadServer(p Paths) (Server, error) {
 	return cfg, nil
 }
 
-// Validate reports configuration that would expose a cleartext control API beyond the loopback interface.
-// Empty listen addresses fall back to the defaults, so a partially filled Server validates like the loaded one.
+// Validate reports configuration that would expose a cleartext control or preview API beyond the
+// loopback interface. Empty listen addresses fall back to the defaults, so a partially filled Server
+// validates like the loaded one.
 func (s Server) Validate() error {
 	listen := s.Listen
 	if listen == "" {
@@ -105,7 +106,8 @@ func (s Server) Validate() error {
 	if err != nil {
 		return err
 	}
-	if _, _, err := splitHostPort("preview_listen", preview); err != nil {
+	previewHost, _, err := splitHostPort("preview_listen", preview)
+	if err != nil {
 		return err
 	}
 	if (s.TLSCert == "") != (s.TLSKey == "") {
@@ -117,6 +119,14 @@ func (s Server) Validate() error {
 		return fmt.Errorf("config: listen address %s is not loopback and TLS is not configured; "+
 			"set tls_cert and tls_key (devices require TLS, see S-01), or dev_insecure_http = true for development only",
 			listen)
+	}
+	// The preview origin serves sandboxed app content on its own port and is reachable from
+	// devices too, so it gets the same rule (M1-R-010): a non-loopback cleartext preview bind
+	// is only allowed with TLS or the explicit development opt-in.
+	if !loopbackHost(previewHost) && !tls && !s.DevInsecureHTTP {
+		return fmt.Errorf("config: preview_listen address %s is not loopback and TLS is not configured; "+
+			"set tls_cert and tls_key (devices require TLS, see S-01), or dev_insecure_http = true for development only",
+			preview)
 	}
 	if s.PublicURL != "" {
 		u, err := url.Parse(s.PublicURL)

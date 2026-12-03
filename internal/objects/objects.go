@@ -1,9 +1,14 @@
 // Package objects is the content-addressed object store (sha256:<hex>) behind the
 // objects table (docs/ARCHITECTURE.md §5, SMUSH_IMPLEMENTATION_SPEC.md §6).
 //
-// Content is written to a temp file, fsynced and atomically renamed into the
-// sha256/<first-two-hex>/<hex> bucket before its row is committed, so a crash can
-// only leave an unreferenced file (reclaimed by GC) and never a half-written object.
+// Put writes content to a temp file and fsyncs it, then *claims* the objects row and
+// only then renames the temp file into sha256/<first-two-hex>/<hex> (M1-R-007). The
+// claim happens first so that GC, which unlinks inside the same write transaction that
+// deletes the row, can never remove a file under a Put that already published it: any
+// Put that returns success has verified the file is present afterwards, and a crash in
+// between leaves at most a row whose file is missing, which GC reclaims (and a later
+// Put re-adopts). A crash before the rename leaves an unreferenced file, never a
+// half-written object.
 package objects
 
 import (
@@ -19,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
@@ -42,8 +48,30 @@ type Store struct {
 	db  *sql.DB
 	now func() time.Time
 
+	// locks serialises publish/delete per object hash inside this process (M1-R-007).
+	// It is only an optimisation and a same-timestamp guard: cross-process safety comes
+	// from claiming the row before publishing plus GC's re-check inside its write
+	// transaction.
+	locks [hashLockShards]sync.Mutex
+
 	// MaxObjectBytes is the largest object Put accepts.
 	MaxObjectBytes int64
+}
+
+// hashLockShards is the number of per-hash publish mutexes; a power of two.
+const hashLockShards = 256
+
+// lockHash takes the per-hash publish mutex and returns its release function. Lock
+// order is always hash mutex first, database write transaction second, so Put and GC can
+// never deadlock against each other.
+func (s *Store) lockHash(hash string) func() {
+	var h uint32 = 2166136261
+	for i := 0; i < len(hash); i++ {
+		h = (h ^ uint32(hash[i])) * 16777619
+	}
+	mu := &s.locks[h%hashLockShards]
+	mu.Lock()
+	return mu.Unlock
 }
 
 // New prepares dir (mode 0700) with its sha256/ and tmp/ buckets and returns a store.
@@ -92,8 +120,10 @@ func (s *Store) Path(hash string) string {
 }
 
 // Put streams r into the store and upserts its row. Writing is idempotent: an
-// object that already exists is not rewritten. Exceeding MaxObjectBytes returns a
-// QUOTA problem and leaves no state behind.
+// object that already exists is not rewritten, only re-claimed (its grace window is
+// refreshed). Exceeding MaxObjectBytes returns a QUOTA problem and leaves no state
+// behind. A successful Put always leaves an openable file: if the object disappears
+// mid-publish Put fails with UNAVAILABLE and the caller retries.
 func (s *Store) Put(ctx context.Context, r io.Reader, mediaType string) (string, int64, error) {
 	if r == nil {
 		return "", 0, httpx.Errorf(httpx.CodeInvalidArgument, "objects: nil reader")
@@ -113,12 +143,9 @@ func (s *Store) Put(ctx context.Context, r io.Reader, mediaType string) (string,
 		return "", 0, fmt.Errorf("objects: temp file: %w", err)
 	}
 	tmpPath := f.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	// The temp file is removed on every failure path; after a successful rename the path
+	// is simply gone, so the Remove is a harmless no-op.
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	hasher := sha256.New()
 	buf := make([]byte, 32<<10)
@@ -165,34 +192,106 @@ func (s *Store) Put(ctx context.Context, r io.Reader, mediaType string) (string,
 	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
 		return "", 0, fmt.Errorf("objects: mkdir bucket: %w", err)
 	}
-	switch _, err := os.Stat(final); {
-	case err == nil:
-		// Already published (by us earlier or by a racing writer): keep the existing file.
-	case errors.Is(err, os.ErrNotExist):
-		if rerr := os.Rename(tmpPath, final); rerr != nil {
-			// Lost a publish race: the other object is byte-identical.
-			if _, serr := os.Stat(final); serr != nil {
-				return "", 0, fmt.Errorf("objects: rename: %w", rerr)
-			}
-		} else {
-			renamed = true
-		}
-		if err := syncDir(filepath.Dir(final)); err != nil {
-			return "", 0, err
-		}
-	default:
-		return "", 0, fmt.Errorf("objects: stat %s: %w", final, err)
-	}
 
-	// Commit the reference after the bytes are durable; a crash here leaves an orphan file, not a dangling row.
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO objects (hash, size, media_type, refcount, created_at, last_ref_at)
-		 VALUES (?, ?, ?, 0, ?, NULL) ON CONFLICT(hash) DO NOTHING`,
-		hash, size, media, formatTime(s.now()))
+	unlock := s.lockHash(hash)
+	defer unlock()
+
+	// Claim the row before publishing (M1-R-007): GC only unlinks a file inside the
+	// transaction that deletes the row, and it re-checks the timestamps it saw in its
+	// pass, so a fresh claim makes this object invisible to that pass.
+	claimedAt, inserted, err := s.claim(ctx, hash, size, media)
 	if err != nil {
-		return "", 0, fmt.Errorf("objects: insert row: %w", err)
+		return "", 0, err
+	}
+	if err := s.publish(tmpPath, final); err != nil {
+		if inserted {
+			s.dropClaim(ctx, hash, claimedAt)
+		}
+		return "", 0, err
 	}
 	return hash, size, nil
+}
+
+// claim inserts the objects row, or refreshes the grace window of an existing one. It reports the
+// created_at it wrote and whether it inserted the row (only then may the caller remove the row again
+// after a failed publish).
+//
+// The INSERT/UPDATE pair is not one statement, so a GC pass in another process can delete the row in
+// between (it held no references and was past grace). That must not leave the object published with
+// no row at all, so claim loops: an UPDATE that matched nothing means "the row is gone again", and we
+// insert it once more.
+func (s *Store) claim(ctx context.Context, hash string, size int64, media string) (string, bool, error) {
+	now := formatTime(s.now())
+	for attempt := 0; attempt < 4; attempt++ {
+		res, err := s.db.ExecContext(ctx,
+			`INSERT INTO objects (hash, size, media_type, refcount, created_at, last_ref_at)
+			 VALUES (?, ?, ?, 0, ?, NULL) ON CONFLICT(hash) DO NOTHING`,
+			hash, size, media, now)
+		if err != nil {
+			return "", false, fmt.Errorf("objects: insert row: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return "", false, fmt.Errorf("objects: insert row: %w", err)
+		}
+		if n > 0 {
+			return now, true, nil
+		}
+		// The row already exists (maybe referenced): refresh its grace window, keep refcount.
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE objects SET size = ?, media_type = ?, created_at = ?, last_ref_at = NULL WHERE hash = ?`,
+			size, media, now, hash)
+		if err != nil {
+			return "", false, fmt.Errorf("objects: refresh row: %w", err)
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return "", false, fmt.Errorf("objects: refresh row: %w", err)
+		}
+		if n > 0 {
+			return now, false, nil
+		}
+	}
+	return "", false, fmt.Errorf("objects: claim row for %s: lost it to GC repeatedly", hash)
+}
+
+// dropClaim removes a row Put inserted but could not publish content for. A row that got
+// referenced in the meantime is left alone.
+func (s *Store) dropClaim(ctx context.Context, hash, claimedAt string) {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM objects WHERE hash = ? AND refcount = 0 AND created_at = ?`,
+		hash, claimedAt)
+}
+
+// publish renames tmpPath to final and verifies the file is there afterwards, retrying
+// the rename once. It returns an error rather than leaving a row without content.
+func (s *Store) publish(tmpPath, final string) error {
+	for {
+		fi, err := os.Stat(final)
+		switch {
+		case err == nil && fi.Mode().IsRegular():
+			// Already published (by us earlier or by a byte-identical racing writer).
+			return nil
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("objects: stat %s: %w", final, err)
+		}
+		if _, terr := os.Stat(tmpPath); terr != nil {
+			// Our copy was renamed and the object unlinked anyway: refuse to report an
+			// object that cannot be opened.
+			return httpx.Errorf(httpx.CodeUnavailable,
+				"object was collected while publishing; retry the upload")
+		}
+		if rerr := os.Rename(tmpPath, final); rerr != nil {
+			if _, serr := os.Stat(final); serr != nil {
+				return fmt.Errorf("objects: rename: %w", rerr)
+			}
+			return nil // lost a publish race: the other object is byte-identical
+		}
+		if err := syncDir(filepath.Dir(final)); err != nil {
+			return err
+		}
+		// Loop: re-stat after the rename so a removal between rename and verification is
+		// caught instead of reported as success.
+	}
 }
 
 // PutBytes stores b and returns its hash.

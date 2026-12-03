@@ -22,13 +22,17 @@ const ProtocolVersion = 1
 // timeLayout is the DB time format: RFC 3339 UTC, second precision, 'Z' suffix.
 const timeLayout = "2006-01-02T15:04:05Z"
 
-// dsn builds the driver data source name for path with the required pragmas (S-02): WAL, foreign keys,
-// busy timeout and durable-enough synchronous mode. Pragmas given in the DSN are applied to every new
-// connection in the pool, which per-connection EXEC cannot guarantee.
+// dsn builds the driver data source name for path with the required pragmas (S-02): busy timeout,
+// WAL, foreign keys and durable-enough synchronous mode. Pragmas given in the DSN are applied to every
+// new connection in the pool, which per-connection EXEC cannot guarantee.
+//
+// Order matters: busy_timeout must be the first pragma, because the WAL switch reports SQLITE_BUSY
+// immediately when another connection already holds the write lock - which is exactly what happens
+// when two processes open the same database at the same time and one of them is mid-migration.
 func dsn(path string) string {
-	const pragmas = "?_pragma=journal_mode(WAL)" +
+	const pragmas = "?_pragma=busy_timeout(5000)" +
+		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=foreign_keys(1)" +
-		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=synchronous(NORMAL)"
 	return "file:" + escapePath(path) + pragmas
 }
@@ -98,7 +102,9 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(4)
-	if err := db.PingContext(ctx); err != nil {
+	// The first connection applies the WAL switch, which is not covered by the busy handler when a
+	// second process is mid-migration, so the ping itself is retried (M1-R-016).
+	if err := pingBusy(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect sqlite %s: %w", path, err)
 	}
@@ -111,12 +117,31 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// pingBusy pings the pool, backing off while the database file is locked by another process. Once
+// the first connection is established the DSN busy timeout covers later contention.
+func pingBusy(ctx context.Context, db *sql.DB) error {
+	var last error
+	for attempt := 0; attempt < 20; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if last = db.PingContext(ctx); last == nil || !isBusy(last) {
+			return last
+		}
+		if err := sleepCtx(ctx, attempt); err != nil {
+			return err
+		}
+	}
+	return last
+}
+
 // Tx runs fn inside a transaction, committing when it returns nil. It rolls back on error and on panic
-// (the panic is re-raised).
+// (the panic is re-raised). Errors go through MapError, so a raw SQLite constraint failure leaves here
+// as an *httpx.Problem with a client-meaningful code (M1-R-016).
 func Tx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) (err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: begin: %w", err)
+		return MapError(fmt.Errorf("store: begin: %w", err))
 	}
 	done := false
 	defer func() {
@@ -129,10 +154,10 @@ func Tx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) (err error) 
 		}
 	}()
 	if err := fn(tx); err != nil {
-		return err
+		return MapError(err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit: %w", err)
+		return MapError(fmt.Errorf("store: commit: %w", err))
 	}
 	done = true
 	return nil
@@ -155,7 +180,7 @@ func EnsureServer(ctx context.Context, db *sql.DB, now time.Time) (string, error
 			const q = `INSERT INTO servers (id, protocol_version, created_at)
 			        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers)`
 			if _, err := tx.ExecContext(ctx, q, id, ProtocolVersion, FormatTime(now)); err != nil {
-				return fmt.Errorf("store: insert server: %w", err)
+				return MapError(fmt.Errorf("store: insert server: %w", err))
 			}
 			// A concurrent writer may have inserted its row first; keep the first row.
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id); err != nil {
