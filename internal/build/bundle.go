@@ -1,6 +1,7 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -155,17 +156,19 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 	}
 
 	// Import policy post-checks on the metafile (B-02 / PKG-04).
-	for path, in := range mf.Inputs {
+	for _, in := range mf.Inputs {
 		for _, imp := range in.Imports {
 			if imp.Kind == "dynamic-import" {
 				return nil, dynamicImportDiagnostic()
 			}
 		}
-		_ = path
 	}
-	// Every non-virtual input must resolve to a real file inside the project
-	// directory: relative `../` imports and symlinks pointing out of the project
-	// are rejected here even though esbuild happily resolved them (M1-R-003).
+	// Every input must resolve to a real file inside the project directory (or
+	// the authorized SDK kit directory inside it): relative `../` imports and
+	// symlinks pointing out of the project are rejected here even though esbuild
+	// happily resolved them (M1-R-003, M2-001). The metafile lists every file the
+	// build read, so this also covers imports that are transitive through a
+	// dependency and node_modules packages that resolve outside the project.
 	if diags := inputEscapeCheck(p.Dir, sourcefile, mf); len(diags) > 0 {
 		return nil, problem(httpx.CodeInvalidArgument,
 			fmt.Sprintf("import policy: %s", diags[0].Text),
@@ -176,10 +179,15 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 			return nil, dynamicImportDiagnostic()
 		}
 	}
-	if diags := lockfileCheck(p.Dir, mf); len(diags) > 0 {
+	if diags := lockedPackageCheck(p.Dir, mf); len(diags) > 0 {
 		return nil, problem(httpx.CodeInvalidArgument,
 			fmt.Sprintf("dependency policy: %s", diags[0].Text),
 			map[string]any{"diagnostics": diags})
+	}
+	// Optional content verification: no-op unless SMUSH_BUILD_FROZEN_INSTALL=1
+	// (M2-002; the identity check above is what always runs).
+	if err := VerifyFrozenInstallWithOptions(ctx, p.Dir, FrozenInstallOptions{}); err != nil {
+		return nil, err
 	}
 
 	warnings := diagnosticsFromMessages(res.Warnings, p.Dir, "warning")
@@ -204,6 +212,14 @@ func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string
 		return nil, problem(httpx.CodeQuota,
 			fmt.Sprintf("bundle is %d bytes, over the %d byte limit for target %s", len(bundleBytes), limit, o.Target),
 			map[string]any{"field": "target", "limit": limit, "bytes": len(bundleBytes)})
+	}
+
+	// Defense in depth for SDK-01: @smush/testing is rejected at resolve time,
+	// but a bundle that carries its marker by any other route (or a test helper
+	// that inlines the same fake-bridge code) never ships. The check runs on the
+	// finished bytes, so minification cannot hide the marker.
+	if bytes.Contains(bundleBytes, []byte(testingMarker)) {
+		return nil, testingMarkerProblem()
 	}
 
 	inputs := make([]Input, 0, len(mf.Inputs))
@@ -263,53 +279,14 @@ func packageOfInput(path string) string {
 
 func isNodeModulesInput(path string) bool { return strings.Contains(path, "node_modules/") }
 
-// lockfileCheck rejects node_modules inputs whose package is not in pnpm-lock.yaml.
-func lockfileCheck(dir string, mf *metafile) []Diagnostic {
-	pkgs := map[string]bool{}
-	for path := range mf.Inputs {
-		if isNodeModulesInput(path) {
-			pkgs[packageOfInput(path)] = true
-		}
-	}
-	if len(pkgs) == 0 {
-		return nil
-	}
-	allowed, err := lockfilePackages(dir)
-	if err != nil {
-		return []Diagnostic{{File: "pnpm-lock.yaml", Text: err.Error(), Kind: "error"}}
-	}
-	var diags []Diagnostic
-	names := make([]string, 0, len(pkgs))
-	for p := range pkgs {
-		names = append(names, p)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if !allowed[name] {
-			diags = append(diags, Diagnostic{
-				File: "pnpm-lock.yaml",
-				Text: fmt.Sprintf("package %s is not in pnpm-lock.yaml; run smush deps install to prepare dependencies", name),
-				Kind: "error",
-			})
-		}
-	}
-	return diags
-}
-
-// lockfilePackages parses pnpm-lock.yaml for the set of package names it lists
-// in its packages:/snapshots: sections (section-aware; PKG-04).
-func lockfilePackages(dir string) (map[string]bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml"))
-	if err != nil {
-		return nil, fmt.Errorf("pnpm-lock.yaml not found; run smush deps install before building")
-	}
-	return parsePnpmLock(data).packageNames(), nil
-}
-
 // inputEscapeCheck rejects metafile inputs that live outside the project
-// directory, following symlinks (M1-R-003). Messages only ever name the
-// project-relative form of the path, never an absolute server path.
+// directory, following symlinks (M1-R-003, M2-001). It is the second
+// containment layer: it judges every file the build actually read, including
+// bare-specifier node_modules resolutions and transitive imports from inside a
+// dependency. Messages only ever name the project-relative form of the path,
+// never an absolute server path.
 func inputEscapeCheck(dir, sourcefile string, mf *metafile) []Diagnostic {
+	roots := authorizedRoots(dir)
 	var diags []Diagnostic
 	seen := map[string]bool{}
 	paths := make([]string, 0, len(mf.Inputs))
@@ -325,38 +302,14 @@ func inputEscapeCheck(dir, sourcefile string, mf *metafile) []Diagnostic {
 		if !filepath.IsAbs(abs) {
 			abs = filepath.Join(dir, abs)
 		}
-		rel := filepath.ToSlash(path)
-		if r, err := filepath.Rel(dir, abs); err == nil {
-			rel = filepath.ToSlash(r)
-		}
-		if seen[rel] {
+		_, rel, err := checkInputReal(roots, abs)
+		if err == nil || seen[rel] {
 			continue
 		}
-		real, err := filepath.EvalSymlinks(abs)
-		if err != nil {
-			seen[rel] = true
-			diags = append(diags, Diagnostic{File: rel, Kind: "error",
-				Text: fmt.Sprintf("input %s cannot be resolved inside the project directory", rel)})
-			continue
-		}
-		if !inside(dir, real) {
-			seen[rel] = true
-			diags = append(diags, Diagnostic{File: rel, Kind: "error",
-				Text: fmt.Sprintf("%s resolves outside the project directory; imports must stay inside the project", rel)})
-		}
+		seen[rel] = true
+		diags = append(diags, Diagnostic{File: rel, Kind: "error", Text: err.Error()})
 	}
 	return diags
-}
-
-func lastAtSep(key string) int {
-	// "@scope/name@1.0.0" -> index of the second '@'; "name@1.0.0" -> first '@'.
-	if strings.HasPrefix(key, "@") {
-		if i := strings.LastIndexByte(key, '@'); i > 0 {
-			return i
-		}
-		return -1
-	}
-	return strings.IndexByte(key, '@')
 }
 
 // evalWarnings warns about eval/new Function in project (non node_modules) sources.
