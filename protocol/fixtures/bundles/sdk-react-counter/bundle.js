@@ -11442,6 +11442,9 @@
               "format": "uuid",
               "type": "string"
             },
+            "config": {
+              "$ref": "#/$defs/AppConfig"
+            },
             "deployment": {
               "$ref": "#/$defs/Deployment"
             },
@@ -11473,6 +11476,35 @@
             "deployment",
             "release",
             "objects"
+          ],
+          "type": "object"
+        },
+        "AppConfig": {
+          "additionalProperties": false,
+          "description": "Effective per-install configuration for this device (CFG-01): the exact `config.get` result, validated against the release manifest's configSchema. Optional: absent when the release declares no configSchema. Devices persist the last received value per app and serve `config.get` from it offline; a value that fails validation against the active release's schema is ignored and the previous compatible one stays in use.",
+          "properties": {
+            "aliases": {
+              "additionalProperties": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "maxProperties": 32,
+              "type": "object"
+            },
+            "values": {
+              "maxProperties": 128,
+              "type": "object"
+            },
+            "version": {
+              "description": "appconfig version that produced these values; 0 = schema defaults only",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "values",
+            "aliases"
           ],
           "type": "object"
         },
@@ -11603,7 +11635,7 @@
         },
         "configVersion": {
           "const": 0,
-          "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
+          "description": "Deprecated: always 0. Per-app config travels in apps[].config (CFG-01)."
         },
         "grants": {
           "description": "Live capability grants for this device (P-01, SEC-03). Clients apply them as the only source of grants: absent = denied.",

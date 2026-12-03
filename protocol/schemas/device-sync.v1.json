@@ -86,7 +86,7 @@
     },
     "configVersion": {
       "const": 0,
-      "description": "Reserved for per-device app config (CFG-01); always 0 in V1"
+      "description": "Deprecated: always 0. Per-app config travels in apps[].config (CFG-01)."
     },
     "trustRotations": {
       "type": "array",
@@ -269,6 +269,38 @@
           "description": "Exactly the objects GET /objects/{hash} will serve for this release (B-04)",
           "items": {
             "$ref": "#/$defs/Object"
+          }
+        },
+        "config": {
+          "$ref": "#/$defs/AppConfig"
+        }
+      }
+    },
+    "AppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Effective per-install configuration for this device (CFG-01): the exact `config.get` result, validated against the release manifest's configSchema. Optional: absent when the release declares no configSchema. Devices persist the last received value per app and serve `config.get` from it offline; a value that fails validation against the active release's schema is ignored and the previous compatible one stays in use.",
+      "required": [
+        "version",
+        "values",
+        "aliases"
+      ],
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "appconfig version that produced these values; 0 = schema defaults only"
+        },
+        "values": {
+          "type": "object",
+          "maxProperties": 128
+        },
+        "aliases": {
+          "type": "object",
+          "maxProperties": 32,
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
           }
         }
       }

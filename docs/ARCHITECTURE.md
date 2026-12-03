@@ -227,6 +227,16 @@ chronological `trustRotations` in the device-sync v1 schema. Grant `appId` is
 `apps.id` (the UUID), and rotation `statement` is a string containing the exact
 canonical UTF-8 bytes signed by the previous key.
 
+Per-install config (CFG-01, AC-28): each `apps[]` entry carries `config` =
+`{version, values, aliases}` — exactly the `config.get` result, computed by
+`appconfig.Effective(app, device, manifest.configSchema)` — and omits it when the release
+declares no `configSchema`. Hosts persist the last received config per app (with the release
+journal / app metadata) and answer `config.get` from that cache, so it works offline. On
+receipt the host validates `values` against the active release's schema; an invalid or
+incompatible value is ignored and the previous compatible config stays in use. Every
+appconfig `Set` and `Rollback` writes an `internal/audit` record. Top-level `configVersion`
+is deprecated and stays 0.
+
 ### Outbox replay contract
 
 Replay targets are `POST /api/v1/providers/{alias}/chat?app=<apps.id>` and
