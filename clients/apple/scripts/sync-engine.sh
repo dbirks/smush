@@ -28,8 +28,14 @@ cp "$QJS_SRC/quickjs.h" "$CQUICKJS_DIR/quickjs.h"
 if [ -f "$QJS_SRC/quickjs-libc.h" ]; then
   cp "$QJS_SRC/quickjs-libc.h" "$CQUICKJS_DIR/quickjs-libc.h"
 fi
-cp "$SHIM_SRC/smush_engine.c" "$CQUICKJS_DIR/smush_engine.c"
-cp "$SHIM_SRC/smush_engine.h" "$CQUICKJS_INC/smush_engine.h"
+# All shim translation units and private headers; the public API header goes to include/.
+for f in "$SHIM_SRC"/*.c; do cp "$f" "$CQUICKJS_DIR/"; done
+for f in "$SHIM_SRC"/*.h; do
+  case "$(basename "$f")" in
+    smush_engine.h|smush_engine_extra.h) cp "$f" "$CQUICKJS_INC/" ;;
+    *) cp "$f" "$CQUICKJS_DIR/" ;;
+  esac
+done
 
 rm -rf "$FIXTURES_DST"
 mkdir -p "$FIXTURES_DST"
