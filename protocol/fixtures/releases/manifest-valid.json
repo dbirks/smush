@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "appId": "com.example.idea-inbox",
+  "appUuid": "0a1b2c3d-0e0f-4111-8111-0d1e2f304152",
+  "displayName": "Idea Inbox",
+  "generation": 12,
+  "parentGeneration": 11,
+  "runtimeRange": "\u003e=1.0.0 \u003c2.0.0",
+  "sdkVersion": "1.0.0",
+  "uiProtocolVersion": 1,
+  "targets": [
+    "android",
+    "ios",
+    "preview",
+    "watchos"
+  ],
+  "entryKind": "react",
+  "entryObject": "sha256:72c2a89090e3b3f9287bfe1ed8963af9bccf82410a805bca6bf153554233b06d",
+  "entryBytes": 102400,
+  "assets": [
+    {
+      "path": "data/seed-notes.json",
+      "hash": "sha256:5123f9598ee4a588d66733764e23fe85d5672a43d0585cadd72038a5765c5533",
+      "bytes": 3072
+    },
+    {
+      "path": "icon.png",
+      "hash": "sha256:05f64cbae8824f2b839081ff63410b5208b0e8ee413d4385e4890590fc53186a",
+      "bytes": 2048
+    }
+  ],
+  "requestedCapabilities": [
+    "storage.local",
+    "voice.dictate"
+  ],
+  "storageSchemaVersion": 1,
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "weekly": {
+        "type": "boolean"
+      }
+    }
+  },
+  "backend": {
+    "kind": "wasm-js",
+    "object": "sha256:1e95434155e6cab4766aefbd61a785680e197b7bb66ae790adff97128b50234e"
+  },
+  "sourceObject": "sha256:3a56dc75101361966a9fb280a20f930243fa240c5e4b0792a0a17fe10e9b231a",
+  "createdAt": "2026-12-03T00:00:00Z"
+}

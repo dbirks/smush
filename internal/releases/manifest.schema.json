@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smush.local/schemas/manifest.v1.json",
+  "title": "ReleaseManifest",
+  "description": "Unsigned release manifest (B-03). Signed form = RFC 8785 canonical bytes of this object + detached Ed25519 signature.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "appId", "appUuid", "generation", "runtimeRange", "sdkVersion", "uiProtocolVersion",
+               "targets", "entryKind", "entryObject", "entryBytes", "assets", "requestedCapabilities", "storageSchemaVersion", "createdAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "appId": { "type": "string", "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$", "maxLength": 128 },
+    "appUuid": { "type": "string", "format": "uuid" },
+    "displayName": { "type": "string", "maxLength": 64 },
+    "generation": { "type": "integer", "minimum": 1 },
+    "parentGeneration": { "type": ["integer", "null"], "minimum": 1 },
+    "runtimeRange": { "type": "string", "maxLength": 64 },
+    "sdkVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "uiProtocolVersion": { "const": 1 },
+    "targets": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["watchos", "ios", "android", "preview"] } },
+    "entryKind": { "enum": ["script", "react"] },
+    "entryObject": { "$ref": "#/$defs/Hash" },
+    "entryBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+    "assets": {
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["path", "hash", "bytes"],
+        "properties": {
+          "path": { "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$", "maxLength": 128 },
+          "hash": { "$ref": "#/$defs/Hash" },
+          "bytes": { "type": "integer", "minimum": 0, "maximum": 10485760 }
+        }
+      }
+    },
+    "requestedCapabilities": { "type": "array", "uniqueItems": true, "maxItems": 64, "items": { "type": "string", "pattern": "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$" } },
+    "storageSchemaVersion": { "type": "integer", "minimum": 0 },
+    "configSchema": { "type": ["object", "null"], "description": "CFG-01 config schema (JSON Schema subset) or null" },
+    "backend": {
+      "type": ["object", "null"], "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["none", "external", "wasm-js", "oci"] },
+        "object": { "$ref": "#/$defs/Hash" },
+        "image": { "type": "string", "maxLength": 256, "description": "OCI image pinned by digest" }
+      }
+    },
+    "sourceObject": { "$ref": "#/$defs/Hash" },
+    "createdAt": { "type": "string", "format": "date-time" }
+  },
+  "$defs": {
+    "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+  }
+}
