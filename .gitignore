@@ -31,3 +31,4 @@ clients/apple/.build/
 .env.*
 # per-worker scratch
 .work-*/
+engines/quickjs/src/

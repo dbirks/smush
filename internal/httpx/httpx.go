@@ -133,7 +133,9 @@ const (
 )
 
 // WithActor returns ctx carrying actor.
-func WithActor(ctx context.Context, a *Actor) context.Context { return context.WithValue(ctx, actorKey, a) }
+func WithActor(ctx context.Context, a *Actor) context.Context {
+	return context.WithValue(ctx, actorKey, a)
+}
 
 // ActorFrom returns the request actor (never nil; anonymous when unset).
 func ActorFrom(ctx context.Context) *Actor {
@@ -187,9 +189,9 @@ type Route struct {
 
 // Deps carries shared dependencies into every package's Routes().
 type Deps struct {
-	DB     *sql.DB
-	Log    *slog.Logger
-	Now    func() time.Time
+	DB      *sql.DB
+	Log     *slog.Logger
+	Now     func() time.Time
 	DataDir string
 	// Services is a late-bound registry so packages can find each other's services without import cycles
 	// in the api wiring; domain packages should prefer explicit constructor arguments.
