@@ -78,6 +78,7 @@ func runRoute(t *testing.T, routes []httpx.Route, pattern, alias, target string,
 			t.Fatal("route has no handler")
 		}
 		req := httptest.NewRequest(rt.Method, target, body)
+		req.Header.Set("Idempotency-Key", "test-key")
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/idempotency"
 	"github.com/dbirks/smush/internal/permissions"
 )
 
@@ -83,15 +84,17 @@ func Routes(reg *Registry, s *Service, deps ...RouteDeps) []httpx.Route {
 			if e := d.authorizeCall(r, methodChat); e != nil {
 				return e
 			}
-			var req ChatRequest
-			if e := httpx.DecodeJSON(r, &req); e != nil {
-				return e
-			}
-			v, e := s.Chat(r.Context(), r.PathValue("alias"), req)
-			if e != nil {
-				return e
-			}
-			return httpx.WriteJSON(w, 200, v)
+			return idempotency.Execute(reg.db, reg.now, w, r, r.URL.Path+"?app="+r.URL.Query().Get("app"), func(w http.ResponseWriter, r *http.Request) error {
+				var req ChatRequest
+				if e := httpx.DecodeJSON(r, &req); e != nil {
+					return e
+				}
+				v, e := s.Chat(r.Context(), r.PathValue("alias"), req)
+				if e != nil {
+					return e
+				}
+				return httpx.WriteJSON(w, 200, v)
+			})
 		}},
 		{Method: "POST", Pattern: "/providers/{alias}/transcribe", Auth: httpx.AuthAny, Scope: "dev", MaxBody: 11 << 20, Handler: func(w http.ResponseWriter, r *http.Request) error {
 			if e := d.authorizeCall(r, methodTranscribe); e != nil {

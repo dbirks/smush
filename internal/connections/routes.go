@@ -7,6 +7,7 @@ import (
 	"github.com/dbirks/smush/internal/permissions"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/idempotency"
 )
 
 // Routes returns the connection endpoints. Admin scope "admin" manages the registry; devices and
@@ -116,16 +117,18 @@ func (h *handlers) request(w http.ResponseWriter, r *http.Request) error {
 			return httpx.Errorf(httpx.CodeDenied, "connection capability denied")
 		}
 	}
-	var req Request
-	if err := httpx.DecodeJSON(r, &req); err != nil {
-		return err
-	}
-	// The path is authoritative for the app and alias; body fields cannot override them.
-	resp, err := h.broker.Do(r.Context(), appID, r.PathValue("alias"), req)
-	if err != nil {
-		return err
-	}
-	return httpx.WriteJSON(w, http.StatusOK, resp)
+	return idempotency.Execute(h.reg.db, h.reg.now, w, r, r.URL.Path, func(w http.ResponseWriter, r *http.Request) error {
+		var req Request
+		if err := httpx.DecodeJSON(r, &req); err != nil {
+			return err
+		}
+		// The path is authoritative for the app and alias; body fields cannot override them.
+		resp, err := h.broker.Do(r.Context(), appID, r.PathValue("alias"), req)
+		if err != nil {
+			return err
+		}
+		return httpx.WriteJSON(w, http.StatusOK, resp)
+	})
 }
 
 // requireApp checks that the actor may act for appID: devices are bound to their own app record by

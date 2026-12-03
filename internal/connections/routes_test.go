@@ -17,7 +17,9 @@ import (
 )
 
 func TestRoutesAdminAndDeviceFlow(t *testing.T) {
+	calls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
 		w.Header().Set("Content-Type", "application/json")
 		if got := r.Header.Get("Authorization"); got != "Bearer route-token" {
 			t.Errorf("upstream Authorization = %q", got)
@@ -96,6 +98,7 @@ func TestRoutesAdminAndDeviceFlow(t *testing.T) {
 	reqBody := `{"method":"GET","path":"/api/ping"}`
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/apps/app-1/connections/up/request", strings.NewReader(reqBody))
+	req.Header.Set("Idempotency-Key", "test-key")
 	req.SetPathValue("id", "app-1")
 	req.SetPathValue("alias", "up")
 	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorDevice, ID: "dev-1", AppIDs: []string{"app-1"}}))
@@ -114,6 +117,25 @@ func TestRoutesAdminAndDeviceFlow(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "route-token") {
 		t.Fatalf("response echoed the secret: %s", rec.Body.String())
+	}
+
+	first := rec.Body.String()
+	replay := func(body string) (*httptest.ResponseRecorder, error) {
+		req := httptest.NewRequest(http.MethodPost, "/apps/app-1/connections/up/request", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", "test-key")
+		req.SetPathValue("id", "app-1")
+		req.SetPathValue("alias", "up")
+		req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorDevice, ID: "dev-1", AppIDs: []string{"app-1"}}))
+		rec := httptest.NewRecorder()
+		return rec, byKey["POST /apps/{id}/connections/{alias}/request"].Handler(rec, req)
+	}
+	again, err := replay(reqBody)
+	if err != nil || again.Body.String() != first || calls != 1 {
+		t.Fatalf("replay: %v calls %d", err, calls)
+	}
+	_, err = replay(`{"method":"GET","path":"/api/other"}`)
+	if errCode(err) != httpx.CodeConflict || calls != 1 {
+		t.Fatalf("conflict: %v calls %d", err, calls)
 	}
 
 	// A device acting for another app, an admin without the dev scope, and an anonymous caller are
@@ -224,6 +246,7 @@ func TestDeviceGrantIntersection(t *testing.T) {
 			}
 			d := RouteDeps{Authorizer: auth, Deployments: func(context.Context, string, string) (bool, error) { return true, nil }, Requested: func(context.Context, string) ([]string, string, error) { return requested, "ios", nil }}
 			req := httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+			req.Header.Set("Idempotency-Key", "test-key")
 			req.SetPathValue("id", "app-1")
 			req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorDevice, ID: "device"}))
 			// A successful authorization reaches the broker, which is deliberately absent in this test;
@@ -231,7 +254,7 @@ func TestDeviceGrantIntersection(t *testing.T) {
 			if state == "allowed" {
 				req.Body = io.NopCloser(strings.NewReader("{"))
 			}
-			err = (&handlers{deps: d}).request(httptest.NewRecorder(), req)
+			err = (&handlers{deps: d, reg: NewRegistry(db, clock.Now)}).request(httptest.NewRecorder(), req)
 			if state == "allowed" {
 				if errCode(err) != httpx.CodeInvalidArgument {
 					t.Fatalf("allowed: %v", err)

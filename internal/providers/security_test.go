@@ -52,6 +52,7 @@ func TestSecretNeverExposedOnProviderFailure(t *testing.T) {
 	var logs bytes.Buffer
 	s := Service{Reg: reg, Secrets: sensitiveResolver{}, Log: slog.New(slog.NewJSONHandler(&logs, nil)), HTTP: func(Provider) *http.Client { return server.Client() }}
 	req := httptest.NewRequest(http.MethodPost, "/providers/llm/chat?app=app", strings.NewReader(`{"messages":[]}`))
+	req.Header.Set("Idempotency-Key", "test-key")
 	req.SetPathValue("alias", "llm")
 	req = req.WithContext(httpx.WithActor(req.Context(), &httpx.Actor{Kind: httpx.ActorAdmin, Scopes: []string{"dev"}}))
 	w := httptest.NewRecorder()

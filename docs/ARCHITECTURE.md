@@ -223,6 +223,6 @@ canonical UTF-8 bytes signed by the previous key.
 
 Replay targets are `POST /api/v1/providers/{alias}/chat?app=<apps.id>` and
 `POST /api/v1/apps/{id}/connections/{alias}/request`, where `{id}` is the
-`apps.id` UUID. Replays require an `Idempotency-Key` header and must return the
+`apps.id` UUID. Device calls (always, including outbox replays) require an `Idempotency-Key` header (optional for admin callers) and must return the
 stored response for the same key and body within 24 hours without calling the
-upstream again. Server enforcement for these two routes remains outstanding.
+upstream again. Reusing a key with a different body during that period returns `409 CONFLICT`.
