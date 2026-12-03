@@ -35,8 +35,24 @@ class ReleaseVerifierTest {
         cache().recover()
         java.nio.file.Files.writeString(second, "corrupt")
         assertEquals(first, cache().current())
+        assertEquals(first, cache().recover())
+        assertTrue(java.nio.file.Files.readString(root.resolve("journal.json")).contains(first.parent.fileName.toString()))
         java.nio.file.Files.writeString(first.parent.resolve("release.json"), "corrupt")
         assertNull(cache().current())
+        assertNull(cache().recover())
+        assertFalse(java.nio.file.Files.readString(root.resolve("journal.json")).contains(first.parent.fileName.toString()))
+    }
+    @Test fun corruptJournalAndLegacyStateEnterSafeMode() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val root = java.nio.file.Files.createTempDirectory("smush-bad-journal")
+        val verifier = ReleaseVerifier(mapOf("key" to pair.public.encoded.takeLast(32).toByteArray()))
+        java.nio.file.Files.writeString(root.resolve("journal.json"), "{")
+        java.nio.file.Files.writeString(root.resolve("state.json"), "{")
+        assertNull(ReleaseCache(root, verifier).recover())
+        assertNull(ReleaseCache(root, verifier).recover())
+        java.nio.file.Files.list(root).use { paths ->
+            assertEquals(2, paths.filter { it.fileName.toString().startsWith(".quarantine-") }.count().toInt())
+        }
     }
     @Test fun cacheRejectsModifiedAssetsAndTraversal() {
         val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()

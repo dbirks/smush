@@ -14,7 +14,8 @@ object TrustRotations {
         for (item in rotations) {
             val entry = item.jsonObject
             require(entry.keys == setOf("statement", "signature"))
-            val statement = entry.getValue("statement").jsonObject
+            val statementBytes = entry.getValue("statement").jsonPrimitive.content
+            val statement = Json.parseToJsonElement(statementBytes).jsonObject
             require(statement.keys == setOf("type", "newKeyId", "newPublicKey", "previousKeyId", "notBefore"))
             require(statement.getValue("type").jsonPrimitive.content == "smush.key-rotation")
             val previous = statement.getValue("previousKeyId").jsonPrimitive.content
@@ -26,7 +27,7 @@ object TrustRotations {
             val digest = MessageDigest.getInstance("SHA-256").digest(publicKey)
             require(id == Base64.getUrlEncoder().withoutPadding().encodeToString(digest.copyOf(16)))
             require(!Instant.parse(statement.getValue("notBefore").jsonPrimitive.content).isAfter(now))
-            val canonical = JsonObject(statement.toSortedMap()).toString().toByteArray(Charsets.UTF_8)
+            val canonical = statementBytes.toByteArray(Charsets.UTF_8)
             Ed25519Verify(old).verify(Base64.getDecoder().decode(entry.getValue("signature").jsonPrimitive.content), canonical)
             keys[id]?.let { require(it.contentEquals(publicKey)) }
             keys[id] = publicKey

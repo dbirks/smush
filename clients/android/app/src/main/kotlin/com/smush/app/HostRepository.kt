@@ -11,19 +11,37 @@ import kotlinx.serialization.json.*
 /** The trust root is pinned at enrollment, never replaced by the sync response. */
 class HostRepository(private val context: Context, private val renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) {
     companion object {
+        internal fun parseGrants(grants: JsonArray): Map<String, Set<String>> {
+            val allowed = mutableMapOf<String, MutableSet<String>>()
+            val denied = mutableMapOf<String, MutableSet<String>>()
+            grants.forEach { value ->
+                val grant = value.jsonObject
+                val id = grant["appId"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                val capability = grant["capability"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+                when (grant["decision"]?.jsonPrimitive?.contentOrNull) {
+                    "allow" -> if (grant["expiresAt"]?.jsonPrimitive?.contentOrNull == null && grant["deviceId"]?.jsonPrimitive?.contentOrNull == null)
+                        allowed.getOrPut(id) { mutableSetOf() }.add(capability)
+                    "deny" -> denied.getOrPut(id) { mutableSetOf() }.add(capability)
+                }
+            }
+            return allowed.mapValues { (id, capabilities) -> capabilities - denied[id].orEmpty() }
+        }
         @Volatile private var sharedOutbox: Outbox? = null
+        private val generations = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private fun outbox(context: Context): Outbox = sharedOutbox ?: synchronized(this) {
             sharedOutbox ?: Outbox(SqliteOutboxStore(context.applicationContext)).also { sharedOutbox = it }
         }
     }
     private fun pairing(): OutboxPairing {
-        val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject.getValue("credentials").jsonObject
-        return OutboxPairing(saved.getValue("serverId").jsonPrimitive.content, saved.getValue("deviceId").jsonPrimitive.content)
+        val stored = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
+        val saved = stored.getValue("credentials").jsonObject
+        val serverId = saved["pairingServerId"] ?: saved["serverId"] ?: stored["serverId"] ?: stored.getValue("server")
+        return OutboxPairing(serverId.jsonPrimitive.content, saved.getValue("deviceId").jsonPrimitive.content)
     }
-    private fun generation(id: String): Long? = runCatching {
+    private fun generation(id: String): Long? = generations[id] ?: runCatching {
         val release = cache(id, pinnedVerifier()).current() ?: return null
         val signed = Json.decodeFromString<SignedRelease>(release.parent.resolve("release.json").toFile().readText())
-        pinnedVerifier().verify(signed).generation
+        pinnedVerifier().verify(signed).generation.also { generations[id] = it }
     }.getOrNull()
     fun outboxBridge(id: String) = OutboxBridge(outbox(context), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
     private val prefs = context.getSharedPreferences("installed-apps", Context.MODE_PRIVATE)
@@ -41,13 +59,36 @@ class HostRepository(private val context: Context, private val renderCandidate: 
         require(keys.isNotEmpty())
         return ReleaseVerifier(keys)
     }
-    fun installed(): List<Pair<String, String>> = prefs.all.keys.filter { it.endsWith(".name") }.map { it.removeSuffix(".name").let { id -> id to (prefs.getString(it, id) ?: id) } }.sortedBy { it.second }
+    fun installed(): List<Pair<String, String>> {
+        val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return emptyList()
+        val root = context.filesDir.toPath().resolve("releases")
+        if (!java.nio.file.Files.isDirectory(root)) return emptyList()
+        return java.nio.file.Files.list(root).use { dirs ->
+            dirs.iterator().asSequence().filter { java.nio.file.Files.isDirectory(it) }.map { dir ->
+                runCatching {
+                    val metadata = ReleaseCache(dir, verifier).metadata() ?: return@runCatching null
+                    val checked = ReleaseCache(dir, verifier, appId = metadata.first)
+                    if (checked.current() != null) checked.metadata() else null
+                }.getOrNull()
+            }.filterNotNull().toList()
+        }.sortedBy { it.second }
+    }
     fun recoverOnStartup() {
         val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return
         val root = context.filesDir.toPath().resolve("releases")
-        if (java.nio.file.Files.isDirectory(root)) java.nio.file.Files.list(root).use { dirs ->
-            dirs.filter { java.nio.file.Files.isDirectory(it) }.forEach { runCatching { ReleaseCache(it, verifier).recover() } }
+        prefs.all.keys.filter { it.endsWith(".name") }.forEach { key ->
+            val id = key.removeSuffix(".name")
+            runCatching { cache(id, verifier).migrateMetadata(id, prefs.getString(key, id) ?: id) }
         }
+        if (java.nio.file.Files.isDirectory(root)) java.nio.file.Files.list(root).use { dirs ->
+            dirs.filter { java.nio.file.Files.isDirectory(it) }.forEach { dir ->
+                runCatching {
+                    val id = ReleaseCache(dir, verifier).metadata()?.first ?: return@runCatching
+                    ReleaseCache(dir, verifier, appId = id).recover()
+                }
+            }
+        }
+        generations.clear()
     }
     fun bundle(id: String): String? = runCatching { cache(id, pinnedVerifier()).current()?.toFile()?.readText() }.getOrNull()
     fun asset(id: String, path: String): ByteArray? {
@@ -59,6 +100,7 @@ class HostRepository(private val context: Context, private val renderCandidate: 
     fun wipe(id: String) { AppStorage(context, id).use { it.wipe() } }
 
     @Synchronized fun sync() {
+        requireNotNull(renderCandidate) { "Sync requires a candidate renderer" }
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read()) { "Pair a server first" }).jsonObject
         val initial = saved.getValue("credentials").jsonObject
         var tokens = initial
@@ -78,41 +120,43 @@ class HostRepository(private val context: Context, private val renderCandidate: 
         require(keys.isNotEmpty()) { "Enrollment has no pinned trust root" }
         val response = authorized { api.sync(it) }
         require(response.getValue("protocol").jsonPrimitive.int == 1)
-        require(response.getValue("serverId") == initial.getValue("serverId")) { "Server identity changed" }
+        val serverId = response.getValue("serverId")
+        val storedServerId = initial["serverId"] ?: saved["serverId"]
+        require(storedServerId == null || serverId == storedServerId) { "Server identity changed" }
+        val pairingServerId = initial["pairingServerId"] ?: initial["serverId"] ?: saved["serverId"] ?: saved.getValue("server")
+        tokens = JsonObject(tokens + mapOf("serverId" to serverId, "pairingServerId" to pairingServerId))
+        credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
         val rotatedKeys = TrustRotations.verify(keys, response["trustRotations"]?.jsonArray ?: JsonArray(emptyList()))
-        if (rotatedKeys.size != keys.size) {
+        val retired = response["trustRotations"]?.jsonArray.orEmpty().map {
+                Json.parseToJsonElement(it.jsonObject.getValue("statement").jsonPrimitive.content).jsonObject.getValue("previousKeyId").jsonPrimitive.content
+            }.toSet() + initial.getValue("trustRoot").jsonArray.mapNotNull {
+                val key = it.jsonObject
+                if (key["status"]?.jsonPrimitive?.contentOrNull == "retired") key.getValue("keyId").jsonPrimitive.content else null
+            }
+        val needsRetirement = initial.getValue("trustRoot").jsonArray.any {
+            val key = it.jsonObject
+            key.getValue("keyId").jsonPrimitive.content in retired && key["status"]?.jsonPrimitive?.contentOrNull != "retired"
+        }
+        if (needsRetirement || rotatedKeys.size != keys.size || rotatedKeys.any { (id, key) -> keys[id]?.contentEquals(key) != true }) {
             val roots = JsonArray(rotatedKeys.map { (id, key) -> buildJsonObject {
-                put("keyId", id); put("publicKey", Base64.getEncoder().encodeToString(key))
+                put("keyId", id); put("publicKey", Base64.getEncoder().encodeToString(key)); put("status", if (id in retired) "retired" else "active")
             } })
             tokens = JsonObject(tokens + ("trustRoot" to roots))
             credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
         }
         val verifier = ReleaseVerifier(rotatedKeys)
-        val grantsByApp = mutableMapOf<String, MutableSet<String>>()
-        val deniedByApp = mutableMapOf<String, MutableSet<String>>()
-        response["grants"]?.jsonArray?.forEach { value ->
-            val grant = value.jsonObject
-            val id = grant["appUuid"]?.jsonPrimitive?.contentOrNull
-            val capability = grant["capability"]?.jsonPrimitive?.contentOrNull
-            val decision = grant["decision"]?.jsonPrimitive?.contentOrNull
-            val expires = grant["expiresAt"]?.jsonPrimitive?.contentOrNull
-            val valid = expires == null
-            if (id != null && capability != null) {
-                // Until device-scoped and expiring grants can be evaluated at call time,
-                // only timeless app-wide allows are accepted. Any deny wins.
-                if (decision == "allow" && valid && grant["deviceId"]?.jsonPrimitive?.contentOrNull == null)
-                    grantsByApp.getOrPut(id) { mutableSetOf() }.add(capability)
-                if (decision == "deny") deniedByApp.getOrPut(id) { mutableSetOf() }.add(capability)
-            }
-        }
+        val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()))
         val grantEditor = prefs.edit()
         prefs.all.keys.filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
         for (item in response.getValue("apps").jsonArray) {
-            val id = item.jsonObject.getValue("appUuid").jsonPrimitive.content
-            grantEditor.putStringSet("$id.grants", (grantsByApp[id] ?: emptySet()) - (deniedByApp[id] ?: emptySet()))
+            val id = runCatching { item.jsonObject.getValue("appUuid").jsonPrimitive.content }.getOrNull() ?: continue
+            grantEditor.putStringSet("$id.grants", grantsByApp[id] ?: emptySet())
         }
         check(grantEditor.commit())
+        val errors = mutableListOf<Exception>()
+        generations.clear()
         for (item in response.getValue("apps").jsonArray) {
+          try {
             val app = item.jsonObject
             val id = app.getValue("appUuid").jsonPrimitive.content
             val deployment = app.getValue("deployment").jsonObject
@@ -155,20 +199,24 @@ class HostRepository(private val context: Context, private val renderCandidate: 
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                     start.get(2, TimeUnit.SECONDS)
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
-                    releaseCache.ready(sequence)
+                    releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
+                    generations[id] = generation
                 } finally { dispatcher.close(); engine.close(); storage.close() }
-                check(prefs.edit().putString("$id.name", manifest.displayName ?: manifest.appId).commit())
             } catch (e: Exception) {
                 val previous = releaseCache.recover()
                 runCatching { ack("failed", e.message ?: "Install failed") }
                 if (previous != null) runCatching { ack("rolled_back", "Retained previous release") }
-                throw e
+                errors.add(e)
+                continue
             }
-            ack("healthy")
+            try { ack("healthy") } catch (e: Exception) { errors.add(e) }
+          } catch (e: Exception) { errors.add(e) }
         }
         outbox(context).flush(pairing(), ::generation, { id, operation ->
             val grant = when (operation) { "connections.request" -> "connections"; else -> operation }
-            grant in grants(id)
+            val allowed = grants(id)
+            "outbox" in allowed && grant in allowed
         }) { item -> authorized { api.replay(it, item) } }
+        if (errors.isNotEmpty()) throw IllegalStateException("${errors.size} app deployment(s) failed: ${errors.joinToString { it.message ?: "unknown error" }}", errors.first())
     }
 }

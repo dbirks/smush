@@ -49,10 +49,23 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         setPointer("staged", releaseId)
         return manifest
     }
-    @Serializable private data class Journal(val current: String? = null, val previous: String? = null, val sequence: Long = 0)
-    private fun journal(): Journal = root.resolve("journal.json").takeIf(Files::exists)?.let {
-        Json.decodeFromString<Journal>(Files.readString(it))
-    } ?: Journal(pointer("current"), pointer("last-good"))
+    @Serializable private data class Journal(val current: String? = null, val previous: String? = null, val sequence: Long = 0, val appId: String? = null, val name: String? = null)
+    private fun quarantine(path: Path) {
+        if (Files.exists(path)) Files.move(path, root.resolve(".quarantine-${path.fileName}-${java.util.UUID.randomUUID()}"))
+    }
+    private fun journal(): Journal {
+        val legacyState = root.resolve("state.json")
+        if (Files.exists(legacyState) && runCatching { Json.parseToJsonElement(Files.readString(legacyState)) }.isFailure) quarantine(legacyState)
+        val file = root.resolve("journal.json")
+        if (!Files.exists(file)) return Journal(pointer("current"), pointer("last-good"))
+        return try { Json.decodeFromString<Journal>(Files.readString(file)) } catch (_: Exception) {
+            quarantine(file)
+            Journal().also { writeJournal(it) }
+        }
+    }
+    fun metadata(): Pair<String, String>? = journal().let { j ->
+        if (j.current != null && j.appId != null && j.name != null) j.appId to j.name else null
+    }
     private fun writeJournal(value: Journal) {
         val temp = Files.createTempFile(root, ".journal-", ".tmp")
         try {
@@ -66,6 +79,13 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
             FileChannel.open(root, StandardOpenOption.READ).use { it.force(true) }
         } finally { Files.deleteIfExists(temp) }
     }
+    fun migrateMetadata(id: String, name: String) {
+        val state = journal()
+        if (state.appId == null && current() != null) {
+            val verified = journal()
+            writeJournal(verified.copy(appId = id, name = name))
+        }
+    }
     fun sequence(): Long = journal().sequence
     fun beginBoot(): Path {
         val candidate = requireNotNull(pointer("staged"))
@@ -73,11 +93,11 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         setPointer("boot", "$candidate\n${clock()}")
         return root.resolve(candidate).resolve("bundle.js")
     }
-    fun ready(sequence: Long = journal().sequence + 1) {
+    fun ready(sequence: Long = journal().sequence + 1, name: String? = null) {
         val parts = requireNotNull(pointer("boot")).split('\n'); require(parts.size == 2 && clock() - parts[1].toLong() in 0..2000)
         val old = journal()
         require(sequence > old.sequence) { "Stale deployment sequence" }
-        writeJournal(Journal(parts[0], old.current, sequence))
+        writeJournal(Journal(parts[0], old.current, sequence, appId ?: old.appId, name ?: old.name))
         Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
     }
     private fun verifyCached(id: String): Path {
@@ -104,15 +124,21 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
     }
     fun current(): Path? {
         val state = journal()
-        for (id in listOfNotNull(state.current, state.previous)) {
-            val verified = runCatching { verifyCached(id) }.getOrNull()
-            if (verified != null) return verified
-            if (id.matches(Regex("[0-9a-f]{64}"))) {
-                val dir = root.resolve(id)
-                if (Files.exists(dir)) Files.move(dir, root.resolve(".quarantine-$id-${clock()}"))
-            }
+        var selected: String? = null
+        var verified: Path? = null
+        for (id in listOfNotNull(state.current, state.previous).distinct()) {
+            verified = runCatching { verifyCached(id) }.getOrNull()
+            if (verified != null) { selected = id; break }
+            if (id.matches(Regex("[0-9a-f]{64}"))) quarantine(root.resolve(id))
         }
-        return null
+        if (selected != state.current) {
+            val name = selected?.let {
+                val release = Json.decodeFromString<SignedRelease>(Files.readString(root.resolve(it).resolve("release.json")))
+                verifier.verify(release).let { manifest -> manifest.displayName ?: manifest.appId }
+            }
+            writeJournal(state.copy(current = selected, previous = null, name = name))
+        }
+        return verified
     }
     fun recover(): Path? {
         if (Files.exists(root.resolve("boot"))) { Files.delete(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged")) }

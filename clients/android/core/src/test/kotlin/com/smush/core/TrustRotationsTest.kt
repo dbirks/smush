@@ -19,10 +19,10 @@ class TrustRotationsTest {
             put("previousKeyId", "original"); put("type", "smush.key-rotation")
         }
         val signer = Signature.getInstance("Ed25519"); signer.initSign(a.private); signer.update(statement.toString().toByteArray())
-        val record = buildJsonObject { put("statement", statement); put("signature", Base64.getEncoder().encodeToString(signer.sign())) }
+        val record = buildJsonObject { put("statement", statement.toString()); put("signature", Base64.getEncoder().encodeToString(signer.sign())) }
         val pinned = mapOf("original" to a.public.encoded.takeLast(32).toByteArray())
         assertArrayEquals(raw, TrustRotations.verify(pinned, JsonArray(listOf(record))).getValue(id))
-        val bad = JsonObject(record + ("statement" to JsonObject(statement + ("notBefore" to JsonPrimitive("2021-01-01T00:00:00Z")))))
+        val bad = JsonObject(record + ("statement" to JsonPrimitive(JsonObject(statement + ("notBefore" to JsonPrimitive("2021-01-01T00:00:00Z"))).toString())))
         assertTrue(runCatching { TrustRotations.verify(pinned, JsonArray(listOf(bad))) }.isFailure)
         assertEquals(1, pinned.size)
     }
