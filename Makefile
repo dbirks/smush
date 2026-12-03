@@ -9,7 +9,7 @@ GO_BUILD   := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 OS         := $(shell uname -s)
 
 .PHONY: help deps generate web build test test-go test-ts test-e2e test-engine verify \
-        test-android test-apple test-oci secret-scan license-audit clean
+        e2e-preview test-android test-apple test-oci secret-scan license-audit clean
 
 help:
 	@printf '%s\n' \
@@ -77,6 +77,12 @@ test-ts:
 
 test-e2e:
 	pnpm test:e2e
+
+# Out-of-repo deploy + browser preview check (AC-01 / AC-03 / W-02 evidence): packs the SDK
+# kit, installs and deploys the examples into a temp dir, serves them with Node removed from
+# PATH, and drives the console preview in Chromium. Screenshots: .work-e2e-preview/.
+e2e-preview:
+	scripts/e2e-preview.sh
 
 test-engine:
 	scripts/fetch-quickjs.sh

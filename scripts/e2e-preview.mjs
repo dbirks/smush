@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+/**
+ * e2e-preview.mjs — Playwright driver for scripts/e2e-preview.sh (AC-01, AC-03, W-02).
+ *
+ * Signs in to the admin console with the administrator password, then opens every preview
+ * session URL created by the shell script, waits for the deployed generation to render in
+ * the `iframe[title="App preview"]`, runs the app's interaction and saves a full-page
+ * screenshot. Prints one PASS/FAIL line per check and exits non-zero on the first mismatch.
+ *
+ * argv[2]: sessions JSON file path, or the JSON array itself.
+ * env: E2E_OUT (screenshot dir), E2E_USER, E2E_PASS, E2E_INBOX_CAPTURE.
+ */
+import { createRequire } from 'node:module';
+import { readFileSync, mkdirSync } from 'node:fs';
+
+// @playwright/test is a devDependency of packages/preview; resolve it from there so this
+// script needs no dependency of its own.
+const playwright = createRequire(new URL('../packages/preview/package.json', import.meta.url))('@playwright/test');
+const { chromium, expect } = playwright;
+
+const arg = process.argv[2];
+if (!arg) throw new Error('usage: e2e-preview.mjs <sessions.json | json> (E2E_OUT, E2E_USER, E2E_PASS, E2E_INBOX_CAPTURE)');
+const sessions = JSON.parse(arg.trimStart().startsWith('[') ? arg : readFileSync(arg, 'utf8'));
+if (!Array.isArray(sessions) || sessions.length === 0) throw new Error('sessions must be a non-empty JSON array');
+
+const outDir = process.env.E2E_OUT ?? '.work-e2e-preview';
+const user = process.env.E2E_USER ?? 'admin';
+const password = process.env.E2E_PASS ?? '';
+const inboxCapture = process.env.E2E_INBOX_CAPTURE === '1';
+const timeout = Number(process.env.E2E_TIMEOUT_MS ?? 45_000);
+mkdirSync(outDir, { recursive: true });
+
+const origin = new URL(sessions[0].consoleUrl).origin;
+const results = [];
+let failed = 0;
+async function check(label, run) {
+  try {
+    await run();
+    results.push(`PASS ${label}`);
+    console.log(`PASS ${label}`);
+  } catch (error) {
+    failed += 1;
+    const raw = String(error && error.message ? error.message : error);
+    const lines = raw.split('\n').map((line) => line.trim()).filter(Boolean);
+    const detail = (lines.find((line) => /^(Expected|Received|Locator|Timeout|Error)/i.test(line)) ?? lines[0] ?? 'failed')
+      .slice(0, 300);
+    results.push(`FAIL ${label}: ${detail}`);
+    console.error(`FAIL ${label}: ${detail}`);
+    console.error(lines.slice(0, 10).join('\n'));
+  }
+}
+
+const browser = await chromium.launch({ headless: true });
+const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
+const page = await context.newPage();
+page.setDefaultTimeout(timeout);
+
+/** Logged-in preview surface for the session: the app renders inside the sandboxed iframe. */
+function appFrame() {
+  return page.frameLocator('iframe[title="App preview"]');
+}
+
+async function login() {
+  await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
+  const signIn = page.getByRole('button', { name: 'Sign in' });
+  if (!(await signIn.isVisible().catch(() => false))) return;
+  await page.getByLabel('Username').fill(user);
+  await page.getByLabel('Password').fill(password);
+  await signIn.click();
+  await page.locator('main.login-page').waitFor({ state: 'detached', timeout });
+}
+
+async function csrfToken() {
+  const me = await context.request.get(`${origin}/api/v1/auth/me`);
+  if (!me.ok()) throw new Error(`GET /auth/me -> ${me.status()}`);
+  return String((await me.json()).csrfToken ?? '');
+}
+
+async function simulate(session, args) {
+  const response = await context.request.post(`${origin}/api/v1/preview/sessions/${encodeURIComponent(session.id)}/commands`, {
+    headers: { 'X-CSRF-Token': await csrfToken() },
+    data: { command: 'simulate', args },
+  });
+  if (!response.ok()) throw new Error(`simulate command -> ${response.status()} ${await response.text()}`);
+}
+
+async function openSession(session) {
+  // The console is a hash-routed SPA, so a hash-only goto would not remount the page.
+  await page.goto('about:blank');
+  await page.goto(session.consoleUrl, { waitUntil: 'domcontentloaded' });
+  const frame = appFrame();
+  await expect(frame.locator('body'), 'preview iframe content').toBeVisible({ timeout });
+  return frame;
+}
+
+async function shot(session) {
+  const file = `${outDir}/${session.app}-${session.profile}.png`;
+  await page.screenshot({ path: file, fullPage: true });
+  return file;
+}
+
+await check('console login (username admin)', () => login());
+
+for (const session of sessions) {
+  const label = `${session.app}/${session.profile}`;
+  let frame;
+  await check(`${label}: preview iframe loads`, async () => {
+    frame = await openSession(session);
+  });
+  if (!frame) continue;
+
+  if (session.check === 'hello') {
+    await check(`${label}: text "Hello from Smush" visible`, async () => {
+      await expect(frame.getByText('Hello from Smush')).toBeVisible();
+    });
+  } else if (session.check === 'counter') {
+    await check(`${label}: counter starts at 0`, async () => {
+      await expect(frame.getByTestId('count')).toHaveText('0');
+    });
+    await check(`${label}: click Increment -> 1`, async () => {
+      await frame.getByRole('button', { name: 'Increment' }).click();
+      await expect(frame.getByTestId('count')).toHaveText('1');
+    });
+  } else if (session.check === 'idea-inbox') {
+    await check(`${label}: button "Capture idea" visible`, async () => {
+      await expect(frame.getByRole('button', { name: 'Capture idea' })).toBeVisible();
+    });
+    // Guarded: needs the preview outbox simulation (preview-sim-outbox) to be landed.
+    if (inboxCapture) {
+      await check(`${label}: simulated dictation appears as an idea`, async () => {
+        await simulate(session, { dictationText: 'buy oat milk' });
+        await frame.getByRole('button', { name: 'Capture idea' }).click();
+        await expect(frame.getByTestId('idea-0')).toContainText('buy oat milk');
+      });
+    }
+  } else {
+    await check(`${label}: unknown check "${session.check}"`, async () => {
+      throw new Error('unknown check');
+    });
+  }
+
+  await check(`${label}: screenshot`, async () => {
+    const file = await shot(session);
+    console.log(`  shot ${file}`);
+  });
+}
+
+await browser.close();
+console.log(`\ne2e-preview.mjs: ${results.length - failed}/${results.length} checks passed`);
+if (failed > 0) {
+  console.error(`e2e-preview.mjs: ${failed} check(s) failed`);
+  process.exit(1);
+}

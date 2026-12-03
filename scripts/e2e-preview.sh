@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# e2e-preview.sh — repeatable out-of-repo deploy + browser preview check.
+# Evidence for AC-01 (fresh Go binary serves the console and apps with no Node on PATH),
+# AC-03/W-02 (real deployed generation rendered in the browser preview through the console).
+#
+# Everything runs in a throwaway directory; the cleanup trap kills only the server PID it
+# started. Screenshots land in .work-e2e-preview/ (gitignored). Never prints the bootstrap
+# token: all captured output goes through redact().
+#
+# Usage: scripts/e2e-preview.sh          (or: make e2e-preview)
+#   E2E_INBOX_CAPTURE=0  skip the idea-inbox capture flow with a simulated
+#                        dictation transcript (needs the preview voice/outbox simulation;
+#                        passed on 2026-12-03, kept opt-in per the task).
+#   E2E_OUT=DIR          screenshot directory (default .work-e2e-preview).
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$REPO"
+
+OUT=${E2E_OUT:-$REPO/.work-e2e-preview}
+APPS=(hello counter idea-inbox)
+PROFILES=(watch iphone android)
+INBOX_CAPTURE=${E2E_INBOX_CAPTURE:-1}
+REDACT_SED='s/smush_[A-Za-z0-9_-]*/[redacted]/g; s/[Tt]oken:.*/Token: [redacted]/g'
+
+T=$(mktemp -d)
+PID=""
+LOG=""
+PW=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-20)
+
+redact() { sed -E -e "$REDACT_SED"; }
+say() { printf 'e2e-preview: %s\n' "$*"; }
+die() {
+  printf 'e2e-preview: FAILED: %s\n' "$*" >&2
+  if [ -n "$LOG" ] && [ -f "$LOG" ]; then
+    printf -- '--- last 40 server log lines (redacted) ---\n' >&2
+    tail -n 40 "$LOG" | redact >&2
+  fi
+  exit 1
+}
+# Anything printed from captured output is redacted (M9-002 discipline).
+dump() { redact; }
+
+cleanup() {
+  local rc=$?
+  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+    kill "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+  fi
+  rm -rf "$T"
+  exit $rc
+}
+trap cleanup EXIT
+
+# jget <dot.path> — read JSON on stdin, print one field (Node is allowed for tooling).
+jget() {
+  node --input-type=commonjs -e '
+    const j = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    let v = j;
+    for (const k of process.argv[1].split(".")) v = v == null ? v : v[k];
+    process.stdout.write(String(v == null ? "" : v));
+  ' "$1"
+}
+
+stop_server() {
+  [ -n "$PID" ] || return 0
+  kill "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true   # the data-dir lock is released only after exit
+  PID=""
+}
+
+start_server() { # start_server <logfile>
+  LOG=$1
+  : >"$LOG"
+  # AC-01: the server process must not need Node. PATH is rebuilt without it.
+  env PATH="$T/nonode" "$T/smush" serve --home "$T/home" --listen "127.0.0.1:$PORT" --no-open \
+    >>"$LOG" 2>&1 &
+  PID=$!
+  local i
+  for ((i = 0; i < 120; i++)); do
+    kill -0 "$PID" 2>/dev/null || die "server exited during startup"
+    if grep -q 'server listening' "$LOG"; then
+      grep 'server listening' "$LOG" | tail -n 1 |
+        sed -nE 's/.*"previewListen":"([^"]*)".*/e2e-preview: preview origin \1/p' | redact
+      return 0
+    fi
+    sleep 0.5
+  done
+  die "server did not report 'server listening' within 60 s"
+}
+
+free_port() { # an unused loopback port in 9400-9499 whose +1 (preview origin) is free too
+  local p
+  for _ in $(seq 1 20); do
+    p=$((RANDOM % 99 + 9400))   # keep listen+1 (preview origin) inside 9400-9499
+    if ! { (exec 3<>"/dev/tcp/127.0.0.1/$p") && (exec 4<>"/dev/tcp/127.0.0.1/$((p + 1))"); } 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+say "build (make web + go build)"
+make web >/dev/null
+go build -o "$T/smush" ./cmd/smush
+
+say "pack the SDK kit"
+"$T/smush" sdk pack --output "$T/kit" | dump
+
+say "install the SDK kit into out-of-repo copies of the examples"
+mkdir -p "$T/apps" "$T/cli" "$T/home" "$OUT"
+for e in "${APPS[@]}"; do
+  cp -r "examples/$e" "$T/apps/$e"
+  rm -rf "$T/apps/$e/node_modules"
+  "$T/smush" sdk install --kit "$T/kit" --project "$T/apps/$e" | dump
+  (cd "$T/apps/$e" && pnpm install --ignore-workspace --no-frozen-lockfile >/dev/null) ||
+    die "pnpm install failed for $T/apps/$e"
+done
+
+say "stage a PATH without node/npm/npx/pnpm/corepack"
+mkdir -p "$T/nonode"
+shopt -s nullglob
+EXCLUDE=' node nodejs npm npx pnpm corepack '
+IFS=':' read -r -a PATHDIRS <<<"$PATH"
+for d in "${PATHDIRS[@]}"; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    n=${f##*/}
+    case "$EXCLUDE" in *" $n "*) continue ;; esac
+    [ -x "$f" ] && [ ! -d "$f" ] || continue
+    [ -e "$T/nonode/$n" ] && continue
+    ln -s "$f" "$T/nonode/$n"
+  done
+done
+shopt -u nullglob
+for n in node nodejs npm npx pnpm corepack; do
+  [ -e "$T/nonode/$n" ] && die "staged PATH still contains $n"
+done
+
+PORT=$(free_port) || die "no free port in 9400-9499"
+URL="http://127.0.0.1:$PORT"
+say "start server on $URL (Node-less PATH)"
+start_server "$T/serve1.log"
+
+say "bootstrap the CLI against the running server"
+TOKEN=$(sed -n 's/^Token: //p' "$T/serve1.log" | head -n 1)
+[ -n "$TOKEN" ] || die "no bootstrap token in the server log"
+printf '%s\n' "$TOKEN" | "$T/smush" --home "$T/cli" --server "$URL" login --bootstrap | dump
+unset TOKEN
+
+# The browser signs in with the admin password; set-password is offline maintenance, so
+# stop the server first (the data-dir lock) and start it again afterwards.
+say "set the admin password and restart the server"
+stop_server
+printf '%s\n' "$PW" | "$T/smush" --home "$T/home" --server "$URL" admin set-password |
+  dump || die "admin set-password failed"
+start_server "$T/serve2.log"
+
+cli() { "$T/smush" --home "$T/cli" --server "$URL" "$@"; }
+
+say "register, deploy and open preview sessions"
+SESSIONS=$T/sessions.json
+printf '[' >"$SESSIONS"
+first=1
+for e in "${APPS[@]}"; do
+  toml="$T/apps/$e/smush.toml"
+  mid=$(sed -nE 's/^id[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$toml" | head -n 1)
+  mname=$(sed -nE 's/^name[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$toml" | head -n 1)
+  [ -n "$mid" ] && [ -n "$mname" ] || die "cannot read id/name from $toml"
+  uuid=$(cli apps create "$mid" "$mname") || die "apps create failed for $e"
+  cli deploy "$T/apps/$e" | dump || die "deploy failed for $e"
+  for p in "${PROFILES[@]}"; do
+    # --headless=false: this script drives its own Chromium, so the CLI must not launch the
+    # built-in preview driver (which would attach a second page and consume the command queue).
+    json=$(cli --json preview start "$uuid" --profile "$p" --headless=false) ||
+      die "preview start failed for $e/$p"
+    url=$(printf '%s' "$json" | jget data.consoleUrl)
+    sid=$(printf '%s' "$json" | jget data.id)
+    [ -n "$url" ] && [ -n "$sid" ] || die "preview start returned no session for $e/$p"
+    [ $first -eq 1 ] || printf ',' >>"$SESSIONS"
+    first=0
+    printf '{"app":"%s","check":"%s","profile":"%s","id":"%s","consoleUrl":"%s"}' \
+      "$e" "$e" "$p" "$sid" "$url" >>"$SESSIONS"
+  done
+done
+printf ']' >>"$SESSIONS"
+
+say "drive the console in a browser"
+E2E_OUT=$OUT E2E_USER=admin E2E_PASS=$PW E2E_INBOX_CAPTURE=$INBOX_CAPTURE \
+  node scripts/e2e-preview.mjs "$SESSIONS"
+
+say "assert the server never spawned Node"
+kids=$(pgrep -P "$PID" || true)
+for c in $kids; do
+  comm=$(cat "/proc/$c/comm" 2>/dev/null || echo unknown)
+  case "$comm" in node | nodejs | npm | npx | pnpm | corepack)
+    die "server pid $PID has a child named $comm"
+    ;;
+  esac
+done
+printf 'PASS server (pid %s) has no Node child process (children: %s)\n' "$PID" \
+  "${kids:-none}"
+
+redact "$T/serve1.log" >"$OUT/server.log"
+cat "$T/serve2.log" | redact >>"$OUT/server.log"
+printf '\ne2e-preview: all checks passed — screenshots and redacted server log in %s\n' "$OUT"
