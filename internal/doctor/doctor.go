@@ -1,26 +1,32 @@
-// Package doctor performs local and network diagnostics without changing server state.
+// Package doctor performs local and network diagnostics without changing server state (O-01).
+//
+// Every check is read-only and reports id, title, status (ok|warn|fail|skip), detail and remedy.
+// Details never carry secret material: key files are inspected by name, permission bits and decoded
+// byte count only; provider probes send no credentials; configuration errors come from internal/config,
+// which quotes paths and unknown key names but never values.
+//
+// The outside world is reached through Options fields — filesystem, clock, executable lookups,
+// subprocesses, the OCI availability probe and the provider list — so every check is deterministic
+// under test.
 package doctor
 
 import (
 	"context"
 	"crypto/tls"
-	"database/sql"
-	"fmt"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"strings"
 	"time"
-
-	"github.com/dbirks/smush/internal/config"
-	"github.com/dbirks/smush/internal/version"
-	_ "modernc.org/sqlite"
 )
 
+// Check statuses.
+const (
+	StatusOK   = "ok"
+	StatusWarn = "warn"
+	StatusFail = "fail"
+	StatusSkip = "skip"
+)
+
+// Check is one diagnostic result.
 type Check struct {
 	ID     string `json:"id"`
 	Title  string `json:"title"`
@@ -28,174 +34,129 @@ type Check struct {
 	Detail string `json:"detail"`
 	Remedy string `json:"remedy"`
 }
-type Options struct {
-	Home, Server string
-	Network      bool
-	Assets       func() bool
-	HTTP         *http.Client
+
+func check(id, title, status, detail, remedy string) Check {
+	return Check{ID: id, Title: title, Status: status, Detail: detail, Remedy: remedy}
 }
 
-func Run(ctx context.Context, opts Options) []Check {
-	checks := []Check{}
-	add := func(id, title, status, detail, remedy string) {
-		checks = append(checks, Check{id, title, status, detail, remedy})
+// Options selects the checks and injects the environment. Zero values mean "use the real world": the
+// process filesystem, time.Now, exec.LookPath, exec.Command, the internal/backend/oci availability
+// probe and the embedded console.
+type Options struct {
+	// Home is an explicit SMUSH_HOME; empty falls back to the environment and platform defaults.
+	Home string
+	// Server is the admin origin used by the health and tls-connect checks.
+	Server string
+	// Network adds the S-04 probes (bind address, interfaces, port, DNS, live TLS, provider base URLs).
+	// CLI-01: `smush doctor network --json`.
+	Network bool
+	// Dev adds the ci-prereqs check; a deployed instance has no business requiring development tools.
+	Dev bool
+	// Deep runs the full PRAGMA integrity_check regardless of database size.
+	Deep bool
+	// Assets reports whether the built admin console is embedded. nil defaults to internal/web.
+	Assets func() bool
+	// HTTP is used by the health and provider probes; nil uses a 3 second client.
+	HTTP *http.Client
+
+	// --- injection points that make the checks deterministic in tests ---
+
+	// FS replaces the filesystem view.
+	FS fileSystem
+	// Now replaces time.Now.
+	Now func() time.Time
+	// LookPath replaces exec.LookPath.
+	LookPath func(string) (string, error)
+	// RunCommand runs a fixed argv (never a shell string) and returns stdout.
+	RunCommand func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// OCIAvailable is the internal/backend/oci probe; nil error means rootless podman works.
+	OCIAvailable func(ctx context.Context) error
+	// OpenDB opens the control database read-only.
+	OpenDB func(ctx context.Context, path string) (dbHandle, error)
+	// Migrations lists the schema versions this binary expects.
+	Migrations func() ([]string, error)
+	// Providers lists configured provider aliases and base URLs.
+	Providers func(ctx context.Context, db dbHandle) ([]provider, error)
+	// Env reads an environment variable (SMUSH_MASTER_KEY_FILE).
+	Env func(string) string
+	// Interfaces lists "name: ipv4" strings; nil uses net.Interfaces.
+	Interfaces func() ([]string, error)
+	// LookupHost resolves a hostname; nil uses net.DefaultResolver.
+	LookupHost func(ctx context.Context, host string) ([]string, error)
+	// EngineProbe reports the status and detail of the engine embedded in this binary, if the runtime
+	// exposes one. nil means "no public probe exists", which is reported, not invented.
+	EngineProbe func() (status, detail string)
+	// EngineVersionFile overrides the path of engines/quickjs/VERSION.
+	EngineVersionFile string
+	// PackageManagerFile overrides <repo root>/package.json for the ci-prereqs check.
+	PackageManagerFile string
+	// RepoRoot is the checkout used for VERSION/package.json/go.mod; empty walks up from the cwd.
+	RepoRoot string
+	// BuildInfo reports the binary identity for the version check; nil uses internal/version.
+	BuildInfo func() Build
+	// DialTLSContext replaces the TLS handshake used by the tls-connect check. nil uses the platform
+	// verifier; tests inject a dialer with a test-only root pool. Doctor never disables verification.
+	DialTLSContext func(ctx context.Context, addr string) (net.Conn, error)
+}
+
+// handshake performs one TLS connection with the platform verifier (minimum TLS 1.2).
+func (o Options) handshake(ctx context.Context, addr, serverName string) (net.Conn, error) {
+	if o.DialTLSContext != nil {
+		return o.DialTLSContext(ctx, addr)
 	}
-	paths, err := config.ResolvePaths(opts.Home)
-	cfg := config.DefaultServer()
-	if err == nil {
-		cfg, err = config.LoadServer(paths)
+	dialer := &tls.Dialer{Config: &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}}
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return dialer.DialContext(dctx, "tcp", addr)
+}
+
+// Build is the binary identity the version check prints.
+type Build struct {
+	Version   string
+	Commit    string
+	GoVersion string
+	GOOS      string
+	GOARCH    string
+}
+
+// provider is the subset of a provider record doctor reports. Secret names are deliberately excluded.
+type provider struct {
+	Alias   string
+	Kind    string
+	BaseURL string
+}
+
+// Run executes the checks for opts in a stable order. It never returns an error: a check that could
+// not be performed is reported as fail or skip with a remedy.
+func Run(ctx context.Context, opts Options) []Check {
+	e := newEnv(opts)
+	var out []Check
+	add := func(cs ...Check) { out = append(out, cs...) }
+
+	cfg, cfgErr := e.config()
+	add(versionCheck(e))
+	add(configCheck(cfgErr))
+	add(e.dataDirCheck(cfgErr))
+
+	dbCheck, db := e.dbCheck(ctx, cfgErr)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	add(dbCheck)
+	add(e.keysCheck())
+	add(e.tlsCheck(cfg, cfgErr))
+	add(e.providerCheck(ctx, db, cfgErr))
+	add(e.engineCheck())
+	add(e.ociCheck(ctx))
+	add(assetsCheck(opts))
+	add(e.healthCheck(ctx))
+	if opts.Dev {
+		add(e.ciCheck(ctx))
 	}
 	if opts.Network {
-		if err != nil {
-			add("config", "Server configuration", "fail", err.Error(), "Check the configuration path and server.toml.")
-			return checks
-		}
-		add("listen", "Listen address", "ok", cfg.Listen, "")
-		interfaces, e := net.Interfaces()
-		var addresses []string
-		if e == nil {
-			for _, iface := range interfaces {
-				a, _ := iface.Addrs()
-				for _, v := range a {
-					ip, _, e := net.ParseCIDR(v.String())
-					if e == nil && ip.To4() != nil {
-						addresses = append(addresses, iface.Name+": "+ip.String())
-					}
-				}
-			}
-		}
-		if e != nil {
-			add("interfaces", "IPv4 interfaces", "warn", e.Error(), "Inspect local network interfaces.")
-		} else {
-			add("interfaces", "IPv4 interfaces", "ok", strings.Join(addresses, ", "), "")
-		}
-		d := net.Dialer{Timeout: 2 * time.Second}
-		conn, e := d.DialContext(ctx, "tcp", cfg.Listen)
-		if e != nil {
-			add("port", "Listen port", "fail", e.Error(), "Possible causes include server status, bind address, routing, or firewall rules; firewall behavior was not measured.")
-		} else {
-			conn.Close()
-			add("port", "Listen port", "ok", cfg.Listen, "")
-		}
-		if cfg.PublicURL == "" {
-			add("dns", "Public URL DNS", "skip", "No public URL configured.", "")
-		} else if u, e := url.Parse(cfg.PublicURL); e != nil || u.Hostname() == "" {
-			add("dns", "Public URL DNS", "fail", "Invalid public URL.", "Fix public_url in server.toml.")
-		} else if ips, e := net.DefaultResolver.LookupHost(ctx, u.Hostname()); e != nil {
-			add("dns", "Public URL DNS", "fail", e.Error(), "Check DNS and public_url.")
-		} else {
-			add("dns", "Public URL DNS", "ok", strings.Join(ips, ", "), "")
-		}
-		health(ctx, opts, &checks)
-		return checks
+		add(e.networkChecks(ctx, cfg, cfgErr)...)
 	}
-	add("runtime", "Runtime", "ok", fmt.Sprintf("%s %s/%s; Smush %s", runtime.Version(), runtime.GOOS, runtime.GOARCH, version.Version), "")
-	if err != nil {
-		add("data", "Data directory", "fail", err.Error(), "Check Smush configuration and home path.")
-		add("database", "Database integrity", "skip", "Data directory unavailable.", "")
-	} else {
-		e := os.MkdirAll(paths.Data, 0700)
-		if e == nil {
-			var f *os.File
-			f, e = os.CreateTemp(paths.Data, ".doctor-*")
-			if e == nil {
-				name := f.Name()
-				e = f.Close()
-				_ = os.Remove(name)
-			}
-		}
-		if e != nil {
-			add("data", "Data directory", "fail", e.Error(), "Make the data directory writable.")
-		} else {
-			add("data", "Data directory", "ok", paths.Data, "")
-		}
-		dbpath := paths.DBPath()
-		if _, e = os.Stat(dbpath); os.IsNotExist(e) {
-			add("database", "Database integrity", "skip", "Database is not present.", "")
-		} else if e != nil {
-			add("database", "Database integrity", "fail", e.Error(), "Check database permissions.")
-		} else {
-			u := url.URL{Scheme: "file", Path: filepath.ToSlash(dbpath), RawQuery: "mode=ro"}
-			db, e := sql.Open("sqlite", u.String())
-			var result string
-			if e == nil {
-				e = db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result)
-				_ = db.Close()
-			}
-			if e != nil || result != "ok" {
-				add("database", "Database integrity", "fail", fmt.Sprintf("%s %v", result, e), "Inspect and restore the database from a backup.")
-			} else {
-				add("database", "Database integrity", "ok", result, "")
-			}
-		}
-	}
-	health(ctx, opts, &checks)
-	u, e := url.Parse(opts.Server)
-	if e == nil && u.Scheme == "https" && u.Hostname() != "" {
-		addr := u.Host
-		if u.Port() == "" {
-			addr = net.JoinHostPort(u.Hostname(), "443")
-		}
-		dialer := &net.Dialer{Timeout: 3 * time.Second}
-		conn, e := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12})
-		if e != nil {
-			add("tls", "TLS certificate", "fail", e.Error(), "Check the certificate chain, hostname and server TLS configuration.")
-		} else {
-			cert := conn.ConnectionState().PeerCertificates[0]
-			_ = conn.Close()
-			if time.Until(cert.NotAfter) < 14*24*time.Hour {
-				add("tls", "TLS certificate", "warn", "Certificate expires "+cert.NotAfter.Format(time.RFC3339), "Renew the certificate.")
-			} else {
-				add("tls", "TLS certificate", "ok", "Certificate expires "+cert.NotAfter.Format(time.RFC3339), "")
-			}
-		}
-	} else {
-		add("tls", "TLS certificate", "skip", "Server URL does not use HTTPS.", "")
-	}
-	for _, tool := range []string{"node", "pnpm", "podman"} {
-		path, e := exec.LookPath(tool)
-		if e != nil {
-			status := "warn"
-			if tool == "podman" {
-				status = "skip"
-			}
-			add(tool, tool, status, "Not found; optional for serving.", "Install "+tool+" if needed.")
-		} else {
-			add(tool, tool, "ok", path, "")
-		}
-	}
-	if opts.Assets == nil {
-		add("assets", "Embedded web assets", "skip", "Asset check unavailable.", "")
-	} else if opts.Assets() {
-		add("assets", "Embedded web assets", "ok", "Assets present.", "")
-	} else {
-		add("assets", "Embedded web assets", "fail", "Assets missing.", "Build the web assets.")
-	}
-	return checks
-}
-func health(ctx context.Context, opts Options, checks *[]Check) {
-	server := strings.TrimRight(opts.Server, "/")
-	if server == "" {
-		server = "http://127.0.0.1:8080"
-	}
-	c := opts.HTTP
-	if c == nil {
-		c = &http.Client{Timeout: 3 * time.Second}
-	}
-	req, e := http.NewRequestWithContext(ctx, "GET", server+"/healthz", nil)
-	if e == nil {
-		var resp *http.Response
-		resp, e = c.Do(req)
-		if e == nil {
-			resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				e = fmt.Errorf("HTTP %d", resp.StatusCode)
-			}
-		}
-	}
-	if e != nil {
-		*checks = append(*checks, Check{"health", "Server health", "fail", e.Error(), "Check server status and URL; network and firewall behavior was not measured."})
-	} else {
-		*checks = append(*checks, Check{"health", "Server health", "ok", server + "/healthz", ""})
-	}
+	return out
 }
