@@ -424,8 +424,9 @@ public final class DebugSessionClient: ObservableObject {
             isEnabled = true
             isPolling = true
             lastError = nil
-            let task = Task { [weak self] in
-                await self?.runPollingLoop()
+            let task = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.runPollingLoop()
             }
             pollTaskBag.replace(with: task)
         } else {
