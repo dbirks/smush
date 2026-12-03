@@ -1,0 +1,148 @@
+name: Security
+# T-02 / AC-20: secret scan, dependency vulnerabilities, license audit and SBOM.
+# Runs on main, weekly, and on demand. No write permissions anywhere; no signing keys here (T-02 release
+# workflow is the only place keys may exist, and never for pull-request source).
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, weekly full scan
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  gitleaks:
+    name: secret scan (full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Pinned release binary; verified by sha256 before it is ever executed.
+      # Update together with the checksum from the release's checksums.txt asset.
+      GITLEAKS_VERSION: v8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history: secrets are removed, not rewritten away
+
+      - name: Install pinned gitleaks
+        run: |
+          set -euo pipefail
+          asset="gitleaks_${GITLEAKS_VERSION#v}_linux_x64.tar.gz"
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$tmp/$asset" \
+            "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/${asset}"
+          echo "${GITLEAKS_SHA256}  $tmp/$asset" | sha256sum -c -
+          tar -xzf "$tmp/$asset" -C "$tmp" gitleaks
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmp/gitleaks" "$HOME/.local/bin/gitleaks"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          gitleaks version
+
+      - name: Scan committed history
+        run: gitleaks git --config .gitleaks.toml --redact --no-banner .
+
+  govulncheck:
+    name: Go vulnerability scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  js-advisories:
+    name: pnpm advisory audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: pnpm audit --prod --audit-level high
+        # No allowlist: prod dependency advisories at high/critical block. Documented
+        # exceptions, if ever needed, go in security/audit-allowlist.json with an expiry
+        # date and a follow `pnpm audit --ignore <GHSA>` entry — add that file only with
+        # an explicit, reviewed decision.
+        run: |
+          set -euo pipefail
+          pnpm audit --prod --audit-level high --json > pnpm-audit.json || true
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync("pnpm-audit.json", "utf8"));
+            const v = (r.metadata && r.metadata.vulnerabilities) || {};
+            const high = v.high || 0, critical = v.critical || 0;
+            console.log(`audit: critical=${critical} high=${high} moderate=${v.moderate || 0} low=${v.low || 0}`);
+            for (const [id, a] of Object.entries(r.advisories || {})) {
+              if (["high", "critical"].includes(a.severity)) {
+                console.log(`  ${a.severity} ${id} ${a.module_name}: ${a.title} (${a.url})`);
+              }
+            }
+            if (high + critical > 0) process.exit(1);
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: pnpm-audit-report
+          path: pnpm-audit.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  license-and-sbom:
+    name: license audit + SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: License audit (fails on copyleft or unknown)
+        run: node scripts/license-audit.mjs
+      - name: Generate SBOM (CycloneDX-ish)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          node scripts/license-audit.mjs --sbom dist/sbom.json
+          node scripts/license-audit.mjs --json > dist/license-audit.json
+      - name: Third-party notices must be up to date
+        run: |
+          set -euo pipefail
+          node scripts/license-audit.mjs --markdown > dist/THIRD-PARTY.md.new
+          diff --exit-code docs/THIRD-PARTY.md dist/THIRD-PARTY.md.new || {
+            echo "docs/THIRD-PARTY.md is stale; run: node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md" >&2
+            exit 1
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: sbom
+          path: |
+            dist/sbom.json
+            dist/license-audit.json
+          if-no-files-found: error
+          retention-days: 90

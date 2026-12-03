@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# T-02: single Linux verification entry point (`make verify`).
+# Every gate is a step; the first failing step prints its name and exits non-zero.
+# SKIP_SMOKE=1 scripts/verify.sh   -> skip the release-binary smoke test (serve not implemented yet).
+# ONLY_STEPS=<step,step>          -> run only the named steps (debugging aid).
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+export CGO_ENABLED=0
+
+step() {
+  local name="$1"
+  shift
+  if [ -n "${ONLY_STEPS:-}" ] && [[ ",$ONLY_STEPS," != *",$name,"* ]]; then
+    printf '\n==> %s\n    skipped (ONLY_STEPS=%s)\n' "$name" "$ONLY_STEPS"
+    return 0
+  fi
+  printf '\n==> %s\n' "$name"
+  if "$@"; then
+    printf '    %s: ok\n' "$name"
+  else
+    printf '\nverify: FAILED STEP: %s\n' "$name" >&2
+    exit 1
+  fi
+}
+
+check_gofmt() {
+  local unformatted
+  unformatted=$(gofmt -l cmd internal)
+  if [ -n "$unformatted" ]; then
+    printf 'gofmt needed on:\n%s\n' "$unformatted" >&2
+    return 1
+  fi
+}
+
+free_port() { # echo an unused loopback TCP port in 9000-9999
+  local p
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    p=$((RANDOM % 1000 + 9000))
+    # a successful connect means something is listening -> port is taken
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+smoke() { # start the built binary from an empty data dir and check it serves the console
+  local home admin preview log pid i body admin_port preview_port
+  home=$(mktemp -d)
+  log=$(mktemp)
+  admin_port=$(free_port) || { echo "no free port" >&2; return 1; }
+  preview_port=$(free_port) || { echo "no free port" >&2; return 1; }
+  admin="127.0.0.1:$admin_port"
+  preview="127.0.0.1:$preview_port"
+
+  SMUSH_HOME="$home" ./bin/smush serve --listen "$admin" --preview-listen "$preview" \
+    >"$log" 2>&1 &
+  pid=$!
+  # shellcheck disable=SC2064
+  trap "kill $pid 2>/dev/null || true; rm -rf '$home'; rm -f '$log'" EXIT
+
+  for ((i = 0; i < 60; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "smoke: server exited early:" >&2
+      sed -n '1,40p' "$log" >&2
+      return 1
+    fi
+    if [ "$(curl -fsS -o /dev/null -w '%{http_code}' "http://$admin/healthz" 2>/dev/null)" = "200" ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$i" -ge 60 ]; then
+    echo "smoke: /healthz did not return 200 within 30 s on $admin" >&2
+    sed -n '1,40p' "$log" >&2
+    return 1
+  fi
+  echo "smoke: /healthz ok on $admin"
+
+  if ! body=$(curl -fsS "http://$admin/"); then
+    echo "smoke: GET / failed" >&2
+    return 1
+  fi
+  if [[ "$body" != *'<div id="root">'* ]]; then
+    echo "smoke: GET / did not return the console HTML containing <div id=\"root\">" >&2
+    printf 'body starts: %.200s\n' "$body" >&2
+    return 1
+  fi
+  echo "smoke: GET / returned console HTML"
+
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  trap - EXIT
+  rm -rf "$home"; rm -f "$log"
+}
+
+step fmt           check_gofmt
+step test-go       make test-go
+step test-ts       make test-ts
+step test-engine   make test-engine
+step build         make build
+step test-e2e      make test-e2e
+if [ "${SKIP_SMOKE:-0}" = "1" ]; then
+  printf '\n==> smoke\n    skipped (SKIP_SMOKE=1)\n'
+else
+  step smoke       smoke
+fi
+
+printf '\nverify: all steps passed\n'

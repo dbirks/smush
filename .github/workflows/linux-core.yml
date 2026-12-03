@@ -1,0 +1,157 @@
+name: Linux core
+# T-02 / AC-19: the Linux gate. Format, Go tests (+race), TS build/typecheck/tests,
+# native engine tests, console build, Playwright e2e, release binary cross-builds and a
+# smoke test of the built binary from an empty data directory.
+#
+# Every action is pinned to a full commit SHA (supply-chain policy, T-02). Update pins
+# deliberately, never with a floating tag.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  verify:
+    name: verify (linux/amd64)
+    # ubuntu-26.04 is now published in actions/runner-images; stay on 24.04 until the
+    # pinned toolchains are revalidated there (T-02 follow-up).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        # version comes from the root package.json packageManager field
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Install JS dependencies (locked)
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch pinned QuickJS-NG sources
+        run: scripts/fetch-quickjs.sh
+
+      - name: Install Playwright browsers
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: make verify
+        run: make verify
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-core-failure-${{ github.run_attempt }}
+          path: |
+            web/test-results/
+            web/playwright-report/
+            .work-ci/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Built once so every cross-compile embeds identical console assets.
+  web-assets:
+    name: console assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build console
+        run: pnpm --filter @smush/web build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 7
+
+  build-binaries:
+    name: binary ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: web-assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Cross-compile
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          ext=""
+          [ "$GOOS" = windows ] && ext=".exe"
+          mkdir -p out
+          # internal/web stages the console assets for go:embed; the artifact lands in
+          # web/dist, so copy it there when the embed package exists.
+          if [ -d internal/web ]; then
+            rm -rf internal/web/dist
+            mkdir -p internal/web/dist
+            cp -a web/dist/. internal/web/dist/
+          fi
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X github.com/dbirks/smush/internal/version.Commit=$(git rev-parse --short HEAD)" \
+            -o "out/smush-${GOOS}-${GOARCH}${ext}" ./cmd/smush
+          ls -l out
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum smush-* > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smush-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            out/smush-*
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
