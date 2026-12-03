@@ -7,8 +7,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.smush.core.*
@@ -26,7 +29,13 @@ class MainActivity : ComponentActivity() {
         if (recovered.compareAndSet(false, true)) HostRepository(this).recoverOnStartup()
         val safe = intent.getBooleanExtra("smush.safeMode", false)
         val demo = intent.getStringExtra("smush.demo")?.takeIf { it == "hello" || it == "counter" }
-        setContent { MaterialTheme { Shell(safe, demo) } }
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Shell(safe, demo)
+                }
+            }
+        }
     }
     @Composable fun Shell(safe: Boolean, demo: String?) {
         var screen by remember { mutableStateOf(if (safe) "Safe mode" else if (demo != null) "Demo" else "Apps") }
@@ -59,32 +68,58 @@ class MainActivity : ComponentActivity() {
             onDispose { owner.lifecycle.removeObserver(observer) }
         }
         candidate?.let { (tree, rendered) ->
-            RenderNode(tree.root) { _, _, _, _ -> }
+            RenderTree(tree) { _, _, _, _ -> }
             SideEffect { rendered() }
         }
-        Column(Modifier.fillMaxSize()) {
-            Box { Button(onClick = { menu = true }) { Text("Menu") }; DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
-            } }
-            when (screen) {
-                "Demo" -> if (demo != null) Demo(demo)
-                "Apps" -> Column {
-                    Text("Apps")
-                    if (apps.isEmpty()) Text("No installed apps")
-                    apps.forEach { (id, name) -> Button(onClick = { selected = id; screen = "App" }) { Text(name) } }
-                    Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
-                    Text(syncStatus)
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Button(onClick = { menu = true }) { Text("Menu") }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
                 }
-                "Safe mode" -> Column { Text("Safe mode"); Text("No installed apps") }
-                "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it) } ?: Text("Release unavailable") }
-                "Wipe app data" -> Column { Text("Wipe local app data"); apps.forEach { (id, name) -> Button(onClick = { repository.wipe(id); syncStatus = "Wiped $name" }) { Text("Wipe $name") } }; Text(syncStatus) }
-                "Sync" -> Column { Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }; Text(syncStatus) }
-                "Pair server" -> Pairing()
-                "Version" -> Text("Smush 0.1")
-                "Diagnostics" -> Text("Device key security: ${runCatching { DeviceKey.getOrCreate("smush.device").securityLevel }.getOrElse { "unavailable" }}")
-                else -> Text("Sync is not configured")
+            }
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                when (screen) {
+                    "Demo" -> if (demo != null) Demo(demo)
+                    "Apps" -> ShellColumn {
+                        Text("Apps", style = MaterialTheme.typography.headlineSmall)
+                        if (apps.isEmpty()) Text("No installed apps")
+                        apps.forEach { (id, name) -> Button(onClick = { selected = id; screen = "App" }) { Text(name) } }
+                        Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
+                        if (syncStatus.isNotEmpty()) Text(syncStatus)
+                    }
+                    "Safe mode" -> ShellColumn {
+                        Text("Safe mode", style = MaterialTheme.typography.headlineSmall)
+                        Text("No installed apps")
+                    }
+                    "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it) } ?: ShellColumn { Text("Release unavailable") } }
+                    "Wipe app data" -> ShellColumn {
+                        Text("Wipe local app data", style = MaterialTheme.typography.headlineSmall)
+                        apps.forEach { (id, name) -> Button(onClick = { repository.wipe(id); syncStatus = "Wiped $name" }) { Text("Wipe $name") } }
+                        if (syncStatus.isNotEmpty()) Text(syncStatus)
+                    }
+                    "Sync" -> ShellColumn {
+                        Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
+                        if (syncStatus.isNotEmpty()) Text(syncStatus)
+                    }
+                    "Pair server" -> Pairing()
+                    "Version" -> ShellColumn { Text("Smush 0.1") }
+                    "Diagnostics" -> ShellColumn { Text("Device key security: ${runCatching { DeviceKey.getOrCreate("smush.device").securityLevel }.getOrElse { "unavailable" }}") }
+                    else -> ShellColumn { Text("Sync is not configured") }
+                }
             }
         }
+    }
+    @Composable private fun ShellColumn(content: @Composable ColumnScope.() -> Unit) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Top),
+            horizontalAlignment = Alignment.Start,
+            content = content
+        )
     }
     @Composable fun Pairing() {
         var url by remember { mutableStateOf("") }
@@ -92,8 +127,8 @@ class MainActivity : ComponentActivity() {
         var busy by remember { mutableStateOf(false) }
         val active = remember { AtomicBoolean(true) }
         DisposableEffect(Unit) { onDispose { active.set(false) } }
-        Column {
-            Text("Pair server")
+        ShellColumn {
+            Text("Pair server", style = MaterialTheme.typography.headlineSmall)
             OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTPS server URL") }, enabled = !busy)
             Button(enabled = !busy, onClick = {
                 busy = true
@@ -159,10 +194,12 @@ class MainActivity : ComponentActivity() {
             engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
             onDispose { dispatcher.close(); engine.close(); storage.close() }
         }
-        error?.let { Text("Runtime error: $it") }
-        tree?.let { current -> RenderNode(current.root, asset = { HostRepository(activity).asset(appId, it) }) { node, type, handler, payload ->
-            val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
-            engine.deliver(event.toString())
-        } } ?: Text("Loading…")
+        Column(Modifier.fillMaxSize()) {
+            error?.let { Text("Runtime error: $it", Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+            tree?.let { current -> RenderTree(current, asset = { HostRepository(activity).asset(appId, it) }) { node, type, handler, payload ->
+                val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
+                engine.deliver(event.toString())
+            } } ?: ShellColumn { Text("Loading…") }
+        }
     }
 }
