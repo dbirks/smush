@@ -22,10 +22,16 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
@@ -225,7 +231,12 @@ class HostRepositorySyncTest {
             put("accessToken", "refreshed-access-token")
         }
 
-        override fun sync(accessToken: String): JsonObject = syncResponse
+        var syncCalls = 0
+
+        override fun sync(accessToken: String): JsonObject {
+            syncCalls++
+            return syncResponse
+        }
 
         override fun ack(accessToken: String, body: JsonObject): JsonObject {
             acks.add(body)
@@ -307,6 +318,7 @@ class HostRepositorySyncTest {
         sequence: Long,
         desiredGeneration: Long,
         release: SignedRelease,
+        config: JsonElement? = null,
     ): JsonObject = buildJsonObject {
         put("appUuid", appUuid)
         put("deployment", buildJsonObject {
@@ -314,6 +326,31 @@ class HostRepositorySyncTest {
             put("desiredGeneration", desiredGeneration)
         })
         put("release", Json.encodeToJsonElement(SignedRelease.serializer(), release))
+        if (config != null) put("config", config)
+    }
+
+    /** `apps[].config` payload: the effective per-install config a device caches (CFG-01). */
+    private fun appConfig(values: String, aliases: String = "{}", version: Int = 3): JsonElement =
+        Json.parseToJsonElement("""{"version":$version,"values":$values,"aliases":$aliases}""")
+
+    private fun configPath(appUuid: String): Path {
+        val slug = MessageDigest.getInstance("SHA-256").digest(appUuid.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return tempDir.resolve("releases").resolve(slug).resolve("config.json")
+    }
+
+    /** Guest-visible `config.get` for one install, answered by the host bridge with no grants. */
+    private fun configGet(repo: HostRepository, appUuid: String): JsonObject {
+        val responses = LinkedBlockingQueue<JsonObject>()
+        val request = """{"type":"bridge.request","request":{"v":1,"requestId":"cfg-1","method":"config.get","methodVersion":1,"args":{}}}"""
+        HostBridge(FakeAppStorage(), { emptySet() }, config = { repo.cachedConfig(appUuid) }) {
+            responses.add(Json.parseToJsonElement(it).jsonObject.getValue("response").jsonObject)
+        }.use { host ->
+            host.post(request)
+            val response = responses.poll(3, TimeUnit.SECONDS) ?: error("no bridge.response for config.get")
+            assertTrue("config.get failed: $response", response.getValue("ok").jsonPrimitive.boolean)
+            return response.getValue("result").jsonObject
+        }
     }
 
     private fun ackStatusesFor(acks: List<JsonObject>, appUuid: String): List<String> =
@@ -658,5 +695,144 @@ class HostRepositorySyncTest {
 
         assertEquals(listOf(item.id), api.replayed.map { it.id })
         assertEquals("sent", outbox.items(appUuid).single().status)
+    }
+
+    // ---- per-install config cache (CFG-01, AC-28) ----
+
+    @Test
+    fun syncCachesAppConfigAndServesItToTheGuestOffline() {
+        val key = loadTestSigningKey()
+        val (counterRelease, counterBundle) = loadCounterBundleFixture()
+        val manifest = ReleaseVerifier(mapOf(key.keyId to key.publicKeyBytes)).verify(counterRelease)
+
+        val api = FakeHostApi(
+            syncResponseJson(
+                apps = listOf(
+                    appEntry(
+                        manifest.appUuid,
+                        sequence = 1,
+                        desiredGeneration = manifest.generation,
+                        release = counterRelease,
+                        config = appConfig("""{"reminderHour":7,"units":"metric"}""", """{"weather":"OpenWeather connection"}"""),
+                    )
+                )
+            )
+        ).apply { objects[manifest.entryObject] = counterBundle }
+
+        val repo = HostRepository(
+            makeDeps(key, api) { _, post -> post(validUiCommitMessage("Counter")) }
+        ) { _, rendered -> rendered() }
+
+        repo.sync()
+
+        val file = configPath(manifest.appUuid)
+        assertTrue("cached config written next to the release journal", Files.isRegularFile(file))
+        val stored = Json.parseToJsonElement(String(Files.readAllBytes(file), Charsets.UTF_8)).jsonObject
+        assertEquals(3, stored.getValue("version").jsonPrimitive.int)
+        assertEquals("metric", stored.getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+
+        // Offline: the guest is answered from the cache, with no grant and no second sync.
+        val syncs = api.syncCalls
+        val result = configGet(repo, manifest.appUuid)
+        assertEquals(setOf("values", "aliases"), result.keys)
+        assertEquals(7, result.getValue("values").jsonObject.getValue("reminderHour").jsonPrimitive.int)
+        assertEquals("OpenWeather connection", result.getValue("aliases").jsonObject.getValue("weather").jsonPrimitive.content)
+        assertEquals(syncs, api.syncCalls)
+    }
+
+    @Test
+    fun invalidAndMissingAppConfigKeepPreviousCompatibleConfig() {
+        val key = loadTestSigningKey()
+        val appId = "com.example.config"
+        val appUuid = "88888888-8888-4888-8888-888888888888"
+        val bundleV1 = "// config v1".toByteArray()
+        val releaseV1 = signRelease(key, appId, appUuid, generation = 1, bundle = bundleV1, displayName = "Config V1")
+        val bundleV2 = "// config v2".toByteArray()
+        val releaseV2 = signRelease(key, appId, appUuid, generation = 2, bundle = bundleV2, displayName = "Config V2")
+
+        val api = FakeHostApi(
+            syncResponseJson(apps = listOf(
+                appEntry(appUuid, 1, 1, releaseV1, appConfig("""{"units":"metric"}""", """{"weather":"OpenWeather connection"}"""))
+            ))
+        ).apply {
+            objects[sha256Ref(bundleV1)] = bundleV1
+            objects[sha256Ref(bundleV2)] = bundleV2
+        }
+        val repo = HostRepository(
+            makeDeps(key, api) { _, post -> post(validUiCommitMessage()) }
+        ) { _, rendered -> rendered() }
+
+        repo.sync()
+        assertEquals("metric", repo.cachedConfig(appUuid).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+
+        // Malformed payload (value name outside the registry pattern) must not displace the cache.
+        api.syncResponse = syncResponseJson(apps = listOf(
+            appEntry(appUuid, 2, 2, releaseV2, appConfig("""{"UNITS":"imperial"}"""))
+        ))
+        repo.sync()
+        assertEquals("metric", repo.cachedConfig(appUuid).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+        assertEquals(setOf("units"), repo.cachedConfig(appUuid).getValue("values").jsonObject.keys)
+        assertEquals(setOf("weather"), repo.cachedConfig(appUuid).getValue("aliases").jsonObject.keys)
+
+        // Out-of-contract payloads are rejected too: over-long alias, array of 1025 items, string version.
+        val oversizedArray = List(1025) { "null" }.joinToString(",")
+        for (invalid in listOf(
+            """{"version":9,"values":{"a":{"b":[1,2]}},"aliases":{"bad name":"x"}}""",
+            """{"version":9,"values":{"a":[$oversizedArray]},"aliases":{}}""",
+            """{"version":"nine","values":{"a":1},"aliases":{}}""",
+            """{"values":{"a":1},"aliases":{},"extra":true}""",
+            """{"version":9,"values":{"a":1},"aliases":{"too long a name":"${"y".repeat(257)}"}}""",
+        )) {
+            api.acks.clear()
+            api.syncResponse = syncResponseJson(apps = listOf(
+                appEntry(appUuid, 3, 2, releaseV2, Json.parseToJsonElement(invalid))
+            ))
+            repo.sync()
+            assertEquals("metric", repo.cachedConfig(appUuid).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+        }
+
+        // A response that carries no config (release without configSchema) keeps the last one.
+        api.syncResponse = syncResponseJson(apps = listOf(appEntry(appUuid, 4, 2, releaseV2)))
+        repo.sync()
+        assertEquals("metric", repo.cachedConfig(appUuid).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+    }
+
+    @Test
+    fun appConfigIsServedOnlyToItsOwnInstall() {
+        val key = loadTestSigningKey()
+        val appA = "99999999-9999-4999-8999-999999999999"
+        val appB = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        val bundleA = "// config app A".toByteArray()
+        val bundleB = "// config app B".toByteArray()
+        val releaseA = signRelease(key, "app.config.a", appA, 1, bundleA)
+        val releaseB = signRelease(key, "app.config.b", appB, 1, bundleB)
+
+        val api = FakeHostApi(
+            syncResponseJson(apps = listOf(
+                appEntry(appA, 1, 1, releaseA, appConfig("""{"shared":"a-only","units":"metric"}""")),
+                appEntry(appB, 1, 1, releaseB, appConfig("""{"shared":"b-only"}""")),
+            ))
+        ).apply {
+            objects[sha256Ref(bundleA)] = bundleA
+            objects[sha256Ref(bundleB)] = bundleB
+        }
+        val repo = HostRepository(
+            makeDeps(key, api) { _, post -> post(validUiCommitMessage()) }
+        ) { _, rendered -> rendered() }
+
+        repo.sync()
+
+        assertEquals("a-only", configGet(repo, appA).getValue("values").jsonObject.getValue("shared").jsonPrimitive.content)
+        assertEquals("metric", configGet(repo, appA).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+        assertEquals("b-only", configGet(repo, appB).getValue("values").jsonObject.getValue("shared").jsonPrimitive.content)
+        assertFalse(configGet(repo, appB).getValue("values").jsonObject.containsKey("units"))
+        assertEquals(listOf("99999999-9999-4999-8999-999999999999", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            repo.installed().map { it.first }.sorted())
+
+        // An app that never received a config reads empty objects, not its neighbour's.
+        val outsider = configGet(repo, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        assertEquals(JsonObject(emptyMap()), outsider.getValue("values"))
+        assertEquals(JsonObject(emptyMap()), outsider.getValue("aliases"))
+        assertEquals(JsonObject(emptyMap()), repo.cachedConfig("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").getValue("values"))
     }
 }

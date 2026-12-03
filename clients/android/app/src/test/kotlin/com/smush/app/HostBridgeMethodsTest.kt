@@ -1,6 +1,7 @@
 package com.smush.app
 
 import com.smush.core.CapabilityException
+import com.smush.core.DeviceConfig
 import com.smush.core.KeyValueStorage
 import com.smush.core.StorageOp
 import com.smush.core.StoragePage
@@ -50,7 +51,8 @@ class HostBridgeMethodsTest {
                 put("runtimeVersion", "1.0.0"); put("sdkVersion", "1.0.0"); put("locale", "en-US")
             } },
         ),
-    ) = HostBridge(storage, { grants }, sinks = sinks) { responses.add(Json.parseToJsonElement(it).jsonObject.getValue("response").jsonObject) }
+        config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
+    ) = HostBridge(storage, { grants }, sinks = sinks, config = config) { responses.add(Json.parseToJsonElement(it).jsonObject.getValue("response").jsonObject) }
 
     private fun call(host: HostBridge, method: String, args: String): JsonObject {
         host.post("""{"type":"bridge.request","request":{"v":1,"requestId":"$method-${System.nanoTime()}","method":"$method","methodVersion":1,"args":$args}}""")
@@ -204,6 +206,74 @@ class HostBridgeMethodsTest {
             assertEquals("DENIED", error.getValue("code").jsonPrimitive.content)
             assertTrue(error.getValue("message").jsonPrimitive.content.contains("storage.local"))
             assertFalse(error.getValue("retryable").jsonPrimitive.boolean)
+        }
+    }
+
+    // ---- config.get (CFG-01) ----
+
+    /** Registry parity: `config.get` carries `grant: null`, so no grant is needed (AC-27/AC-28). */
+    @Test fun configGetIsGrantFreeAndScopedToTheInstallCache() {
+        val cached = Json.parseToJsonElement(
+            """{"version":2,"values":{"units":"metric","enabled":true,"nested":{"list":[1,"two",null]}},"aliases":{"weather":"OpenWeather connection"}}"""
+        )
+        bridge(MemoryStorage(), emptySet(), config = { cached }).use { host ->
+            val response = call(host, "config.get", """{}""")
+            assertNull("config.get must not need a grant: $response", response.errorCode())
+            val result = response.result()
+            assertEquals(setOf("values", "aliases"), result.keys)
+            assertEquals("metric", result.getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+            assertTrue(result.getValue("values").jsonObject.getValue("enabled").jsonPrimitive.boolean)
+            assertEquals(3, result.getValue("values").jsonObject.getValue("nested").jsonObject.getValue("list").jsonArray.size)
+            assertEquals("OpenWeather connection", result.getValue("aliases").jsonObject.getValue("weather").jsonPrimitive.content)
+            assertEquals("INVALID_ARGUMENT", call(host, "config.get", """{"appId":"other"}""").errorCode())
+        }
+    }
+
+    /** A bridge with no resolvable install answers the empty config rather than another app's cache. */
+    @Test fun configGetWithoutInstallScopeAnswersEmptyObjects() {
+        bridge(MemoryStorage(), setOf("storage.local")).use { host ->
+            val result = call(host, "config.get", """{}""").result()
+            assertEquals(setOf("values", "aliases"), result.keys)
+            assertEquals(JsonObject(emptyMap()), result.getValue("values"))
+            assertEquals(JsonObject(emptyMap()), result.getValue("aliases"))
+        }
+        // A cache that violates the contract fails closed instead of leaking raw bytes to the guest.
+        bridge(MemoryStorage(), emptySet(), config = { Json.parseToJsonElement("""{"values":{"Bad Name":1},"aliases":{}}""") })
+            .use { host -> assertEquals("INTERNAL", call(host, "config.get", """{}""").errorCode()) }
+        bridge(MemoryStorage(), emptySet(), config = { throw IllegalStateException("cache unreadable") })
+            .use { host -> assertEquals("INTERNAL", call(host, "config.get", """{}""").errorCode()) }
+    }
+
+    /**
+     * The host-side cache itself: atomic file per install, contract-validated on write, unreadable
+     * files read as no config at all, and one install never sees another's values (CFG-01/AC-28).
+     */
+    @Test fun appConfigCacheIsValidatedAndScopedPerInstall() {
+        val temp = java.nio.file.Files.createTempDirectory("smush-install-config")
+        try {
+            assertTrue(AppConfigCache.write(temp, "com.example.scoped",
+                Json.parseToJsonElement("""{"version":1,"values":{"units":"metric"},"aliases":{}}""")))
+            assertTrue(AppConfigCache.write(temp, "com.example.other",
+                Json.parseToJsonElement("""{"version":1,"values":{"units":"imperial"},"aliases":{}}""")))
+            val scoped = AppConfigCache.pathFor(temp, "com.example.scoped")
+            assertTrue(scoped.startsWith(temp.resolve("releases")))
+            assertEquals("metric", AppConfigCache.read(temp, "com.example.scoped").getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+            assertEquals("imperial", AppConfigCache.read(temp, "com.example.other").getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+            // Invalid payloads never displace the compatible cache.
+            assertFalse(AppConfigCache.write(temp, "com.example.scoped",
+                Json.parseToJsonElement("""{"version":1,"values":{"BAD":1},"aliases":{}}""")))
+            assertFalse(AppConfigCache.write(temp, "com.example.scoped",
+                Json.parseToJsonElement("""{"values":{},"aliases":{},"secrets":{"token":"hunter2"}}""")))
+            assertFalse(AppConfigCache.write(temp, "com.example.scoped", JsonNull))
+            assertEquals("metric", AppConfigCache.read(temp, "com.example.scoped").getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+            java.nio.file.Files.write(scoped, "{not json".toByteArray(Charsets.UTF_8))
+            assertEquals(JsonObject(emptyMap()), AppConfigCache.read(temp, "com.example.scoped").getValue("values"))
+            java.nio.file.Files.delete(scoped)
+            assertEquals(JsonObject(emptyMap()), AppConfigCache.read(temp, "com.example.scoped").getValue("values"))
+            // Unresolved install scope reads as an empty config, never as another app's cache.
+            assertEquals(DeviceConfig.EMPTY_RESULT, InstallScopedConfig.forBridge(null, MemoryStorage()))
+        } finally {
+            temp.toFile().deleteRecursively()
         }
     }
 }

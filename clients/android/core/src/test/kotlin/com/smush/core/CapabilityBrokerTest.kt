@@ -42,7 +42,15 @@ class CapabilityBrokerTest {
         grants: Set<String> = setOf("storage.local", "device", "log", "haptics"),
         haptic: (String) -> Boolean = { true },
         log: (String, String, JsonElement?) -> Unit = { _, _, _ -> },
-    ) = CapabilityBroker(storage, grants, { info() }, haptic, log)
+        config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
+    ) = CapabilityBroker(storage, grants, { info() }, haptic, log, null, config)
+
+    /** Stored cache form a host writes for one install (`apps[].config`, CFG-01). */
+    private fun cached(
+        version: Int = 3,
+        values: String = """{"reminderHour":7,"units":"metric","enabled":true}""",
+        aliases: String = """{"weather":"OpenWeather connection"}""",
+    ): JsonElement = Json.parseToJsonElement("""{"version":$version,"values":$values,"aliases":$aliases}""")
 
     private fun args(json: String) = Json.parseToJsonElement(json).jsonObject
 
@@ -185,6 +193,100 @@ class CapabilityBrokerTest {
         assertEquals("INTERNAL", code { notAnObject.call("device.capabilities", args("""{}""")) })
     }
 
+    // ---- config ----
+
+    @Test fun configGetServesOnlyValuesAndAliases() {
+        val result = broker(config = { cached() }).call("config.get", args("""{}""")).jsonObject
+        assertEquals(setOf("values", "aliases"), result.keys)
+        assertEquals(7, result.getValue("values").jsonObject.getValue("reminderHour").jsonPrimitive.int)
+        assertEquals("metric", result.getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+        assertTrue(result.getValue("values").jsonObject.getValue("enabled").jsonPrimitive.boolean)
+        assertEquals("OpenWeather connection", result.getValue("aliases").jsonObject.getValue("weather").jsonPrimitive.content)
+    }
+
+    /** Registry parity (AC-27/AC-28): `config.get` carries `grant: null` and works with no grants. */
+    @Test fun configGetNeedsNoGrantAndDefaultsToEmptyObjects() {
+        val empty = broker(grants = emptySet()).call("config.get", args("""{}""")).jsonObject
+        assertEquals(setOf("values", "aliases"), empty.keys)
+        assertEquals(JsonObject(emptyMap()), empty.getValue("values"))
+        assertEquals(JsonObject(emptyMap()), empty.getValue("aliases"))
+        assertEquals("OK", code { broker(grants = emptySet(), config = { cached() }).call("config.get", args("""{}""")) })
+        assertEquals("INVALID_ARGUMENT", code { broker(config = { cached() }).call("config.get", args("""{"appId":"other"}""")) })
+    }
+
+    @Test fun configGetFailsClosedOnContractViolatingCache() {
+        assertEquals("INTERNAL", code { broker(config = { JsonNull }).call("config.get", args("""{}""")) })
+        assertEquals("INTERNAL", code { broker(config = { Json.parseToJsonElement("""{"values":{},"aliases":{},"version":"v3"}""") })
+            .call("config.get", args("""{}""")) })
+        assertEquals("INTERNAL", code { broker(config = { Json.parseToJsonElement("""{"values":{},"aliases":{},"extra":1}""") })
+            .call("config.get", args("""{}""")) })
+        assertEquals("INTERNAL", code { broker(config = { Json.parseToJsonElement("""{"values":{"Bad Key":1},"aliases":{}}""") })
+            .call("config.get", args("""{}""")) })
+        assertEquals("INTERNAL", code { broker(config = { throw IllegalStateException("cache file gone") })
+            .call("config.get", args("""{}""")) })
+    }
+
+    @Test fun configGetReadsTheCacheOnEveryCallSoSyncUpdatesApply() {
+        var stored: JsonElement = DeviceConfig.EMPTY_RESULT
+        val subject = broker(config = { stored })
+        assertEquals(JsonObject(emptyMap()), subject.call("config.get", args("""{}""")).jsonObject.getValue("values"))
+        stored = cached(version = 4, values = """{"units":"imperial"}""")
+        assertEquals("imperial", subject.call("config.get", args("""{}""")).jsonObject.getValue("values")
+            .jsonObject.getValue("units").jsonPrimitive.content)
+    }
+
+    // ---- DeviceConfig contract validation (CFG-01) ----
+
+    private fun json(text: String): JsonElement = Json.parseToJsonElement(text)
+
+    @Test fun deviceConfigValidatesCachedPayloads() {
+        assertNotNull(DeviceConfig.validate(json("""{"version":0,"values":{},"aliases":{}}""")))
+        assertNotNull(DeviceConfig.validate(json("""{"version":7,"values":{"a":[1,"s",null,{"b":false}]},"aliases":{"k-1":"v"}}""")))
+        // shape and required members
+        assertNull(DeviceConfig.validate(null))
+        assertNull(DeviceConfig.validate(json("""{"values":{},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":{},"secrets":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":-1,"values":{},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":"1","values":{},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":[],"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":null}""")))
+        assertNull(DeviceConfig.validate(json("""[1,2]""")))
+    }
+
+    @Test fun deviceConfigEnforcesRegistryLimits() {
+        val tooManyValues = (1..129).joinToString(",") { "\"key$it\":1" }
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{$tooManyValues},"aliases":{}}""")))
+        assertNotNull(DeviceConfig.validate(json("""{"version":1,"values":{"key1":1},"aliases":{}}""")))
+        val tooManyAliases = (1..33).joinToString(",") { "\"alias$it\":\"x\"" }
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":{$tooManyAliases}}""")))
+        // value names follow the config.get output schema
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"Upper":1},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"1bad":1},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"${"a" + "b".repeat(64)}":1},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":1e999},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":{"bad name":"x"}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":{"a":"${"x".repeat(257)}"}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{},"aliases":{"a":1}}""")))
+        // jsonValue bounds
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":"${"x".repeat(262145)}"},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":[${List(1025) { "null" }.joinToString(",")}]},"aliases":{}}""")))
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":${"[".repeat(34)}${"]".repeat(34)}},"aliases":{}}""")))
+        val manyProperties = (0..1024).joinToString(",") { "\"k$it\":$it" }
+        assertNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":{$manyProperties}},"aliases":{}}""")))
+        assertNotNull(DeviceConfig.validate(json("""{"version":1,"values":{"a":[1,{"b":null}]},"aliases":{}}""")))
+    }
+
+    @Test fun deviceConfigResultAcceptsBothStoredAndWireForms() {
+        val stored = json("""{"version":4,"values":{"units":"metric"},"aliases":{}}""")
+        val result = DeviceConfig.result(stored)
+        assertEquals(setOf("values", "aliases"), result?.keys)
+        assertEquals("metric", result!!.getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
+        assertNotNull(DeviceConfig.result(json("""{"values":{"units":"metric"},"aliases":{}}""")))
+        assertNull(DeviceConfig.result(json("""{"version":4,"values":{"units":"metric"}}""")))
+        assertNull(DeviceConfig.result(null))
+        assertEquals(DeviceConfig.EMPTY_RESULT, DeviceConfig.result(json("""{"values":{},"aliases":{}}""")))
+    }
+
     // ---- haptics and log ----
 
     @Test fun hapticsPlaysContractPatterns() {
@@ -250,7 +352,7 @@ class CapabilityBrokerTest {
     /** Registry parity (AC-27/AC-30): `grant: null` methods work with no grants at all. */
     @Test fun grantlessMethodsAreAllowedWithAnEmptyGrantSet() {
         val bare = broker(grants = emptySet(), haptic = { true })
-        for (method in listOf("device.info", "device.capabilities", "log.debug", "log.info", "log.warn", "log.error", "haptics.play")) {
+        for (method in listOf("device.info", "device.capabilities", "log.debug", "log.info", "log.warn", "log.error", "haptics.play", "config.get")) {
             val argsFor = when {
                 method.startsWith("log.") -> """{"message":"hello"}"""
                 method == "haptics.play" -> """{"pattern":"click"}"""

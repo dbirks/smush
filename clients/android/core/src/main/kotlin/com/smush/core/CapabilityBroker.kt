@@ -52,6 +52,10 @@ private fun applyStorageOp(storage: KeyValueStorage, op: StorageOp) {
 /**
  * Guest capability dispatch for exactly one app install (K-01, K-03). Results follow the canonical
  * contracts in `protocol/capabilities` exactly; unknown methods and missing grants fail closed.
+ *
+ * `config` answers `config.get` from the host's per-install cache (CFG-01); it is read on every call
+ * so a sync that lands while the app runs takes effect on the next read, and the default serves the
+ * empty result, exactly like an install that never received a config.
  */
 class CapabilityBroker(
     private val storage: KeyValueStorage,
@@ -60,6 +64,7 @@ class CapabilityBroker(
     private val haptic: (String) -> Boolean = { false },
     private val log: (String, String, JsonElement?) -> Unit = { _, _, _ -> },
     private val outbox: OutboxBridge? = null,
+    private val config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -73,6 +78,7 @@ class CapabilityBroker(
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
             method == "device.capabilities" -> deviceCapabilitiesResult()
+            method == "config.get" -> configResult(args)
             method == "haptics.play" -> hapticsResult(args)
             method == "storage.keys" -> storageKeysResult(args).toJson()
             method == "storage.transaction" -> storageTransactionResult(args)
@@ -113,6 +119,24 @@ class CapabilityBroker(
             put("runtimeVersion", info.getValue("runtimeVersion"))
             put("sdkVersion", info.getValue("sdkVersion"))
         }
+    }
+
+    // ---- config ----
+
+    /** Cached per-install config for the calling app only (CFG-01); the registry input is empty. */
+    private fun configResult(args: JsonObject): JsonObject {
+        if (args.isNotEmpty()) {
+            throw CapabilityException("INVALID_ARGUMENT", "config.get takes no arguments, got ${args.keys}")
+        }
+        val produced = try {
+            config()
+        } catch (denied: CapabilityException) {
+            throw denied
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "cached configuration is unreadable")
+        }
+        return DeviceConfig.result(produced)
+            ?: throw CapabilityException("INTERNAL", "cached configuration violates its contract")
     }
 
     // ---- haptics ----
@@ -235,15 +259,16 @@ class CapabilityBroker(
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
+            "config.get",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "haptics.play",
         )
 
         /**
-         * Registry-owned grant requirement (`grant` in protocol/capabilities): `device.*`, `log.*`
-         * and `haptics.play` carry `grant: null` and are always allowed, exactly like the server
-         * decision (`internal/permissions/grants.go`) and the Apple/preview hosts. Everything else
-         * stays default deny until its named grant is present.
+         * Registry-owned grant requirement (`grant` in protocol/capabilities): `device.*`, `log.*`,
+         * `config.get` and `haptics.play` carry `grant: null` and are always allowed, exactly like the
+         * server decision (`internal/permissions/grants.go`) and the Apple/preview hosts. Everything
+         * else stays default deny until its named grant is present.
          */
         private fun grantFor(method: String): String? = when {
             method.startsWith("outbox.") -> "outbox"
@@ -266,3 +291,94 @@ class CapabilityBroker(
 
 private fun JsonObject.stringValue(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+/**
+ * The per-install configuration a device caches and serves for one app install (CFG-01, AC-28).
+ *
+ * On the wire `apps[].config` is `{version, values, aliases}` (`protocol/schemas/device-sync.v1.json`
+ * `$defs.AppConfig`) and `config.get` returns `{values, aliases}` (`protocol/capabilities/config.json`
+ * output schema). Hosts validate what they receive against these shapes and the registry limits
+ * before caching it, keep the previous compatible config when a payload fails, and answer offline.
+ */
+object DeviceConfig {
+    const val MAX_VALUES = 128
+    const val MAX_ALIASES = 32
+    const val MAX_VALUE_BYTES = 262144
+    const val MAX_ALIAS_CHARS = 256
+    const val MAX_ARRAY_ITEMS = 1024
+    const val MAX_OBJECT_PROPERTIES = 1024
+    const val MAX_KEY_CHARS = 256
+    const val MAX_DEPTH = 32
+    const val MAX_TOTAL_BYTES = 4 * 1024 * 1024
+
+    val VALUE_KEY: Regex = Regex("^[a-z][a-zA-Z0-9_]{0,63}$")
+    val ALIAS_KEY: Regex = Regex("^[a-z][a-zA-Z0-9_-]{0,63}$")
+
+    /** `config.get` result for an install that has no cached configuration. */
+    val EMPTY_RESULT: JsonObject = buildJsonObject {
+        put("values", JsonObject(emptyMap()))
+        put("aliases", JsonObject(emptyMap()))
+    }
+
+    /**
+     * Validate a sync `apps[].config` member: `{version, values, aliases}` with no extra fields.
+     * Returns the payload unchanged, or null when it violates the contract or the registry limits.
+     */
+    fun validate(element: JsonElement?): JsonObject? {
+        val payload = element as? JsonObject ?: return null
+        if (payload.keys.any { it !in FIELDS }) return null
+        if (!isVersion(payload["version"] ?: return null)) return null
+        return result(payload)?.let { payload }
+    }
+
+    /**
+     * Normalize a cached config into the `config.get` result `{values, aliases}`. Accepts both the
+     * stored `{version, values, aliases}` form and the bare result form; null when either fails
+     * validation, so callers keep the previous compatible config instead of serving a bad one.
+     */
+    fun result(element: JsonElement?): JsonObject? {
+        val payload = element as? JsonObject ?: return null
+        if (payload.keys.any { it !in FIELDS }) return null
+        val version = payload["version"]
+        if (version != null && !isVersion(version)) return null
+        val values = payload["values"] as? JsonObject ?: return null
+        val aliases = payload["aliases"] as? JsonObject ?: return null
+        if (values.size > MAX_VALUES || aliases.size > MAX_ALIASES) return null
+        if (payload.toString().toByteArray(Charsets.UTF_8).size > MAX_TOTAL_BYTES) return null
+        for ((key, value) in values) {
+            if (!VALUE_KEY.matches(key)) return null
+            if (!validValue(value, 1)) return null
+            if (value.toString().toByteArray(Charsets.UTF_8).size > MAX_VALUE_BYTES) return null
+        }
+        for ((key, value) in aliases) {
+            if (!ALIAS_KEY.matches(key)) return null
+            if (value !is JsonPrimitive || !value.isString || value.content.length > MAX_ALIAS_CHARS) return null
+        }
+        return buildJsonObject {
+            put("values", values)
+            put("aliases", aliases)
+        }
+    }
+
+    /** Only these members may appear, in either the stored or the wire form. */
+    private val FIELDS = setOf("version", "values", "aliases")
+
+    private fun isVersion(element: JsonElement): Boolean =
+        element is JsonPrimitive && !element.isString && element.longOrNull != null && element.long >= 0
+
+    /** `jsonValue` from the `config.get` output schema, bounded by depth to keep validation cheap. */
+    private fun validValue(element: JsonElement, depth: Int): Boolean = when {
+        element is JsonNull -> true
+        element is JsonPrimitive -> element.isString ||
+            (element.booleanOrNull != null) ||
+            (element.doubleOrNull?.isFinite() == true) ||
+            (element.longOrNull != null)
+        depth >= MAX_DEPTH -> false
+        element is JsonArray -> element.size <= MAX_ARRAY_ITEMS &&
+            element.all { validValue(it, depth + 1) && it.toString().toByteArray(Charsets.UTF_8).size <= MAX_VALUE_BYTES }
+        element is JsonObject -> element.size <= MAX_OBJECT_PROPERTIES &&
+            element.keys.all { it.isNotEmpty() && it.length <= MAX_KEY_CHARS } &&
+            element.values.all { validValue(it, depth + 1) && it.toString().toByteArray(Charsets.UTF_8).size <= MAX_VALUE_BYTES }
+        else -> false
+    }
+}

@@ -11,6 +11,7 @@ import android.view.HapticFeedbackConstants
 import com.smush.core.BridgeDispatcher
 import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
+import com.smush.core.DeviceConfig
 import com.smush.core.KeyValueStorage
 import com.smush.core.OutboxBridge
 import java.util.Locale
@@ -43,20 +44,41 @@ interface HostContextSource {
 /**
  * Bounded asynchronous bridge for one trusted app instance (NATIVE-006). Grants are read per
  * request so revocations apply to the next call, and every response goes back through [deliver].
+ *
+ * `config` backs `config.get` (CFG-01). Callers that know their app id pass one; the default reads
+ * the cache of whichever install this bridge's outbox bridge was issued for, so an app never sees
+ * another app's configuration.
  */
 internal class HostBridge(
     storage: KeyValueStorage,
     grants: () -> Set<String>,
     outbox: OutboxBridge? = null,
     sinks: BridgeSinks = BridgeSinks.forStorage(storage),
+    config: () -> JsonElement = { InstallScopedConfig.forBridge(outbox, storage) },
     deliver: (String) -> Unit,
 ) : AutoCloseable {
     private val dispatcher = BridgeDispatcher({
-        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox)
+        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox, config)
     }, deliver)
 
     fun post(message: String) = dispatcher.post(message)
     override fun close() = dispatcher.close()
+}
+
+/**
+ * Default `config.get` source for a host bridge: the cached config of the install this bridge
+ * belongs to, read from `<filesDir>/releases/<app>/config.json` (CFG-01). Both halves of the
+ * location come from objects the bridge already has — the app id from the outbox bridge its
+ * repository issued, the files directory from the app-scoped storage's host context — and anything
+ * unresolved reads as an empty config rather than another app's.
+ */
+internal object InstallScopedConfig {
+    fun forBridge(outbox: OutboxBridge?, storage: KeyValueStorage): JsonElement {
+        val appId = HostRepository.installScope(outbox) ?: return DeviceConfig.EMPTY_RESULT
+        val context = (storage as? HostContextSource)?.context ?: return DeviceConfig.EMPTY_RESULT
+        val filesDir = runCatching { context.filesDir.toPath() }.getOrNull() ?: return DeviceConfig.EMPTY_RESULT
+        return AppConfigCache.read(filesDir, appId)
+    }
 }
 
 /** `haptics.play` via `View.performHapticFeedback`, falling back to the [Vibrator] service. */

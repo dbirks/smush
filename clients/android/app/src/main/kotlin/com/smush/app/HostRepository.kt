@@ -67,6 +67,16 @@ class HostRepository internal constructor(
     constructor(context: Context, renderCandidate: ((UiTree, () -> Unit) -> Unit)? = null) :
         this(defaultDeps(context), renderCandidate)
     companion object {
+        /**
+         * Which app install an outbox bridge was issued for. The bridge is the only per-install
+         * handle a caller passes to [HostBridge], so it lets the default `config.get` source find
+         * its own cache without the caller wiring an app id (CFG-01).
+         */
+        private val installScopes = java.util.Collections.synchronizedMap(java.util.WeakHashMap<OutboxBridge, String>())
+
+        /** App id an outbox bridge belongs to, or null when it came from somewhere else. */
+        internal fun installScope(bridge: OutboxBridge?): String? = bridge?.let { installScopes[it] }
+
         internal fun parseGrants(grants: JsonArray): Map<String, Set<String>> {
             val allowed = mutableMapOf<String, MutableSet<String>>()
             val denied = mutableMapOf<String, MutableSet<String>>()
@@ -156,13 +166,15 @@ class HostRepository internal constructor(
         pinnedVerifier().verify(signed).generation.also { generations[id] = it }
     }.getOrNull()
     fun outboxBridge(id: String) = OutboxBridge(deps.outbox(), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
+        .also { installScopes.put(it, id) }
+
+    /** Cached `config.get` result for [id] (CFG-01): empty objects when no compatible config is cached. */
+    fun cachedConfig(id: String): JsonObject = AppConfigCache.read(deps.filesDir(), id)
     private val prefs = deps.prefs
     private val credentials = deps.credentials
     private val generations = deps.generations
-    private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache {
-        val name = MessageDigest.getInstance("SHA-256").digest(app.toByteArray()).joinToString("") { "%02x".format(it) }
-        return ReleaseCache(deps.filesDir().resolve("releases").resolve(name), verifier, appId = app)
-    }
+    private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache =
+        ReleaseCache(AppConfigCache.releaseDir(deps.filesDir(), app), verifier, appId = app)
     private fun pinnedVerifier(): ReleaseVerifier {
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
         val keys = saved.getValue("credentials").jsonObject.getValue("trustRoot").jsonArray.associate {
@@ -193,9 +205,13 @@ class HostRepository internal constructor(
         val launcher = runCatching { Json.parseToJsonElement(String(java.nio.file.Files.readAllBytes(roleFile), Charsets.UTF_8)).jsonObject["isLauncher"]?.jsonPrimitive?.boolean ?: false }.getOrDefault(false)
         InstalledApp(id, name, launcher)
     }
-    private fun rolePath(id: String): Path {
-        val name = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
-        return deps.filesDir().resolve("releases").resolve(name).resolve("launcher-journal.json")
+    private fun rolePath(id: String): Path =
+        AppConfigCache.releaseDir(deps.filesDir(), id).resolve("launcher-journal.json")
+
+    /** Cache [config] for [id]; an invalid payload is ignored and the previous compatible file stays. */
+    private fun cacheConfig(id: String, config: JsonElement?) {
+        if (config == null || config is JsonNull) return
+        runCatching { AppConfigCache.write(deps.filesDir(), id, config) }
     }
     private fun saveLauncherRole(id: String, isLauncher: Boolean) {
         val path = rolePath(id)
@@ -301,6 +317,9 @@ class HostRepository internal constructor(
             val sequence = deployment.getValue("sequence").jsonPrimitive.long
             val releaseCache = cache(id, verifier)
             val isLauncher = app["isLauncher"]?.jsonPrimitive?.booleanOrNull ?: false
+            // Config travels with every app entry (CFG-01): cache it on receipt so `config.get`
+            // answers offline, and only for an install that already has an active release.
+            if (releaseCache.current() != null) cacheConfig(id, app["config"])
             if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
                 if (releaseCache.current() != null) saveLauncherRole(id, isLauncher)
                 continue
@@ -333,7 +352,7 @@ class HostRepository internal constructor(
                         else health.message(message)
                     } catch (_: Exception) { /* Invalid guest messages never count as health. */ }
                 }
-                dispatcher = HostBridge(storage, { grants(id) }, outboxBridge(id)) { response -> runCatching { engine.deliver(response) } }
+                dispatcher = HostBridge(storage, { grants(id) }, outboxBridge(id), config = { cachedConfig(id) }) { response -> runCatching { engine.deliver(response) } }
                 try {
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
                         health.fail(); null
@@ -343,6 +362,7 @@ class HostRepository internal constructor(
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
                 saveLauncherRole(id, isLauncher)
+                    cacheConfig(id, app["config"])
                     generations[id] = generation
                 } finally { dispatcher.close(); engine.close(); storage.close() }
             } catch (e: Exception) {
@@ -362,4 +382,51 @@ class HostRepository internal constructor(
         }) { item -> authorized { api.replay(it, item) } }
         if (errors.isNotEmpty()) throw IllegalStateException("${errors.size} app deployment(s) failed: ${errors.joinToString { it.message ?: "unknown error" }}", errors.first())
     }
+}
+
+/**
+ * Host cache of the last validated per-install configuration (CFG-01, AC-28): one atomic
+ * `config.json` beside the app's release journal, re-read on every `config.get` so the value
+ * survives restarts and works with no network. Invalid payloads are rejected on write, which keeps
+ * the previous compatible file in use.
+ */
+internal object AppConfigCache {
+    /** Release directory of one install; holds its journal, releases and cached config. */
+    fun releaseDir(filesDir: Path, appId: String): Path =
+        filesDir.resolve("releases").resolve(sha256Hex(appId))
+
+    fun pathFor(filesDir: Path, appId: String): Path = releaseDir(filesDir, appId).resolve("config.json")
+
+    /** Atomically replace the cached config; returns false and keeps the old file when invalid. */
+    fun write(filesDir: Path, appId: String, config: JsonElement?): Boolean {
+        val validated = DeviceConfig.validate(config) ?: return false
+        val path = pathFor(filesDir, appId)
+        java.nio.file.Files.createDirectories(path.parent)
+        val temp = java.nio.file.Files.createTempFile(path.parent, ".config-", ".tmp")
+        try {
+            java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+                val buffer = java.nio.ByteBuffer.wrap(validated.toString().toByteArray(Charsets.UTF_8))
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+            java.nio.file.Files.move(temp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            java.nio.file.Files.deleteIfExists(temp)
+        }
+        return true
+    }
+
+    /** Cached `config.get` result; a missing, unreadable or corrupt cache reads as an empty config. */
+    fun read(filesDir: Path, appId: String): JsonObject = runCatching {
+        val file = pathFor(filesDir, appId)
+        if (!java.nio.file.Files.isRegularFile(file) || java.nio.file.Files.size(file) > DeviceConfig.MAX_TOTAL_BYTES.toLong()) {
+            DeviceConfig.EMPTY_RESULT
+        } else {
+            DeviceConfig.result(Json.parseToJsonElement(String(java.nio.file.Files.readAllBytes(file), Charsets.UTF_8)))
+                ?: DeviceConfig.EMPTY_RESULT
+        }
+    }.getOrDefault(DeviceConfig.EMPTY_RESULT)
+
+    private fun sha256Hex(value: String): String =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 }
