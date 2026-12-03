@@ -6,6 +6,16 @@ final class SmushWatchUITests: XCTestCase {
     }
 
     @MainActor
+    func testCaptureDeepLinkWithoutInstalledInbox() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-smushOpenURL", "smush://capture"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["capture-not-installed"].waitForExistence(timeout: 5),
+                      "Capture entry should appear within 5 seconds, with 0 taps from launch")
+    }
+
+    @MainActor
     func testReactCounterIncrements() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-SmushDemo", "react-counter"]

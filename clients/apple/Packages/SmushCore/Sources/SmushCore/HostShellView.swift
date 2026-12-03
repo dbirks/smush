@@ -180,6 +180,10 @@ public final class SmushHostController: ObservableObject {
             .map { (appId: $0.key, instance: $0.value) }
     }
 
+    /// App to open instead of the launcher when bootstrap finishes (e.g. a capture shortcut or deep link that arrived
+    /// while cached apps were still loading). Ignored if that app is not installed.
+    public var preferredLaunchAppId: String?
+
     public func bootstrapIfNeeded(bundle: Bundle = .main) {
         guard !didBootstrap else { return }
         didBootstrap = true
@@ -207,6 +211,9 @@ public final class SmushHostController: ObservableObject {
             }
             if let demo = options.demoName {
                 self.launchDemo(name: demo, from: bundle)
+            } else if let preferred = self.preferredLaunchAppId,
+                      self.installedApps.contains(where: { $0.appId == preferred }) {
+                await self.launchCachedApp(appId: preferred)
             } else if let launcher = self.installedApps.first(where: \.isLauncher) ?? self.installedApps.first {
                 await self.launchCachedApp(appId: launcher.appId)
             }
