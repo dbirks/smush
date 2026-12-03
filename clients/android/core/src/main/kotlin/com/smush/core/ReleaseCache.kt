@@ -56,8 +56,9 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         pointer("current")?.let { setPointer("last-good", it) }
         setPointer("current", parts[0]); Files.deleteIfExists(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged"))
     }
+    fun current(): Path? = (pointer("current") ?: pointer("last-good"))?.let { root.resolve(it).resolve("bundle.js") }
     fun recover(): Path? {
         if (Files.exists(root.resolve("boot"))) { Files.delete(root.resolve("boot")); Files.deleteIfExists(root.resolve("staged")) }
-        return (pointer("current") ?: pointer("last-good"))?.let { root.resolve(it).resolve("bundle.js") }
+        return current()
     }
 }

@@ -3,6 +3,9 @@ package com.smush.app
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,13 +29,46 @@ class MainActivity : ComponentActivity() {
     @Composable fun Shell(safe: Boolean, demo: String?) {
         var screen by remember { mutableStateOf(if (safe) "Safe mode" else if (demo != null) "Demo" else "Apps") }
         var menu by remember { mutableStateOf(false) }
+        val repository = remember { HostRepository(this) }
+        var apps by remember { mutableStateOf(repository.installed()) }
+        var selected by remember { mutableStateOf<String?>(null) }
+        var syncStatus by remember { mutableStateOf("") }
+        var syncing by remember { mutableStateOf(false) }
+        fun sync() {
+            if (syncing) return
+            syncing = true
+            thread {
+                val result = runCatching { repository.sync() }
+                runOnUiThread {
+                    apps = repository.installed()
+                    syncStatus = result.exceptionOrNull()?.message ?: "Sync complete"
+                    syncing = false
+                }
+            }
+        }
+        val owner = LocalLifecycleOwner.current
+        DisposableEffect(owner) {
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && CredentialStore(this@MainActivity).read() != null) sync() }
+            owner.lifecycle.addObserver(observer)
+            onDispose { owner.lifecycle.removeObserver(observer) }
+        }
         Column(Modifier.fillMaxSize()) {
             Box { Button(onClick = { menu = true }) { Text("Menu") }; DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                listOf("Apps", "Safe mode", "Pair server", "Sync", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
+                listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
             } }
             when (screen) {
                 "Demo" -> if (demo != null) Demo(demo)
-                "Apps", "Safe mode" -> Column { Text(screen); Text("No installed apps") }
+                "Apps" -> Column {
+                    Text("Apps")
+                    if (apps.isEmpty()) Text("No installed apps")
+                    apps.forEach { (id, name) -> Button(onClick = { selected = id; screen = "App" }) { Text(name) } }
+                    Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
+                    Text(syncStatus)
+                }
+                "Safe mode" -> Column { Text("Safe mode"); Text("No installed apps") }
+                "App" -> selected?.let { id -> repository.bundle(id)?.let { AppInstance(id, it) } ?: Text("Release unavailable") }
+                "Wipe app data" -> Column { Text("Wipe local app data"); apps.forEach { (id, name) -> Button(onClick = { repository.wipe(id); syncStatus = "Wiped $name" }) { Text("Wipe $name") } }; Text(syncStatus) }
+                "Sync" -> Column { Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }; Text(syncStatus) }
                 "Pair server" -> Pairing()
                 "Version" -> Text("Smush 0.1")
                 "Diagnostics" -> Text("Diagnostics: native host")
@@ -88,10 +124,15 @@ class MainActivity : ComponentActivity() {
         }
     }
     @Composable fun Demo(name: String) {
+        val source = remember(name) { assets.open("$name.js").bufferedReader().use { it.readText() } }
+        AppInstance("demo:$name", source)
+    }
+    @Composable fun AppInstance(appId: String, source: String) {
         var tree by remember { mutableStateOf<UiTree?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         val activity = this
-        val engine = remember(name) { QuickJsEngine { message ->
+        val storage = remember(appId) { AppStorage(this, appId) }
+        val engine = remember(appId, source) { QuickJsEngine { message ->
             try {
                 val obj = Json.parseToJsonElement(message).jsonObject
                 if (obj["type"]?.jsonPrimitive?.content == "ui.commit") {
@@ -101,12 +142,11 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) { activity.runOnUiThread { error = e.message } }
         } }
         DisposableEffect(engine) {
-            val source = assets.open("$name.js").bufferedReader().use { it.readText() }
             engine.eval(source).thenCompose { engine.start() }.exceptionally { activity.runOnUiThread { error = it.message }; null }
-            onDispose { engine.close() }
+            onDispose { engine.close(); storage.close() }
         }
         error?.let { Text("Runtime error: $it") }
-        tree?.let { current -> RenderNode(current.root) { node, type, handler, payload ->
+        tree?.let { current -> RenderNode(current.root, asset = { HostRepository(activity).asset(appId, it) }) { node, type, handler, payload ->
             val event = buildJsonObject { put("type", "ui.event"); put("event", Json.encodeToJsonElement(UiEvent(current.instanceId, current.revision, node.id, type, handler, payload))) }
             engine.deliver(event.toString())
         } } ?: Text("Loading…")
