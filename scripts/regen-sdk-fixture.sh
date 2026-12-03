@@ -9,17 +9,21 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$root"
 go build -o "$tmp/smush" ./cmd/smush
 "$tmp/smush" sdk pack --output "$tmp/kit"
-mkdir "$tmp/app"
-tar -C examples/counter --exclude=node_modules --exclude=.smush -cf - . | tar -C "$tmp/app" -xf -
-"$tmp/smush" sdk install --kit "$tmp/kit" --project "$tmp/app"
-(cd "$tmp/app" && pnpm install --ignore-workspace)
-"$tmp/smush" build --project "$tmp/app" --json
-fixture="$root/protocol/fixtures/bundles/sdk-counter"
-if [[ ${1:-} == --check ]]; then
-  cmp "$tmp/app/.smush/build/bundle.js" "$fixture/bundle.js"
-  cmp "$tmp/app/.smush/build/manifest.json" "$fixture/manifest.json"
-  echo 'SDK counter fixture matches fresh build'
-else
-  mkdir -p "$fixture"
-  cp "$tmp/app/.smush/build/"{bundle.js,manifest.json} "$fixture/"
-fi
+for example in counter counter-react; do
+  app="$tmp/$example"
+  mkdir "$app"
+  tar -C "examples/$example" --exclude=node_modules --exclude=.smush -cf - . | tar -C "$app" -xf -
+  "$tmp/smush" sdk install --kit "$tmp/kit" --project "$app"
+  (cd "$app" && pnpm install --ignore-workspace)
+  "$tmp/smush" build --project "$app" --json
+  if [[ $example == counter ]]; then fixture_name=sdk-counter; else fixture_name=sdk-react-counter; fi
+  fixture="$root/protocol/fixtures/bundles/$fixture_name"
+  if [[ ${1:-} == --check ]]; then
+    cmp "$app/.smush/build/bundle.js" "$fixture/bundle.js"
+    cmp "$app/.smush/build/manifest.json" "$fixture/manifest.json"
+    echo "$fixture_name fixture matches fresh build"
+  else
+    mkdir -p "$fixture"
+    cp "$app/.smush/build/"{bundle.js,manifest.json} "$fixture/"
+  fi
+done

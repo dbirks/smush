@@ -6,6 +6,23 @@ final class SmushWatchUITests: XCTestCase {
     }
 
     @MainActor
+    func testReactCounterIncrements() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SmushDemo", "react-counter"]
+        app.launch()
+
+        let countLabel = app.staticTexts["count"]
+        let incrementButton = app.buttons["increment"]
+        XCTAssertTrue(countLabel.waitForExistence(timeout: 15), "React count should render")
+        XCTAssertTrue(waitForLabel("0", on: countLabel, timeout: 15), "React count should load")
+        XCTAssertTrue(incrementButton.waitForExistence(timeout: 10), "React button should render")
+        attachScreenshot(named: "watch-react-counter-initial")
+        incrementButton.tap()
+        XCTAssertTrue(waitForLabel("1", on: countLabel, timeout: 10), "React count should increment")
+        attachScreenshot(named: "watch-react-counter-incremented")
+    }
+
+    @MainActor
     func testCounterDemoIncrementsAndTrustedMenuIsReachable() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-SmushDemo", "counter"]

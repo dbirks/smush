@@ -30,6 +30,15 @@ targets:
         buildPhase: resources
       - path: ../../protocol/fixtures/bundles/counter/release.signed.json
         buildPhase: resources
+    postCompileScripts:
+      - name: Copy React counter fixture
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          cp "$SRCROOT/../../protocol/fixtures/bundles/sdk-react-counter/bundle.js" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/react-counter.js"
+        inputFiles:
+          - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-react-counter/bundle.js
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/react-counter.js
     settings:
       base:
         INFOPLIST_FILE: Watch/Info.plist

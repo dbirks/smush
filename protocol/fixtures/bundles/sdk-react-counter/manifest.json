@@ -1,0 +1,17 @@
+{
+  "appId": "dev.smush.example.counter-react",
+  "displayName": "counter-react",
+  "entryKind": "react",
+  "requestedCapabilities": [
+    "storage.local"
+  ],
+  "runtimeRange": "\u003e=1.0.0",
+  "sdkVersion": "1.0.0",
+  "storageSchemaVersion": 0,
+  "targets": [
+    "watchos",
+    "ios",
+    "android",
+    "preview"
+  ]
+}
