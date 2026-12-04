@@ -112,3 +112,38 @@ advertised targets with host dispatch and preview provider registrations. A clai
 fails unless `protocol/target-gaps.json` records that method and target with a reason and owner task. Remove the gap as
 soon as the host implements it; stale or invalid entries fail the check. Implemented but unclaimed methods are
 warnings. This source-level check does not substitute for host conformance tests or hardware evidence.
+
+`protocol/target-gaps.json` is keyed by method id, then by the claimed target, with a free-text reason that ends
+in the owning task in parentheses — the check only requires a non-empty string per target, and every key must match
+a real claimed (but unimplemented) method/target pair:
+
+```json
+{
+  "ai.models": {
+    "watchos": "Admin-only route; no device API (native-ai-models)",
+    "ios": "Admin-only route; no device API (native-ai-models)",
+    "android": "Admin-only route; no device API (native-ai-models)"
+  },
+  "navigation.push": {
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  }
+}
+```
+
+That is the shape today's file uses; the current accepted set is `ai.models` on all three native targets and
+`navigation.*` / `notifications.*` on `preview`. The check prints the counts it derived, which are the numbers to
+quote when documenting host support (`docs/sdk/devices.md` defers to this gate):
+
+```text
+Target     Claimed  Implemented  Accepted gaps
+watchos         53           52              1
+ios             53           52              1
+android         53           52              1
+preview         53           47              6
+target-matrix: OK
+```
+
+Note that `docs/sdk/capabilities.md`, `protocol/capabilities/catalog.json` and the generated TS types are output of
+`pnpm sdk:generate` and are drift-checked by `pnpm sdk:check`: per-platform availability in those files comes from
+the registry `targets` field, so changing a note there means changing the registry and regenerating, never editing
+the generated copy.

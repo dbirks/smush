@@ -52,7 +52,7 @@ const s = await capabilities.status("voice.dictate");
 | `permissions` | 2 | device | works | — |
 | `storage` | 5 | device | works | `storage.local` |
 | `ui` | 2 (`alert`, `toast`) | device | works | — |
-| `voice` | 3 | device / server | platform-dependent (`dictate`, `record`), queued (`transcribe`) | `voice` |
+| `voice` | 3 | device / server | platform-dependent (`dictate`, `record`), unavailable (`transcribe`) | `voice` |
 
 `device.capabilities()` and `capabilities.status()` are the supported,
 non-identifying way to ask "is this here?" — `device.info()` returns platform and
@@ -71,40 +71,76 @@ sandboxed worker on a separate origin (ARCHITECTURE §9). Its provider registry
 gated on the `storage.files` grant like every other granted method.
 
 Anything else answers `UNAVAILABLE: Capability method '…' is not available in
-preview` — that currently means **`navigation.*` and `notifications.*` have no preview
-provider**. Server-located methods need fixtures in
+preview` — as of HEAD that means **`navigation.*` and `notifications.*` have no preview
+provider** (the 6 accepted preview gaps the target-matrix gate prints; work is in progress
+to close them). Preview is meanwhile the only host that serves `ai.models`, which the native
+brokers leave `UNAVAILABLE` (see below). Server-located methods need fixtures in
 the preview session and fail `OFFLINE` while `SimSettings.offline` is on. Preview
 profiles are approximate: watch 184×224, iPhone 390×844, Android 412×915 CSS px
 (W-02) — a preview screenshot is not a simulator result, let alone a device one.
 
 ## Native hosts: what the brokers dispatch today
 
-Dispatch tables read from the host sources (`CapabilityBroker.swift` / `CapabilityBroker.kt`).
-Both native brokers currently dispatch the same 30 methods (the `yes` rows
-below); everything else answers `UNAVAILABLE` after the AC-27 grant check:
+The gate is the source of truth for this section, not this prose: `node
+scripts/check-target-matrix.mjs` (verify step `target-matrix`, SDK-07) parses the Apple
+dispatch switch in `CapabilityBroker.swift`, the Android `SUPPORTED` set in
+`CapabilityBroker.kt` and the preview provider registrations, compares all three with the
+registry `targets`, and fails unless every remaining hole is recorded in
+`protocol/target-gaps.json` with a reason and owner task. At `8db82ac` it prints:
+
+```text
+Target     Claimed  Implemented  Accepted gaps
+watchos         53           52              1
+ios             53           52              1
+android         53           52              1
+preview         53           47              6
+target-matrix: OK
+```
+
+**Both native brokers dispatch 52 of the 53 registry methods — the same 52, method for
+method.** `ai.models` is the only native gap left (`Admin-only route; no device API`, owner
+task `native-ai-models`): both hosts know its registry row, so it still shows up in
+`capabilities.describe`, but a call answers `UNAVAILABLE`. Preview is the host with real
+holes today: `navigation.*` (4) and `notifications.*` (2) have no preview provider.
 
 | Namespace | watchOS / iOS host (`CapabilityBroker.swift`) | Android host (`CapabilityBroker.kt`) |
 | --- | --- | --- |
-| `device.*` | yes (`info`, `capabilities`) | yes (`info`, `capabilities`) |
-| `log.*` | yes (4 levels) | yes (4 levels, `android.util.Log` under tag `SmushGuest`, message truncated to the registry bound) |
-| `capabilities.describe`, `capabilities.status` | yes (safe registry rows, grant-aware status) | yes (grant-aware status; registry table guarded by `CapabilityDescribeParityTest`) |
-| `config.get` | yes (per-install release-cache config, grant-free) | yes (per-install cached config, CFG-01, grant-free) |
-| `storage.*` | `get`, `set`, `delete`, `keys`, `transaction` | `get`, `set`, `delete`, `keys`, `transaction` (`keys` pages with `prefix`/`limit`/`cursor`; `transaction` is one SQLite transaction) |
-| `files.*` | yes (4) — per-app sandbox behind the `storage.files` grant | yes (4) — per-app sandbox under `noBackupFilesDir`, in the `SUPPORTED` set |
-| `db.*` | yes (7) — SQLite collections behind the `storage.db` grant | yes (7) — in `SUPPORTED`; dispatch needs a wired `AppCollectionStorage` port, an unwired host answers `UNAVAILABLE` |
-| `haptics.play` | yes (registry patterns `success`, `failure`, `warning`, `click`, `start`, `stop`) | yes (same registry patterns; `View.performHapticFeedback` with `Vibrator` fallback, bounded to `maxPerSecond` 5 → `QUOTA`) |
-| `outbox.*` | yes (4) — durable SQLite store, see [offline.md](offline.md) | yes (4) |
-| `jobs.*`, `ai.*`, `connections.*`, `backend.*` | not dispatched as capability calls; `jobs.submit`, `connections.request`, `ai.chat`, `backend.request` are enqueueable outbox operations replayed by `SyncService` | same four outbox operations, replayed by `ApiClient.replay`; no direct dispatch, and `jobs.get`/`jobs.list`/`jobs.cancel`/`connections.list`/`ai.models` are `UNAVAILABLE` |
-| everything else (`apps`, `navigation`, `notifications`, `permissions`, `ui`, `voice`) | default branch: missing grant → `DENIED`, otherwise `UNAVAILABLE` | same AC-27 order: registry lookup, grant check, then the `SUPPORTED` set → `UNAVAILABLE` |
+| `device.*`, `capabilities.*`, `config.get`, `log.*`, `haptics.play` | yes — grant-free, host-local (`log.*` 4 levels; `haptics.play` registry patterns `success`, `failure`, `warning`, `click`, `start`, `stop`) | yes — same set (`log.*` under tag `SmushGuest`, truncated to the registry bound; haptics via `View.performHapticFeedback` with `Vibrator` fallback, bounded to `maxPerSecond` 5 → `QUOTA`) |
+| `storage.*` (5), `files.*` (4), `db.*` (7), `outbox.*` (4) | yes — SQLite KV + collections + per-app file sandbox behind `storage.local` / `storage.files` / `storage.db`, durable outbox (see [offline.md](offline.md)) | yes — same, sharing one SQLite database and one per-app quota; `db.*` needs a wired `AppCollectionStorage` port, an unwired host answers `UNAVAILABLE` |
+| `ui.alert`, `ui.toast`, `navigation.push`/`pop`/`replace`/`openApp`, `apps.listInstalled` | yes — injected `CapabilityHostUI` (toast overlay, alert with once-resumed continuation, per-app route stack, launcher-backed `openApp`) | yes — `CapabilityHostUI` port (`AndroidHostUI`): Compose snackbar + `AlertDialog`, app route stack, installed apps read from verified releases |
+| `notifications.request`/`permission`, `permissions.request`/`status` | yes — UN/UserNotifications authorization on demand, app-attributed channels/requests; `permissions.status` is grant-derived | yes — `RequestPermission` launcher (`POST_NOTIFICATIONS`, `RECORD_AUDIO`), app-attributed channels; status derived the same way as Apple |
+| `voice.dictate`, `voice.record`, `voice.transcribe` | yes — host-UI dictation sheet, `AVAudioRecorder` to `apps/<appId>/voice/<handle>.m4a`, multipart transcription transport | yes — `SpeechRecognizer` with `RecognizerIntent` fallback, `MediaRecorder` AAC `.m4a` under the app's voice dir, multipart transcription upload; handle pattern is strict and scoped to the app's own voice dir |
+| `ai.chat`, `backend.request`, `connections.list`/`request`, `jobs.submit`/`get`/`list`/`cancel` | yes — direct calls through an injected `ServerCapabilityClient` over the paired DPoP API client; wired only when paired, so an unpaired host answers `UNAVAILABLE` | yes — same eight methods through `ServerCapabilityClient` (configured only when paired with an app UUID) |
+| `ai.models` | **no** — accepted gap (`protocol/target-gaps.json`): admin-only route, no device API | **no** — same accepted gap |
+
+What that 52/53 count does **not** say: it is a source-level dispatch fact, not a device
+result. Android dispatch is JVM-tested against fakes plus instrumented emulator CI for the
+older suites; Apple dispatch is exercised by XCTest on hosted simulators and, for the
+`voice.*` / consent commits, landed marked `not compiled locally` with simulator CI tracked
+in [docs/STATUS.md](../STATUS.md). None of it is hardware evidence — see the evidence
+levels at the end of this file.
+
+The four enqueueable outbox operations (`jobs.submit`, `connections.request`, `ai.chat`,
+`backend.request`) are unchanged: the direct dispatch above is the online fast path, offline
+apps still queue them through `outbox.enqueue` and replay them from `SyncService` (Apple) /
+`ApiClient.replay` (Android).
+
+Being in the dispatch table is not the same as being able to serve the call. AC-27 ordering
+still applies on both hosts (no registry record → `UNAVAILABLE`; registered but missing grant
+→ `DENIED`; not dispatchable here → `UNAVAILABLE`), host-UI methods answer `UNAVAILABLE`
+without a host UI, server-located methods answer `UNAVAILABLE` before pairing, and
+`voice.*` / `notifications.*` / `haptics.play` depend on OS permission and device class. Ask
+`capabilities.status()` at runtime instead of assuming.
 
 Both hosts implement AC-23 remote debug sessions (`DebugSessionClient.swift` /
 `DebugSessionClient.kt`), including app-window screenshots — captured via
 `PixelCopy` on Android, per the research in
 [android-debug-parity.md](../research/android-debug-parity.md).
 
-Anything not yet in a broker still has its registry contract: the method name,
-args, errors and timeout are stable, so apps can feature-detect today and light
-up when the host adds it. Grant gating follows the registry on both hosts:
+Anything a host does not dispatch (today that is `ai.models` on both native brokers, and
+`navigation.*` / `notifications.*` in preview) still has its registry contract: the method
+name, args, errors and timeout are stable, so apps can feature-detect today and light up when
+the host adds it. Grant gating follows the registry on both hosts:
 methods whose registry `grant` is `null` (`device.*`, `log.*`, `haptics.play` and
 the other `—` rows above) are served with no grant at all, while `storage.*`
 requires `storage.local` and `outbox.*` requires `outbox` — anything else is
@@ -121,8 +157,13 @@ Per-platform notes:
 - **iOS 17** (`SmushPhone`): same shared `SmushCore` package, phone layout, budget
   ≤ 2000 nodes.
 - **Android** (minSdk 26, Compose, NDK QuickJS): same protocol (§6.1), same
-  fixtures. The broker now matches Apple's dispatch surface (the same 30
-  methods); the preview remains the broadest host.
+  fixtures. The broker matches Apple's dispatch surface exactly — the same 52
+  methods and the same single `ai.models` gap. The newer Android surface (`db.*`,
+  server-located methods, consent, host UI, `voice.*`) is covered by JVM unit tests
+  in `:core` / `:app:testDebugUnitTest`; the emulator job runs the instrumented
+  suites in `clients/android/app/src/androidTest` (outbox durability, isolation,
+  launcher, renderer, debug session), which do not name the newest capability
+  methods. No Android hardware evidence exists.
 - All four hosts are required to pass the same shared fixtures in
   `protocol/fixtures/` and the conformance runner in `@smush/testing`; the runner
   reports every scenario as `mock` evidence because it does not touch hardware.

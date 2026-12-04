@@ -4,6 +4,94 @@ Generated 2026-02-07 (report-only audit). Source of truth for the method list:
 `protocol/capabilities/catalog.json` (53 methods; identical id set to the namespace files
 `protocol/capabilities/*.json`). Every method declares targets `watchos,ios,android,preview`.
 
+## Status at 8db82ac (2026-12-04)
+
+The table and "Top 15 gaps" below are the audit snapshot and are left as written; this
+section records what has closed since. Two sources of truth for the claims here: the gate
+(`node scripts/check-target-matrix.mjs`, verify step `target-matrix`, SDK-07) for
+*dispatch*, and the commits named below for *tests*. Gate output at this commit:
+
+```text
+Target     Claimed  Implemented  Accepted gaps
+watchos         53           52              1
+ios             53           52              1
+android         53           52              1
+preview         53           47              6
+target-matrix: OK
+```
+
+Host support, i.e. the cells that said `n/i` or `✓d` for whole namespaces: the Apple broker
+now dispatches 52 methods (`6e3677e` host UI + `apps.listInstalled`, `431db86` server-located,
+`74713d3` permissions/notifications status, `b886490` consent + `notifications.request`,
+`62958c3` + `9c40a38` `voice.*`), and the Android broker matches it method for method
+(`0d08dcd` `db.*`, `8ff31f0` server-located, `9800ba5` consent, `6a07b41` host UI +
+`apps.listInstalled`, `a34b1d5` `voice.*`). `ai.models` is the only remaining native gap and
+is intentional (admin-only route, no device API, `native-ai-models`); `navigation.*` and
+`notifications.*` remain unimplemented in preview (`preview-capabilities`).
+
+Gap-by-gap, against the numbered list below:
+
+1. **db.\* on android** — largely closed in JVM tests: `0d08dcd` wired the port, `4d5b2b8` +
+   `9800ba5` added the Apple-mirroring contract test (`CapabilityContractTest.kt`, the
+   `@Ignore`s for capabilities.* removed in `9800ba5`), and `CapabilityBrokerTest.kt:389-454`
+   now asserts arg/result rejection for all seven verbs. Still open: result-shape, constraint
+   and cursor-pagination assertions against the real SQLite port beyond `AppDataIsolationTest.kt`
+   / the instrumented isolation test.
+2. **permissions.\* on apple + android** — closed at unit level: Apple
+   `CapabilityBrokerPermissionStatusTests.swift` (`74713d3`, extended by `b886490`/`f960e9c`)
+   and `HostUICapabilityTests.swift` (`6e3677e`, extended by `f960e9c`); Android
+   `CapabilityBrokerConsentTest.kt` (`9800ba5`). Prompt/CANCELLED paths are faked-host tests,
+   not OS prompts.
+3. **storage.delete on preview** — closed (`063e350`, `packages/preview/test/quota.test.ts:216`).
+4. **storage goldens beyond `storage.get`** — still open: `protocol/fixtures/bridge/` has no
+   `request-storage-set/keys/delete/transaction.json`.
+5. **db goldens beyond insert/query** — still open, same directory.
+6. **capabilities.describe/status on android** — closed at JVM level by `4d5b2b8` + `9800ba5`
+   (`CapabilityContractTest.kt`, which also guards the embedded `CAPABILITY_INFO` describe table
+   at line 396 — the `CapabilityDescribeParityTest` named by the broker's comment near
+   `CapabilityBroker.kt:1190` does not exist in the tree; `docs/DECISIONS.md` cites it too).
+7. **outbox.\* goldens** — closed (`7ddf71c`: enqueue/status/cancel/retry × success,
+   `INVALID_ARGUMENT`, `DENIED`).
+8. **jobs.get/list/cancel + connections.list on apple + android** — closed as
+   direct-dispatch tests with a fake server client: Apple `ServerCapabilityMethodTests.swift`
+   (`431db86`), Android `ServerCapabilityMethodsTest.kt` / `ServerCapabilityWiringTest.kt`
+   (`8ff31f0`); `7df208e` added real-server replay for ai.chat /
+   connections.request / backend.request on both hosts.
+9. **connections.list everywhere** — closed on mobile by the same tests as (8) and in preview
+   by `f37d894` / `351d051` (`packages/preview/test/ai-connections.test.ts`).
+10. **ai.models** — closed in preview/mock (`f37d894`); `UNAVAILABLE` on both native brokers by
+    design, and that is now the only entry in `protocol/target-gaps.json` for native targets.
+11. **notifications.request/permission** — closed at unit level: Apple
+    `CapabilityBrokerNotificationTests.swift` (`74713d3`, extended by `b886490`), Android
+    `CapabilityBrokerConsentTest.kt` (`9800ba5`) + `HostBridgeNotificationQuotaTest.kt`
+    (`6c0905d`).
+    Preview still has no provider at all, so preview positive tests remain impossible.
+12. **voice.record/transcribe** — closed on Apple
+    (`HostUICapabilityTests.swift`, `VoiceTranscriptionTransportTests.swift` `3f48f64`,
+    `RealServerReplayTests.swift`, `62958c3`/`9c40a38`/`f960e9c`) and Android
+    (`CapabilityBrokerVoiceTest.kt` `a34b1d5`, `RecognizerIntentTimeoutTest.kt` `6c0905d`).
+    Preview: `voice.record`/`voice.transcribe` have providers but no test names them.
+13. **ui.alert/ui.toast** — closed on both native hosts (`6e3677e` Apple,
+    `6a07b41` Android `CapabilityBrokerHostUITest.kt`, incl. chosen button index); preview
+    still has no test naming either.
+14. **navigation.\*** — closed on both native hosts by the same host-UI commits/test files as
+    (13); preview remains unimplemented (in progress under `preview-capabilities`).
+15. **apps.listInstalled + log.\* on preview** — the audit's "preview src has **no** handler at
+    all for `log.*`" is stale: `packages/preview/src/providers/log.ts` registers all four
+    levels and the gate counts them. What is still true is that no preview test invokes a
+    `log.*` **capability** method — `vm.test.ts` / `debug.test.ts` only assert the bridge `log`
+    *message* type. `apps.listInstalled` has a preview provider but still no preview test naming
+    it; native positive tests are `HostUICapabilityTests.swift` / `CapabilityBrokerHostUITest.kt`.
+
+Also stale in the body: "Apple `CapabilityBroker` implements 29 methods" / "Android
+implements the same 29" (now 52 each), and "bridge goldens exist for only 7 of 53 methods"
+(now 7 namespaces' worth of request fixtures, incl. all four `outbox.*`). Evidence level for
+all of the above: JVM/unit and simulator-CI only — `android.yml` runs `:core:test` /
+`:app:testDebugUnitTest` plus the instrumented suites in
+`clients/android/app/src/androidTest` (which do not name the newest capability methods), and
+the Apple `voice.*` / consent commits landed marked `not compiled locally` with simulator CI
+tracked in [`docs/STATUS.md`](../STATUS.md). No physical-device evidence exists.
+
 ## Regions and cell meanings
 
 | Column | Region | What a ✓ needs |
