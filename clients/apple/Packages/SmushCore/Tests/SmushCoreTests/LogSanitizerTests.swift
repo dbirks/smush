@@ -157,7 +157,7 @@ final class LogSanitizerTests: XCTestCase {
             BridgeRequest(
                 requestId: "r1",
                 method: "log.info",
-                args: ["message": "sync with \(access) and \(jwt)"]
+                args: ["message": .string("sync with \(access) and \(jwt)")]
             ),
             context: context
         )
