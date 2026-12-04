@@ -7,12 +7,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
@@ -22,9 +28,35 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
-    companion object { private val recovered = AtomicBoolean(false) }
+    companion object {
+        private val recovered = AtomicBoolean(false)
+        /** Semantics tag of the isolated boot-health surface; carries no candidate content. */
+        internal const val HEALTH_CANDIDATE_TAG = "smush.health-candidate"
+        /** More than any watch or phone viewport: puts the candidate surface outside the window. */
+        private val CandidateOffScreen = 10_000.dp
+    }
+
+    /**
+     * NATIVE-003: the release generation that `HostRepository.sync` is currently boot-health-checking.
+     * The candidate is published to [healthCandidates] and composed by [HealthCandidateSurface], which
+     * is invisible and non-interactive; it never becomes `screen` state, never joins the live UI's
+     * subtree and never writes to the running app, so a candidate cannot cover or drive it.
+     */
+    private val candidateSlot = HealthCandidateSlot()
+    private val healthCandidates = MutableStateFlow<HealthCandidateSlot.Pending?>(null)
+
+    /**
+     * Candidate render sink handed to `HostRepository`; `BootHealth` calls it for every validated
+     * `ui.commit`. The second argument runs when the isolated surface has composed that commit.
+     * `internal` so instrumentation can publish a candidate through this same production seam.
+     */
+    internal val healthCandidateSink: (UiTree, () -> Unit) -> Unit = { tree, rendered ->
+        runOnUiThread { healthCandidates.value = candidateSlot.publish(tree, rendered) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (recovered.compareAndSet(false, true)) HostRepository(this).recoverOnStartup()
@@ -41,10 +73,9 @@ class MainActivity : ComponentActivity() {
     @Composable fun Shell(safe: Boolean, demo: String?) {
         var screen by remember { mutableStateOf(if (safe) "Safe mode" else if (demo != null) "Demo" else "Apps") }
         var menu by remember { mutableStateOf(false) }
-        var candidate by remember { mutableStateOf<Pair<UiTree, () -> Unit>?>(null) }
-        val repository = remember { HostRepository(this) { tree, rendered ->
-            runOnUiThread { candidate = tree to rendered }
-        } }
+        var candidate by remember { mutableStateOf<HealthCandidateSlot.Pending?>(null) }
+        LaunchedEffect(Unit) { healthCandidates.collect { candidate = it } }
+        val repository = remember { HostRepository(this, healthCandidateSink) }
         var apps by remember { mutableStateOf(repository.installedWithRoles()) }
         val recovery = remember {
             val prefs = getSharedPreferences("launcher-recovery", MODE_PRIVATE)
@@ -68,7 +99,11 @@ class MainActivity : ComponentActivity() {
                     apps = repository.installedWithRoles()
                     syncStatus = result.exceptionOrNull()?.message ?: "Sync complete"
                     syncing = false
-                    candidate = null
+                    // One recomposition here refreshes `apps`; the running app below re-keys on
+                    // (appId, bundle source) only, so a promoted generation switches it exactly once
+                    // and a failed candidate — whose pointer was rolled back — keeps it running.
+                    candidateSlot.clear()
+                    healthCandidates.value = null
                 }
             }
         }
@@ -78,53 +113,104 @@ class MainActivity : ComponentActivity() {
             owner.lifecycle.addObserver(observer)
             onDispose { owner.lifecycle.removeObserver(observer) }
         }
-        candidate?.let { (tree, rendered) ->
-            RenderTree(tree) { _, _, _, _ -> }
-            SideEffect { rendered() }
-        }
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Button(onClick = { menu = true }) { Text("Menu") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
+        // The candidate composes first, i.e. behind the live UI in both draw and hit-test order, and
+        // the live UI fills the same area, so it can neither be seen nor reached.
+        Box(Modifier.fillMaxSize()) {
+            candidate?.let { HealthCandidateSurface(it) }
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Button(onClick = { menu = true }) { Text("Menu") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
+                    }
+                }
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    when (screen) {
+                        "Demo" -> if (demo != null) Demo(demo)
+                        "Apps" -> ShellColumn {
+                            Text("Apps", style = MaterialTheme.typography.headlineSmall)
+                            if (apps.isEmpty()) Text("No installed apps")
+                            apps.forEach { app -> Button(onClick = { selected = app.id; screen = "App" }) { Text(app.name) } }
+                            Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
+                            if (syncStatus.isNotEmpty()) Text(syncStatus)
+                        }
+                        "Safe mode" -> ShellColumn {
+                            Text("Safe mode", style = MaterialTheme.typography.headlineSmall)
+                            Text("No installed apps")
+                        }
+                        "App" -> selected?.let { id -> repository.bundle(id)?.let { source ->
+                            val isLauncher = apps.any { it.id == id && it.isLauncher }
+                            AppInstance(id, source, onBack = { if (isLauncher) screen = "Apps" else openLauncherOrApps() },
+                                onBoot = if (isLauncher) ({ recovery.begin() }) else null,
+                                onHealthy = if (isLauncher) ({ recovery.healthy() }) else null,
+                                onFailure = if (isLauncher) ({ fatal -> recovery.failed(fatal) }) else null,
+                                onRecovery = { screen = "Apps" })
+                        } ?: ShellColumn { Text("Release unavailable"); Button(onClick = { screen = "Apps" }) { Text("Apps") } } }
+                        "Wipe app data" -> ShellColumn {
+                            Text("Wipe local app data", style = MaterialTheme.typography.headlineSmall)
+                            apps.forEach { app -> Button(onClick = { repository.wipe(app.id); syncStatus = "Wiped ${app.name}" }) { Text("Wipe ${app.name}") } }
+                            if (syncStatus.isNotEmpty()) Text(syncStatus)
+                        }
+                        "Sync" -> ShellColumn {
+                            Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
+                            if (syncStatus.isNotEmpty()) Text(syncStatus)
+                        }
+                        "Pair server" -> Pairing()
+                        "Version" -> ShellColumn { Text("Smush 0.1") }
+                        "Diagnostics" -> ShellColumn { Text("Device key security: ${runCatching { DeviceKey.getOrCreate("smush.device").securityLevel }.getOrElse { "unavailable" }}") }
+                        else -> ShellColumn { Text("Sync is not configured") }
+                    }
                 }
             }
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                when (screen) {
-                    "Demo" -> if (demo != null) Demo(demo)
-                    "Apps" -> ShellColumn {
-                        Text("Apps", style = MaterialTheme.typography.headlineSmall)
-                        if (apps.isEmpty()) Text("No installed apps")
-                        apps.forEach { app -> Button(onClick = { selected = app.id; screen = "App" }) { Text(app.name) } }
-                        Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
-                        if (syncStatus.isNotEmpty()) Text(syncStatus)
+        }
+    }
+    /**
+     * Isolated surface for a boot-health candidate (NATIVE-003). `BootHealth` counts a validated
+     * `ui.commit` as a real UI commit only once the host has composed it, so the candidate must enter
+     * the composition tree; nothing else about it may reach the user. Four independent guards, each of
+     * which is enough on its own to stop a visible or interactive candidate:
+     *
+     *  - the container is translated a whole screen-height beyond the top of the window, so no touch
+     *    coordinate can ever land on it and nothing of it is on screen (`assertIsNotDisplayed` holds);
+     *  - `alpha(0f)` draws nothing, so it cannot cover the active app even if the offset were removed;
+     *  - `clearAndSetSemantics { }` on the subtree drops it from the accessibility tree, so it is not
+     *    focusable, announces nothing, and cannot be driven by an accessibility or automation client
+     *    (only the empty [MainActivity.HEALTH_CANDIDATE_TAG] container stays visible to tests);
+     *  - the `pointerInput` blocker consumes every change of a gesture that does reach it, on the
+     *    Initial pass (the pass where parents are dispatched before children), and never forwards it,
+     *    so the candidate's own clickable nodes cannot observe a touch; `RenderTree` additionally gets
+     *    a no-op event handler, so no event could reach the guest engine even if one slipped through.
+     *
+     * It is still emitted as the first child of the shell `Box` (below the live UI in draw and
+     * hit-test order) and laid out at full screen size rather than collapsed, so the health check sees
+     * the same constraints the release would get if it were promoted. Nothing in the subtree requests
+     * focus, so composing a candidate cannot steal the keyboard either. Caveat: a release whose tree
+     * opens a `Modal` escapes this container, because `RenderTree` shows modals in their own window;
+     * that belongs to the renderer (`Renderer.kt`, not owned here) and is reported as a follow-up.
+     */
+    @Composable private fun HealthCandidateSurface(pending: HealthCandidateSlot.Pending) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .testTag(MainActivity.HEALTH_CANDIDATE_TAG)
+                .offset(y = -CandidateOffScreen)
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .alpha(0f)
+                    .clearAndSetSemantics { }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                event.changes.forEach { if (!it.isConsumed) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
                     }
-                    "Safe mode" -> ShellColumn {
-                        Text("Safe mode", style = MaterialTheme.typography.headlineSmall)
-                        Text("No installed apps")
-                    }
-                    "App" -> selected?.let { id -> repository.bundle(id)?.let { source ->
-                        val isLauncher = apps.any { it.id == id && it.isLauncher }
-                        AppInstance(id, source, onBack = { if (isLauncher) screen = "Apps" else openLauncherOrApps() },
-                            onBoot = if (isLauncher) ({ recovery.begin() }) else null,
-                            onHealthy = if (isLauncher) ({ recovery.healthy() }) else null,
-                            onFailure = if (isLauncher) ({ fatal -> recovery.failed(fatal) }) else null,
-                            onRecovery = { screen = "Apps" })
-                    } ?: ShellColumn { Text("Release unavailable"); Button(onClick = { screen = "Apps" }) { Text("Apps") } } }
-                    "Wipe app data" -> ShellColumn {
-                        Text("Wipe local app data", style = MaterialTheme.typography.headlineSmall)
-                        apps.forEach { app -> Button(onClick = { repository.wipe(app.id); syncStatus = "Wiped ${app.name}" }) { Text("Wipe ${app.name}") } }
-                        if (syncStatus.isNotEmpty()) Text(syncStatus)
-                    }
-                    "Sync" -> ShellColumn {
-                        Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
-                        if (syncStatus.isNotEmpty()) Text(syncStatus)
-                    }
-                    "Pair server" -> Pairing()
-                    "Version" -> ShellColumn { Text("Smush 0.1") }
-                    "Diagnostics" -> ShellColumn { Text("Device key security: ${runCatching { DeviceKey.getOrCreate("smush.device").securityLevel }.getOrElse { "unavailable" }}") }
-                    else -> ShellColumn { Text("Sync is not configured") }
-                }
+            ) {
+                RenderTree(pending.tree) { _, _, _, _ -> }
+                SideEffect { candidateSlot.complete(pending.id) }
             }
         }
     }
