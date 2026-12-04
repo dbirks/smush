@@ -33,6 +33,8 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     var openAppCalls: [OpenAppCall] = []
     var listInstalledCallCount: Int = 0
 
+    var nextDictationResult: (cancelled: Bool, text: String?) = (false, "hello")
+    var dictationCalls: [(String, String?, Int)] = []
     var nextAlertResult: Int? = 0
     var navigationHandler: ((String, NavigationAction) throws -> JSONValue)?
     var openAppHandler: ((String, String) throws -> Void)?
@@ -45,6 +47,11 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     func showAlert(appId: String, title: String, message: String?, buttons: [String]) async -> Int? {
         alertCalls.append(AlertCall(appId: appId, title: title, message: message, buttons: buttons))
         return nextAlertResult
+    }
+
+    func dictate(appId: String, prompt: String?, maxSeconds: Int) async -> (cancelled: Bool, text: String?) {
+        dictationCalls.append((appId, prompt, maxSeconds))
+        return nextDictationResult
     }
 
     func navigate(appId: String, action: NavigationAction) async throws -> JSONValue {
@@ -81,6 +88,43 @@ final class HostUICapabilityTests: XCTestCase {
             .appendingPathComponent("smush-hostui-tests-\(UUID().uuidString)", isDirectory: true)
         let broker = CapabilityBroker(baseDirectory: dir, hostUI: hostUI)
         return (broker, dir)
+    }
+
+    @MainActor
+    func testDictation() async throws {
+        let host = FakeCapabilityHostUI()
+        let (broker, dir) = makeBroker(hostUI: host)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let context = CapabilityBroker.AppContext(appId: "dev.smush.voice", grantedCapabilities: ["voice"])
+        let response = await broker.handle(BridgeRequest(requestId: "voice", method: "voice.dictate", args: ["mode": "short", "prompt": "Speak", "maxSeconds": 12]), context: context)
+        XCTAssertEqual(response.result?["text"]?.stringValue, "hello")
+        XCTAssertEqual(response.result?["source"]?.stringValue, "typed")
+        XCTAssertEqual(response.result?["cancelled"]?.boolValue, false)
+        XCTAssertEqual(host.dictationCalls.last?.0, "dev.smush.voice")
+        XCTAssertEqual(host.dictationCalls.last?.1, "Speak")
+        XCTAssertEqual(host.dictationCalls.last?.2, 12)
+        host.nextDictationResult = (true, nil)
+        let cancelled = await broker.handle(BridgeRequest(requestId: "cancel", method: "voice.dictate"), context: context)
+        XCTAssertEqual(cancelled.result?["cancelled"]?.boolValue, true)
+        XCTAssertNil(cancelled.result?["text"])
+        host.nextDictationResult = (false, String(repeating: "x", count: 32769))
+        let long = await broker.handle(BridgeRequest(requestId: "long", method: "voice.dictate"), context: context)
+        XCTAssertEqual(long.result?["text"]?.stringValue?.count, 32768)
+        let invalid: [[String: JSONValue]] = [
+            ["extra": true], ["mode": "other"], ["mode": 1], ["prompt": ""],
+            ["prompt": .string(String(repeating: "x", count: 257))], ["maxSeconds": 0],
+            ["maxSeconds": 121], ["maxSeconds": 1.5]
+        ]
+        for args in invalid {
+            let result = await broker.handle(BridgeRequest(requestId: "invalid", method: "voice.dictate", args: args), context: context)
+            XCTAssertEqual(result.error?.code, .INVALID_ARGUMENT)
+        }
+        let (noHost, otherDir) = makeBroker()
+        defer { try? FileManager.default.removeItem(at: otherDir) }
+        let unavailable = await noHost.handle(BridgeRequest(requestId: "missing", method: "voice.dictate"), context: context)
+        XCTAssertEqual(unavailable.error?.code, .UNAVAILABLE)
+        let denied = await noHost.handle(BridgeRequest(requestId: "denied", method: "voice.dictate"), context: .init(appId: "dev.smush.voice"))
+        XCTAssertEqual(denied.error?.code, .DENIED)
     }
 
     func testNilHostUIReturnsUnavailableAfterGrantChecks() async throws {
@@ -481,6 +525,23 @@ final class HostUICapabilityTests: XCTestCase {
         )
         XCTAssertTrue(statusAvailable.ok)
         XCTAssertEqual(statusAvailable.result?["available"]?.boolValue, true)
+
+        let dictationTask = Task { @MainActor in
+            await controller.dictate(appId: "dev.smush.host", prompt: "Type", maxSeconds: 30)
+        }
+        await Task.yield()
+        XCTAssertEqual(controller.pendingDictation?.prompt, "Type")
+        controller.resolvePendingDictation(text: "typed")
+        controller.resolvePendingDictation(text: nil)
+        let dictation = await dictationTask.value
+        XCTAssertFalse(dictation.cancelled)
+        XCTAssertEqual(dictation.text, "typed")
+        let timeoutTask = Task { @MainActor in
+            await controller.dictate(appId: "dev.smush.host", prompt: nil, maxSeconds: 1)
+        }
+        let timedOut = await timeoutTask.value
+        XCTAssertTrue(timedOut.cancelled)
+        XCTAssertNil(controller.pendingDictation)
 
         // Toast
         controller.showToast(appId: "dev.smush.host", text: "Saved!", durationMs: 5000)

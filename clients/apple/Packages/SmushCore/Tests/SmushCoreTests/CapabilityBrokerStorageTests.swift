@@ -267,7 +267,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "ai.chat", "backend.request"
         ]
         let hostUIBackedOnApple: Set<String> = [
-            "ui.toast", "ui.alert",
+            "ui.toast", "ui.alert", "voice.dictate",
             "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
             "apps.listInstalled"
         ]
@@ -466,27 +466,27 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         XCTAssertEqual(dbAvailable.result?["available"]?.boolValue, true)
         XCTAssertNil(dbAvailable.result?["reason"])
 
-        // capabilities.status on unsupported method -> supported: false, reason: "not_supported"
+        // Dictation needs a host UI and the voice grant.
         let voiceUngranted = await broker.handle(
             BridgeRequest(requestId: "cs-3", method: "capabilities.status", args: ["method": "voice.dictate"]),
             context: ungranted
         )
         XCTAssertTrue(voiceUngranted.ok)
-        XCTAssertEqual(voiceUngranted.result?["supported"]?.boolValue, false)
+        XCTAssertEqual(voiceUngranted.result?["supported"]?.boolValue, true)
         XCTAssertEqual(voiceUngranted.result?["configured"]?.boolValue, false)
         XCTAssertEqual(voiceUngranted.result?["granted"]?.boolValue, false)
         XCTAssertEqual(voiceUngranted.result?["available"]?.boolValue, false)
-        XCTAssertEqual(voiceUngranted.result?["reason"]?.stringValue, "not_supported")
+        XCTAssertEqual(voiceUngranted.result?["reason"]?.stringValue, "not_granted")
 
         let voiceWithGrant = await broker.handle(
             BridgeRequest(requestId: "cs-4", method: "capabilities.status", args: ["method": "voice.dictate"]),
             context: voiceGranted
         )
         XCTAssertTrue(voiceWithGrant.ok)
-        XCTAssertEqual(voiceWithGrant.result?["supported"]?.boolValue, false)
+        XCTAssertEqual(voiceWithGrant.result?["supported"]?.boolValue, true)
         XCTAssertEqual(voiceWithGrant.result?["granted"]?.boolValue, true)
         XCTAssertEqual(voiceWithGrant.result?["available"]?.boolValue, false)
-        XCTAssertEqual(voiceWithGrant.result?["reason"]?.stringValue, "not_supported")
+        XCTAssertEqual(voiceWithGrant.result?["reason"]?.stringValue, "not_configured")
 
         // capabilities.status on outbox.enqueue reflects server pairing configuration
         let outboxNoPairing = await broker.handle(

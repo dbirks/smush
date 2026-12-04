@@ -72,8 +72,6 @@
     "android": "Android host UI pending (native-android-methods)"
   },
   "voice.dictate": {
-    "watchos": "Needs on-device consent UX (native-consent-ux)",
-    "ios": "Needs on-device consent UX (native-consent-ux)",
     "android": "Needs on-device consent UX (native-consent-ux)"
   },
   "voice.record": {

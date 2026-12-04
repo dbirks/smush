@@ -337,7 +337,7 @@ public actor CapabilityBroker {
             }
             return await handleServerCapability(request, context: context)
 
-        case "ui.toast", "ui.alert",
+        case "ui.toast", "ui.alert", "voice.dictate",
              "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
              "apps.listInstalled":
             if let requiredGrant = Self.registryGrants[request.method] ?? nil {
@@ -410,7 +410,7 @@ public actor CapabilityBroker {
     ]
 
     private static let hostUIBackedMethods: Set<String> = [
-        "ui.toast", "ui.alert",
+        "ui.toast", "ui.alert", "voice.dictate",
         "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
         "apps.listInstalled"
     ]
@@ -429,7 +429,7 @@ public actor CapabilityBroker {
         "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
         "connections.request", "connections.list",
         "ai.chat", "backend.request",
-        "ui.toast", "ui.alert",
+        "ui.toast", "ui.alert", "voice.dictate",
         "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
         "apps.listInstalled"
     ]
@@ -1292,6 +1292,36 @@ public actor CapabilityBroker {
 
         do {
             switch request.method {
+            case "voice.dictate":
+                guard Set(request.args.keys).isSubset(of: ["mode", "prompt", "maxSeconds"]) else {
+                    return invalidArg(request.requestId, "Unexpected argument in voice.dictate")
+                }
+                if let rawMode = request.args["mode"] {
+                    guard let mode = rawMode.stringValue, ["capture", "short"].contains(mode) else {
+                        return invalidArg(request.requestId, "Invalid dictation mode")
+                    }
+                }
+                var prompt: String?
+                if let rawPrompt = request.args["prompt"] {
+                    guard let value = rawPrompt.stringValue, (1...256).contains(value.unicodeScalars.count) else {
+                        return invalidArg(request.requestId, "Dictation prompt must be 1..256 characters")
+                    }
+                    prompt = value
+                }
+                var maxSeconds = 120
+                if let rawSeconds = request.args["maxSeconds"] {
+                    guard let value = rawSeconds.intValue, (1...120).contains(value) else {
+                        return invalidArg(request.requestId, "Dictation duration must be 1..120 seconds")
+                    }
+                    maxSeconds = value
+                }
+                let dictated = await hostUI.dictate(appId: context.appId, prompt: prompt, maxSeconds: maxSeconds)
+                var result: [String: JSONValue] = ["cancelled": .bool(dictated.cancelled), "source": .string("typed")]
+                if let text = dictated.text {
+                    result["text"] = .string(String(String.UnicodeScalarView(text.unicodeScalars.prefix(32768))))
+                }
+                return .success(requestId: request.requestId, result: .object(result))
+
             case "ui.toast":
                 let allowedKeys: Set<String> = ["message", "kind"]
                 guard Set(request.args.keys).isSubset(of: allowedKeys) else {

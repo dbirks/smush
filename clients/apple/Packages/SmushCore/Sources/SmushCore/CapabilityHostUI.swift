@@ -48,6 +48,7 @@ public struct HostAlertState: Sendable, Equatable, Identifiable {
 public protocol CapabilityHostUI: AnyObject, Sendable {
     func showToast(appId: String, text: String, durationMs: Int?)
     func showAlert(appId: String, title: String, message: String?, buttons: [String]) async -> Int?
+    func dictate(appId: String, prompt: String?, maxSeconds: Int) async -> (cancelled: Bool, text: String?)
     func navigate(appId: String, action: NavigationAction) async throws -> JSONValue
     func openApp(appId: String, targetAppId: String) async throws
     func listInstalledApps() -> [JSONValue]

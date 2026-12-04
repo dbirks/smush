@@ -121,6 +121,46 @@ private final class AlertResumeBox: @unchecked Sendable {
     }
 }
 
+public struct HostDictationState: Identifiable {
+    public let id = UUID()
+    public let appId: String
+    public let prompt: String?
+}
+
+private final class DictationResumeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: (cancelled: Bool, text: String?)?
+    private var continuation: CheckedContinuation<(cancelled: Bool, text: String?), Never>?
+
+    func attach(_ cont: CheckedContinuation<(cancelled: Bool, text: String?), Never>) {
+        lock.lock()
+        if let existing = result {
+            lock.unlock()
+            cont.resume(returning: existing)
+            return
+        }
+        continuation = cont
+        lock.unlock()
+    }
+
+    func resolve(_ value: (cancelled: Bool, text: String?)) {
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return
+        }
+        result = value
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+
+    deinit {
+        resolve((cancelled: true, text: nil))
+    }
+}
+
 @MainActor
 public final class SmushHostController: ObservableObject, CapabilityHostUI {
     @Published public var isSafeMode: Bool = false
@@ -153,6 +193,7 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
     @Published public private(set) var remoteDebuggingEnabled: Bool = false
     @Published public private(set) var activeToast: HostToastState?
     @Published public private(set) var pendingAlert: HostAlertState?
+    @Published public private(set) var pendingDictation: HostDictationState?
     @Published public private(set) var activeNavigationRoute: NavigationRoute?
 
     public var isRemoteDebuggingActive: Bool {
@@ -177,6 +218,8 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
     private var navigationStacks: [String: [NavigationRoute]] = [:]
     private var toastDismissTask: Task<Void, Never>?
     private var pendingAlertBox: AlertResumeBox?
+    private var pendingDictationBox: DictationResumeBox?
+    private var dictationTimeoutTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var didBootstrap = false
@@ -1230,6 +1273,29 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
         box?.resolve(validIndex)
     }
 
+    public func dictate(appId: String, prompt: String?, maxSeconds: Int) async -> (cancelled: Bool, text: String?) {
+        resolvePendingDictation(text: nil)
+        let box = DictationResumeBox()
+        let state = HostDictationState(appId: appId, prompt: prompt)
+        pendingDictationBox = box
+        pendingDictation = state
+        dictationTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(1, maxSeconds)))
+            guard !Task.isCancelled, self?.pendingDictation?.id == state.id else { return }
+            self?.resolvePendingDictation(text: nil)
+        }
+        return await withCheckedContinuation { continuation in box.attach(continuation) }
+    }
+
+    public func resolvePendingDictation(text: String?) {
+        dictationTimeoutTask?.cancel()
+        dictationTimeoutTask = nil
+        let box = pendingDictationBox
+        pendingDictation = nil
+        pendingDictationBox = nil
+        box?.resolve((cancelled: text == nil, text: text))
+    }
+
     public func navigate(appId: String, action: NavigationAction) async throws -> JSONValue {
         var stack = navigationStacks[appId] ?? [NavigationRoute(screen: "root")]
         if stack.isEmpty {
@@ -1332,12 +1398,14 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
         toastDismissTask = nil
         activeToast = nil
         resolvePendingAlert(index: nil)
+        resolvePendingDictation(text: nil)
     }
 }
 
 @MainActor
 public struct TrustedHostRootView: View {
     @ObservedObject public var controller: SmushHostController
+    @State private var dictationText = ""
 
     public init(controller: SmushHostController) {
         self.controller = controller
@@ -1412,6 +1480,23 @@ public struct TrustedHostRootView: View {
         } message: { alertState in
             if let message = alertState.message, !message.isEmpty {
                 Text(message)
+            }
+        }
+        .sheet(item: Binding(
+            get: { controller.pendingDictation },
+            set: { if $0 == nil { controller.resolvePendingDictation(text: nil) } }
+        )) { dictation in
+            NavigationStack {
+                VStack {
+                    TextField(dictation.prompt ?? "Enter text", text: $dictationText)
+                        .accessibilityIdentifier("voice-dictate-field")
+                    Button("Done") { controller.resolvePendingDictation(text: dictationText) }
+                        .accessibilityIdentifier("voice-dictate-done")
+                    Button("Cancel") { controller.resolvePendingDictation(text: nil) }
+                        .accessibilityIdentifier("voice-dictate-cancel")
+                }
+                .padding()
+                .onAppear { dictationText = "" }
             }
         }
         .sheet(item: $controller.activeSheet) { sheet in
