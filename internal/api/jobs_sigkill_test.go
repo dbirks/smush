@@ -5,17 +5,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -281,12 +278,21 @@ func sigkillStartServeOwned(t, owner *testing.T, bin, home, logDir, tag string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	listen := sigkillFreeAddr(t)
-	preview := sigkillFreeAddr(t, listen) // never the same port as listen (CI 47269034702 got 9672 twice)
+	// Bind 127.0.0.1:0 and let the kernel assign a free port that this child
+	// holds for its entire lifetime. The earlier scheme reserved a port by
+	// binding it and immediately releasing it, then handed the port string to
+	// the child to re-bind: a concurrent process (another worker's server or a
+	// CI sibling) could seize the port in that gap and the child died with
+	// "address already in use" before /healthz ever answered. That was the
+	// TestJobsSurviveSIGKILL listen/preview port-collision flake (CI 47269034702
+	// and the intermittent "did not become healthy" seen again on the audit
+	// branch). With :0 there is no release/re-bind window, and admin vs preview
+	// are distinct ports by construction. The child's real bound addresses are
+	// read back from its "server listening" log line below.
 	cmd := exec.Command(bin, "serve",
 		"--data-dir", home,
-		"--listen", listen,
-		"--preview-listen", preview,
+		"--listen", "127.0.0.1:0",
+		"--preview-listen", "127.0.0.1:0",
 		"--no-open")
 	cmd.Dir = home
 	cmd.Env = append(os.Environ(), "SMUSH_HOME="+home, "DISPLAY=", "WAYLAND_DISPLAY=")
@@ -295,32 +301,56 @@ func sigkillStartServeOwned(t, owner *testing.T, bin, home, logDir, tag string) 
 		_ = f.Close()
 		t.Fatalf("start smush serve: %v", err)
 	}
-	p := &sigkillServe{cmd: cmd, base: "http://" + listen, logPath: logPath, logFile: f, done: make(chan error, 1)}
+	p := &sigkillServe{cmd: cmd, logPath: logPath, logFile: f, done: make(chan error, 1)}
 	go func() { p.done <- cmd.Wait() }()
 	owner.Cleanup(p.cleanup)
 	sigkillWaitHealthy(t, p)
 	return p
 }
 
-// sigkillWaitHealthy waits for /healthz and echoes the child log when it never comes up.
+// sigkillServeAddrRe captures the admin listen address from the child's JSON
+// "server listening" record (the JSON handler emits fields in call order, so
+// the admin `listen` key is the first one; the preview key `previewListen`
+// does not match the quoted `"listen"` prefix).
+var sigkillServeAddrRe = regexp.MustCompile(`"listen":"(127\.0\.0\.1:[0-9]+)"`)
+
+// sigkillWaitHealthy resolves the child's kernel-assigned admin address (it
+// binds 127.0.0.1:0) from the "server listening" log line, then waits for
+// /healthz and echoes the child log when it never comes up or the child dies
+// before it is ready.
 func sigkillWaitHealthy(t *testing.T, p *sigkillServe) {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(p.base + "/healthz")
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
+		select {
+		case err := <-p.done:
+			b, _ := os.ReadFile(p.logPath)
+			t.Fatalf("smush serve exited before it was ready (err=%v)\n--- child log ---\n%s", err, b)
+		default:
+		}
+		if p.base == "" {
+			_ = p.logFile.Sync()
+			b, _ := os.ReadFile(p.logPath)
+			if m := sigkillServeAddrRe.FindSubmatch(b); m != nil {
+				p.base = "http://" + string(m[1])
+			}
+		}
+		if p.base != "" {
+			resp, err := client.Get(p.base + "/healthz")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	_ = p.logFile.Sync()
 	b, _ := os.ReadFile(p.logPath)
-	t.Fatalf("smush serve did not become healthy at %s/healthz\n--- child log ---\n%s", p.base, b)
+	t.Fatalf("smush serve did not become healthy at %q/healthz\n--- child log ---\n%s", p.base, b)
 }
 
 var sigkillTokenRe = regexp.MustCompile(`(?m)^Token: (\S+)$`)
@@ -416,25 +446,6 @@ func sigkillJSON(t *testing.T, raw []byte, v any) {
 	if err := json.Unmarshal(raw, v); err != nil {
 		t.Fatalf("decode %s: %v", raw, err)
 	}
-}
-
-// sigkillFreeAddr reserves a loopback address by binding and releasing it.
-func sigkillFreeAddr(t *testing.T, exclude ...string) string {
-	t.Helper()
-	start := int(time.Now().UnixNano() % 1000)
-	for i := 0; i < 1000; i++ {
-		addr := fmt.Sprintf("127.0.0.1:%d", 9000+(start+i)%1000)
-		if slices.Contains(exclude, addr) {
-			continue
-		}
-		ln, err := net.Listen("tcp", addr)
-		if err == nil {
-			_ = ln.Close()
-			return addr
-		}
-	}
-	t.Fatal("no free port in 9000–9999")
-	return ""
 }
 
 // kill SIGKILLs the process and waits for it to die, proving the shutdown was not graceful.
