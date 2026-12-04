@@ -318,7 +318,7 @@ export function audit(repoDir, opts = {}) {
   const engineProblems = [];
   const go = collectGo();
   const js = collectJs();
-  const engine = collectEngine(repoDir, engineProblems);
+  const engine = collectEngine(repoDir, engineProblems, requireSource);
   const native = collectNative(repoDir);
   const all = [...go, ...js, ...(engine ? [engine] : []), ...native.entries];
   for (const e of all) {
@@ -329,7 +329,10 @@ export function audit(repoDir, opts = {}) {
   }
   problems.push(...engineProblems);
   const violations = all.filter((e) => e.verdict === 'disallowed').map((e) => ({ ...e, kind: 'license' }));
-  return { all, go, js, engine, native: native.entries, violations, requireSource };
+  // engineProblems is returned as well as folded into the module findings, so a
+  // caller (and scripts/test-license-audit.mjs) can check that the audit actually
+  // applied opts.requireEngineSource to the engine step.
+  return { all, go, js, engine, native: native.entries, violations, requireSource, engineProblems };
 }
 
 const esc = (s) => String(s).replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();

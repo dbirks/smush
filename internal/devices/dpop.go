@@ -566,6 +566,12 @@ func athHash(accessToken string) string {
 // NormalizeHTU, applied to both sides of the comparison). The scheme comes from
 // r.TLS; X-Forwarded-Proto is honoured only when trustProxy is set (never trust
 // the header directly).
+//
+// The path is taken in its escaped form (r.URL.EscapedPath(), i.e. RawPath when
+// the server recorded a non-canonical escaping): an escaped reserved character
+// such as %2F is significant and must reach NormalizeHTU still escaped
+// (docs/ARCHITECTURE.md §"DPoP htu"), otherwise a proof bound to
+// /a%2Fb would be compared against the decoded /a/b and rejected.
 func RequestURL(r *http.Request, trustProxy bool) string {
 	scheme := "http"
 	if r.TLS != nil {
@@ -580,7 +586,7 @@ func RequestURL(r *http.Request, trustProxy bool) string {
 	if host == "" {
 		host = "localhost"
 	}
-	path := r.URL.Path
+	path := r.URL.EscapedPath()
 	if path == "" {
 		path = "/"
 	}

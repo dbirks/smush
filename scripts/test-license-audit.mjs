@@ -16,7 +16,7 @@ import { classifyEntry, detectLicenseText, parseGoModRequires } from './license-
 import {
   collectAndroid, parseGradleBuild, parseLibsVersionsToml, parsePackageSwift, parseToolchains, verifyEngineLicense,
 } from './license-audit-native.mjs';
-import { NOTICE_BEGIN, NOTICE_END, collectEngine, markdown, renderNotice, spliceNotice } from './license-audit.mjs';
+import { NOTICE_BEGIN, NOTICE_END, audit, collectEngine, markdown, renderNotice, spliceNotice } from './license-audit.mjs';
 
 const MIT = `/*
  * FakeEngine
@@ -221,6 +221,34 @@ test('engine license comes from the fetched source, not the VERSION field', () =
   const hard = [];
   collectEngine(notFetched, hard, true);
   assert.ok(hard.some((p) => /--require-engine-source/.test(p)));
+});
+
+// RR8-005: audit() must hand its own requireSource decision to the engine step,
+// so a programmatic opts.requireEngineSource is not silently dropped (the CLI
+// flag path reads the same value from argv).
+test('audit passes opts.requireEngineSource into the engine collection', () => {
+  const dir = tmp('audit-require-source');
+  fs.mkdirSync(path.join(dir, 'engines', 'quickjs'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'engines/quickjs/VERSION'), 'name=fake-engine\ntag=v1\nlicense=MIT\n');
+
+  const strict = audit(dir, { requireEngineSource: true });
+  assert.equal(strict.requireSource, true);
+  assert.equal(strict.engine.licenseVerified, false);
+  assert.ok(
+    strict.engineProblems.some((p) => /not fetched/.test(p) && /required here by --require-engine-source/.test(p)),
+    `hard finding missing from ${strict.engineProblems.join(' | ')}`,
+  );
+
+  const relaxed = audit(dir, { requireEngineSource: false });
+  assert.equal(relaxed.requireSource, false);
+  assert.ok(
+    relaxed.engineProblems.some((p) => /not fetched/.test(p) && /unverified this run/.test(p)),
+    `soft finding missing from ${relaxed.engineProblems.join(' | ')}`,
+  );
+  assert.ok(
+    !relaxed.engineProblems.some((p) => /required here by --require-engine-source/.test(p)),
+    'opts.requireEngineSource: false must stay soft',
+  );
 });
 
 test('the engine emits its secondary Unicode-3.0 notice from scripts/notices', () => {

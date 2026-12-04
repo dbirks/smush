@@ -441,6 +441,33 @@ func TestRequestURL(t *testing.T) {
 			t.Fatalf("got %q", got)
 		}
 	})
+	// RR8-001: an escaped reserved character in the path must stay escaped, so
+	// NormalizeHTU sees the byte sequence the client signed rather than the
+	// server-decoded path (r.URL.Path would turn %2F into a literal '/').
+	t.Run("escaped reserved path character kept escaped", func(t *testing.T) {
+		r := httptest.NewRequest("POST", "http://smush.example:8443/api/v1/apps/x%2Fy/install?nonce=1#frag", nil)
+		if got, want := RequestURL(r, false), "http://smush.example:8443/api/v1/apps/x%2Fy/install"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if r.URL.Path != "/api/v1/apps/x/y/install" {
+			t.Fatalf("fixture: decoded path = %q", r.URL.Path)
+		}
+	})
+	t.Run("unreserved escape reaches normalisation", func(t *testing.T) {
+		r := httptest.NewRequest("GET", "http://smush.example/api/v1/%7Euser/x", nil)
+		if got, want := RequestURL(r, false), "http://smush.example/api/v1/%7Euser/x"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		// NormalizeHTU decodes unreserved escapes on both sides, so the escaped
+		// and the plain form of the same request URL agree.
+		n, err := NormalizeHTU(RequestURL(r, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != "http://smush.example/api/v1/~user/x" {
+			t.Fatalf("normalised = %q", n)
+		}
+	})
 }
 
 func mustJSON(t *testing.T, v any) []byte {

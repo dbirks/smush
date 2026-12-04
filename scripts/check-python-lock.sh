@@ -4,8 +4,9 @@
 #
 # Rules applied to tracked files only (read-only git; nothing is ever written):
 #   * every tracked pyproject.toml needs a tracked sibling uv.lock
-#   * a tracked requirements*.txt / Pipfile / poetry.lock is only allowed next to
-#     a tracked pyproject.toml + uv.lock (pip/pipenv/poetry are not the standard)
+#   * a tracked requirements.txt / requirements-*.txt / *-requirements.txt /
+#     Pipfile / Pipfile.lock / poetry.lock is only allowed next to a tracked
+#     pyproject.toml + uv.lock (pip/pipenv/poetry are not the standard)
 #   * anything under node_modules/ is ignored (dependency trees are not projects)
 # With no Python project anywhere the script prints
 # "python lock: no Python projects" and exits 0.
@@ -25,9 +26,13 @@ git rev-parse --git-dir >/dev/null 2>&1 || {
   exit 2
 }
 
-# git ls-files with a leading-* glob also matches nested paths, and paths under
-# node_modules are dropped here (git pathspecs are matched against the full path).
-tracked() { # tracked <pathspec>... -> tracked paths outside node_modules, newline separated
+# git ls-files pathspecs are matched against the full path. They are exact file
+# names, never a loose '*pyproject.toml' substring: a leading '*' also matches a
+# hyphenated prefix, so 'foo-pyproject.toml' would be audited as if it were a
+# Python project. Every name therefore appears twice — bare (repo root) and with
+# a '*/' prefix (any depth, because '*' in a plain pathspec crosses '/') — and
+# paths under node_modules are dropped afterwards.
+tracked() { # tracked <pathspec>...
   local spec=("$@")
   local f
   while IFS= read -r f; do
@@ -39,12 +44,26 @@ tracked() { # tracked <pathspec>... -> tracked paths outside node_modules, newli
   done < <(git ls-files -- "${spec[@]}")
 }
 
+# tracked_pair <name>... -> each name at the repo root and at any depth
+tracked_pair() {
+  local spec=()
+  local n
+  for n in "$@"; do
+    spec+=("$n" "*/$n")
+  done
+  tracked "${spec[@]}"
+}
+
 tracked_in_dir() { # tracked_in_dir <path> -> 0 when <path> is tracked
   git ls-files --error-unmatch -- "$1" >/dev/null 2>&1
 }
 
-pyprojects="$(tracked '*pyproject.toml')"
-legacy="$(tracked '*requirements*.txt' '*Pipfile' '*Pipfile.lock' '*poetry.lock')"
+pyprojects="$(tracked_pair 'pyproject.toml')"
+# Both pip name idioms are covered (requirements.txt / requirements-dev.txt and
+# dev-requirements.txt); every pattern is anchored at a path-segment boundary, so
+# a similarly named decoy (foo-pyproject.toml, notepyproject.toml.bak) is not
+# treated as a Python project metadata file.
+legacy="$(tracked_pair 'requirements*.txt' '*-requirements.txt' 'Pipfile' 'Pipfile.lock' 'poetry.lock')"
 
 dir_of() { # dir_of <path>
   local d

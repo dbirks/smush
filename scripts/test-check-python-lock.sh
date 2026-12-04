@@ -124,6 +124,12 @@ touch_file "$d" tools/legacy/requirements.txt 'requests==1.2.3'
 commit_all "$d"
 expect_nonzero "requirements.txt without pyproject+uv.lock" "$d" ""
 
+# The other pip name idiom must be caught by the exact pathspec too.
+d="$(new_repo piponly-suffixed)"
+touch_file "$d" tools/legacy/dev-requirements.txt 'requests==1.2.3'
+commit_all "$d"
+expect_nonzero "dev-requirements.txt without pyproject+uv.lock" "$d" ""
+
 d="$(new_repo poetryonly)"
 touch_file "$d" poetry.lock 'virtual = 1'
 commit_all "$d"
@@ -134,11 +140,40 @@ touch_file "$d" Pipfile 'source = "pypi"'
 commit_all "$d"
 expect_nonzero "Pipfile without pyproject+uv.lock" "$d" ""
 
+# ---- case 6: similarly named decoys are not Python project metadata ---------
+# RR8-005: the pathspecs are exact file names anchored at a path-segment
+# boundary. A loose '*pyproject.toml' would have matched these and demanded a
+# uv.lock next to a file that is not a pyproject at all.
+d="$(new_repo decoys)"
+touch_file "$d" foo-pyproject.toml 'not a pyproject: RR8-005 decoy'
+touch_file "$d" notepyproject.toml 'not a pyproject: RR8-005 decoy'
+touch_file "$d" pyproject.toml.bak 'backup of a pyproject, not a pyproject'
+touch_file "$d" docs/xxpyproject.toml 'nested decoy'
+touch_file "$d" docs/pyproject.toml.md 'docs about pyproject'
+touch_file "$d" docs/requirements.txt.example 'pip lockfile template, not a requirements file'
+touch_file "$d" docs/Pipfile.sample 'Pipfile template, not a Pipfile'
+commit_all "$d"
+expect_zero "similarly named decoys are ignored" "$d"
+run_check "$d"
+case "$out" in
+*"python lock: no Python projects") ok "decoy repo prints 'no Python projects' (no false positives)" ;;
+*) fail "decoy repo output missing 'no Python projects': $out" ;;
+esac
+
+# Decoys must not hide a real project sitting next to them.
+d="$(new_repo decoys-plus-real)"
+touch_file "$d" foo-pyproject.toml 'decoy next to a real project'
+touch_file "$d" tools/x/pyproject.toml '[project]
+name = "synthetic-unlocked-next-to-decoys"
+'
+commit_all "$d"
+expect_nonzero "decoys do not mask the real pyproject without a lock" "$d" "missing committed uv.lock"
+
 # ---- case 5: bad argument -> usage error (exit 2) -----------------------------
 run_check "$tmp/does-not-exist"
 expect_rc "missing repo dir argument" 2 "$got"
 
 if [ "$rc" = "0" ]; then
-  echo "test-check-python-lock: ok (5 fixture families: none / locked / unlocked / legacy-only / bad arg)"
+  echo "test-check-python-lock: ok (6 fixture families: none / locked / unlocked / legacy-only / decoy names / bad arg)"
 fi
 exit "$rc"

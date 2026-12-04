@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -343,4 +344,147 @@ func TestSlidingLimiter(t *testing.T) {
 			t.Fatal("g should be at the limit")
 		}
 	})
+}
+
+// insertEnrollment plants one synthetic enrollments row with an explicit state
+// and expiry, so retention can be tested without driving the whole state machine.
+func insertEnrollment(t *testing.T, db *sql.DB, id, state string, expiresAt time.Time) {
+	t.Helper()
+	_, err := db.Exec(
+		`INSERT INTO enrollments (id, device_code_hash, phrase_hash, public_jwk, jwk_thumbprint, label, platform,
+		                           runtime_version, client_ip, state, created_at, expires_at)
+		 VALUES (?, ?, ?, '{}', ?, 'watch', 'watchos', '1', '127.0.0.1', ?, ?, ?)`,
+		id, "code-"+id, "phrase-"+id, "thumb-"+id, state,
+		expiresAt.Add(-EnrollmentTTL).UTC().Format(testTimeLayout), expiresAt.UTC().Format(testTimeLayout))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+const testTimeLayout = "2006-01-02T15:04:05Z"
+
+func enrollmentIDs(t *testing.T, db *sql.DB) map[string]bool {
+	t.Helper()
+	rows, err := db.Query(`SELECT id FROM enrollments`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestEnrollmentRetention (RR8-002): finished rows are deleted once they are
+// EnrollmentRetention past expiry; live pending rows and everything inside the
+// retention window survive.
+func TestEnrollmentRetention(t *testing.T) {
+	svc, _, clk, _, _ := testEnrollment(t)
+	db := svc.db
+	ctx := context.Background()
+	now := clk.Now()
+
+	insertEnrollment(t, db, "pending-live", StatePending, now.Add(time.Minute))
+	insertEnrollment(t, db, "pending-old", StatePending, now.Add(-EnrollmentRetention-time.Hour))
+	insertEnrollment(t, db, "approved-old", StateApproved, now.Add(-EnrollmentRetention-time.Hour))
+	insertEnrollment(t, db, "denied-old", StateDenied, now.Add(-EnrollmentRetention-time.Hour))
+	insertEnrollment(t, db, "expired-old", StateExpired, now.Add(-EnrollmentRetention-time.Hour))
+	insertEnrollment(t, db, "redeemed-old", StateRedeemed, now.Add(-EnrollmentRetention-time.Hour))
+	insertEnrollment(t, db, "denied-recent", StateDenied, now.Add(-time.Hour))
+	insertEnrollment(t, db, "expired-recent", StateExpired, now.Add(-EnrollmentRetention+time.Minute))
+
+	n, err := Purge(ctx, db, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 {
+		t.Fatalf("purged %d rows, want 5", n)
+	}
+	got := enrollmentIDs(t, db)
+	for _, id := range []string{"pending-live", "denied-recent", "expired-recent"} {
+		if !got[id] {
+			t.Fatalf("%s must survive the purge", id)
+		}
+	}
+	for _, id := range []string{"pending-old", "approved-old", "denied-old", "expired-old", "redeemed-old"} {
+		if got[id] {
+			t.Fatalf("%s must be purged", id)
+		}
+	}
+
+	// Idempotent: a second sweep removes nothing.
+	if n, err := Purge(ctx, db, now); err != nil || n != 0 {
+		t.Fatalf("second purge: %d rows, err %v", n, err)
+	}
+
+	// The clock moves: rows that were inside the window go when they are out of
+	// it, and the live pending row still stays.
+	clk.Advance(EnrollmentRetention)
+	if n, err := Purge(ctx, db, clk.Now()); err != nil || n != 2 {
+		t.Fatalf("after a retention period: %d rows, err %v, want 2 (denied-recent, expired-recent)", n, err)
+	}
+	if got := enrollmentIDs(t, db); !got["pending-live"] {
+		t.Fatal("the live pending row must never be purged")
+	}
+}
+
+// TestEnrollmentRetentionLazy: the enrollment path itself sweeps, so a server
+// that never gets an admin action still bounds the table; the sweep is throttled
+// per process by lazyPurgeInterval.
+func TestEnrollmentRetentionLazy(t *testing.T) {
+	svc, _, clk, key, _ := testEnrollment(t)
+	db := svc.db
+	ctx := context.Background()
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "lazy"}
+
+	// testEnrollment already created one enrollment, so the throttle is armed at
+	// the clock's start; move past it to see the sweep run.
+	clk.Advance(lazyPurgeInterval + time.Second)
+	insertEnrollment(t, db, "denied-old", StateDenied, clk.Now().Add(-EnrollmentRetention-time.Hour))
+	if _, err := svc.CreateEnrollment(ctx, req, "10.1.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := enrollmentIDs(t, db); got["denied-old"] {
+		t.Fatal("CreateEnrollment must sweep the stale row")
+	}
+	if svc.lastPurge.IsZero() {
+		t.Fatal("the lazy sweep must record when it ran")
+	}
+
+	// Throttled: inside lazyPurgeInterval the next create does not sweep again.
+	insertEnrollment(t, db, "expired-old", StateExpired, clk.Now().Add(-EnrollmentRetention-time.Hour))
+	if _, err := svc.CreateEnrollment(ctx, req, "10.1.1.2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := enrollmentIDs(t, db); !got["expired-old"] {
+		t.Fatal("the sweep must be throttled within lazyPurgeInterval")
+	}
+
+	// After the throttle window the next create sweeps again.
+	clk.Advance(lazyPurgeInterval + time.Second)
+	if _, err := svc.CreateEnrollment(ctx, req, "10.1.1.3"); err != nil {
+		t.Fatal(err)
+	}
+	if got := enrollmentIDs(t, db); got["expired-old"] {
+		t.Fatal("stale row must be gone once the throttle window passes")
+	}
+
+	// PurgeOld is the same sweep through the service clock, for periodic wiring.
+	insertEnrollment(t, db, "redeemed-old", StateRedeemed, clk.Now().Add(-EnrollmentRetention-time.Hour))
+	if err := svc.PurgeOld(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := enrollmentIDs(t, db); got["redeemed-old"] {
+		t.Fatal("PurgeOld must delete stale finished rows")
+	}
 }

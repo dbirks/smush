@@ -105,6 +105,11 @@ type Service struct {
 	globalLimit *slidingLimiter
 	perIPLimit  *slidingLimiter
 
+	// lastPurge is when the lazy retention sweep (lazyPurge) last ran, from the
+	// service clock; it throttles the sweep to lazyPurgeInterval per process
+	// (RR8-002). Guarded by createMu.
+	lastPurge time.Time
+
 	createMu sync.Mutex
 }
 
@@ -241,6 +246,10 @@ func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequ
 	if err := s.allowEnrollment(clientIP, now); err != nil {
 		return nil, err
 	}
+	// Bounded retention (RR8-002): finished rows are deleted once they are
+	// EnrollmentRetention past expiry, so the table cannot grow without bound
+	// across refill windows. Best effort and throttled; see lazyPurge.
+	s.lazyPurge(ctx, now)
 	var pending int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM enrollments WHERE state = ? AND expires_at > ?`,
