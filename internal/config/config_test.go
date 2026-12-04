@@ -264,7 +264,7 @@ func TestValidateMaxConfigBackupAgeRange(t *testing.T) {
 // inside [snapshots] is a startup error, not a silently ignored setting.
 func TestLoadServerMaxConfigBackupAgeUnknownKey(t *testing.T) {
 	p := tempPaths(t)
-	writeServerFile(t, p, "[snapshots]\nmax_config_backup_age = \"24h\"\n")
+	writeServerFile(t, p, "[snapshots]\nmaxConfigBackupAge = \"24h\"\n")
 	if _, err := LoadServer(p); err == nil {
 		t.Fatal("LoadServer accepted an unknown [snapshots] key")
 	}
