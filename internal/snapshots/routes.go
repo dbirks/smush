@@ -166,8 +166,9 @@ type pinRequest struct {
 }
 
 type configRestoreRequest struct {
-	DryRun  bool `json:"dryRun,omitempty"`
-	Confirm bool `json:"confirm,omitempty"`
+	AllowOld bool `json:"allowOld,omitempty"`
+	DryRun   bool `json:"dryRun,omitempty"`
+	Confirm  bool `json:"confirm,omitempty"`
 }
 
 // handleRestoreConfig serves POST /backups/{id}/restore-config (M4-009): dry-run or confirmed
@@ -188,13 +189,13 @@ func (s *Service) handleRestoreConfig(w http.ResponseWriter, r *http.Request) er
 		return errForbidden("this token may not touch app %s", redactID(snap.AppID))
 	}
 	if req.DryRun {
-		plan, err := s.PlanConfigRestore(r.Context(), snap.ID)
+		plan, err := s.PlanConfigRestore(r.Context(), snap.ID, req.AllowOld)
 		if err != nil {
 			return err
 		}
 		return httpx.WriteJSON(w, http.StatusOK, plan)
 	}
-	plan, err := s.RestoreConfig(r.Context(), snap.ID, req.Confirm, actorLabel(r))
+	plan, err := s.RestoreConfig(r.Context(), snap.ID, req.Confirm, actorLabel(r), req.AllowOld)
 	if err != nil {
 		return err
 	}

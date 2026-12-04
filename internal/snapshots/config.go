@@ -162,7 +162,7 @@ func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*S
 		"consistency": ConsistencyTransactional,
 		"notExported": []string{"secrets", "admin_tokens", "admin_sessions", "administrators",
 			"device_tokens", "devices", "dpop_jti", "enrollments", "signing_keys", "audit_events",
-			"jobs", "outbox_receipts", "snapshots", "grants.revoked_at"},
+			"jobs", "outbox_receipts", "snapshots", "grant_revocations", "grants.revoked_at"},
 	}
 	snapID, err := newID()
 	if err != nil {

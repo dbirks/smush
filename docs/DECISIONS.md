@@ -301,7 +301,7 @@ Release verification). Code/tests: `LaunchOptionsTests.swift`
 `clients/android/app/src/debug/AndroidManifest.xml`.
 
 ## ADR-0021 Config restore cannot know about revocations whose records are gone: accepted limitation, operator mitigation
-Status: accepted (2026-12-04). Context: `RR5-002` (High, `docs/reviews/rereview-5.md`) — a config restore re-inserted
+Status: Superseded by ADR-0024. Context: `RR5-002` (High, `docs/reviews/rereview-5.md`) — a config restore re-inserted
 exported grants with their expiry column dropped, which turned time-limited authorisations into permanent ones. 611aa8b
 fixed that: exports carry each grant's `expiresAt` and omit already-expired grants, restore skips grants that expired
 between export and restore, treats a *missing* `expiresAt` (a v1 export predating the field) as "no expiry information"
@@ -405,3 +405,8 @@ Code/tests: `scripts/testserver/{main.go,main_test.go}`, `.github/workflows/andr
 (`testPersistedOutboxReplaysAgainstRealServer`),
 `clients/android/app/src/androidTest/kotlin/com/smush/app/{OutboxProcessDeathTest.kt,OutboxInFlightKillTest.kt}`
 (`writeThenVerifyAfterForceStop`, `replaysSendingRowAfterProcessKill`).
+
+## ADR-0024 Permanent grant revocation evidence for config restores
+Status: accepted. Supersedes ADR-0021. Config restore uses permanent grant-id tombstones kept in the control database, outside configuration and data exports. Revocation writes the grant update and tombstone in one transaction. Restore consults this evidence in both the plan and apply transaction; when tracking was absent at snapshot creation or its marker is missing, it skips the grant and requires a fresh grant. The pre-existing expiry and live-row checks remain in force. Configuration snapshots older than the configured maximum age (30 days by default) are refused unless the operator explicitly sets `allowOld`. Operators should inspect skipped grant reasons before devices sync.
+
+The marker is the server-side migration timestamp; neither it nor tombstones are restored from an export. This cannot prove safety after a control database rollback or loss of evidence combined with misleading snapshot metadata. Config exports remain unauthenticated, and restoring them onto a rebuilt server requires re-granting when evidence is unavailable.

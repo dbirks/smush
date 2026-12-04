@@ -210,6 +210,16 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 			// Already revoked: idempotent no-op.
 			return nil
 		}
+		by := httpx.ActorFrom(ctx).ID
+		if by == "" {
+			by = "system"
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grant_revocations (grant_id, app_id, device_id, capability, decision, constraints, expires_at, revoked_at, revoked_by) SELECT id, app_id, device_id, capability, decision, constraints, expires_at, ?, ? FROM grants WHERE device_id = ? AND revoked_at IS NULL`, store.FormatTime(now), by, id); err != nil {
+			return fmt.Errorf("devices: record grant revocations: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`, store.FormatTime(now), id); err != nil {
+			return fmt.Errorf("devices: revoke grants: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE device_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`,
 			store.FormatTime(now), id); err != nil {

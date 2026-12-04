@@ -159,10 +159,13 @@ type configRow struct {
 
 // loadConfigExport reads a config snapshot's payload and validates it: the object must hash to the
 // manifest, parse strictly as a config export of the current format, and name the app the row does.
-func (s *Service) loadConfigExport(ctx context.Context, snap *Snapshot) (*configExportDoc, error) {
+func (s *Service) loadConfigExport(ctx context.Context, snap *Snapshot, allowOld bool) (*configExportDoc, error) {
 	if snap.Kind != KindConfig {
 		return nil, errInvalid("snapshots: backup %s has kind %q; only %q backups can be restored as configuration",
 			redactID(snap.ID), snap.Kind, KindConfig)
+	}
+	if !allowOld && s.now().Sub(snap.CreatedAt) > s.maxConfigBackupAge {
+		return nil, errConflict("snapshots: config backup exceeds maximum restore age of %s", s.maxConfigBackupAge)
 	}
 	raw, err := s.objs.ReadAll(ctx, snap.ObjectHash, s.maxObject)
 	if err != nil {
@@ -193,7 +196,7 @@ func (s *Service) loadConfigExport(ctx context.Context, snap *Snapshot) (*config
 // planConfigRows validates every row of the export and decides per row whether a restore inserts
 // it or skips it with a reported reason. Structural problems (missing ids, wrong enum values, an
 // app row that would collide) are hard errors.
-func (s *Service) planConfigRows(ctx context.Context, doc *configExportDoc) ([]configRow, error) {
+func (s *Service) planConfigRows(ctx context.Context, doc *configExportDoc, snap *Snapshot) ([]configRow, error) {
 	var (
 		rows  []configRow
 		add   = func(table, id, skip string) { rows = append(rows, configRow{table: table, id: id, skip: skip}) }
@@ -288,6 +291,14 @@ func (s *Service) planConfigRows(ctx context.Context, doc *configExportDoc) ([]c
 			// The row exists — revoked or not — so a restore leaves it exactly as it is: this is
 			// how current revocations are preserved (G-03: never restore revocation state).
 			add("grants", g.ID, "already exists")
+			continue
+		}
+		reason, err := grantRevocationReason(ctx, s.db, snap.CreatedAt, g.ID)
+		if err != nil {
+			return nil, err
+		}
+		if reason != "" {
+			add("grants", g.ID, reason)
 			continue
 		}
 		if !g.ExpiresAt.present {
@@ -394,16 +405,16 @@ func conflictsOf(rows []configRow) []ConfigConflict {
 // PlanConfigRestore is the dry run (G-03, AC-16): it validates the export and reports which rows a
 // restore would insert and which are skipped with their reason. Nothing is modified and no
 // pre-restore backup is taken.
-func (s *Service) PlanConfigRestore(ctx context.Context, snapshotID string) (*ConfigRestorePlan, error) {
+func (s *Service) PlanConfigRestore(ctx context.Context, snapshotID string, allowOld ...bool) (*ConfigRestorePlan, error) {
 	snap, err := s.Get(ctx, snapshotID)
 	if err != nil {
 		return nil, err
 	}
-	doc, err := s.loadConfigExport(ctx, snap)
+	doc, err := s.loadConfigExport(ctx, snap, len(allowOld) > 0 && allowOld[0])
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.planConfigRows(ctx, doc)
+	rows, err := s.planConfigRows(ctx, doc, snap)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +431,7 @@ func (s *Service) PlanConfigRestore(ctx context.Context, snapshotID string) (*Co
 // validates the export, takes a pre-restore configuration backup, then re-inserts the exported rows
 // by id in one transaction without ever overwriting an existing row: revocations, live configs and
 // newer deployments are preserved, and the run is audited.
-func (s *Service) RestoreConfig(ctx context.Context, snapshotID string, confirm bool, by string) (*ConfigRestorePlan, error) {
+func (s *Service) RestoreConfig(ctx context.Context, snapshotID string, confirm bool, by string, allowOld ...bool) (*ConfigRestorePlan, error) {
 	if !confirm {
 		return nil, errInvalid("snapshots: config restore requires confirm=true; run the dry run first")
 	}
@@ -431,11 +442,11 @@ func (s *Service) RestoreConfig(ctx context.Context, snapshotID string, confirm 
 	if err != nil {
 		return nil, err
 	}
-	doc, err := s.loadConfigExport(ctx, snap)
+	doc, err := s.loadConfigExport(ctx, snap, len(allowOld) > 0 && allowOld[0])
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.planConfigRows(ctx, doc)
+	rows, err := s.planConfigRows(ctx, doc, snap)
 	if err != nil {
 		return nil, err
 	}
@@ -456,20 +467,7 @@ func (s *Service) RestoreConfig(ctx context.Context, snapshotID string, confirm 
 		backupSkipped = true
 	}
 
-	var inserted int64
-	err = store.Tx(ctx, s.db, func(tx *sql.Tx) error {
-		for _, r := range rows {
-			if r.skip != "" {
-				continue
-			}
-			n, err := s.insertConfigRow(ctx, tx, r, doc)
-			if err != nil {
-				return err
-			}
-			inserted += n
-		}
-		return nil
-	})
+	inserted, err := s.applyConfigRows(ctx, snap, doc, rows)
 	ctxEvent := map[string]any{
 		"appId": doc.AppUUID, "preRestoreBackup": preID, "inserted": inserted, "skipped": len(conflictsOf(rows)),
 	}
@@ -486,6 +484,36 @@ func (s *Service) RestoreConfig(ctx context.Context, snapshotID string, confirm 
 	}
 	s.auditEvent(ctx, "backup.restore-config", snap.ID, audit.OK, ctxEvent)
 	return plan, nil
+}
+
+// applyConfigRows rechecks revocation evidence in the transaction that inserts rows.
+func (s *Service) applyConfigRows(ctx context.Context, snap *Snapshot, doc *configExportDoc, rows []configRow) (int64, error) {
+	var inserted int64
+	err := store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		for i := range rows {
+			r := &rows[i]
+			if r.skip != "" {
+				continue
+			}
+			if r.table == "grants" {
+				reason, err := grantRevocationReason(ctx, tx, snap.CreatedAt, r.id)
+				if err != nil {
+					return err
+				}
+				if reason != "" {
+					r.skip = reason
+					continue
+				}
+			}
+			n, err := s.insertConfigRow(ctx, tx, *r, doc)
+			if err != nil {
+				return err
+			}
+			inserted += n
+		}
+		return nil
+	})
+	return inserted, err
 }
 
 // insertConfigRow inserts one export row by id, skipping it when a concurrent writer won the race.
@@ -597,4 +625,47 @@ func (s *Service) appExists(ctx context.Context, appID string) (bool, error) {
 		return false, fmt.Errorf("snapshots: look up app: %w", err)
 	}
 	return true, nil
+}
+
+// grantRevocationReason uses only local server state, never export claims.
+func grantRevocationReason(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, created time.Time, id string) (string, error) {
+	const unavailable = "revocation evidence unavailable; re-grant required"
+	var marker int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var applied string
+	err = q.QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = '007_grant_revocations'`).Scan(&applied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	t, err := time.Parse(time.RFC3339Nano, applied)
+	if err != nil || created.Before(t) {
+		return unavailable, nil
+	}
+	var found int
+	err = q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grant_revocations'`).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	err = q.QueryRowContext(ctx, `SELECT 1 FROM grant_revocations WHERE grant_id = ?`, id).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "grant was revoked on this server; re-grant required", nil
 }

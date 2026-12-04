@@ -61,6 +61,12 @@ func newEnvServer(t *testing.T, serverID string) *env {
 	db := testutil.DB(t)
 	dir := t.TempDir()
 	clk := testutil.NewClock()
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES ('007_grant_revocations', ?)`, clk.Now().Add(-time.Second).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
 	objs, err := objects.New(dir+"/objects", db, clk.Now)
 	if err != nil {
 		t.Fatal(err)

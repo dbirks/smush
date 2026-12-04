@@ -4644,6 +4644,10 @@
                   },
                   "confirm": {
                     "type": "boolean"
+                  },
+                  "allowOld": {
+                    "type": "boolean",
+                    "description": "Explicitly allow a config snapshot older than the configured maximum age."
                   }
                 }
               }
@@ -4699,7 +4703,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "description": "dryRun lists the rows a restore would insert and the conflicts it would skip (live rows, revocations included, win); applying requires confirm and first writes a pre-restore config backup (M4-001, M4-009)."
+        "description": "dryRun lists the rows a restore would insert and the conflicts it would skip (live rows, revocations included, win); applying requires confirm and first writes a pre-restore config backup (M4-001, M4-009). Config snapshots older than the configured maximum age return 409 CONFLICT unless allowOld is true. Grants with revoked or unavailable revocation evidence are skipped and require a fresh grant."
       }
     },
     "/backups/{id}/pin": {

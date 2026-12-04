@@ -90,6 +90,7 @@ func TestAuthorizeIntersection(t *testing.T) {
 					}
 				}
 			}
+			a.events = nil
 			d, err := s.Authorize(ctx, "app", "device", tc.platform, tc.requested, tc.method, 1)
 			if d.Allowed != tc.allowed || d.Reason != tc.reason {
 				t.Fatalf("decision = %+v, error = %v", d, err)

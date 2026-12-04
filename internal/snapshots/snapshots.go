@@ -41,6 +41,8 @@ const (
 // DefaultKeep is the retention default: the last N good data snapshots per app (G-03).
 const DefaultKeep = 10
 
+const DefaultMaxConfigBackupAge = 30 * 24 * time.Hour
+
 // DefaultMaxPayloadBytes bounds a snapshot payload read back into memory (64 MiB).
 const DefaultMaxPayloadBytes int64 = 64 << 20
 
@@ -83,6 +85,8 @@ type Options struct {
 	// Keep is how many recent data snapshots per app survive Prune. Default 10; never below 1, so
 	// the sole recovery version is never deleted silently (G-03).
 	Keep int
+	// MaxConfigBackupAge limits config restore age; zero uses 30 days.
+	MaxConfigBackupAge time.Duration
 	// MaxPayloadBytes bounds a snapshot payload loaded into memory.
 	MaxPayloadBytes int64
 	// WorkDir holds scratch copies; defaults to <apps dataDir>/snapshots-tmp.
@@ -99,10 +103,11 @@ type Service struct {
 	log  *audit.Log
 	now  func() time.Time
 
-	serverID  string
-	keep      int
-	maxObject int64
-	workDir   string
+	serverID           string
+	keep               int
+	maxConfigBackupAge time.Duration
+	maxObject          int64
+	workDir            string
 }
 
 // New validates o and returns the service.
@@ -128,6 +133,13 @@ func New(o Options) (*Service, error) {
 	if maxObj <= 0 {
 		maxObj = DefaultMaxPayloadBytes
 	}
+	maxAge := o.MaxConfigBackupAge
+	if maxAge == 0 {
+		maxAge = DefaultMaxConfigBackupAge
+	}
+	if maxAge < 0 {
+		return nil, errInvalid("snapshots: max config backup age must be positive")
+	}
 	work := o.WorkDir
 	if work == "" {
 		work = filepath.Join(o.Apps.DataDir(), "snapshots-tmp")
@@ -140,7 +152,7 @@ func New(o Options) (*Service, error) {
 	}
 	return &Service{
 		db: o.DB, objs: o.Objects, apps: o.Apps, keys: o.Keys, gens: o.Generations, log: o.Audit, now: now,
-		serverID: strings.TrimSpace(o.ServerID), keep: keep, maxObject: maxObj, workDir: work,
+		serverID: strings.TrimSpace(o.ServerID), keep: keep, maxConfigBackupAge: maxAge, maxObject: maxObj, workDir: work,
 	}, nil
 }
 

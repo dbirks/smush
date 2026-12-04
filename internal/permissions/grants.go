@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/store"
 	"github.com/google/uuid"
 	"time"
 )
@@ -74,21 +75,47 @@ func (s *Service) Grant(ctx context.Context, appID string, deviceID *string, cap
 	if err != nil {
 		return nil, err
 	}
+	if s.audit != nil {
+		if err := s.audit.Record(ctx, audit.Event{Action: "grant.create", Target: g.ID, Outcome: audit.OK}); err != nil {
+			return nil, err
+		}
+	}
 	return g, nil
 }
 func (s *Service) Revoke(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, s.now().UTC().Format(time.RFC3339Nano), id)
-	if err != nil {
-		return err
+	by := httpx.ActorFrom(ctx).ID
+	if by == "" {
+		by = "system"
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
+	txAudit, transactional := s.audit.(interface {
+		RecordTx(context.Context, *sql.Tx, audit.Event) error
+	})
+	err := store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		now := s.now().UTC().Format(time.RFC3339Nano)
+		res, err := tx.ExecContext(ctx, `INSERT INTO grant_revocations (grant_id, app_id, device_id, capability, decision, constraints, expires_at, revoked_at, revoked_by) SELECT id, app_id, device_id, capability, decision, constraints, expires_at, ?, ? FROM grants WHERE id = ? AND revoked_at IS NULL`, now, by, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return httpx.Errorf(httpx.CodeNotFound, "grant not found")
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, now, id)
+		if err != nil {
+			return err
+		}
+		if transactional {
+			return txAudit.RecordTx(ctx, tx, audit.Event{Action: "grant.revoke", Target: id, Outcome: audit.OK})
+		}
+		return nil
+	})
+	if err == nil && s.audit != nil && !transactional {
+		return s.audit.Record(ctx, audit.Event{Action: "grant.revoke", Target: id, Outcome: audit.OK})
 	}
-	if n == 0 {
-		return httpx.Errorf(httpx.CodeNotFound, "grant not found")
-	}
-	return nil
+	return err
 }
 func (s *Service) List(ctx context.Context, appID string) ([]Grant, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,app_id,device_id,capability,decision,constraints,expires_at,created_by,created_at,revoked_at FROM grants WHERE app_id=? ORDER BY created_at,id`, appID)

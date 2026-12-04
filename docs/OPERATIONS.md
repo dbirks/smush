@@ -73,3 +73,7 @@ unreadable (`UNAVAILABLE` on restore). Follow this sequence instead:
      -H "Content-Type: application/json" -d '{"dryRun":true}' \
      "$BASE_URL/backups/<backup-id>/restore"
    ```
+
+### After a configuration restore
+
+Review the restore plan and receipt for skipped grant reasons, and re-grant any permissions that are still needed before allowing devices to sync. Config backups older than the configured maximum age (30 days by default) require the explicit `allowOld` restore option.

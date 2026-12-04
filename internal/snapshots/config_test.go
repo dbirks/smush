@@ -139,7 +139,7 @@ func TestCreateConfigExportsNoSecretsAuditOrRevocations(t *testing.T) {
 		t.Fatalf("manifest table counts = %v", snap.Manifest["tables"])
 	}
 	joined := strings.Join(anyStrings(snap.Manifest["notExported"]), ",")
-	for _, want := range []string{"secrets", "audit_events", "signing_keys", "device_tokens", "grants.revoked_at"} {
+	for _, want := range []string{"secrets", "audit_events", "signing_keys", "device_tokens", "grant_revocations", "grants.revoked_at"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("manifest does not record %q as excluded: %v", want, joined)
 		}
