@@ -1393,7 +1393,8 @@ public final class APIClient: @unchecked Sendable {
         key: DeviceKey,
         accessToken: String,
         idempotencyKey: String? = nil,
-        body: Data? = nil
+        body: Data? = nil,
+        contentType: String = "application/json"
     ) async throws -> JSONValue {
         let data = try await performAuthenticatedDPoPRequest(
             method: method,
@@ -1403,7 +1404,8 @@ public final class APIClient: @unchecked Sendable {
             key: key,
             accessToken: accessToken,
             idempotencyKey: idempotencyKey,
-            body: body
+            body: body,
+            contentType: contentType
         )
         let trimmed = data.drop { byte in
             byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
@@ -1422,7 +1424,8 @@ public final class APIClient: @unchecked Sendable {
         key: DeviceKey,
         accessToken: String,
         idempotencyKey: String?,
-        body: Data?
+        body: Data?,
+        contentType: String = "application/json"
     ) async throws -> Data {
         let url = try endpointURL(baseURL: baseURL, path: path, queryItems: queryItems)
         let (data, http) = try await executeWithDPoP(
@@ -1439,7 +1442,7 @@ public final class APIClient: @unchecked Sendable {
                 req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
             }
             if let body {
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
                 req.httpBody = body
             }
             return req

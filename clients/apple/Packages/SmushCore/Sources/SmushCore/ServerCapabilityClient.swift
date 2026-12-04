@@ -8,6 +8,13 @@ public protocol ServerCapabilityClient: Sendable {
         appUuid: String,
         idempotencyKey: String?
     ) async throws -> JSONValue
+    func transcribe(audio: Data, provider: String, appUuid: String) async throws -> JSONValue
+}
+
+public extension ServerCapabilityClient {
+    func transcribe(audio: Data, provider: String, appUuid: String) async throws -> JSONValue {
+        throw SmushError(code: .UNAVAILABLE, message: "Transcription is unavailable")
+    }
 }
 
 /// Authenticated DPoP HTTP client for direct (online) server-backed capability methods.
@@ -101,6 +108,58 @@ public struct DPoPServerCapabilityClient: ServerCapabilityClient, Sendable {
             }
 
             return try Self.mapResponse(method: method, raw: rawResponse)
+        } catch {
+            throw Self.mapError(error)
+        }
+    }
+
+    public func transcribe(audio: Data, provider: String, appUuid: String) async throws -> JSONValue {
+        guard let uuid = UUID(uuidString: appUuid),
+              Self.matchesFullRegex(provider, pattern: "^[a-z][a-z0-9-]{0,63}$") else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid provider or app UUID")
+        }
+        guard audio.count <= 10_485_760 else {
+            throw SmushError(code: .QUOTA, message: "Audio exceeds transcription limit")
+        }
+        let boundary = "smush-\(UUID().uuidString)"
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n".utf8)
+        body.append(audio)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let payload = body
+        let path = "/api/v1/providers/\(provider)/transcribe"
+        let query = [URLQueryItem(name: "app", value: uuid.uuidString.lowercased())]
+        let contentType = "multipart/form-data; boundary=\(boundary)"
+        do {
+            let response: JSONValue
+            switch authSource {
+            case .direct(let baseURL, let tokenProvider):
+                let token = try await tokenProvider()
+                response = try await apiClient.sendAuthenticatedDPoPRequestReturningJSON(
+                    method: "POST", path: path, queryItems: query, baseURL: baseURL,
+                    key: deviceKey, accessToken: token, body: payload, contentType: contentType
+                )
+            case .coordinated(let serverStore, let coordinator):
+                response = try await coordinator.executeWithRefresh(
+                    apiClient: apiClient, serverStore: serverStore, key: deviceKey
+                ) { [apiClient, deviceKey] baseURL, token in
+                    try await apiClient.sendAuthenticatedDPoPRequestReturningJSON(
+                        method: "POST", path: path, queryItems: query, baseURL: baseURL,
+                        key: deviceKey, accessToken: token, body: payload, contentType: contentType
+                    )
+                }
+            }
+            guard let object = response.objectValue, let text = object["text"]?.stringValue,
+                  text.count <= 262_144 else {
+                throw SmushError(code: .INTERNAL, message: "Malformed transcription response")
+            }
+            var result: [String: JSONValue] = ["text": .string(text)]
+            if let duration = object["durationMs"]?.intValue, duration >= 0 {
+                result["durationMs"] = .number(Double(duration))
+            }
+            if let language = object["language"]?.stringValue, language.count <= 35 {
+                result["language"] = .string(language)
+            }
+            return .object(result)
         } catch {
             throw Self.mapError(error)
         }
