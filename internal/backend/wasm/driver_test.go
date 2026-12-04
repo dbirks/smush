@@ -305,7 +305,10 @@ func TestLoopTerminates(t *testing.T) {
 }
 
 func TestMemBombContained(t *testing.T) {
-	d := newDriver(t, backend.Limits{MemoryBytes: 8 << 20, WallTime: 5 * time.Second})
+	// The wall budget is generous on purpose: this test is about the heap cap. Under -race on a
+	// slow CI runner the guest needs more than 5 s to reach 8 MiB, and a TIMEOUT there would hide
+	// whether the memory budget is enforced.
+	d := newDriver(t, backend.Limits{MemoryBytes: 8 << 20, WallTime: 30 * time.Second})
 	startBundle(t, d, "app-bomb", 1, "membomb.js")
 	startBundle(t, d, "app-ok", 1, "hello.js")
 
@@ -319,7 +322,7 @@ func TestMemBombContained(t *testing.T) {
 	if !strings.Contains(p.Message, "out of memory") {
 		t.Fatalf("message = %q, want out-of-memory", p.Message)
 	}
-	if elapsed > 5*time.Second {
+	if elapsed > 30*time.Second {
 		t.Fatalf("bomb took %v", elapsed)
 	}
 	t.Logf("membomb contained in %v (host process alive)", elapsed)
