@@ -12,7 +12,7 @@ func TestProjectStoreDirReadsModulesYaml(t *testing.T) {
 	project := filepath.Join(root, "project")
 	modules := filepath.Join(project, "node_modules")
 	external := filepath.Join(root, "store", "v11")
-	for _, dir := range []string{modules, external, filepath.Join(project, "store", "v11"), filepath.Join(root, "Node_Modules", "store", "v11")} {
+	for _, dir := range []string{modules, external, filepath.Join(project, "store", "v11"), filepath.Join(root, "Node_Modules", "store", "v11"), filepath.Join(modules, "store", "v11")} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -25,7 +25,9 @@ func TestProjectStoreDirReadsModulesYaml(t *testing.T) {
 		{"json", fmt.Sprintf("{\n \"storeDir\": %q,\n}\n", external), filepath.Dir(external)},
 		{"yaml", "storeDir: " + external + "\n", filepath.Dir(external)},
 		{"project", "storeDir: " + filepath.Join(project, "store", "v11") + "\n", ""},
-		{"node modules", "storeDir: " + filepath.Join(root, "Node_Modules", "store", "v11") + "\n", ""},
+		// pnpm/action-setup's store lives under ~/setup-pnpm/node_modules/.bin: outside the project, allowed.
+		{"host node modules", "storeDir: " + filepath.Join(root, "Node_Modules", "store", "v11") + "\n", filepath.Join(root, "Node_Modules", "store")},
+		{"project node modules", "storeDir: " + filepath.Join(modules, "store", "v11") + "\n", ""},
 		{"relative", "storeDir: store/v11\n", ""},
 		{"symlink", "storeDir: " + filepath.Join(link, "v11") + "\n", ""},
 		{"missing", "layoutVersion: 5\n", ""},

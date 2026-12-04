@@ -214,23 +214,16 @@ func projectStoreDir(projectDir string) string {
 	if err != nil {
 		return ""
 	}
-	// Check both spellings: a symlink must not hide an untrusted component.
+	// Check both spellings: a symlink must not hide a path inside the project, the only tree the
+	// project itself controls (its node_modules included). A node_modules component outside the
+	// project is a host location and is allowed: pnpm/action-setup keeps its store in
+	// ~/setup-pnpm/node_modules/.bin/store, so rejecting it broke every CI build.
 	for _, candidate := range []string{dir, real} {
-		if inside(project, candidate) || inside(filepath.Clean(projectDir), candidate) || hasNodeModulesComponent(candidate) {
+		if inside(project, candidate) || inside(filepath.Clean(projectDir), candidate) {
 			return ""
 		}
 	}
 	return storeVersionSuffix.ReplaceAllString(real, "")
-}
-
-// hasNodeModulesComponent includes a final node_modules component as well.
-func hasNodeModulesComponent(path string) bool {
-	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
-		if isNodeModulesName(part) {
-			return true
-		}
-	}
-	return false
 }
 
 // copyProjectForVerification copies the parts of the project an install needs
