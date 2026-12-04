@@ -161,7 +161,7 @@ extension OutboxSuspendFlusher {
         OutboxSuspendFlusher.acquirePlatformBackgroundTime()
     }
 
-    private static @MainActor func acquirePlatformBackgroundTime() -> SuspendBackgroundTime? {
+    @MainActor private static func acquirePlatformBackgroundTime() -> SuspendBackgroundTime? {
         #if os(iOS)
         let box = OnceBox()
         let task = UIApplication.shared.beginBackgroundTask(withName: "SmushOutboxSuspendFlush") {
@@ -183,7 +183,7 @@ extension OutboxSuspendFlusher {
         let box = OnceBox()
         box.set(ProcessInfo.processInfo.beginActivity(options: [], reason: "Smush outbox suspend flush"))
         return SuspendBackgroundTime(end: {
-            if let activity = box.consume() as AnyObject {
+            if let activity = box.consume() as? NSObjectProtocol {
                 ProcessInfo.processInfo.endActivity(activity)
             }
         })
