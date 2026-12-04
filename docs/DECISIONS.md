@@ -223,3 +223,185 @@ Tests: `HealthCandidateSlotTest.kt` (published/superseded/cleared/unknown id, co
 inline), instrumented `HealthCandidateIsolationTest.kt`
 (`activeAppStaysVisibleAndUsableWhileCandidateComposes`, `openModalInCandidateNeverOpensAWindowsOverTheActiveApp`),
 Apple `testA2uiStarterRendersSupportedSubset`, Android `A2uiStarterTest`.
+
+## ADR-0019 QuickJS-NG version drift across the three engine surfaces is accepted and pin-guarded, not unified
+Status: accepted (2026-12-03, recorded 2026-12-04). Context: ADR-0004 committed to one engine family "where practical"
+and `R-01` (`docs/STATUS.md`) tracks whether it holds. The three surfaces are pinned by three different artifacts and
+today sit on three different QuickJS-NG releases: native Apple/Android/C-harness build the amalgamation we fetch
+ourselves at **v0.18.0** (`engines/quickjs/VERSION` + `scripts/fetch-quickjs.sh`), the browser preview runs the
+prebuilt Emscripten module of `@jitl/quickjs-ng-wasmfile-release-sync` `0.32.0`, which vendors **0.12.1**, and the
+server `wasm-js` backend (BE-02) runs the `qjs.wasm` embedded in `github.com/fastschema/qjs` `v0.0.6`, which is
+**0.10.1**. We cannot raise either WASM pin ourselves: each is whatever its distributor ships, and the server pin is
+additionally bounded by the binding's own constraints (ADR-0002 records the wazero `signature mismatch` workaround that
+keeps `fastschema/qjs` on `v1.11.0`).
+Decision: accept the drift as the cost of using distributor-shipped WASM builds, record it once in
+`fixtures/engine-versions.json` (machine-readable) and `docs/ENGINE-VERSIONS.md` (human-readable, including the ten
+upstream releases between the pins and the four behaviour changes that actually matter to us), and make the drift
+loud rather than silent with `scripts/check-engine-versions.mjs`: it reads every version back from its own source of
+truth — the native `tag=` pin, the server's `enginePinnedVersion` Go const, and the **preview version extracted out of
+the shipped `emscripten-module.wasm` bytes** (the engine's own NUL-delimited rodata string, not the npm version, so a
+distributor that swaps the vendored engine without bumping its package version still trips the check) — and fails when
+any pin moves without the fixture and this ADR moving with it. The script holds no version literals and cross-reads
+`go.mod` and `packages/preview/package.json` against their lockfiles, so a pin and its lock cannot drift apart. Wired
+into `scripts/verify.sh` as `step engine-versions`.
+Consequences: guest semantics are *not* identical across surfaces today, and three recorded divergences are accepted
+rather than fixed — the 0.18.0 interrupt-handler signature (our `engines/quickjs/shim/smush_engine.c` cannot compile
+against an older engine), 0.16.2's interrupt checks inside `Array.prototype` methods (an array-heavy guest on 0.12.1 /
+0.10.1 can overrun its deadline because the engine never calls back), and 0.18.0's uncatchable OOM (`SMUSH_ERR_OOM`
+vs. a guest-catchable `InternalError`). Cross-runtime equivalence is therefore asserted behaviourally by the shared
+AC-30 conformance fixtures (`docs/CONFORMANCE.md`, ADR-0016's approach) rather than assumed from a shared version
+string. Every bump is a deliberate act caught in `make verify`; the drift closes itself when
+`@jitl/quickjs-ng-wasmfile-release-sync` and `fastschema/qjs` catch up, which
+`docs/research/qjs-wasm-upgrade.md` tracks.
+Evidence: commit 4fe31a3. Code/docs: `scripts/check-engine-versions.mjs`, `fixtures/engine-versions.json`,
+`docs/ENGINE-VERSIONS.md`, `engines/quickjs/VERSION`, `internal/backend/wasm/engine.go` (`enginePinnedVersion`,
+`enginePinnedSHA256`), `packages/preview/package.json`, `scripts/verify.sh:127`. Tests:
+`scripts/check-engine-versions.test.mjs` (`engineVersionFromBinary reads the lone version string out of engine bytes`,
+`parseFixture requires the three versions and a drift sentence`,
+`compare reports per-engine mismatches with a fix hint and passes when aligned`,
+`parsePnpmLockDependency reads specifier and resolved version of one importer`),
+`internal/backend/wasm/engine_pin_test.go`.
+
+## ADR-0020 Test-only host hooks exist only in Debug/debug builds, and CI verifies the Release binaries
+Status: accepted (2026-12-04). Context: `RR7-001` (High, reported in `docs/reviews/rereview-7.md` at 2e5613c) found that
+the Apple launcher's test-only launch argument `-SmushFixtureApps` was honoured in **Release** builds and wiped stored
+apps and state *before* it validated the fixture resources — a shipped binary with a data-destroying back door. The
+fix at 52f7bef compiled the hooks out under `#if DEBUG`, but `rereview-8.md` `RR8-003` showed the remaining half was
+unproven: exclusion relied on `EXCLUDED_SOURCE_FILE_NAMES`, which applies unreliably to explicit
+`PBXResourcesBuildPhase` entries under the New Build System, and `apple-simulator.yml` built and tested `Debug` only,
+so neither a Release compile nor a Release bundle had ever been inspected. Android has the same class of hook: the
+process-death evidence needs an activity that enqueues an outbox row and then sits there until it is SIGKILLed.
+Decision: every test-only host entry point is debug-build-only at three levels — source, resources, and CI assertion.
+* Apple (`clients/apple/Packages/SmushCore/Sources/SmushCore/HostShellView.swift`): `-SmushFixtureApps`,
+  `-SmushOutboxProbe`, `seedFixtureAppsForTesting`, `runOutboxProbeForTesting` and `OutboxProbeView` are all inside
+  `#if DEBUG`, and fixture seeding verifies names, signatures and entry hashes **before** any wipe, so a corrupt or
+  foreign fixture bundle cannot delete a real app.
+* Apple resources (`clients/apple/project.yml`): `configs.Release` keeps
+  `EXCLUDED_SOURCE_FILE_NAMES: "$(inherited) fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"`
+  (now with `$(inherited)`), and — because that mechanism alone is what `RR8-003` rejected as unverified — a
+  `postBuildScripts` step deletes the three fixture resources from `$(UNLOCALIZED_RESOURCES_FOLDER_PATH)` whenever
+  `CONFIGURATION != Debug`. Belt and braces: the exclusion is declared *and* enforced after the build.
+* Android (`clients/android/app/src/debug/`): `OutboxKillWriterActivity.kt` and its manifest declaration live in the
+  debug source set, so `assembleRelease` cannot contain them at all.
+* CI (`.github/workflows/apple-simulator.yml`, 3d9f074): a step builds **both** Release apps
+  (`SmushPhone`, `SmushWatch`, `CODE_SIGNING_ALLOWED=NO`) and fails if the bundles contain any `fixture-*` resource or
+  if either Mach-O contains the string `-SmushFixtureApps` / `-SmushOutboxProbe` (checked with `strings` and `grep -a`).
+Consequences: launcher and kill/replay evidence runs only against Debug builds, which is what those tests exist for;
+a Release binary has no test-only entry point, and that claim is machine-checked instead of editorial. The guard is
+written per flag and per fixture name, so a new test hook must be added in three places (source gate, strip list, CI
+assertion) — visible friction, deliberate. Release archives for devices remain owner-run (ADR-0011): CI proves the
+simulator Release configuration, not a signed archive. Swift/Xcode parts were not compiled locally.
+Evidence: commits 52f7bef (DEBUG gating + verify-before-wipe), a0946c0 (`-SmushOutboxProbe` kill test),
+3d9f074 (Release strip script + Release build/verify step), bec1c72 (debug-source-set kill writer, `am force-stop`
+phase pair in `clients/android/scripts/ci-emulator-test.sh`), 4c390aa (`RR7-001` recorded as partially fixed pending
+Release verification). Code/tests: `LaunchOptionsTests.swift`
+(`testFixtureAppsFlagIsParsedInDebugAndEmptyInRelease`, `testOutboxProbeFlagIsParsedInDebugAndEmptyInRelease`,
+`testTestOnlyFlagWithoutValueIsIgnored`, `testReleaseSafeModeAndDemoFlagsAreUnaffected`),
+`clients/android/app/src/debug/kotlin/com/smush/app/OutboxKillWriterActivity.kt`,
+`clients/android/app/src/debug/AndroidManifest.xml`.
+
+## ADR-0021 Config restore cannot know about revocations whose records are gone: accepted limitation, operator mitigation
+Status: accepted (2026-12-04). Context: `RR5-002` (High, `docs/reviews/rereview-5.md`) — a config restore re-inserted
+exported grants with their expiry column dropped, which turned time-limited authorisations into permanent ones. 611aa8b
+fixed that: exports carry each grant's `expiresAt` and omit already-expired grants, restore skips grants that expired
+between export and restore, treats a *missing* `expiresAt` (a v1 export predating the field) as "no expiry information"
+and refuses to re-grant it, keeps the original expiry for the rest, and never overwrites an existing row — so a
+revocation that still exists as a row is preserved (G-03: restore never restores revocation state).
+`rereview-6.md` / `rereview-7.md` keep the item at *partially fixed* for one residual case, and it is a real one: a
+grant that was live at export time, revoked afterwards, and whose revocation record no longer exists (pruned, deleted
+with the grant row, or simply never exported) is inserted again by the restore and lives until its original expiry — or
+indefinitely if it was a permanent grant. The export carries no post-export revocation evidence and `configrestore.go`
+can only compare the row id it is about to insert. There is no scheme by which a restore of an *older* snapshot can
+invent a revocation it was never told about.
+Decision: accept the residual as a documented limitation rather than keep `RR5-002` open as if a code fix were
+available. Config restore remains a convenience for re-populating a fresh or rebuilt server, **not** an authorisation
+boundary, and the mitigation is an operator step rather than code: treat every config restore as potentially
+re-granting, and after a restore read each app's grant list and permission matrix
+(`GET /apps/{id}/permissions` → `{grants, matrix}`, `internal/permissions/routes.go`) and revoke anything that must stay
+revoked (`POST /admin/grants/{id}/revoke`) before letting devices sync — the same "verify with the inventory route, then
+act" shape as the key-retirement sequence in `docs/OPERATIONS.md`. Keep the existing refusals in place so the
+resurrectable set stays as small as possible: expired grants, grants with no expiry information and any grant whose row
+still exists are all skipped. The design question (append-only revocation evidence carried by the export, or an
+explicit "restore grants only if not revoked since" tombstone table) is deferred to
+`docs/research/rr5-002-revocations.md` as a follow-up; no conclusion is assumed here.
+Consequences: `AC-16`'s "audit/revocations not rolled back" holds for every revocation that still exists and fails only
+for revocations whose records are gone; a restore onto a server with a pruned grant history can re-authorise a
+capability until the operator checks or the expiry lapses, so restores belong in the operator workflow, not in
+unattended automation. Follow-ups: add the post-restore grant check to `docs/OPERATIONS.md` (that file has no
+config-restore section yet, so this ADR is currently the only written record of the check), and move `RR5-002` in
+`docs/STATUS.md` from
+"in progress" to an accepted open risk under `AC-16`/`AC-09`/`P-14` on the next status refresh.
+Evidence: commit 611aa8b. Code: `internal/snapshots/config.go` (export records expiry, omits expired),
+`internal/snapshots/configrestore.go` (`expiryField`, the `!g.ExpiresAt.present` and expired skips, existing-row win),
+`internal/snapshots/restore.go`. Tests: `internal/snapshots/config_expiry_test.go`
+(`TestConfigExportRecordsExpiryAndOmitsExpired`, `TestConfigRestoreKeepsGrantExpiry`,
+`TestConfigRestoreSkipsGrantExpiredAfterExport`, `TestConfigRestoreRefusesGrantWithoutExpiryInformation`,
+`TestConfigRestoreKeepsPostExportRevocation`), plus `TestConfigRestoreRoundTripAndRevokedGrants` (1c6681a) and
+`internal/snapshots/restore_planning_guard_test.go` (`TestRestoreAbortsWhenDataChangedBetweenPlanningAndBackup`) for
+the sibling `RR5-003`. Review trail: `docs/reviews/rereview-5.md` §RR5-002, `rereview-6.md`, `rereview-7.md`,
+`status-gap-audit-2.md`.
+
+## ADR-0022 CI workflow policy is enforced by a lint in verify.sh, not by review
+Status: accepted (2026-12-04). Context: P-18 says the project does not publish packages, images, source, apps or
+release artefacts externally without separate authorisation, and CI must hold no signing or publishing secrets
+(ADR-0011). Until now that was a human review convention: a future PR could add `permissions: contents: write` or a
+release action to any workflow and nothing would notice.
+Decision: `scripts/check-workflows.mjs` (fee9d50) lints every `.github/workflows/*.yml` on five rules — (1) every
+`uses:` is pinned to a full 40-hex commit SHA, with local `./` actions and digest-pinned `docker://` images accepted,
+job-level reusable-workflow calls included, and a 39/41-hex ref rejected; (2) a top-level `permissions:` block exists
+and nothing grants `write` unless the exact `<workflow-file>:<job>:<permission>` triple is in `WRITE_ALLOWLIST`, which
+is **empty by design** — all current workflows are `contents: read`; (3) no `run:` body contains a publish/push
+command, matched over the whole body including comments; (4) no `uses:` names a known publishing action
+(`softprops/action-gh-release`, `docker/build-push-action`, `pypa/gh-action-pypi-publish`, …) even when pinned;
+(5) the only secret referenced is `secrets.GITHUB_TOKEN` (`SECRET_ALLOWLIST`). It is wired into
+`scripts/verify.sh:126` as `step workflows`, running its own unit tests first, so `make verify` and `linux-core.yml` fail on
+a violation.
+Consequences: publishing capability has to be argued for in the allowlist with a comment naming the reason, which is
+where a future authorisation decision becomes visible in review; the checker carries its own minimal YAML-subset
+parser (no dependency added) and **fails closed** — anything outside the supported subset is reported as a finding,
+never skipped — so an exotic construct pushes the author toward plain block YAML rather than a lint bypass. The lint
+is a strong nudge, not a sandbox: it runs only where `make verify` runs, so a workflow that never passes verify can
+still merge only if an admin overrides the required check. The pin audit in `docs/research/actions-pins.md`
+(5002201) confirms every pinned SHA resolves to its tag and is the upstream latest release.
+Evidence: commit fee9d50. Code/tests: `scripts/check-workflows.mjs`, `scripts/check-workflows.test.mjs`
+(`rule 1: uses: must be pinned to a 40-hex SHA`, `rule 2: write permission is rejected unless allowlisted`,
+`rule 3: publish/push commands in run: are rejected`, `rule 4: known publishing actions are rejected even when pinned`,
+`rule 5: only secrets.GITHUB_TOKEN may be referenced`, `unparseable YAML is reported instead of throwing`,
+`a mutated copy of a real workflow is rejected (red check)`, `the repo's real workflows pass the lint`),
+`scripts/verify.sh`. Related: 5002201 (`actions pin audit refresh`).
+
+## ADR-0023 Native outbox evidence runs against a real in-process Go server (scripts/testserver), not mocks only
+Status: accepted (2026-12-04). Context: NATIVE-011/NATIVE-013 and AC-11 require proof that a stored outbox item survives
+a lost response and a process kill, replays with the same `Idempotency-Key`, and produces exactly one upstream job.
+ADR-0016 pins the *request shape* with golden fixtures, and the Apple/Android suites drove a mock HTTP server for the
+*rest*, so nothing on a device host exercised the real routes, DPoP verification, grant checks, idempotency
+reservation and job store that production uses — a mock can accept a request the real server would have rejected.
+Decision: one small binary, `scripts/testserver`, hosts the real wired `internal/api` server in-process on a loopback
+`httptest` listener with a temp data dir, then writes a JSON descriptor (base URL, pairing code, app id/uuid, admin
+token, leaf certificate) to `-out`. CI builds it, starts it, waits for the descriptor, and exports
+`SMUSH_TESTSERVER_DESCRIPTOR` to the test runner (`TEST_RUNNER_SMUSH_TESTSERVER_DESCRIPTOR` for Xcode). Android's
+`RealServerReplayTest.kt` runs in the `android.yml` build job (`:core:test` with the server up) and Apple's
+`RealServerReplayTests.swift` runs in the iOS `SmushCoreTests` step; both pair, enqueue, lose the response, reopen the
+outbox from disk, deliver twice, and assert exactly one job on the server. The testserver manifest target list was
+extended to `ios` (bccfb96) so the same fixture works on both hosts. Process-death evidence builds on it: Android runs
+a write phase, a host-side `adb shell am force-stop com.smush.app` between instrumented runs, then a verify phase that
+cold-restarts and checks `ApplicationExitInfo` (`OutboxProcessDeathTest.kt`), and separately SIGKILLs the debug-only
+`:outboxkill` helper mid-send before asserting the idempotent re-send (`OutboxInFlightKillTest.kt`), orchestrated by
+`clients/android/scripts/ci-emulator-test.sh` (bec1c72).
+Consequences: replay and idempotency are proven against production route semantics on both device hosts, so a change
+to `POST /apps/{id}/jobs` or the DPoP middleware that breaks a device shows up in native CI rather than in the field;
+the cost is that native jobs now need a Go toolchain and the descriptor plumbing (both workflows already build Go
+code), the Apple watchOS step still skips the class because that step passes no testserver descriptor (it runs on iOS),
+and the server is per-job, loopback-only and torn down in an `if: always()` step. Mock-based tests stay for fast,
+offline unit coverage; ADR-0016's fixtures remain the shape contract. Emulator/simulator results are CI-only claims:
+bec1c72 was compiled but not run on an emulator locally, and the Apple Swift was not compiled locally.
+Evidence: commits 8246bd7 (Android replay + testserver), bccfb96 (Apple replay, ios manifest target),
+a0946c0 (Apple process kill via `-SmushOutboxProbe`), bec1c72 (Android in-flight SIGKILL + force-stop phase pair).
+Code/tests: `scripts/testserver/{main.go,main_test.go}`, `.github/workflows/android.yml:26-38`,
+`.github/workflows/apple-simulator.yml` (start/stop replay server steps, `:259` watchOS skip),
+`clients/android/core/src/test/kotlin/com/smush/core/RealServerReplayTest.kt`
+(`persistedOutboxReplaysAgainstRealServer`),
+`clients/apple/Packages/SmushCore/Tests/SmushCoreTests/RealServerReplayTests.swift`
+(`testPersistedOutboxReplaysAgainstRealServer`),
+`clients/android/app/src/androidTest/kotlin/com/smush/app/{OutboxProcessDeathTest.kt,OutboxInFlightKillTest.kt}`
+(`writeThenVerifyAfterForceStop`, `replaysSendingRowAfterProcessKill`).
