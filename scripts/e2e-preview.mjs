@@ -54,6 +54,12 @@ const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({ viewport: { width: 1280, height: 1000 } });
 const page = await context.newPage();
 page.setDefaultTimeout(timeout);
+// Kept for failure diagnostics only (a flaky iframe load in CI run 47315236912 left no evidence).
+const consoleErrors = [];
+page.on('console', (message) => {
+  if (message.type() === 'error') consoleErrors.push(message.text().slice(0, 300));
+});
+page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${String(error.message).slice(0, 300)}`));
 
 /** Logged-in preview surface for the session: the app renders inside the sandboxed iframe. */
 function appFrame() {
@@ -62,12 +68,17 @@ function appFrame() {
 
 async function login() {
   await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
+  // Ask the server, not the DOM: an isVisible() probe before the SPA rendered skipped the
+  // sign-in and every preview then hit the login page (flaky CI run 47315236912).
+  if ((await context.request.get(`${origin}/api/v1/auth/me`)).ok()) return;
   const signIn = page.getByRole('button', { name: 'Sign in' });
-  if (!(await signIn.isVisible().catch(() => false))) return;
+  await signIn.waitFor({ state: 'visible', timeout });
   await page.getByLabel('Username').fill(user);
   await page.getByLabel('Password').fill(password);
   await signIn.click();
   await page.locator('main.login-page').waitFor({ state: 'detached', timeout });
+  const me = await context.request.get(`${origin}/api/v1/auth/me`);
+  if (!me.ok()) throw new Error(`signed in but GET /auth/me -> ${me.status()}`);
 }
 
 async function csrfToken() {
@@ -107,7 +118,15 @@ for (const session of sessions) {
   await check(`${label}: preview iframe loads`, async () => {
     frame = await openSession(session);
   });
-  if (!frame) continue;
+  if (!frame) {
+    const file = `${outDir}/${session.app}-${session.profile}-FAIL.png`;
+    await page.screenshot({ path: file, fullPage: true, timeout: 10_000 }).catch(() => {});
+    const text = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '(no body)');
+    console.error(`  failure shot ${file}; url ${page.url()}`);
+    console.error(`  page text: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
+    for (const line of consoleErrors.splice(0).slice(-5)) console.error(`  console: ${line}`);
+    continue;
+  }
 
   if (session.check === 'hello') {
     await check(`${label}: text "Hello from Smush" visible`, async () => {

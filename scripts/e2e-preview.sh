@@ -42,6 +42,10 @@ dump() { redact; }
 
 cleanup() {
   local rc=$?
+  if [ "$rc" -ne 0 ] && [ -d "$OUT" ]; then
+    # Keep redacted server logs for the CI artifact when a check fails.
+    for f in "$T"/serve*.log; do [ -f "$f" ] && redact <"$f" >>"$OUT/server.log"; done
+  fi
   if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
     kill "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
@@ -201,6 +205,6 @@ done
 printf 'PASS server (pid %s) has no Node child process (children: %s)\n' "$PID" \
   "${kids:-none}"
 
-redact "$T/serve1.log" >"$OUT/server.log"
-cat "$T/serve2.log" | redact >>"$OUT/server.log"
+redact <"$T/serve1.log" >"$OUT/server.log"
+redact <"$T/serve2.log" >>"$OUT/server.log"
 printf '\ne2e-preview: all checks passed — screenshots and redacted server log in %s\n' "$OUT"
