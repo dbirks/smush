@@ -102,6 +102,22 @@
       "scope": "plugin",
       "purpose": "Android Gradle plugin (com.android.application / com.android.library): build-time only"
     },
+    "com.squareup.okhttp3:mockwebserver": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/com/squareup/okhttp3/mockwebserver/5.5.1/mockwebserver-5.5.1.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "5.5.1",
+      "scope": "test",
+      "purpose": "TLS test server for ApiClient SPKI pinning tests in clients/android/core; never shipped in an APK"
+    },
+    "com.squareup.okhttp3:okhttp-tls": {
+      "spdx": "Apache-2.0",
+      "pom": "https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp-tls/5.5.1/okhttp-tls-5.5.1.pom",
+      "licenseText": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "version": "5.5.1",
+      "scope": "test",
+      "purpose": "Test certificates for ApiClient SPKI pinning tests in clients/android/core; never shipped in an APK"
+    },
     "junit:junit": {
       "spdx": "EPL-1.0",
       "pom": "https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom",

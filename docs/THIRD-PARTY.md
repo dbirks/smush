@@ -311,7 +311,9 @@ read from the artifact POM at the evidence URL (M0-004).
 | androidx.test.ext:junit | 1.3.0 | Apache-2.0 (recorded) | test-only, never shipped | https://dl.google.com/android/maven2/androidx/test/ext/junit/1.3.0/junit-1.3.0.pom |
 | com.android.tools.build:gradle | 9.5.3 | Apache-2.0 (recorded) | build-time Gradle plugin, not shipped | https://dl.google.com/android/maven2/com/android/tools/build/gradle/9.5.3/gradle-9.5.3.pom |
 | com.google.crypto.tink:tink | 1.24.0 | Apache-2.0 | shipped in the release APK | https://repo1.maven.org/maven2/com/google/crypto/tink/tink/1.24.0/tink-1.24.0.pom |
+| com.squareup.okhttp3:mockwebserver | 5.5.1 | Apache-2.0 (recorded) | test-only, never shipped | https://repo1.maven.org/maven2/com/squareup/okhttp3/mockwebserver/5.5.1/mockwebserver-5.5.1.pom |
 | com.squareup.okhttp3:okhttp | 5.5.1 | Apache-2.0 | shipped in the release APK | https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1.pom |
+| com.squareup.okhttp3:okhttp-tls | 5.5.1 | Apache-2.0 (recorded) | test-only, never shipped | https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp-tls/5.5.1/okhttp-tls-5.5.1.pom |
 | junit:junit | 4.13.2 | EPL-1.0 (recorded) | test-only, never shipped | https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom |
 | org.jetbrains.kotlin:kotlin-gradle-plugin | 2.5.0 | Apache-2.0 (recorded) | build-time Gradle plugin, not shipped | https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/2.5.0/kotlin-gradle-plugin-2.5.0.pom |
 | org.jetbrains.kotlinx:kotlinx-serialization-json | 1.13.0 | Apache-2.0 | shipped in the release APK | https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json/1.13.0/kotlinx-serialization-json-1.13.0.pom |
@@ -361,4 +363,4 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 | --- | --- | --- | --- |
 | quickjs-ng | 0.18.0 | MIT | embedded JS engine, https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip (sha256-pinned, sources fetched not committed; license verified in fetched source at engines/quickjs/src/quickjs-amalgam.c:9 (MIT)) |
 
-Audit summary: 284 components (48 Go, 197 npm, 38 native/toolchain, 1 embedded engine), 28 recorded-only, 0 violations.
+Audit summary: 286 components (48 Go, 197 npm, 40 native/toolchain, 1 embedded engine), 30 recorded-only, 0 violations.
