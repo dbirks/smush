@@ -4,13 +4,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,7 +26,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/dbirks/smush/internal/api"
 	"github.com/dbirks/smush/internal/config"
@@ -65,9 +75,42 @@ func (c *upstreamCounters) snapshot() map[string]any {
 	return map[string]any{"total": c.total, "paths": paths}
 }
 
+// testCert builds a self-signed server certificate for the loopback API listener. The same
+// certificate is reused when the server restarts so the SPKI pinned by native replay tests
+// stays valid across a restart (POST /__testserver/restart).
+func testCert() (tls.Certificate, *x509.Certificate, *x509.CertPool, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "smush-testserver"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	d, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	leaf, err := x509.ParseCertificate(d)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return tls.Certificate{Certificate: [][]byte{d}, PrivateKey: key}, leaf, pool, nil
+}
+
 type fixture struct {
-	server   *api.Server
-	http     *httptest.Server
+	server   atomic.Pointer[api.Server]
+	http     *http.Server
+	addr     string
+	tlsCfg   *tls.Config
+	client   *http.Client
 	upstream *httptest.Server
 	counters *upstreamCounters
 	dir      string
@@ -75,12 +118,72 @@ type fixture struct {
 }
 
 func (f *fixture) close() {
-	f.http.Close()
+	if f.http != nil {
+		f.http.Close()
+	}
 	if f.upstream != nil {
 		f.upstream.Close()
 	}
-	_ = f.server.Close()
+	if srv := f.server.Swap(nil); srv != nil {
+		_ = srv.Close()
+	}
 	_ = os.RemoveAll(f.dir)
+}
+
+// serve is the stable mux on the API listener: the /__testserver/* hooks are test-only, the
+// rest of the traffic is delegated to the current api.Server.
+func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/__testserver/counters" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(f.counters.snapshot())
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/__testserver/restart" {
+		if err := f.restart(); err != nil {
+			http.Error(w, "restart: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"ok":true}`)
+		return
+	}
+	srv := f.server.Load()
+	if srv == nil {
+		http.Error(w, "server restarting", http.StatusServiceUnavailable)
+		return
+	}
+	srv.Handler().ServeHTTP(w, r)
+}
+
+// restart stops the API server (closing the database and the single-writer lock), reopens it
+// from the same on-disk paths, and serves on the same address with the same certificate, so
+// native replay tests can exercise a lost response followed by a replay after a restart.
+func (f *fixture) restart() error {
+	if err := f.http.Close(); err != nil {
+		return err
+	}
+	if srv := f.server.Swap(nil); srv != nil {
+		if err := srv.Close(); err != nil {
+			return err
+		}
+	}
+	paths, err := config.ResolvePaths(f.dir)
+	if err != nil {
+		return err
+	}
+	ns, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", f.addr)
+	if err != nil {
+		_ = ns.Close()
+		return err
+	}
+	f.http = &http.Server{Handler: http.HandlerFunc(f.serve)}
+	f.server.Store(ns)
+	go f.http.Serve(tls.NewListener(ln, f.tlsCfg))
+	return nil
 }
 
 func start() (_ *fixture, err error) {
@@ -91,27 +194,19 @@ func start() (_ *fixture, err error) {
 	f := &fixture{dir: dir}
 	defer func() {
 		if err != nil {
-			if f.http != nil {
-				f.http.Close()
-			}
-			if f.upstream != nil {
-				f.upstream.Close()
-			}
-			if f.server != nil {
-				_ = f.server.Close()
-			}
-			_ = os.RemoveAll(dir)
+			f.close()
 		}
 	}()
 	paths, err := config.ResolvePaths(dir)
 	if err != nil {
 		return nil, err
 	}
-	f.server, err = api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
+	srv, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
 	if err != nil {
 		return nil, err
 	}
-	bootstrap, _, err := f.server.Bootstrap(context.Background())
+	f.server.Store(srv)
+	bootstrap, _, err := srv.Bootstrap(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +215,12 @@ func start() (_ *fixture, err error) {
 	// replay tests can verify server-side effect counts. The AI alias uses the server's built-in
 	// fake driver (internal/providers), which needs no network at all.
 	f.counters = newUpstreamCounters()
+	cert, leaf, pool, err := testCert()
+	if err != nil {
+		return nil, err
+	}
+	f.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}}
+	f.client = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
 	f.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.counters.record(r)
 		w.Header().Set("Content-Type", "application/json")
@@ -129,20 +230,16 @@ func start() (_ *fixture, err error) {
 			io.WriteString(w, `{"ok":true}`)
 		}
 	}))
-	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/__testserver/counters" {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(f.counters.snapshot())
-			return
-		}
-		f.server.Handler().ServeHTTP(w, r)
-	})
-	f.http = httptest.NewUnstartedServer(mux)
-	f.http.StartTLS()
-	f.desc.BaseURL = f.http.URL
-	cert := f.http.Certificate()
-	f.desc.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
-	f.desc.PairingCode, err = pairing.QRPayload(f.desc.BaseURL, cert)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	f.addr = ln.Addr().String()
+	f.http = &http.Server{Handler: http.HandlerFunc(f.serve)}
+	f.desc.BaseURL = "https://" + f.addr
+	f.desc.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
+	go f.http.Serve(tls.NewListener(ln, f.tlsCfg))
+	f.desc.PairingCode, err = pairing.QRPayload(f.desc.BaseURL, leaf)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +288,7 @@ func start() (_ *fixture, err error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+redeemed.Token)
 	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := f.http.Client().Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +326,7 @@ func (f *fixture) call(method, path string, body any, token string, out any) err
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := f.http.Client().Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
 		return err
 	}

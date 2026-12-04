@@ -68,7 +68,7 @@ func (f *fixture) keyed(t *testing.T, method, path string, body any, key string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequest(method, f.http.URL+"/api/v1"+path, bytes.NewReader(data))
+	req, err := http.NewRequest(method, f.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func (f *fixture) keyed(t *testing.T, method, path string, body any, key string)
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
-	resp, err := f.http.Client().Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +91,11 @@ func (f *fixture) keyed(t *testing.T, method, path string, body any, key string)
 
 func (f *fixture) counter(t *testing.T, key string) int {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, f.http.URL+"/__testserver/counters", nil)
+	req, err := http.NewRequest(http.MethodGet, f.desc.BaseURL+"/__testserver/counters", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := f.http.Client().Do(req)
+	resp, err := f.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,5 +198,58 @@ func TestSeededReplayRoutes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRestartEndpoint verifies the /__testserver/restart hook: the API closes and reopens from
+// the same on-disk paths on the same address and certificate, persisted idempotency receipts
+// survive the restart (same key, no duplicate upstream effect), and new keyed requests still
+// work with the original admin token.
+func TestRestartEndpoint(t *testing.T) {
+	f, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+
+	path := "/apps/" + f.desc.AppUUID + "/connections/" + f.desc.ConnectionAlias + "/request"
+	body := map[string]any{"method": "POST", "path": "/api/echo", "body": map[string]any{"text": "hello"}}
+	status, first := f.keyed(t, http.MethodPost, path, body, "restart-key-1")
+	if status != http.StatusOK {
+		t.Fatalf("first: %d %s", status, first)
+	}
+	if got := f.counter(t, "POST /api/echo"); got != 1 {
+		t.Fatalf("upstream hits after first = %d, want 1", got)
+	}
+	if err := f.restart(); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	// The original admin token still authenticates after the restart.
+	var apps struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	if err := f.call("GET", "/apps", nil, f.desc.AdminToken, &apps); err != nil {
+		t.Fatalf("admin after restart: %v", err)
+	}
+	if len(apps.Items) != 1 || apps.Items[0].ID != f.desc.AppUUID {
+		t.Fatalf("unexpected apps after restart: %+v", apps.Items)
+	}
+	// The pre-restart idempotency receipt is persisted: same key replays without a new effect.
+	status, second := f.keyed(t, http.MethodPost, path, body, "restart-key-1")
+	if status != http.StatusOK || second != first {
+		t.Fatalf("replay after restart: %d first=%s second=%s", status, first, second)
+	}
+	if got := f.counter(t, "POST /api/echo"); got != 1 {
+		t.Fatalf("upstream hits after replay = %d, want 1", got)
+	}
+	// A fresh key after the restart still executes the effect exactly once.
+	status, third := f.keyed(t, http.MethodPost, path, body, "restart-key-2")
+	if status != http.StatusOK || !strings.Contains(third, "ok") {
+		t.Fatalf("fresh key after restart: %d %s", status, third)
+	}
+	if got := f.counter(t, "POST /api/echo"); got != 2 {
+		t.Fatalf("upstream hits after fresh key = %d, want 2", got)
 	}
 }
