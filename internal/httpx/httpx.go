@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,7 +131,12 @@ type ctxKey int
 const (
 	actorKey ctxKey = iota
 	requestIDKey
+	loggerKey
 )
+
+// internalClientMessage is the only text an INTERNAL problem ever sends to a client; the real cause
+// stays server-side (see WriteError).
+const internalClientMessage = "internal error"
 
 // WithActor returns ctx carrying actor.
 func WithActor(ctx context.Context, a *Actor) context.Context {
@@ -154,6 +160,51 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 func RequestID(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDKey).(string)
 	return id
+}
+
+// WithLogger returns ctx carrying l, the logger WriteError uses for server-side records (see Logger).
+func WithLogger(ctx context.Context, l *slog.Logger) context.Context {
+	if l == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, loggerKey, l)
+}
+
+var defaultLogger atomic.Pointer[slog.Logger]
+
+// SetLogger installs the process-wide fallback for Logger (nil restores slog.Default()). Servers
+// should install a redacting logger (internal/obs.NewLogger) so request-scoped detail that reaches
+// the log passes redaction, and request middleware should attach it per request with WithLogger.
+func SetLogger(l *slog.Logger) {
+	if l == nil {
+		defaultLogger.Store(nil)
+		return
+	}
+	defaultLogger.Store(l)
+}
+
+// Logger returns the logger for server-side records for ctx: one attached by WithLogger, else the
+// fallback from SetLogger, else slog.Default(). Never nil.
+func Logger(ctx context.Context) *slog.Logger {
+	if ctx != nil {
+		if l, ok := ctx.Value(loggerKey).(*slog.Logger); ok && l != nil {
+			return l
+		}
+	}
+	if l := defaultLogger.Load(); l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+// logInternal records internal-failure detail server-side, correlated by request id, and never
+// returns it to the client. The detail is logged as a string: the obs handler JSON-marshals non-string
+// values, which would flatten an error attr to "{}" and lose the message.
+func logInternal(ctx context.Context, msg string, err error) {
+	if msg == "" && err != nil {
+		msg = err.Error()
+	}
+	Logger(ctx).Error("internal error", "requestId", RequestID(ctx), "detail", msg)
 }
 
 // NewID returns a random 16-byte hex id for request correlation.
@@ -209,17 +260,29 @@ func WriteJSON(w http.ResponseWriter, status int, v any) error {
 }
 
 // WriteError renders err as a structured error response.
+//
+// INTERNAL is never echoed: handlers build ~150 Errorf(CodeInternal, "…: %v", err) problems whose
+// text carries SQL driver output, filesystem paths or subprocess stderr, so the client receives the
+// fixed "internal error" message plus the request id and the original message is logged at error
+// level through Logger instead. 4xx/5xx codes other than INTERNAL keep their handler-chosen
+// message; use a specific code when the detail is meant for the caller.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	var p *Problem
 	if !errors.As(err, &p) {
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			p = Errorf(CodeTimeout, "request timed out")
-		} else if errors.Is(err, context.Canceled) {
+		case errors.Is(err, context.Canceled):
 			p = Errorf(CodeCancelled, "request cancelled")
-		} else {
-			slog.Default().Error("internal error", "err", err, "requestId", RequestID(r.Context()))
-			p = Errorf(CodeInternal, "internal error")
+		default:
+			logInternal(r.Context(), "", err)
+			p = Errorf(CodeInternal, "%s", internalClientMessage)
 		}
+	} else if p.Code == CodeInternal {
+		if p.Message != internalClientMessage {
+			logInternal(r.Context(), p.Message, nil)
+		}
+		p = Errorf(CodeInternal, "%s", internalClientMessage)
 	}
 	_ = WriteJSON(w, Status(p.Code), map[string]any{"error": p, "requestId": RequestID(r.Context())})
 }

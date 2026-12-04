@@ -100,6 +100,8 @@ func addServe(root *cobra.Command, app *App) {
 				lvl = slog.LevelInfo
 			}
 			logger := serveLogger(app.Err, lvl)
+			// Masked INTERNAL errors are logged through the redacting handler (api-error-leaks).
+			httpx.SetLogger(logger)
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
