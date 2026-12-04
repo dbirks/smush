@@ -1,0 +1,196 @@
+# .github/workflows/preview-engine-build.yml
+# R-01: build the self-built QuickJS-NG 0.18.0 browser-preview engine described in
+# docs/research/qjs-preview-ci-build.md (option A of docs/research/preview-engine-upgrade.md §6).
+# Design intent: one variant, one pinned commit, one digest-pinned toolchain image, one uploaded
+# tarball. This workflow never commits and never sends anything to a package registry: the artifact
+# becomes load-bearing only when a human commits it under
+# packages/preview/vendor/quickjs-emscripten/ (P-18).
+name: preview-engine-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-engine-build-${{ github.ref }}
+  cancel-in-progress: false   # a 4-minute emsdk link is evidence, not CI noise; two dispatches must not kill each other
+
+env:
+  # --- source pin: read back from the PR, never from a branch name alone ---
+  UPSTREAM_REPO: DilankaAsiri/quickjs-emscripten
+  UPSTREAM_BRANCH: quickjs-ng-v0.18.0
+  UPSTREAM_COMMIT: 0479295d1853367a226fc597dd644b41dcfc6dfd
+  UPSTREAM_PR: "287"
+  # --- toolchain pin: emsdk 5.0.1 is the only toolchain this tree is known to compile against ---
+  EMSDK_IMAGE: emscripten/emsdk
+  EMSDK_TAG: "5.0.1"
+  EMSDK_DIGEST: sha256:c89732ef63a56de5a96395c5a8c1c7904f7420131a045406e6fedc4cbe1cc198
+  # --- engine pin: step 3 refuses to run if these disagree with engines/quickjs/VERSION ---
+  QJS_TAG: v0.18.0
+  QJS_ZIP_SHA256: 6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e
+  # --- the single variant this repo depends on (packages/preview/package.json) ---
+  VARIANT: "@jitl/quickjs-ng-wasmfile-release-sync"
+  VARIANT_DIR: packages/variant-quickjs-ng-wasmfile-release-sync
+  PNPM_VERSION: "10.29.3"
+
+jobs:
+  build:
+    name: build ${{ env.VARIANT }} from the pinned PR commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Our repo is checked out only to read the native engine pin and to reuse the R-01
+      # version reader; nothing from it is fed to the compiler.
+      - name: Check out smush
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          path: smush
+
+      - name: Set up Node 22
+        # Node 22, not the repo's 26: upstream validates on 22, emsdk:5.0.1 ships node 22.16,
+        # and the tsup/typedoc pair in the upstream lockfile predates TS 6 / Node 26.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Assert the engine pin matches the native engine
+        run: |
+          set -euo pipefail
+          grep -qx "name=quickjs-ng"        smush/engines/quickjs/VERSION
+          grep -qx "tag=${QJS_TAG}"         smush/engines/quickjs/VERSION
+          grep -qx "sha256=${QJS_ZIP_SHA256}" smush/engines/quickjs/VERSION
+          echo "preview and native will run the same QuickJS-NG release (${QJS_TAG})"
+
+      - name: Fetch the pinned PR commit (anonymous, no token)
+        run: |
+          set -euo pipefail
+          git init -q upstream
+          git -C upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C upstream fetch -q --depth 1 origin "${UPSTREAM_BRANCH}"
+          # The branch may be force-pushed at any time; this job only ever proceeds on the
+          # reviewed commit, and fails loudly the moment the branch stops pointing at it.
+          test "$(git -C upstream rev-parse FETCH_HEAD)" = "${UPSTREAM_COMMIT}"
+          git -C upstream checkout -q --detach FETCH_HEAD
+          git -C upstream rev-parse HEAD | tee "$RUNNER_TEMP/head.txt"
+
+      - name: Assert the vendored engine source is the official release plus the PR's patches
+        run: |
+          set -euo pipefail
+          command -v patch >/dev/null || sudo -n apt-get -qq install -y patch
+          work="$RUNNER_TEMP/amalgam"; mkdir -p "$work"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/quickjs-amalgam.zip" \
+            "https://github.com/quickjs-ng/quickjs/releases/download/${QJS_TAG}/quickjs-amalgam.zip"
+          echo "${QJS_ZIP_SHA256}  $RUNNER_TEMP/quickjs-amalgam.zip" | sha256sum --check --status
+          unzip -q "$RUNNER_TEMP/quickjs-amalgam.zip" -d "$work"
+          # scripts/vendor-quickjs-ng.sh extracts the zip and then applies every
+          # vendor/quickjs-ng-patches/*.patch with `patch -p1` before committing, so the
+          # tree must be compared against a patched copy of the official zip - not the raw zip.
+          for p in upstream/vendor/quickjs-ng-patches/*.patch; do
+            patch -d "$work" -p1 --silent -i "$GITHUB_WORKSPACE/$p"
+          done
+          for f in quickjs-amalgam.c quickjs.h quickjs-libc.h; do
+            cmp "$work/$f" "upstream/vendor/quickjs-ng/$f"
+            echo "attested $f"
+          done
+          test "$(cat upstream/vendor/quickjs-ng/VERSION)" = "${QJS_TAG}"
+          cmp <(curl -fsSL "https://raw.githubusercontent.com/quickjs-ng/quickjs/${QJS_TAG}/LICENSE") \
+              upstream/vendor/quickjs-ng/LICENSE
+
+      - name: Install the upstream repo's own pnpm
+        run: |
+          set -euo pipefail
+          test "$(node -p 'require("./upstream/package.json").packageManager')" = "pnpm@${PNPM_VERSION}"
+          corepack enable
+          COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          pnpm --version
+
+      - name: Install upstream JS dependencies
+        run: |
+          set -euo pipefail
+          df -B1 / | tail -1 | tee "$RUNNER_TEMP/df-before.txt"
+          cd upstream
+          # --ignore-scripts is mandatory: every variant package declares
+          # `prepare: npm run clean && npm run build`, so a plain install would link all 26
+          # variants through Docker before the build step even started.
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Generate the variant manifests and shared tsconfig
+        run: cd upstream && pnpm run build:codegen
+
+      - name: Pull the digest-pinned emsdk image and record its size
+        run: |
+          set -euo pipefail
+          image="${EMSDK_IMAGE}:${EMSDK_TAG}@${EMSDK_DIGEST}"
+          docker pull "$image"
+          echo "IMAGE_REF=$image" >> "$GITHUB_ENV"
+          {
+            echo -n "image_size_bytes="
+            docker image inspect -f '{{.Size}}' "$image"
+          } | tee "$RUNNER_TEMP/emsdk-size.txt"
+          docker run --rm "$image" emcc --version | head -2 | tee "$RUNNER_TEMP/emcc-version.txt"
+
+      - name: Build the FFI types package the variant depends on
+        run: cd upstream && pnpm --filter @jitl/quickjs-ffi-types run build
+
+      - name: Build the one variant we ship
+        env:
+          EMSDK_USE_DOCKER: "1"   # never fall back to a system emcc, whatever is on PATH
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          # EMSDK_DOCKER_IMAGE is assigned `=` in the generated Makefile, so a command-line
+          # override wins: this is what makes the build digest-pinned rather than tag-pinned.
+          make -C "upstream/${VARIANT_DIR}" \
+            EMSDK_DOCKER_IMAGE="$IMAGE_REF" \
+            EMSDK_PROJECT_ROOT="$GITHUB_WORKSPACE/upstream"
+          echo "make_seconds=$(( $(date +%s) - t0 ))" | tee "$RUNNER_TEMP/make-time.txt"
+
+      - name: Transpile the variant's JS/TS entrypoints
+        run: cd upstream && pnpm --filter "$VARIANT" run build:ts
+
+      - name: Pack the tarball
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          cd "upstream/${VARIANT_DIR}"
+          # --ignore-scripts: without it `pack` re-runs `prepare` (git clean + full rebuild).
+          pnpm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/out" \
+            | tee "$RUNNER_TEMP/tarball-path.txt"
+
+      - name: Rebuild and compare the packed variant
+        env:
+          EMSDK_USE_DOCKER: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rebuild"
+          make -B -C "upstream/${VARIANT_DIR}" \
+            EMSDK_DOCKER_IMAGE="$IMAGE_REF" EMSDK_PROJECT_ROOT="$GITHUB_WORKSPACE/upstream"
+          (cd upstream && pnpm --filter "$VARIANT" run build:ts)
+          (cd "upstream/${VARIANT_DIR}" && pnpm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/rebuild") > "$RUNNER_TEMP/rebuild-path.txt"
+          cmp "$(cat "$RUNNER_TEMP/tarball-path.txt")" "$(cat "$RUNNER_TEMP/rebuild-path.txt")"
+
+      - name: Verify and attest the packed artifact
+        run: |
+          set -euo pipefail
+          tgz="$(cat "$RUNNER_TEMP/tarball-path.txt")"
+          mkdir -p "$RUNNER_TEMP/extract"
+          tar -xzf "$tgz" -C "$RUNNER_TEMP/extract"
+          node smush/third_party/preview-engine/inspect.mjs "$RUNNER_TEMP/extract/package" 0.18.0 | tee "$RUNNER_TEMP/inspection.txt"
+          (cd "$RUNNER_TEMP/out" && sha256sum "$(basename "$tgz")" > SHA256SUMS)
+          node smush/third_party/preview-engine/manifest.mjs "$tgz" "$RUNNER_TEMP/inspection.txt" "$RUNNER_TEMP/out/PREVIEW-BUILD.json"
+
+      - name: Upload the artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-engine-0.18.0-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 30
