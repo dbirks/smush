@@ -112,3 +112,7 @@ All eight distinct actions are on the latest release and every SHA still resolve
 - **`ubuntu-latest`** now = Ubuntu 26.04 (android.yml uses it); inconsistent with the explicit `ubuntu-24.04` pins — recommend pinning a concrete version for reproducibility.
 - **Java 25 LTS** exists; 21 (our pin) is still a maintained LTS, so no change forced.
 - **Emulator API 35** vs `compileSdk/targetSdk 37`: testing on 35 is a deliberate lower-API datapoint, not a stale pin — flagging only so it is a conscious choice.
+
+## Follow-up (orchestrator, 2026-12-04)
+
+Tried `go get github.com/tetratelabs/wazero@v1.12.0`: `internal/backend/wasm` fails to instantiate the qjs module (`import func[env.jsFunctionProxy]: signature mismatch`). wazero stays at v1.11.0 until fastschema/qjs supports 1.12; recorded, not bumped.
