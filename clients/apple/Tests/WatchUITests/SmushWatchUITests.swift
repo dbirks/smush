@@ -235,14 +235,17 @@ final class SmushWatchUITests: XCTestCase {
         if element.waitForExistence(timeout: 2) && element.isHittable {
             return true
         }
-        for _ in 0..<maxSwipes {
-            app.swipeUp()
+        // Launcher app rows sit at the top of the list, so scroll toward the top first, then down. (The old
+        // order swiped to the bottom first and, after a crash left the list scrolled down, never got back:
+        // CI 47275861052 ended on Pair Server / Sync Now / Safe Mode with the app rows above the edge.)
+        for _ in 0..<(maxSwipes * 2) {
+            app.swipeDown()
             if element.exists && element.isHittable {
                 return true
             }
         }
         for _ in 0..<(maxSwipes * 2) {
-            app.swipeDown()
+            app.swipeUp()
             if element.exists && element.isHittable {
                 return true
             }
