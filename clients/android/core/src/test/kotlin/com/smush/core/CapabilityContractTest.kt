@@ -110,6 +110,16 @@ class CapabilityContractTest {
             error("contract tests never prompt")
         override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) =
             error("contract tests never post notifications")
+        override suspend fun showToast(appId: String, message: String, kind: String?) =
+            error("contract tests never show toast")
+        override suspend fun showAlert(appId: String, title: String, message: String?, buttons: List<String>): Int? =
+            error("contract tests never show alert")
+        override suspend fun navigate(appId: String, action: NavigationAction): JsonObject =
+            error("contract tests never navigate")
+        override suspend fun openApp(appId: String, targetAppId: String, screen: String?, params: JsonObject?) =
+            error("contract tests never open apps")
+        override suspend fun listInstalledApps(): List<InstalledAppSummary> =
+            error("contract tests never list apps")
     }
 
     /** Every registry grant held and every host port wired. */
@@ -196,7 +206,7 @@ class CapabilityContractTest {
     private val WIRED_APP_UUID = "00000000-0000-4000-8000-000000000001"
 
     private val androidSupported = setOf(
-        "ai.chat", "backend.request",
+        "ai.chat", "apps.listInstalled", "backend.request",
         "capabilities.describe", "capabilities.status",
         "config.get", "connections.list", "connections.request",
         "db.collections", "db.createCollection", "db.delete", "db.insert", "db.query", "db.transaction", "db.update",
@@ -205,10 +215,12 @@ class CapabilityContractTest {
         "haptics.play",
         "jobs.cancel", "jobs.get", "jobs.list", "jobs.submit",
         "log.debug", "log.error", "log.info", "log.warn",
+        "navigation.openApp", "navigation.pop", "navigation.push", "navigation.replace",
         "notifications.permission", "notifications.request",
         "outbox.cancel", "outbox.enqueue", "outbox.retry", "outbox.status",
         "permissions.request", "permissions.status",
         "storage.delete", "storage.get", "storage.keys", "storage.set", "storage.transaction",
+        "ui.alert", "ui.toast",
     )
 
     // ---- capabilities.status (Apple cases cs-1 .. cs-8) ----

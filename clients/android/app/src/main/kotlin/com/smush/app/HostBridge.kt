@@ -69,6 +69,7 @@ internal class HostBridge(
     deliver: (String) -> Unit,
 ) : AutoCloseable {
     private val notificationTimes = mutableListOf<Long>()
+    private val toastTimes = mutableListOf<Long>()
     /**
      * The sink the broker is given: the platform sink first, then the same line in this install's
      * debug ring when the install is known (AC-23). The ring clamps the text itself.
@@ -92,6 +93,7 @@ internal class HostBridge(
             appId = appId ?: "",
             hostUI = hostUI,
             notificationTimes = notificationTimes,
+            toastTimes = toastTimes,
         )
     }, deliver)
 

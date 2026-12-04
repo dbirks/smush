@@ -188,12 +188,47 @@ class MainActivity : ComponentActivity() {
             DebugTargets.isSafeMode = inSafeMode
             refreshDebugPreference()
         }
+        val activeToast by hostUI.toastState.collectAsState()
+        val pendingAlert by hostUI.alertState.collectAsState()
         val launcher = apps.firstOrNull { it.isLauncher }
         fun openLauncherOrApps() {
-            if (launcher != null && recovery.mayAutoLaunch) { selected = launcher.id; screen = "App" }
-            else screen = "Apps"
+            hostUI.clearOverlays()
+            if (launcher != null && recovery.mayAutoLaunch) {
+                hostUI.resetNavigation(launcher.id)
+                hostUI.setActiveApp(launcher.id)
+                selected = launcher.id
+                screen = "App"
+            } else {
+                hostUI.setActiveApp(null)
+                screen = "Apps"
+            }
         }
-        LaunchedEffect(Unit) { if (!safe && demo == null) openLauncherOrApps() }
+        DisposableEffect(hostUI) {
+            hostUI.attachNavigationHost(
+                NavigationHostCallbacks(
+                    isSafeMode = { inSafeMode },
+                    openApp = { targetAppId, targetScreen, targetParams ->
+                        if (inSafeMode) throw CapabilityException("UNAVAILABLE", "Cannot open apps in Safe Mode")
+                        val installId = repository.resolveInstallId(targetAppId)
+                            ?: throw CapabilityException("NOT_FOUND", "App not installed: $targetAppId")
+                        if (repository.bundle(installId) == null) {
+                            throw CapabilityException("NOT_FOUND", "App bundle unavailable: $targetAppId")
+                        }
+                        apps = repository.installedWithRoles()
+                        hostUI.clearOverlays()
+                        hostUI.resetNavigation(installId, targetScreen ?: "root", targetParams)
+                        hostUI.setActiveApp(installId)
+                        selected = installId
+                        screen = "App"
+                    },
+                ),
+            )
+            onDispose { hostUI.clearNavigationHost() }
+        }
+        LaunchedEffect(Unit) {
+            if (!safe && demo == null) openLauncherOrApps()
+            else if (demo != null && !safe) hostUI.setActiveApp("demo:$demo")
+        }
         fun sync() {
             if (syncing) return
             syncing = true
@@ -239,7 +274,17 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Button(onClick = { pairedSession = debugSessionStore.load(); menu = true }) { Text("Menu") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
+                        listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name ->
+                            DropdownMenuItem(
+                                text = { Text(name) },
+                                onClick = {
+                                    hostUI.clearOverlays()
+                                    hostUI.setActiveApp(if (name == "Demo" && demo != null) "demo:$demo" else null)
+                                    screen = name
+                                    menu = false
+                                },
+                            )
+                        }
                         HorizontalDivider()
                         val canToggleDebug = !inSafeMode && pairedSession?.isPaired == true
                         DropdownMenuItem(
@@ -273,7 +318,15 @@ class MainActivity : ComponentActivity() {
                         "Apps" -> ShellColumn {
                             Text("Apps", style = MaterialTheme.typography.headlineSmall)
                             if (apps.isEmpty()) Text("No installed apps")
-                            apps.forEach { app -> Button(onClick = { selected = app.id; screen = "App" }) { Text(app.name) } }
+                            apps.forEach { app ->
+                                Button(onClick = {
+                                    hostUI.clearOverlays()
+                                    hostUI.resetNavigation(app.id)
+                                    hostUI.setActiveApp(app.id)
+                                    selected = app.id
+                                    screen = "App"
+                                }) { Text(app.name) }
+                            }
                             Button(enabled = !syncing, onClick = { sync() }) { Text("Sync now") }
                             if (syncStatus.isNotEmpty()) Text(syncStatus)
                         }
@@ -304,6 +357,49 @@ class MainActivity : ComponentActivity() {
                         else -> ShellColumn { Text("Sync is not configured") }
                     }
                 }
+            }
+            activeToast?.let { toast ->
+                val containerColor = when (toast.kind) {
+                    "failure" -> MaterialTheme.colorScheme.errorContainer
+                    "warning" -> MaterialTheme.colorScheme.tertiaryContainer
+                    else -> MaterialTheme.colorScheme.inverseSurface
+                }
+                val contentColor = when (toast.kind) {
+                    "failure" -> MaterialTheme.colorScheme.onErrorContainer
+                    "warning" -> MaterialTheme.colorScheme.onTertiaryContainer
+                    else -> MaterialTheme.colorScheme.inverseOnSurface
+                }
+                Snackbar(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("smush-host-toast"),
+                    containerColor = containerColor,
+                    contentColor = contentColor,
+                ) {
+                    Text(toast.message)
+                }
+            }
+            pendingAlert?.let { alert ->
+                AlertDialog(
+                    onDismissRequest = { hostUI.resolvePendingAlert(null) },
+                    title = { Text(alert.title) },
+                    text = alert.message?.takeIf { it.isNotEmpty() }?.let { msg -> { Text(msg) } },
+                    confirmButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            alert.buttons.forEachIndexed { index, label ->
+                                TextButton(
+                                    onClick = { hostUI.resolvePendingAlert(index) },
+                                    modifier = Modifier.testTag("smush-host-alert-button-$index"),
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("smush-host-alert"),
+                )
             }
         }
     }

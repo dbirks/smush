@@ -14,24 +14,57 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
 import com.smush.core.CapabilityHostUI
+import com.smush.core.InstalledAppSummary
+import com.smush.core.NavigationAction
+import com.smush.core.NavigationRoute
 import java.lang.ref.WeakReference
 import java.nio.file.Files
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+
+internal data class HostToastState(
+    val id: Long,
+    val appId: String,
+    val message: String,
+    val kind: String? = null,
+)
+
+internal data class HostAlertState(
+    val id: Long,
+    val appId: String,
+    val title: String,
+    val message: String?,
+    val buttons: List<String>,
+)
+
+internal data class NavigationHostCallbacks(
+    val isSafeMode: () -> Boolean,
+    val openApp: (targetAppId: String, screen: String?, params: JsonObject?) -> Unit,
+)
 
 /**
  * Android implementation of [CapabilityHostUI] for runtime permissions (`POST_NOTIFICATIONS`,
- * `RECORD_AUDIO`) and app-attributed local notifications (K-01, K-02).
+ * `RECORD_AUDIO`), app-attributed local notifications (K-01, K-02), in-app toast/alert overlays,
+ * navigation stacks, and launcher app inventory.
  *
  * Holds only `applicationContext` strongly plus [WeakReference]s to the active [ComponentActivity]
  * and its [ActivityResultLauncher], cleared on `onDestroy`, so an in-flight bridge call can never
@@ -44,26 +77,113 @@ internal class AndroidHostUI(
     private val appDisplayName: (String) -> String = { appId ->
         defaultDisplayName(context.applicationContext, appId)
     },
+    private val installedAppsProvider: () -> List<InstalledAppSummary> = {
+        HostRepository(context.applicationContext).installedAppSummaries()
+    },
 ) : CapabilityHostUI {
+    private data class PendingAlert(
+        val id: Long,
+        val buttonCount: Int,
+        val deferred: CompletableDeferred<Int?>,
+    )
+
     private val appContext: Context = context.applicationContext
     private val activityRef = AtomicReference<WeakReference<ComponentActivity>?>(activity?.let(::WeakReference))
     private val launcherRef = AtomicReference<WeakReference<ActivityResultLauncher<String>>?>(permissionLauncher?.let(::WeakReference))
     private val pendingPermission = AtomicReference<CompletableDeferred<Boolean?>?>(null)
+    private val pendingAlert = AtomicReference<PendingAlert?>(null)
+    private val navigationCallbacksRef = AtomicReference<NavigationHostCallbacks?>(null)
+    private val activeAppIdRef = AtomicReference<String?>(null)
     private val promptMutex = Mutex()
+    private val alertMutex = Mutex()
+    private val navLock = Any()
+    private val navigationStacks = mutableMapOf<String, MutableList<NavigationRoute>>()
     private val nextNotificationId = AtomicInteger(1000)
+    private val nextToastId = AtomicLong(0)
+    private val nextAlertId = AtomicLong(0)
+    private val _toastState = MutableStateFlow<HostToastState?>(null)
+    private val _alertState = MutableStateFlow<HostAlertState?>(null)
+    private val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
     private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "smush-notifications").apply { isDaemon = true }
     }
 
-    /** Detach the destroyed [activity] and cancel any pending prompt waiting on it. */
+    val toastState: StateFlow<HostToastState?> = _toastState.asStateFlow()
+    val alertState: StateFlow<HostAlertState?> = _alertState.asStateFlow()
+    val activeNavigationRoute: StateFlow<NavigationRoute?> = _activeNavigationRoute.asStateFlow()
+
+    override val supportsNavigation: Boolean
+        get() = navigationCallbacksRef.get() != null && activeActivity() != null
+
+    /** Wire the live Compose navigation/app-switching callbacks from [MainActivity]. */
+    fun attachNavigationHost(callbacks: NavigationHostCallbacks) {
+        navigationCallbacksRef.set(callbacks)
+    }
+
+    /** Detach the live navigation callbacks when the shell leaves composition. */
+    fun clearNavigationHost() {
+        navigationCallbacksRef.set(null)
+        activeAppIdRef.set(null)
+        _activeNavigationRoute.value = null
+    }
+
+    /** Track which app is currently displayed so [activeNavigationRoute] reflects its stack top. */
+    fun setActiveApp(appId: String?) {
+        activeAppIdRef.set(appId)
+        _activeNavigationRoute.value = if (appId == null) {
+            null
+        } else {
+            synchronized(navLock) {
+                navigationStacks.getOrPut(appId) { mutableListOf(NavigationRoute("root")) }.lastOrNull()
+            }
+        }
+    }
+
+    /** Initialize or reset [appId]'s navigation stack to a single route. */
+    fun resetNavigation(appId: String, screen: String = "root", params: JsonObject? = null) {
+        val route = NavigationRoute(screen, params)
+        synchronized(navLock) {
+            navigationStacks[appId] = mutableListOf(route)
+            if (activeAppIdRef.get() == appId) {
+                _activeNavigationRoute.value = route
+            }
+        }
+    }
+
+    fun navigationStack(appId: String): List<NavigationRoute> = synchronized(navLock) {
+        navigationStacks[appId]?.toList().orEmpty()
+    }
+
+    /** Dismiss any transient toast or pending alert overlay (e.g. on app hand-off). */
+    fun clearOverlays() {
+        _toastState.value = null
+        resolvePendingAlert(null)
+    }
+
+    /** Resolve the currently shown [AlertDialog] from the UI thread with [index] or `null` if dismissed. */
+    fun resolvePendingAlert(index: Int?) {
+        val current = pendingAlert.getAndSet(null) ?: return
+        _alertState.value = null
+        val validIndex = index?.takeIf { it in 0 until current.buttonCount }
+        current.deferred.complete(validIndex)
+    }
+
+    /** Detach the destroyed [activity] and cancel any pending prompt or alert waiting on it. */
     fun clearActivity(activity: ComponentActivity) {
         val current = activityRef.get()?.get()
         if (current === activity || current == null) {
             activityRef.set(null)
             launcherRef.set(null)
             pendingPermission.getAndSet(null)?.complete(null)
+            _toastState.value = null
+            _alertState.value = null
+            pendingAlert.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
+            clearNavigationHost()
         }
     }
+
+    private fun activeActivity(): ComponentActivity? =
+        activityRef.get()?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
     /** Deliver the result from [ActivityResultContracts.RequestPermission] registered on [MainActivity]. */
     fun onPermissionResult(granted: Boolean) {
@@ -168,6 +288,124 @@ internal class AndroidHostUI(
         }
     }
 
+    override suspend fun showToast(appId: String, message: String, kind: String?) {
+        activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.toast")
+        val id = nextToastId.incrementAndGet()
+        val toast = HostToastState(id = id, appId = appId, message = message, kind = kind)
+        _toastState.value = toast
+        scheduler.schedule(
+            {
+                if (_toastState.value?.id == id) {
+                    _toastState.compareAndSet(toast, null)
+                }
+            },
+            TOAST_DURATION_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    override suspend fun showAlert(appId: String, title: String, message: String?, buttons: List<String>): Int? =
+        alertMutex.withLock {
+            activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.alert")
+            val effectiveButtons = if (buttons.isEmpty()) listOf("OK") else buttons.take(CapabilityBroker.MAX_ALERT_BUTTONS)
+            val id = nextAlertId.incrementAndGet()
+            val deferred = CompletableDeferred<Int?>()
+            pendingAlert.getAndSet(PendingAlert(id, effectiveButtons.size, deferred))?.deferred?.complete(null)
+            _alertState.value = HostAlertState(
+                id = id,
+                appId = appId,
+                title = title,
+                message = message,
+                buttons = effectiveButtons,
+            )
+            try {
+                deferred.await()
+            } finally {
+                val current = pendingAlert.get()
+                if (current?.id == id) {
+                    pendingAlert.compareAndSet(current, null)
+                    _alertState.value = null
+                }
+            }
+        }
+
+    override suspend fun navigate(appId: String, action: NavigationAction): JsonObject {
+        if (!supportsNavigation) {
+            throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable")
+        }
+        return synchronized(navLock) {
+            val stack = navigationStacks.getOrPut(appId) { mutableListOf(NavigationRoute("root")) }
+            if (stack.isEmpty()) stack.add(NavigationRoute("root"))
+            when (action) {
+                is NavigationAction.Push -> {
+                    if (stack.size >= CapabilityBroker.MAX_NAVIGATION_DEPTH) {
+                        throw CapabilityException(
+                            "INVALID_ARGUMENT",
+                            "Navigation stack depth cannot exceed ${CapabilityBroker.MAX_NAVIGATION_DEPTH}",
+                        )
+                    }
+                    val route = NavigationRoute(action.screen, action.params)
+                    stack.add(route)
+                    if (activeAppIdRef.get() == appId) {
+                        _activeNavigationRoute.value = route
+                    }
+                    buildJsonObject {
+                        put("screen", action.screen)
+                        put("depth", stack.size)
+                    }
+                }
+                is NavigationAction.Replace -> {
+                    val route = NavigationRoute(action.screen, action.params)
+                    stack[stack.lastIndex] = route
+                    if (activeAppIdRef.get() == appId) {
+                        _activeNavigationRoute.value = route
+                    }
+                    buildJsonObject {
+                        put("screen", action.screen)
+                        put("depth", stack.size)
+                    }
+                }
+                NavigationAction.Pop -> {
+                    val canPop = stack.size > 1
+                    if (canPop) {
+                        stack.removeAt(stack.lastIndex)
+                    }
+                    val top = stack.last()
+                    if (activeAppIdRef.get() == appId) {
+                        _activeNavigationRoute.value = top
+                    }
+                    buildJsonObject {
+                        put("canPop", canPop)
+                        put("screen", top.screen)
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun openApp(appId: String, targetAppId: String, screen: String?, params: JsonObject?) {
+        val callbacks = navigationCallbacksRef.get()
+            ?: throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable for navigation.openApp")
+        val activity = activeActivity()
+            ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for navigation.openApp")
+        if (callbacks.isSafeMode()) {
+            throw CapabilityException("UNAVAILABLE", "Cannot open apps in Safe Mode")
+        }
+        val done = CompletableDeferred<Unit>()
+        activity.runOnUiThread {
+            runCatching {
+                callbacks.openApp(targetAppId, screen, params)
+            }.fold(
+                onSuccess = { done.complete(Unit) },
+                onFailure = { done.completeExceptionally(it) },
+            )
+        }
+        done.await()
+    }
+
+    override suspend fun listInstalledApps(): List<InstalledAppSummary> =
+        installedAppsProvider().take(CapabilityBroker.MAX_INSTALLED_APPS)
+
     @SuppressLint("MissingPermission")
     private fun notifySafely(notificationId: Int, notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -191,6 +429,7 @@ internal class AndroidHostUI(
 
     companion object {
         private const val PREFS_NAME = "smush-os-permissions"
+        private const val TOAST_DURATION_MS = 2500L
         private fun askedKey(permission: String): String = "asked:$permission"
 
         private fun defaultDisplayName(context: Context, appId: String): String {

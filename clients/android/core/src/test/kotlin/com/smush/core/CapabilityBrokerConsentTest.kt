@@ -55,6 +55,12 @@ class CapabilityBrokerConsentTest {
             postError?.let { throw it }
             posted += PostedNotification(appId, title, body, atMillis)
         }
+
+        override suspend fun showToast(appId: String, message: String, kind: String?) = Unit
+        override suspend fun showAlert(appId: String, title: String, message: String?, buttons: List<String>): Int? = null
+        override suspend fun navigate(appId: String, action: NavigationAction): JsonObject = JsonObject(emptyMap())
+        override suspend fun openApp(appId: String, targetAppId: String, screen: String?, params: JsonObject?) = Unit
+        override suspend fun listInstalledApps(): List<InstalledAppSummary> = emptyList()
     }
 
     private fun androidInfo() = buildJsonObject {

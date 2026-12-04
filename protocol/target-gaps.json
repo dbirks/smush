@@ -4,23 +4,16 @@
     "ios": "Admin-only route; no device API (native-ai-models)",
     "android": "Admin-only route; no device API (native-ai-models)"
   },
-  "apps.listInstalled": {
-    "android": "Android host UI pending (native-android-methods)"
-  },
   "navigation.push": {
-    "android": "Android host UI pending (native-android-methods)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "navigation.pop": {
-    "android": "Android host UI pending (native-android-methods)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "navigation.replace": {
-    "android": "Android host UI pending (native-android-methods)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "navigation.openApp": {
-    "android": "Android host UI pending (native-android-methods)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "notifications.request": {
@@ -28,12 +21,6 @@
   },
   "notifications.permission": {
     "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "ui.alert": {
-    "android": "Android host UI pending (native-android-methods)"
-  },
-  "ui.toast": {
-    "android": "Android host UI pending (native-android-methods)"
   },
   "voice.dictate": {
     "android": "Needs on-device consent UX (native-consent-ux)"

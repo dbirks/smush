@@ -83,6 +83,7 @@ class CapabilityBroker(
     private val hostUI: CapabilityHostUI? = null,
     private val nowProvider: () -> Long = System::currentTimeMillis,
     private val notificationTimes: MutableList<Long> = mutableListOf(),
+    private val toastTimes: MutableList<Long> = mutableListOf(),
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -107,6 +108,12 @@ class CapabilityBroker(
             method == "permissions.status" || method == "permissions.request" -> permissionsResult(method, args)
             method == "notifications.permission" -> notificationsPermissionResult(args)
             method == "notifications.request" -> notificationsRequestResult(args)
+            method == "ui.toast" -> uiToastResult(args)
+            method == "ui.alert" -> uiAlertResult(args)
+            method == "navigation.push" || method == "navigation.replace" -> navigationPushOrReplaceResult(method, args)
+            method == "navigation.pop" -> navigationPopResult(args)
+            method == "navigation.openApp" -> navigationOpenAppResult(args)
+            method == "apps.listInstalled" -> appsListInstalledResult(args)
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
             method == "device.capabilities" -> deviceCapabilitiesResult()
@@ -258,6 +265,7 @@ class CapabilityBroker(
             method.startsWith("files.") -> files != null
             method.startsWith("outbox.") -> outbox != null
             method in ServerCapabilityProtocol.METHODS -> serverClient != null && resolveAppUuid() != null
+            method.startsWith("navigation.") -> hostUI != null && hostUI.supportsNavigation
             method in HOST_UI_BACKED_METHODS -> hostUI != null
             else -> true
         }
@@ -461,6 +469,213 @@ class CapabilityBroker(
         }
     }
 
+    // ---- host UI: toast, alert, navigation, installed apps (K-01) ----
+
+    private inline fun <T> runHostUiCall(fallbackMessage: String, crossinline block: suspend () -> T): T = try {
+        runSuspend { block() }
+    } catch (e: CapabilityException) {
+        throw e
+    } catch (_: CancellationException) {
+        throw CapabilityException("CANCELLED", "Request cancelled")
+    } catch (_: Exception) {
+        throw CapabilityException("INTERNAL", fallbackMessage)
+    }
+
+    private fun uiToastResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("message", "kind"))
+        val message = args.stringValue("message")
+            ?.takeIf { it.isNotEmpty() && it.length <= MAX_TOAST_MESSAGE_BYTES && it.toByteArray(Charsets.UTF_8).size <= MAX_TOAST_MESSAGE_BYTES }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "ui.toast requires a message of 1..$MAX_TOAST_MESSAGE_BYTES bytes")
+        val kind = if ("kind" in args) {
+            args.stringValue("kind")?.takeIf { it in TOAST_KINDS }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid toast kind")
+        } else {
+            null
+        }
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.toast")
+        val nowMs = nowProvider()
+        synchronized(toastTimes) {
+            toastTimes.removeAll { nowMs - it >= TOAST_RATE_WINDOW_MS }
+            if (toastTimes.size >= MAX_TOASTS_PER_MINUTE) {
+                throw CapabilityException("QUOTA", "Toast rate limit exceeded")
+            }
+        }
+        runHostUiCall("Unable to show toast") { ui.showToast(appId, message, kind) }
+        synchronized(toastTimes) {
+            toastTimes.add(nowMs)
+        }
+        return buildJsonObject { put("shown", true) }
+    }
+
+    private fun uiAlertResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("title", "message", "buttons"))
+        val title = args.stringValue("title")
+            ?.takeIf { it.isNotEmpty() && it.length <= MAX_ALERT_TITLE_CHARS }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "ui.alert requires a title of 1..$MAX_ALERT_TITLE_CHARS characters")
+        val message = if ("message" in args) {
+            args.stringValue("message")?.takeIf { it.length <= MAX_ALERT_MESSAGE_CHARS }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "ui.alert message must be a string up to $MAX_ALERT_MESSAGE_CHARS characters")
+        } else {
+            null
+        }
+        val buttons = if ("buttons" in args) {
+            val rawButtons = args["buttons"] as? JsonArray
+                ?: throw CapabilityException("INVALID_ARGUMENT", "ui.alert buttons must contain 1..$MAX_ALERT_BUTTONS labels")
+            if (rawButtons.size !in 1..MAX_ALERT_BUTTONS) {
+                throw CapabilityException("INVALID_ARGUMENT", "ui.alert buttons must contain 1..$MAX_ALERT_BUTTONS labels")
+            }
+            rawButtons.map { item ->
+                (item as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotEmpty() && it.length <= MAX_ALERT_BUTTON_CHARS }
+                    ?: throw CapabilityException("INVALID_ARGUMENT", "Each ui.alert button label must be 1..$MAX_ALERT_BUTTON_CHARS characters")
+            }
+        } else {
+            listOf("OK")
+        }
+
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.alert")
+        val chosenIndex = runHostUiCall("Unable to show alert") { ui.showAlert(appId, title, message, buttons) }
+        if (chosenIndex == null || chosenIndex == -1) {
+            return buildJsonObject {
+                put("index", -1)
+                put("dismissed", true)
+            }
+        }
+        if (chosenIndex !in buttons.indices) {
+            throw CapabilityException("INTERNAL", "Invalid alert button index $chosenIndex")
+        }
+        return buildJsonObject {
+            put("index", chosenIndex)
+            put("label", buttons[chosenIndex])
+            put("dismissed", false)
+        }
+    }
+
+    private fun navigationPushOrReplaceResult(method: String, args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("screen", "params"))
+        val screen = args.stringValue("screen")
+            ?.takeIf { it.isNotEmpty() && it.length <= MAX_NAVIGATION_SCREEN_CHARS && NAVIGATION_SCREEN_PATTERN.matches(it) }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid or missing navigation screen")
+        val params = if ("params" in args) parseNavigationParams(args["params"]) else null
+        val ui = hostUI?.takeIf { it.supportsNavigation }
+            ?: throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable for $method")
+        val action = if (method == "navigation.push") NavigationAction.Push(screen, params) else NavigationAction.Replace(screen, params)
+        val result = runHostUiCall("Unable to navigate") { ui.navigate(appId, action) }
+        if ((result.keys - setOf("screen", "depth")).isNotEmpty()) {
+            throw CapabilityException("INTERNAL", "Invalid navigation result")
+        }
+        val outScreen = result.stringValue("screen")
+            ?.takeIf { it.length <= MAX_NAVIGATION_SCREEN_CHARS && NAVIGATION_SCREEN_PATTERN.matches(it) }
+            ?: throw CapabilityException("INTERNAL", "Invalid navigation screen in result")
+        val depth = (result["depth"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+            ?.takeIf { it in 1..MAX_NAVIGATION_DEPTH }
+            ?: throw CapabilityException("INTERNAL", "Invalid navigation depth in result")
+        return buildJsonObject {
+            put("screen", outScreen)
+            put("depth", depth)
+        }
+    }
+
+    private fun navigationPopResult(args: JsonObject): JsonObject {
+        if (args.isNotEmpty()) {
+            throw CapabilityException("INVALID_ARGUMENT", "navigation.pop takes no arguments")
+        }
+        val ui = hostUI?.takeIf { it.supportsNavigation }
+            ?: throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable for navigation.pop")
+        val result = runHostUiCall("Unable to navigate") { ui.navigate(appId, NavigationAction.Pop) }
+        if ((result.keys - setOf("canPop", "screen")).isNotEmpty()) {
+            throw CapabilityException("INTERNAL", "Invalid navigation.pop result")
+        }
+        val canPop = (result["canPop"] as? JsonPrimitive)?.booleanOrNull
+            ?: throw CapabilityException("INTERNAL", "Invalid navigation.pop canPop flag")
+        val outScreen = if ("screen" in result) {
+            result.stringValue("screen")
+                ?.takeIf { it.length <= MAX_NAVIGATION_SCREEN_CHARS && NAVIGATION_SCREEN_PATTERN.matches(it) }
+                ?: throw CapabilityException("INTERNAL", "Invalid navigation.pop screen")
+        } else {
+            null
+        }
+        return buildJsonObject {
+            put("canPop", canPop)
+            if (outScreen != null) put("screen", outScreen)
+        }
+    }
+
+    private fun navigationOpenAppResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("appId", "screen", "params"))
+        val targetAppId = args.stringValue("appId")
+            ?.takeIf { it.isNotEmpty() && it.length <= MAX_APP_ID_CHARS && APP_ID_PATTERN.matches(it) }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid or missing target appId")
+        val screen = if ("screen" in args) {
+            args.stringValue("screen")
+                ?.takeIf { it.isNotEmpty() && it.length <= MAX_NAVIGATION_SCREEN_CHARS && NAVIGATION_SCREEN_PATTERN.matches(it) }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid navigation screen")
+        } else {
+            null
+        }
+        val params = if ("params" in args) parseNavigationParams(args["params"]) else null
+        val ui = hostUI?.takeIf { it.supportsNavigation }
+            ?: throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable for navigation.openApp")
+        runHostUiCall("Unable to open app") { ui.openApp(appId, targetAppId, screen, params) }
+        return buildJsonObject { put("opened", true) }
+    }
+
+    private fun appsListInstalledResult(args: JsonObject): JsonArray {
+        if (args.isNotEmpty()) {
+            throw CapabilityException("INVALID_ARGUMENT", "apps.listInstalled takes no arguments")
+        }
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for apps.listInstalled")
+        val apps = runHostUiCall("Unable to list installed apps") { ui.listInstalledApps() }
+        val items = apps.asSequence()
+            .filter { it.generation >= 1 && it.appId.length <= MAX_APP_ID_CHARS && APP_ID_PATTERN.matches(it.appId) }
+            .take(MAX_INSTALLED_APPS)
+            .map { app ->
+                val name = app.name.trim().ifEmpty { app.appId }.take(MAX_APP_NAME_CHARS)
+                val icon = app.icon?.takeIf { it.length in 1..MAX_APP_ICON_CHARS && APP_ICON_PATTERN.matches(it) }
+                buildJsonObject {
+                    put("appId", app.appId)
+                    put("name", name)
+                    put("generation", app.generation)
+                    if (icon != null) put("icon", icon)
+                }
+            }
+            .toList()
+        return JsonArray(items)
+    }
+
+    private fun parseNavigationParams(raw: JsonElement?): JsonObject {
+        val obj = raw as? JsonObject
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Navigation params must be an object with at most $MAX_NAVIGATION_PARAMS_KEYS keys")
+        if (obj.size > MAX_NAVIGATION_PARAMS_KEYS) {
+            throw CapabilityException("INVALID_ARGUMENT", "Navigation params must be an object with at most $MAX_NAVIGATION_PARAMS_KEYS keys")
+        }
+        for ((key, value) in obj) {
+            if (key.length > MAX_NAVIGATION_PARAM_KEY_CHARS || !isValidNavigationJsonValue(value, 0)) {
+                throw CapabilityException("INVALID_ARGUMENT", "Invalid navigation param '$key'")
+            }
+        }
+        return obj
+    }
+
+    private fun isValidNavigationJsonValue(value: JsonElement, depth: Int): Boolean {
+        if (depth > MAX_NAVIGATION_PARAM_DEPTH) return false
+        return when (value) {
+            is JsonNull -> true
+            is JsonPrimitive -> when {
+                value.isString -> value.content.length <= MAX_NAVIGATION_PARAM_STRING_CHARS
+                value.booleanOrNull != null -> true
+                value.doubleOrNull?.isFinite() == true -> true
+                else -> false
+            }
+            is JsonArray -> value.size <= MAX_NAVIGATION_PARAM_ARRAY_ITEMS &&
+                value.all { isValidNavigationJsonValue(it, depth + 1) }
+            is JsonObject -> value.size <= MAX_NAVIGATION_PARAM_OBJECT_KEYS &&
+                value.entries.all { (k, v) ->
+                    k.length <= MAX_NAVIGATION_PARAM_NESTED_KEY_CHARS && isValidNavigationJsonValue(v, depth + 1)
+                }
+        }
+    }
+
     // ---- log ----
 
     private fun logResult(method: String, args: JsonObject): JsonElement {
@@ -630,11 +845,35 @@ class CapabilityBroker(
         const val MAX_NOTIFICATION_AT_CHARS = 40
         const val MAX_NOTIFICATIONS_PER_HOUR = 10
         const val NOTIFICATION_RATE_WINDOW_MS = 3_600_000L
+        const val MAX_TOAST_MESSAGE_BYTES = 512
+        const val MAX_TOASTS_PER_MINUTE = 12
+        const val TOAST_RATE_WINDOW_MS = 60_000L
+        const val MAX_ALERT_TITLE_CHARS = 256
+        const val MAX_ALERT_MESSAGE_CHARS = 4096
+        const val MAX_ALERT_BUTTONS = 3
+        const val MAX_ALERT_BUTTON_CHARS = 64
+        const val MAX_NAVIGATION_SCREEN_CHARS = 128
+        const val MAX_NAVIGATION_DEPTH = 16
+        const val MAX_NAVIGATION_PARAMS_KEYS = 64
+        const val MAX_NAVIGATION_PARAM_KEY_CHARS = 64
+        const val MAX_NAVIGATION_PARAM_NESTED_KEY_CHARS = 256
+        const val MAX_NAVIGATION_PARAM_STRING_CHARS = 262_144
+        const val MAX_NAVIGATION_PARAM_ARRAY_ITEMS = 1024
+        const val MAX_NAVIGATION_PARAM_OBJECT_KEYS = 1024
+        const val MAX_NAVIGATION_PARAM_DEPTH = 32
+        const val MAX_APP_ID_CHARS = 128
+        const val MAX_APP_NAME_CHARS = 128
+        const val MAX_APP_ICON_CHARS = 255
+        const val MAX_INSTALLED_APPS = 256
 
         val STORAGE_KEY: Regex = Regex("^[A-Za-z0-9_.:-]{1,256}$")
         val STORAGE_PREFIX: Regex = Regex("^[A-Za-z0-9_.:-]{0,256}$")
         val HAPTIC_PATTERNS = setOf("success", "failure", "warning", "click", "start", "stop")
         val DEVICE_INFO_FIELDS = listOf("platform", "screenClass", "runtimeVersion", "sdkVersion", "locale")
+        private val TOAST_KINDS = setOf("info", "success", "warning", "failure")
+        private val NAVIGATION_SCREEN_PATTERN = Regex("^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$")
+        private val APP_ID_PATTERN = Regex("^[a-z0-9]+(\\.[a-z0-9-]+)+$")
+        private val APP_ICON_PATTERN = Regex("^[A-Za-z0-9_./-]{1,255}$")
         private val NOTIFICATION_AT_PATTERN = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$")
         private val VALID_PERMISSION_STATES = setOf("granted", "denied", "prompt", "unavailable")
         private val KNOWN_REGISTRY_GRANTS: Set<String> by lazy {
@@ -645,6 +884,13 @@ class CapabilityBroker(
             "permissions.request",
             "notifications.permission",
             "notifications.request",
+            "ui.toast",
+            "ui.alert",
+            "navigation.push",
+            "navigation.pop",
+            "navigation.replace",
+            "navigation.openApp",
+            "apps.listInstalled",
         )
 
         private val SUPPORTED = setOf(
@@ -655,6 +901,9 @@ class CapabilityBroker(
             "capabilities.describe", "capabilities.status",
             "permissions.status", "permissions.request",
             "notifications.permission", "notifications.request",
+            "ui.toast", "ui.alert",
+            "navigation.push", "navigation.pop", "navigation.replace", "navigation.openApp",
+            "apps.listInstalled",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "files.read", "files.write", "files.list", "files.remove",
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",

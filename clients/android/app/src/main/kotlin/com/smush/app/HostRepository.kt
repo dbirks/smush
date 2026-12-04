@@ -331,6 +331,43 @@ class HostRepository internal constructor(
         val launcher = runCatching { Json.parseToJsonElement(String(java.nio.file.Files.readAllBytes(roleFile), Charsets.UTF_8)).jsonObject["isLauncher"]?.jsonPrimitive?.boolean ?: false }.getOrDefault(false)
         InstalledApp(id, name, launcher)
     }
+
+    /** Read-only summary of each active installed app for `apps.listInstalled`. */
+    internal fun installedAppSummaries(): List<InstalledAppSummary> {
+        val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return emptyList()
+        return installed().mapNotNull { (installId, fallbackName) ->
+            runCatching {
+                val bundle = cache(installId, verifier).current() ?: return@runCatching null
+                val signed = Json.decodeFromString<SignedRelease>(bundle.parent.resolve("release.json").toFile().readText())
+                val manifest = verifier.verify(signed)
+                if (manifest.generation < 1) return@runCatching null
+                val name = (manifest.displayName ?: fallbackName).trim()
+                    .ifEmpty { manifest.appId }
+                    .take(128)
+                InstalledAppSummary(
+                    appId = manifest.appId,
+                    name = name,
+                    generation = manifest.generation,
+                )
+            }.getOrNull()
+        }
+    }
+
+    /** Read-only lookup mapping a logical [targetAppId] (or install id) to its internal install id. */
+    internal fun resolveInstallId(targetAppId: String): String? {
+        val verifier = runCatching { pinnedVerifier() }.getOrNull() ?: return null
+        for ((installId, _) in installed()) {
+            if (installId == targetAppId) return installId
+            val matches = runCatching {
+                val bundle = cache(installId, verifier).current() ?: return@runCatching false
+                val signed = Json.decodeFromString<SignedRelease>(bundle.parent.resolve("release.json").toFile().readText())
+                verifier.verify(signed).appId == targetAppId
+            }.getOrDefault(false)
+            if (matches) return installId
+        }
+        return null
+    }
+
     private fun rolePath(id: String): Path =
         AppConfigCache.releaseDir(deps.filesDir(), id).resolve("launcher-journal.json")
 
