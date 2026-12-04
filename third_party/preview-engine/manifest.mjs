@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 
 const [tarball, inspection, output] = process.argv.slice(2);
 if (!output) throw new Error('usage: node manifest.mjs <tarball> <inspection> <output>');

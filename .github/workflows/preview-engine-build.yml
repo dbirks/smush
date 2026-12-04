@@ -162,9 +162,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
           cd "upstream/${VARIANT_DIR}"
-          # --ignore-scripts: without it `pack` re-runs `prepare` (git clean + full rebuild).
-          pnpm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/out" \
-            | tee "$RUNNER_TEMP/tarball-path.txt"
+          # ignore-scripts (as config: `pnpm pack` has no --ignore-scripts flag, run 47412478862): without it `pack` re-runs `prepare` (git clean + full rebuild).
+          # The path is taken from the (empty) destination, not pack's stdout: its output format differs
+          # across pnpm majors and --silent prints nothing.
+          pnpm --config.ignore-scripts=true pack --pack-destination "$RUNNER_TEMP/out"
+          shopt -s nullglob; tgz=("$RUNNER_TEMP"/out/*.tgz); test "${#tgz[@]}" -eq 1
+          printf '%s\n' "${tgz[0]}" | tee "$RUNNER_TEMP/tarball-path.txt"
 
       - name: Rebuild and compare the packed variant
         env:
@@ -175,7 +178,10 @@ jobs:
           make -B -C "upstream/${VARIANT_DIR}" \
             EMSDK_DOCKER_IMAGE="$IMAGE_REF" EMSDK_PROJECT_ROOT="$GITHUB_WORKSPACE/upstream"
           (cd upstream && pnpm --filter "$VARIANT" run build:ts)
-          (cd "upstream/${VARIANT_DIR}" && pnpm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/rebuild") > "$RUNNER_TEMP/rebuild-path.txt"
+          mkdir -p "$RUNNER_TEMP/rebuild"
+          (cd "upstream/${VARIANT_DIR}" && pnpm --config.ignore-scripts=true pack --pack-destination "$RUNNER_TEMP/rebuild")
+          shopt -s nullglob; re=("$RUNNER_TEMP"/rebuild/*.tgz); test "${#re[@]}" -eq 1
+          printf '%s\n' "${re[0]}" > "$RUNNER_TEMP/rebuild-path.txt"
           cmp "$(cat "$RUNNER_TEMP/tarball-path.txt")" "$(cat "$RUNNER_TEMP/rebuild-path.txt")"
 
       - name: Verify and attest the packed artifact
