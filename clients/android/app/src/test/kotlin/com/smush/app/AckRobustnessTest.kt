@@ -17,14 +17,17 @@ import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Android deployment-ack robustness (AND-ACK-001..005). Drives [HostRepository.sync] against
- * [StatefulAckApi], a fake that mirrors the server's `/device/ack` state machine (see
- * `checkTransition` and the stale-sequence check in `internal/releases/deploy.go`), including
- * `failed`, `rolled_back`, CONFLICT, STALE_REVISION and 404.
+ * Android deployment-ack robustness (AND-ACK-001..005, RR26-001, RR26-002). Drives
+ * [HostRepository.sync] against [StatefulAckApi], a fake that mirrors the server's `/device/ack`
+ * state machine (see `checkTransition` and the stale-sequence check in
+ * `internal/releases/deploy.go`), including `failed`, `rolled_back`, CONFLICT, STALE_REVISION and
+ * 404. Also covers the rollback-report journal (failed / rolled_back replayed until accepted) and
+ * older-server conflicts (no `status` field in the sync response).
  */
 class AckRobustnessTest {
 
@@ -45,6 +48,13 @@ class AckRobustnessTest {
         val attempts = mutableListOf<Pair<Long, String>>()
         /** The acks the state machine accepted, in order. */
         val acks = mutableListOf<Pair<Long, String>>()
+        /** Called before an ack is processed; throw to simulate a transient failure. */
+        var ackHook: ((Long, String) -> Unit)? = null
+        /**
+         * Test hook: (sequence, status) pairs that answer with a CONFLICT on top of the
+         * checkTransition table — used to exercise the defensive double-conflict drop path.
+         */
+        val forcedConflicts = mutableSetOf<Pair<Long, String>>()
 
         override fun refresh(refreshToken: String): JsonObject = buildJsonObject { put("accessToken", "refreshed-access-token") }
 
@@ -54,12 +64,13 @@ class AckRobustnessTest {
             val sequence = body.getValue("sequence").jsonPrimitive.long
             val status = body.getValue("status").jsonPrimitive.content
             attempts.add(sequence to status)
+            ackHook?.invoke(sequence, status)
             val from = rows[sequence]
                 ?: throw ApiException(404, "NOT_FOUND", null, "device has no deployment sequence $sequence")
             if (sequence != current) {
                 throw ApiException(409, "STALE_REVISION", null, "sequence $sequence is not current (current is $current)")
             }
-            if (!transitionAllowed(from, status)) {
+            if (sequence to status in forcedConflicts || !transitionAllowed(from, status)) {
                 throw ApiException(409, "CONFLICT", null, "deployment cannot move from $from to $status")
             }
             if (status == "healthy") {
@@ -115,6 +126,11 @@ class AckRobustnessTest {
 
     private fun stateOf(dir: Path, sequence: Long): String? {
         val file = dir.resolve("ack-$sequence")
+        return if (Files.exists(file)) Files.readString(file) else null
+    }
+
+    private fun stateOfRollback(dir: Path, sequence: Long): String? {
+        val file = dir.resolve("rollback-$sequence")
         return if (Files.exists(file)) Files.readString(file) else null
     }
 
@@ -277,7 +293,12 @@ class AckRobustnessTest {
         } finally { fixture.tearDown() }
     }
 
-    @Test fun oldServerConflictSkipsOnlyThatAck() {
+    /**
+     * With a status present, a CONFLICT means the server is ahead: the conflicting acks are
+     * skipped and the install continues to completion (the pre-RR26-002 behavior, kept for
+     * current servers).
+     */
+    @Test fun statusPresentConflictSkipsOnlyThoseAcksAndInstalls() {
         val fixture = HostRepositorySyncTest().also { it.setUp() }
         try {
             val key = fixture.loadTestSigningKey()
@@ -286,15 +307,407 @@ class AckRobustnessTest {
             val release = fixture.signRelease(key, "test.app", id, 1, bundle)
             val api = StatefulAckApi()
             api.objects[fixture.sha256Ref(bundle)] = bundle
-            api.rows[1] = "activating"
+            api.rows[1] = "healthy"
             api.current = 1
             api.desiredGeneration = 1
-            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 1, 1, release)))
+            // The status snapshot lags the live row: the forward acks conflict.
+            api.syncResponse = fixture.syncResponseJson(listOf(withStatus(fixture.appEntry(id, 1, 1, release), "queued")))
             val repo = HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }
             repo.sync()
             assertEquals(listOf("downloading", "activating", "healthy"), api.attemptsFor(1))
             assertEquals("healthy", api.rows[1])
+            assertEquals("bundle-legacy", repo.bundle(id))
         } finally { fixture.tearDown() }
+    }
+
+    /**
+     * RR26-002: with no status (an older server), a CONFLICT against a `failed` row must not
+     * install the release: no download, no terminal mark, no acceptance journal, and a retryable
+     * sync error. A new sequence installs normally afterwards.
+     */
+    @Test fun noStatusConflictAgainstFailedServerDoesNotInstall() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "22222222-2222-4222-8222-222222222222"
+            val one = "bundle-one".toByteArray()
+            val two = "bundle-two".toByteArray()
+            val r1 = fixture.signRelease(key, "test.app", id, 1, one)
+            val r2 = fixture.signRelease(key, "test.app", id, 2, two)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(one)] = one
+            api.objects[fixture.sha256Ref(two)] = two
+            api.rows[1] = "failed"
+            api.current = 1
+            api.desiredGeneration = 1
+            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 1, 1, r1)))
+            val dir = releaseDir(fixture, id)
+
+            val error = runCatching {
+                HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.sync()
+            }.exceptionOrNull()
+            assertNotNull(error)
+            // The conflict did not lead to a download, an install or a terminal mark, and the
+            // transition was journaled intent-only, not accepted.
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("failed", api.rows[1])
+            assertEquals(listOf("downloading"), api.attemptsFor(1))
+            assertEquals("downloading\nfalse", stateOf(dir, 1))
+
+            // The next sync retries the same sequence (the old-server row never moved)…
+            assertNotNull(
+                runCatching { HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.sync() }.exceptionOrNull()
+            )
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("downloading\nfalse", stateOf(dir, 1))
+
+            // …and a re-deploy installs normally: the sequence was never marked terminal.
+            api.rows[2] = "queued"
+            api.current = 2
+            api.desiredGeneration = 2
+            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 2, 2, r2)))
+            HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.sync()
+            assertEquals("healthy", api.rows[2])
+            assertEquals("bundle-two", HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.bundle(id))
+        } finally { fixture.tearDown() }
+    }
+
+    /**
+     * RR26-002: with no status and the server at `activating`, a CONFLICT stops the install in
+     * this sync with a retryable error — nothing is downloaded, and the sequence is not marked
+     * terminal, so a later sync retries it.
+     */
+    @Test fun noStatusConflictAgainstActivatingServerStopsWithoutTerminal() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "31313131-3131-4131-8131-313131313131"
+            val bundle = "bundle-activating".toByteArray()
+            val release = fixture.signRelease(key, "test.app", id, 1, bundle)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(bundle)] = bundle
+            api.rows[1] = "activating"
+            api.current = 1
+            api.desiredGeneration = 1
+            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 1, 1, release)))
+            val dir = releaseDir(fixture, id)
+
+            assertNotNull(
+                runCatching { HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.sync() }.exceptionOrNull()
+            )
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("activating", api.rows[1])
+            assertEquals(listOf("downloading"), api.attemptsFor(1))
+            assertEquals("downloading\nfalse", stateOf(dir, 1))
+
+            // Retryable, not terminal: the next sync hits the same conflict…
+            assertNotNull(
+                runCatching { HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }.sync() }.exceptionOrNull()
+            )
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("downloading\nfalse", stateOf(dir, 1))
+        } finally { fixture.tearDown() }
+    }
+
+    /**
+     * RR26-001: the `failed` report is accepted but the `rolled_back` report fails transiently;
+     * both are journaled before sending. The next sync (status `failed`) delivers the journaled
+     * `rolled_back` (failed → rolled_back is a legal transition), marks the sequence terminal,
+     * and then skips it.
+     */
+    @Test fun rollbackReportsAreJournaledAndReplayedUntilAccepted() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "11111111-1111-4111-8111-111111111111"
+            val one = "bundle-one".toByteArray()
+            val two = "bundle-two".toByteArray()
+            val r1 = fixture.signRelease(key, "test.app", id, 1, one)
+            val r2 = fixture.signRelease(key, "test.app", id, 2, two)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(one)] = one
+            api.objects[fixture.sha256Ref(two)] = two
+            fun offer(sequence: Long, generation: Long, release: SignedRelease) {
+                api.rows.putIfAbsent(sequence, "queued")
+                api.current = sequence
+                api.desiredGeneration = generation
+                api.syncResponse = fixture.syncResponseJson(listOf(withStatus(fixture.appEntry(id, sequence, generation, release), api.rows.getValue(sequence))))
+            }
+            val base = makeDeps(fixture, key, api)
+            val dir = releaseDir(fixture, id)
+            val repo = HostRepository(base.copy(generations = ConcurrentHashMap())) { _, rendered -> rendered() }
+
+            // Sequence 1 installs and becomes healthy.
+            offer(1, 1, r1)
+            repo.sync()
+            assertEquals("healthy", api.rows[1])
+
+            // The sequence 2 download fails after the accepted `downloading` ack; the device
+            // retains release 1 and reports `failed` (accepted) then `rolled_back` (lost in a
+            // transient failure, but journaled before the send).
+            api.ackHook = { sequence, status ->
+                if (sequence == 2L && status == "rolled_back") throw ApiException(500, "INTERNAL", null, "synthetic transient failure on the rolled_back report")
+            }
+            api.objectHook = { hash -> if (hash == fixture.sha256Ref(two)) throw IOException("flaky second download") }
+            offer(2, 2, r2)
+            assertNotNull(runCatching { repo.sync() }.exceptionOrNull())
+            assertEquals("failed", api.rows[2])
+            assertEquals(listOf("downloading", "failed", "rolled_back"), api.attemptsFor(2))
+            assertEquals("failed\ntrue\nrolled_back\nfalse", stateOfRollback(dir, 2))
+            assertEquals("bundle-one", repo.bundle(id)) // the local fallback kept release 1
+
+            // The next sync reports the sequence as `failed`: the pending `failed` report is
+            // past and skipped, the journaled `rolled_back` is delivered, the sequence is marked
+            // terminal, and nothing is re-downloaded.
+            api.ackHook = null
+            api.objectHook = null
+            val downloads = api.objectCalls.size
+            offer(2, 2, r2)
+            repo.sync()
+            assertEquals("rolled_back", api.rows[2])
+            assertEquals(listOf("rolled_back"), api.attempts.drop(6).map { it.second })
+            assertEquals(downloads, api.objectCalls.size)
+            assertEquals("rolled_back\ntrue", stateOfRollback(dir, 2))
+            assertEquals("terminal\nfalse", stateOf(dir, 2))
+
+            // Then the closed sequence is skipped: no acks, no downloads.
+            val attempts = api.attempts.size
+            offer(2, 2, r2) // status is now `rolled_back`
+            repo.sync()
+            assertEquals(attempts, api.attempts.size)
+            assertEquals(downloads, api.objectCalls.size)
+            assertEquals("rolled_back", api.rows[2])
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
+    /**
+     * RR26-001 across a restart: the journaled `rolled_back` observation survives the process
+     * boundary and is replayed on the next sync after the app restarts.
+     */
+    @Test fun rollbackReportsReplayAfterRestart() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "40404040-4040-4040-8040-404040404040"
+            val one = "bundle-one".toByteArray()
+            val two = "bundle-two".toByteArray()
+            val r1 = fixture.signRelease(key, "test.app", id, 1, one)
+            val r2 = fixture.signRelease(key, "test.app", id, 2, two)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(one)] = one
+            api.objects[fixture.sha256Ref(two)] = two
+            fun offer(sequence: Long, generation: Long, release: SignedRelease) {
+                api.rows.putIfAbsent(sequence, "queued")
+                api.current = sequence
+                api.desiredGeneration = generation
+                api.syncResponse = fixture.syncResponseJson(listOf(withStatus(fixture.appEntry(id, sequence, generation, release), api.rows.getValue(sequence))))
+            }
+            val base = makeDeps(fixture, key, api)
+            fun repo() = HostRepository(base.copy(generations = ConcurrentHashMap())) { _, rendered -> rendered() }
+            val dir = releaseDir(fixture, id)
+
+            offer(1, 1, r1)
+            repo().sync()
+            assertEquals("healthy", api.rows[1])
+
+            api.ackHook = { sequence, status ->
+                if (sequence == 2L && status == "rolled_back") throw IOException("synthetic network drop on the rolled_back report")
+            }
+            api.objectHook = { hash -> if (hash == fixture.sha256Ref(two)) throw IOException("flaky second download") }
+            offer(2, 2, r2)
+            assertNotNull(runCatching { repo().sync() }.exceptionOrNull())
+            assertEquals("failed", api.rows[2])
+            assertEquals("failed\ntrue\nrolled_back\nfalse", stateOfRollback(dir, 2))
+
+            // The app restarts; the journal is the only remaining state.
+            api.ackHook = null
+            api.objectHook = null
+            val downloads = api.objectCalls.size
+            offer(2, 2, r2)
+            repo().sync()
+            assertEquals("rolled_back", api.rows[2])
+            assertEquals(listOf("rolled_back"), api.attempts.drop(6).map { it.second })
+            assertEquals(downloads, api.objectCalls.size)
+            assertEquals("rolled_back\ntrue", stateOfRollback(dir, 2))
+            assertEquals("terminal\nfalse", stateOf(dir, 2))
+
+            // And the closed sequence is skipped on the following sync.
+            val attempts = api.attempts.size
+            offer(2, 2, r2)
+            repo().sync()
+            assertEquals(attempts, api.attempts.size)
+            assertEquals("rolled_back", api.rows[2])
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
+    /**
+     * The server reports `rolled_back` while the rollback journal still holds pending reports:
+     * the fallback is fully reflected on the server, so the reports are due no more — the
+     * journal is dropped, the sequence is closed without any re-send, and the sync does not fail.
+     */
+    @Test fun serverAtRolledBackDropsPendingRollbackJournalAndCloses() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "50505050-5050-4050-8050-505050505050"
+            val bundle = "bundle-rb".toByteArray()
+            val release = fixture.signRelease(key, "test.app", id, 1, bundle)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(bundle)] = bundle
+            api.rows[1] = "rolled_back"
+            api.current = 1
+            api.desiredGeneration = 1
+            api.syncResponse = fixture.syncResponseJson(listOf(withStatus(fixture.appEntry(id, 1, 1, release), "rolled_back")))
+            val dir = releaseDir(fixture, id)
+            Files.createDirectories(dir)
+            Files.writeString(dir.resolve("rollback-1"), "failed\nfalse\nrolled_back\nfalse")
+            val repo = HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }
+
+            repo.sync() // must not fail the sync
+            // No report was re-sent and nothing was downloaded; the journal is dropped and the
+            // sequence is closed.
+            assertTrue(api.attempts.isEmpty())
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("rolled_back", api.rows[1])
+            assertNull(stateOfRollback(dir, 1))
+            assertEquals("terminal\nfalse", stateOf(dir, 1))
+
+            // The closed sequence is skipped on the following sync.
+            repo.sync()
+            assertTrue(api.attempts.isEmpty())
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("rolled_back", api.rows[1])
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
+    /**
+     * The server reports `failed` while both reports are still pending: the `failed` report,
+     * which the server is already past, is skipped without being re-sent, and only
+     * `rolled_back` is delivered, after which the sequence is closed.
+     */
+    @Test fun serverAtFailedSkipsPendingFailedAndSendsRolledBack() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "51515151-5151-4151-8151-515151515151"
+            val bundle = "bundle-failed".toByteArray()
+            val release = fixture.signRelease(key, "test.app", id, 1, bundle)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(bundle)] = bundle
+            api.rows[1] = "failed"
+            api.current = 1
+            api.desiredGeneration = 1
+            api.syncResponse = fixture.syncResponseJson(listOf(withStatus(fixture.appEntry(id, 1, 1, release), "failed")))
+            val dir = releaseDir(fixture, id)
+            Files.createDirectories(dir)
+            Files.writeString(dir.resolve("rollback-1"), "failed\nfalse\nrolled_back\nfalse")
+            val repo = HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }
+
+            repo.sync() // must not fail the sync
+            // Only rolled_back was sent: the failed report the server is past was skipped.
+            assertEquals(listOf("rolled_back"), api.attemptsFor(1))
+            assertEquals("rolled_back", api.rows[1])
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("rolled_back\ntrue", stateOfRollback(dir, 1))
+            assertEquals("terminal\nfalse", stateOf(dir, 1))
+
+            // And the closed sequence is skipped on the following sync.
+            repo.sync()
+            assertEquals(listOf("rolled_back"), api.attemptsFor(1))
+            assertEquals("rolled_back", api.rows[1])
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
+    /**
+     * No status (an older server) and the row at `healthy`: the pending `failed` report
+     * conflicts and is dropped, `rolled_back` is tried next and accepted, and the sequence is
+     * closed without a sync error — nothing is retried forever.
+     */
+    @Test fun noStatusFailedConflictDropsFailedAndSendsRolledBack() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "52525252-5252-4252-8252-525252525252"
+            val bundle = "bundle-conflict".toByteArray()
+            val release = fixture.signRelease(key, "test.app", id, 1, bundle)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(bundle)] = bundle
+            api.rows[1] = "healthy"
+            api.current = 1
+            api.desiredGeneration = 1
+            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 1, 1, release)))
+            val dir = releaseDir(fixture, id)
+            Files.createDirectories(dir)
+            Files.writeString(dir.resolve("rollback-1"), "failed\nfalse\nrolled_back\nfalse")
+            val repo = HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }
+
+            repo.sync() // must not fail the sync
+            // The conflicting failed report was dropped and rolled_back was delivered next.
+            assertEquals(listOf("failed", "rolled_back"), api.attemptsFor(1))
+            assertEquals("rolled_back", api.rows[1])
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("rolled_back\ntrue", stateOfRollback(dir, 1))
+            assertEquals("terminal\nfalse", stateOf(dir, 1))
+
+            // And the closed sequence is skipped on the following sync.
+            repo.sync()
+            assertEquals(listOf("failed", "rolled_back"), api.attemptsFor(1))
+            assertTrue(api.objectCalls.isEmpty())
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
+    /**
+     * No status and both reports conflict (a defensive path: the checkTransition table always
+     * allows `rolled_back` from any state that rejects `failed`, so this needs a conflict beyond
+     * the table): both observations are dropped, the sequence is closed without a sync error,
+     * nothing is installed, and nothing is retried.
+     */
+    @Test fun noStatusDoubleRollbackConflictClosesWithoutRetrying() {
+        val fixture = HostRepositorySyncTest().also { it.setUp() }
+        try {
+            val key = fixture.loadTestSigningKey()
+            val id = "53535353-5353-4353-8353-535353535353"
+            val bundle = "bundle-double".toByteArray()
+            val release = fixture.signRelease(key, "test.app", id, 1, bundle)
+            val api = StatefulAckApi()
+            api.objects[fixture.sha256Ref(bundle)] = bundle
+            api.rows[1] = "activating"
+            api.current = 1
+            api.desiredGeneration = 1
+            // Beyond the table: failed conflicts too, so both reports are rejected.
+            api.forcedConflicts.add(1L to "failed")
+            api.syncResponse = fixture.syncResponseJson(listOf(fixture.appEntry(id, 1, 1, release)))
+            val dir = releaseDir(fixture, id)
+            Files.createDirectories(dir)
+            Files.writeString(dir.resolve("rollback-1"), "failed\nfalse\nrolled_back\nfalse")
+            val repo = HostRepository(makeDeps(fixture, key, api)) { _, rendered -> rendered() }
+
+            repo.sync() // must not fail the sync
+            // Both conflicting observations were dropped and the journal is gone.
+            assertEquals(listOf("failed", "rolled_back"), api.attemptsFor(1))
+            assertEquals("activating", api.rows[1])
+            assertTrue(api.objectCalls.isEmpty())
+            assertNull(stateOfRollback(dir, 1))
+            assertEquals("terminal\nfalse", stateOf(dir, 1))
+
+            // Nothing was installed, and the next sync simply skips the closed sequence.
+            repo.sync()
+            assertEquals(listOf("failed", "rolled_back"), api.attemptsFor(1))
+            assertTrue(api.objectCalls.isEmpty())
+            assertEquals("activating", api.rows[1])
+        } finally {
+            fixture.tearDown()
+        }
     }
 
     /**

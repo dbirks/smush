@@ -8,7 +8,9 @@ import java.nio.file.Path
  * Journals one deployment sequence's ack state as `<state>\n<accepted>`: the intent is recorded
  * before the send, the acceptance after, so a retry repeats only the same state. A sequence the
  * server has closed (409 STALE_REVISION or 404) is journalled as [TERMINAL]: it is never
- * re-acked or re-installed, and a re-deploy opens a new sequence (AND-ACK-001).
+ * re-acked or re-installed, and a re-deploy opens a new sequence (AND-ACK-001). A separately
+ * journaled `rollback-<sequence>` file keeps the `failed` / `rolled_back` reports of a locally
+ * fallen-back install until the server accepts them (G-02, RR26-001).
  */
 internal class AckProgress(private val root: Path, private val io: CacheIo, hostLog: (String) -> Unit = {}) {
     /**
@@ -26,7 +28,14 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     private val log: (String) -> Unit = { message -> runCatching { hostLog(message) } }
 
     private val states = listOf("downloading", "activating", "healthy")
+    /**
+     * Rollback observations in send order (G-02): the install reports `failed`, then the device
+     * reports `rolled_back` when it retained its previous release. `failed` → `rolled_back` is a
+     * legal server transition, so replaying in this order always succeeds once the row is `failed`.
+     */
+    private val rollbackStates = listOf("failed", "rolled_back")
     private fun path(sequence: Long) = root.resolve("ack-$sequence")
+    private fun rollbackPath(sequence: Long) = root.resolve("rollback-$sequence")
 
     private sealed class Record {
         object Absent : Record()
@@ -70,14 +79,15 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     fun isTerminal(sequence: Long): Boolean =
         (record(sequence) as? Record.Lines)?.lines?.firstOrNull() == TERMINAL
 
-    private fun write(sequence: Long, state: String, accepted: Boolean) {
+    /** Atomically replace [target] with [content]; an I/O failure is [AckJournalException]. */
+    private fun atomicWrite(target: Path, content: String, describe: String) {
         try {
             io.directories(root)
             val temp = io.tempFile(root, ".ack-")
             try {
-                io.write(temp, "$state\n$accepted".toByteArray())
+                io.write(temp, content.toByteArray())
                 io.sync(temp)
-                io.move(temp, path(sequence), replace = true)
+                io.move(temp, target, replace = true)
                 io.sync(root, directory = true)
             } finally {
                 // A failed write must not leak its temp file (AND-ACK-005); after a successful
@@ -87,8 +97,12 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
         } catch (e: AckJournalException) {
             throw e
         } catch (e: Exception) {
-            throw AckJournalException("ack journal write for deployment $sequence ($state, accepted=$accepted): ${e.message}", e)
+            throw AckJournalException("$describe: ${e.message}", e)
         }
+    }
+
+    private fun write(sequence: Long, state: String, accepted: Boolean) {
+        atomicWrite(path(sequence), "$state\n$accepted", "ack journal write for deployment $sequence ($state, accepted=$accepted)")
     }
 
     /**
@@ -134,24 +148,134 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     }
 
     /**
-     * Delete leftover `.ack-*.tmp` temp files and the journals of sequences older than [current],
-     * after a committed ready(). Best-effort (AND-ACK-005): a failed sweep never fails the
-     * deployment that is already committed.
+     * Delete leftover `.ack-*.tmp` temp files and the journals (ack and rollback) of sequences
+     * older than [current], after a committed ready(). Best-effort (AND-ACK-005): a failed sweep
+     * never fails the deployment that is already committed.
      */
     fun sweep(current: Long) {
         try {
             Files.list(root).use { files ->
                 files.forEach { file ->
                     val name = file.fileName.toString()
-                    val older = name.startsWith("ack-") &&
+                    val olderAck = name.startsWith("ack-") &&
                         name.removePrefix("ack-").toLongOrNull()?.let { it < current } == true
-                    if (name.startsWith(".ack-") || older) {
+                    val olderRollback = name.startsWith("rollback-") &&
+                        name.removePrefix("rollback-").toLongOrNull()?.let { it < current } == true
+                    if (name.startsWith(".ack-") || olderAck || olderRollback) {
                         runCatching { io.delete(file) }.onFailure { log("Could not delete $name: ${it.message}") }
                     }
                 }
             }
         } catch (e: Exception) {
             log("Could not sweep old ack journals: ${e.message}")
+        }
+    }
+
+    /**
+     * The journaled rollback observations for [sequence], in send order, as (state, accepted)
+     * pairs. An absent journal means nothing was journaled; an unreadable or malformed journal is
+     * treated as undelivered — every state comes back pending, and re-sending is always legal
+     * (a same-state repeat is idempotent, and `failed` → `rolled_back` is allowed).
+     */
+    private fun rollbackEntries(sequence: Long): List<Pair<String, Boolean>> {
+        val file = rollbackPath(sequence)
+        if (!Files.exists(file)) return emptyList()
+        return try {
+            val lines = String(Files.readAllBytes(file), Charsets.UTF_8).split('\n')
+            check(lines.size % 2 == 0) { "odd line count ${lines.size}" }
+            val pairs = lines.chunked(2)
+            check(pairs.all { pair -> pair[0] in rollbackStates && pair[1] in setOf("true", "false") })
+            pairs.map { pair -> pair[0] to (pair[1] == "true") }
+        } catch (e: Exception) {
+            log("The rollback journal for deployment $sequence cannot be read or is malformed (${e.message}); re-sending every rollback observation")
+            rollbackStates.map { it to false }
+        }
+    }
+
+    /**
+     * The rollback observations for [sequence] the server has not yet accepted, in send order:
+     * these reports must be replayed before the sequence is treated as closed (G-02, RR26-001).
+     */
+    fun pendingRollback(sequence: Long): List<String> {
+        val entries = rollbackEntries(sequence)
+        return rollbackStates.filter { state -> entries.any { it.first == state && !it.second } }
+    }
+
+    /** True when [sequence] has a journaled rollback observation the server has not accepted. */
+    fun hasPendingRollback(sequence: Long): Boolean = pendingRollback(sequence).isNotEmpty()
+
+    private fun writeRollback(sequence: Long, state: String, accepted: Boolean) {
+        require(state in rollbackStates) { "not a rollback observation: $state" }
+        val byState = rollbackEntries(sequence).associate { it.first to it.second }.toMutableMap()
+        byState[state] = accepted
+        setRollback(sequence, byState, "rollback journal write for deployment $sequence ($state, accepted=$accepted)")
+    }
+
+    /** Atomically replace the rollback journal with [byState]; an empty map deletes the file. */
+    private fun setRollback(sequence: Long, byState: Map<String, Boolean>, describe: String) {
+        val content = rollbackStates.mapNotNull { s -> byState[s]?.let { "$s\n$it" } }.joinToString("\n")
+        if (content.isEmpty()) {
+            io.delete(rollbackPath(sequence)) // a no-op when the file is absent
+            return
+        }
+        atomicWrite(rollbackPath(sequence), content, describe)
+    }
+
+    /**
+     * Record that the rollback observation [state] for [sequence] no longer needs to be sent —
+     * the server row is already past it (its status reports a state beyond it, or a CONFLICT
+     * says so). Best-effort: a failed discard is simply re-dropped on the next sync, where the
+     * observation conflicts again.
+     */
+    fun discardRollback(sequence: Long, state: String) {
+        val byState = rollbackEntries(sequence).associate { it.first to it.second }.toMutableMap()
+        if (byState.remove(state) == null) return
+        try {
+            setRollback(sequence, byState, "rollback journal drop for deployment $sequence ($state)")
+        } catch (e: Exception) {
+            log("Could not drop the $state rollback observation for deployment $sequence: ${e.message}")
+        }
+    }
+
+    /**
+     * Delete the entire rollback journal for [sequence]: the server row is in the terminal-most
+     * state (rolled_back) and every pending report is due no more. Best-effort; a failed clear
+     * is re-attempted on the next sync.
+     */
+    fun clearRollback(sequence: Long) {
+        try {
+            setRollback(sequence, emptyMap(), "rollback journal clear for deployment $sequence")
+        } catch (e: Exception) {
+            log("Could not clear the rollback journal for deployment $sequence: ${e.message}")
+        }
+    }
+
+    /**
+     * Deliver the rollback observation [state] (`failed` or `rolled_back`) for [sequence] through
+     * [send], journaled intent-before / acceptance-after, so a locally fallen-back install is
+     * always reported to the server even when the send fails transiently or the process restarts:
+     * the observation stays in the rollback journal and is replayed until the server accepts it
+     * (G-02, RR26-001).
+     * - A terminal sequence is never re-acked (AND-ACK-001).
+     * - A pre-send intent write failure throws [AckJournalException]: retryable, and the caller
+     *   must not report it to the server as a deployment failure (AND-ACK-003).
+     * - A post-send accepted write failure is logged and swallowed: the send already succeeded,
+     *   and the server accepts the duplicate same-state re-send idempotently (AND-ACK-002).
+     */
+    fun sendRollback(sequence: Long, state: String, send: () -> Unit) {
+        require(state in rollbackStates) { "not a rollback observation: $state" }
+        if (isTerminal(sequence)) {
+            log("Deployment $sequence is terminal on the server; not re-sending $state")
+            return
+        }
+        val accepted = rollbackEntries(sequence).any { it.first == state && it.second }
+        if (accepted) return
+        writeRollback(sequence, state, false)
+        send()
+        try {
+            writeRollback(sequence, state, true)
+        } catch (e: Exception) {
+            log("Delivered $state for deployment $sequence but the rollback journal write failed (${e.message}); the next sync re-sends the same state")
         }
     }
 }
