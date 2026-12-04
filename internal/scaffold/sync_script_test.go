@@ -300,7 +300,12 @@ func TestSyncTemplatesScriptTransientSrcMissing(t *testing.T) {
 func TestSyncTemplatesScriptNodeModulesChurn(t *testing.T) {
 	f := newSyncFixture(t)
 	stop := make(chan struct{})
+	churned := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		// Every filesystem call below is synchronous, so once the goroutine has
+		// returned nothing can write into the temp tree any more.
+		defer close(stopped)
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
@@ -311,13 +316,33 @@ func TestSyncTemplatesScriptNodeModulesChurn(t *testing.T) {
 			deep := filepath.Join(base, "dir"+strings.Repeat("x", 1+i%40), "nested")
 			_ = os.MkdirAll(deep, 0o755)
 			_ = os.WriteFile(filepath.Join(deep, "index.js"), []byte("junk"), 0o644)
+			if i == 0 {
+				// The first pass proves the writer is live in the tree the checks
+				// are running against, instead of having died before the first check.
+				close(churned)
+			}
 			_ = os.RemoveAll(base)
 			_ = os.RemoveAll(f.path("examples/one/node_modules/.vite"))
 			_ = os.MkdirAll(f.path("examples/one/node_modules/.vite/tmp"), 0o755)
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	defer close(stop)
+	<-churned
+	// The writer lives inside t.TempDir, so it must be finished before the cleanup
+	// that removes that tree runs: a MkdirAll racing the cleanup recreates a parent
+	// directory RemoveAll has already unlinked and the cleanup fails with
+	// "directory not empty", which testing reports as a test failure even though the
+	// checks themselves passed (the observed flake). t.Cleanup functions run LIFO and
+	// t.TempDir registered its own when the fixture was created, so this one —
+	// registered afterwards — runs first and drains the goroutine.
+	t.Cleanup(func() {
+		close(stop)
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Error("node_modules churn goroutine did not stop; its writes would race the TempDir cleanup")
+		}
+	})
 	for i := 0; i < 20; i++ {
 		out, code := f.run(t, "--check")
 		if code != 0 {
