@@ -165,7 +165,7 @@ extension OutboxSuspendFlusher {
         #if os(iOS)
         let box = OnceBox()
         let task = UIApplication.shared.beginBackgroundTask(withName: "SmushOutboxSuspendFlush") {
-            if let ended = box.consume() as? UIApplication.BackgroundTaskIdentifier {
+            if let ended = box.consume() as? UIBackgroundTaskIdentifier {
                 // UIKit delivers the expiration handler on the main thread.
                 MainActor.assumeIsolated {
                     UIApplication.shared.endBackgroundTask(ended)
@@ -175,7 +175,7 @@ extension OutboxSuspendFlusher {
         guard task != .invalid else { return nil }
         box.set(task)
         return SuspendBackgroundTime(end: {
-            if let ended = box.consume() as? UIApplication.BackgroundTaskIdentifier {
+            if let ended = box.consume() as? UIBackgroundTaskIdentifier {
                 UIApplication.shared.endBackgroundTask(ended)
             }
         })

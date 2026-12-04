@@ -959,8 +959,10 @@ public final class SmushHostController: ObservableObject {
                 return Outbox.isOperationAllowed(operation: operation, grants: grants)
             },
             send: { item in
-                let resolvedAppUuid = item.appUuid
-                    ?? (try? await cache.state(for: item.appId))?.appUuid
+                let cachedAppUuid: String? = item.appUuid == nil
+                    ? (try? await cache.state(for: item.appId))?.appUuid
+                    : nil
+                let resolvedAppUuid = item.appUuid ?? cachedAppUuid
                 try await coordinator.executeWithRefresh(
                     apiClient: api,
                     serverStore: store,
