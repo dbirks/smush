@@ -103,8 +103,99 @@ jobs:
               fh.write(f"IOS_SIM_UDID={ios[1]['udid']}\n")
           PY
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Start live TLS test server
+        run: |
+          set -euo pipefail
+          tls_dir="$RUNNER_TEMP/livetls"
+          mkdir -p "$tls_dir"
+          {
+            echo "SMUSH_TLS_DIR=$tls_dir"
+            echo "SMUSH_TLS_DESCRIPTOR=$tls_dir/descriptor.json"
+          } >> "$GITHUB_ENV"
+
+          cat > "$tls_dir/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = req_distinguished_name
+          x509_extensions = v3_req
+          prompt = no
+
+          [req_distinguished_name]
+          CN = smush-live-tls-test
+
+          [v3_req]
+          basicConstraints = critical,CA:FALSE
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = serverAuth
+          subjectAltName = @alt_names
+
+          [alt_names]
+          IP.1 = 127.0.0.1
+          EOF
+
+          for name in a b; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -keyout "$tls_dir/leaf-${name}.key" \
+              -out "$tls_dir/leaf-${name}.crt" \
+              -days 1 -sha256 \
+              -config "$tls_dir/san.cnf" -extensions v3_req
+          done
+
+          pin_a="sha256:$(openssl x509 -in "$tls_dir/leaf-a.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+          pin_b="sha256:$(openssl x509 -in "$tls_dir/leaf-b.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+
+          go build -o "$tls_dir/livetls-server" ./scripts/livetls
+          "$tls_dir/livetls-server" \
+            -cert-a "$tls_dir/leaf-a.crt" -key-a "$tls_dir/leaf-a.key" \
+            -cert-b "$tls_dir/leaf-b.crt" -key-b "$tls_dir/leaf-b.key" \
+            -descriptor "$tls_dir/descriptor.json" \
+            >"$tls_dir/server.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$tls_dir/server.pid"
+
+          for _ in $(seq 1 100); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$tls_dir/server.log" >&2 || true
+              exit 1
+            fi
+            if [ -s "$tls_dir/descriptor.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+
+          if [ ! -s "$tls_dir/descriptor.json" ]; then
+            cat "$tls_dir/server.log" >&2 || true
+            exit 1
+          fi
+
+          eval "$(python3 - "$tls_dir/descriptor.json" "$pin_a" "$pin_b" <<'PY'
+          import json, sys
+
+          desc = json.load(open(sys.argv[1], encoding="utf-8"))
+          want_a, want_b = sys.argv[2], sys.argv[3]
+          assert desc["pinA"] == want_a, f"pinA mismatch: {desc['pinA']} != {want_a}"
+          assert desc["pinB"] == want_b, f"pinB mismatch: {desc['pinB']} != {want_b}"
+          assert desc["pinA"] != desc["pinB"], "expected distinct pins"
+          print(f"PORT_A={desc['portA']}")
+          print(f"PORT_B={desc['portB']}")
+          PY
+          )"
+
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ping" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ping" >/dev/null
+
       - name: Run SmushCoreTests on iOS Simulator
         working-directory: clients/apple
+        env:
+          TEST_RUNNER_SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
         run: |
           mkdir -p build
           xcodebuild test \
@@ -118,10 +209,14 @@ jobs:
       # HTTP server: watchOS does not route URLSession traffic through custom URLProtocol subclasses
       # (https://developer.apple.com/documentation/foundation/urlprotocol), so those requests go to real
       # DNS and fail with "hostname could not be found". The same classes run against the same SmushCore
-      # code in the iOS SmushCoreTests step above.
+      # code in the iOS SmushCoreTests step above. LiveTLSTests runs here against the live local TLS server.
       - name: Run SmushCoreTests on watchOS Simulator (minus URLProtocol-mock network classes)
         working-directory: clients/apple/Packages/SmushCore
+        env:
+          TEST_RUNNER_SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
         run: |
+          xcrun simctl boot "${WATCH_SIM_UDID}" || true
+          xcrun simctl bootstatus "${WATCH_SIM_UDID}" -b
           xcodebuild test \
             -scheme SmushCore \
             -only-testing:SmushCoreTests \
@@ -135,6 +230,24 @@ jobs:
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Stop live TLS test server and remove throwaway certs
+        if: always()
+        run: |
+          if [ -n "${SMUSH_TLS_DIR:-}" ]; then
+            if [ -f "$SMUSH_TLS_DIR/server.pid" ]; then
+              pid="$(cat "$SMUSH_TLS_DIR/server.pid")"
+              if [ -n "$pid" ]; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 20); do
+                  kill -0 "$pid" 2>/dev/null || break
+                  sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$SMUSH_TLS_DIR"
+          fi
 
       - name: Run SmushWatchUITests on watchOS Simulator
         working-directory: clients/apple
