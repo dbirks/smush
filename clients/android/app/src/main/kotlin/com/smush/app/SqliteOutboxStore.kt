@@ -76,8 +76,7 @@ class SqliteOutboxStore(context: Context, name: String = "outbox.db") : SQLiteOp
 
     @Synchronized override fun <T> transaction(block: OutboxTransaction.() -> T): T {
         val db = writableDatabase
-        db.beginTransaction()
-        try {
+        return db.inTransactionKeepingCause {
             val tx = object : OutboxTransaction {
                 override fun all(): List<OutboxItem> = db.rawQuery("SELECT id,appId,serverId,accountId,generation,operation,payload,idem,target,createdAt,attempts,nextAttemptAt,status,lastError FROM outbox ORDER BY createdAt,id", null).use { c ->
                     buildList { while (c.moveToNext()) add(OutboxItem(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4), c.getString(5), c.getString(6), c.getString(7), c.getString(8), c.getLong(9), c.getInt(10), c.getLong(11), c.getString(12), c.getString(13))) }
@@ -89,15 +88,13 @@ class SqliteOutboxStore(context: Context, name: String = "outbox.db") : SQLiteOp
                         put("target", item.target); put("createdAt", item.createdAt); put("attempts", item.attempts); put("nextAttemptAt", item.nextAttemptAt)
                         put("status", item.status); put("lastError", item.lastError)
                     }
-                    check(db.insertWithOnConflict("outbox", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+                    db.replaceOrThrow("outbox", null, values)
                 }
                 override fun delete(id: String) {
                     db.delete("outbox", "id = ?", arrayOf(id))
                 }
             }
-            val result = tx.block()
-            db.setTransactionSuccessful()
-            return result
-        } finally { db.endTransaction() }
+            tx.block()
+        }
     }
 }

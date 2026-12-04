@@ -26,12 +26,10 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
 
     override fun set(key: String, value: String) {
         val db = helper.writableDatabase
-        db.beginTransaction()
-        try {
+        db.inTransactionKeepingCause {
             if (projectedBytes(db, mapOf(key to value)) > QUOTA_BYTES) throw CapabilityException("QUOTA")
             db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
-            db.setTransactionSuccessful()
-        } finally { db.endTransaction() }
+        }
     }
 
     override fun delete(key: String) { helper.writableDatabase.delete("kv", "key = ?", arrayOf(key)) }
@@ -58,8 +56,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override fun transaction(ops: List<StorageOp>) {
         val staged = LinkedHashMap<String, String?>()
         val db = helper.writableDatabase
-        db.beginTransaction()
-        try {
+        db.inTransactionKeepingCause {
             for (op in ops) when (op.op) {
                 "set" -> staged[op.key] = op.value ?: throw CapabilityException("INVALID_ARGUMENT", "storage set requires a value")
                 "delete" -> staged[op.key] = null
@@ -70,8 +67,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
                 if (value == null) db.delete("kv", "key = ?", arrayOf(key))
                 else db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
             }
-            db.setTransactionSuccessful()
-        } finally { db.endTransaction() }
+        }
     }
 
     /** Total stored bytes if `staged` (null value = deleted) were applied. */
