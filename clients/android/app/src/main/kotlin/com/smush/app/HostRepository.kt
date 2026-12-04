@@ -38,6 +38,8 @@ internal interface HostApi {
     fun replay(accessToken: String, item: OutboxItem)
 }
 
+private class AckRequestException(cause: Exception) : Exception(cause.message, cause)
+
 internal interface JsEngine : AutoCloseable {
     fun eval(source: String): CompletableFuture<Unit>
     fun start(): CompletableFuture<Unit>
@@ -517,11 +519,11 @@ class HostRepository internal constructor(
             val generation = deployment.getValue("desiredGeneration").jsonPrimitive.long
             val progress = AckProgress(AppConfigCache.releaseDir(deps.filesDir(), id), deps.cacheIo)
             fun ack(status: String, detail: String? = null) {
-                fun send() = authorized { token -> api.ack(token, buildJsonObject {
+                fun send() = try { authorized { token -> api.ack(token, buildJsonObject {
                     put("appUuid", id); put("sequence", sequence); put("status", status)
                     if (status == "healthy") put("observedGeneration", generation)
                     if (detail != null) put("detail", detail.take(512))
-                }) }.let { Unit }
+                }) }.let { Unit } } catch (e: Exception) { throw AckRequestException(e) }
                 if (status in listOf("downloading", "activating", "healthy")) progress.send(sequence, status, ::send)
                 else send()
             }
@@ -542,6 +544,7 @@ class HostRepository internal constructor(
                 if (activeRelease != null && generation(id) == generation) {
                     publishActiveData()
                     saveLauncherRole(id, isLauncher)
+                    deps.syncBoundary("launcher")
                     if (progress.rank(sequence) >= 0) ack("healthy")
                 }
                 continue
@@ -576,11 +579,17 @@ class HostRepository internal constructor(
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
                 saveLauncherRole(id, isLauncher)
+                deps.syncBoundary("launcher")
                 // Publish generation-bound data only after the activation journal is durable.
                 generations[id] = generation
                 publishActiveData()
                 } finally { dispatcher.close(); engine.close(); storage.close() }
             } catch (e: Exception) {
+                // A lost ack response is ambiguous; retry the recorded state on the next sync.
+                if (e is AckRequestException) {
+                    errors.add(e)
+                    continue
+                }
                 // ready() can fail during cleanup after the journal has already committed.
                 // Never report a committed activation as a failed deployment.
                 if (runCatching { releaseCache.sequence() >= sequence && releaseCache.current() != null }.getOrDefault(false)) {
