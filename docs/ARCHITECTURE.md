@@ -10,7 +10,7 @@ document disagree, fix one of them in the same change and note it in `docs/DECIS
 |---|---|---|
 | Go | 1.27.x (`go.mod`) | pure Go only: **no cgo** in the server (cross-compiles everywhere) |
 | Node | >= 26 | only for repo development and app builds, never at server runtime |
-| pnpm | 12.23.0 (`packageManager`) | workspaces; `pnpm install --frozen-lockfile` in CI |
+| pnpm | 12.26.0 (`packageManager`) | workspaces; `pnpm install --frozen-lockfile` in CI |
 | TypeScript | 6.0.3 | 7.x not yet supported by typescript-eslint |
 | Vite 8.4.1 · Vitest 5.1.2 · Playwright 1.65.2 · React 19.3.1 + react-reconciler 0.34.0 | | pin exactly, no `^` |
 | esbuild Go API | v0.28.2 | `github.com/evanw/esbuild/pkg/api` |
