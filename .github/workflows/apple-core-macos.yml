@@ -1,0 +1,252 @@
+# P2 (docs/research/apple-ci-speed.md §3): a fast SmushCore `swift test` lane on the macOS
+# host — no simulator boot, no code signing, est. 8–10 min. Today no Apple CI runs on PRs at
+# all (apple-simulator.yml is push-to-main + workflow_dispatch), so this lane is the first
+# pre-merge Swift signal. The macOS package target is declared in Package.swift
+# (.macOS(.v14)); RealServerReplayTests and LiveTLSTests run here against the same local Go
+# test servers the simulator lane starts — they only need a URLProtocol-capable Foundation,
+# which macOS has (the URLProtocol limitation is watchOS-specific). OutboxProcessKillTests
+# self-skip (phase 1 is opt-in on SMUSH_PROCESS_KILL_PHASE, phase 2 needs
+# SMUSH_PROCESS_KILL_DIR), so the kill orchestration stays with the simulator lanes.
+name: Apple core (macOS swift test)
+
+on:
+  pull_request:
+    paths: &apple_core_paths
+      # The Swift package + tests, and the C engine synced into
+      # Packages/SmushCore/Sources/CQuickJS (clients/apple/scripts/sync-engine.sh).
+      - 'clients/apple/**'
+      - 'engines/quickjs/**'
+      - 'scripts/fetch-quickjs.sh'
+      # Protocol fixtures are copied into the test resources by sync-engine.sh and read
+      # by the fixture-driven test classes.
+      - 'protocol/fixtures/**'
+      # Go server paths the replay/TLS tests need: the two server binaries started below
+      # are built from scripts/testserver and scripts/livetls (see apple-simulator.yml);
+      # they import cmd/** and internal/**, and a go.mod/go.sum change can change the
+      # server binary the tests talk to (same P7 hole as apple-simulator.yml).
+      - 'cmd/**'
+      - 'internal/**'
+      - 'scripts/testserver/**'
+      - 'scripts/livetls/**'
+      - 'go.mod'
+      - 'go.sum'
+      # This lane and the composite setup it calls.
+      - '.github/actions/apple-setup/**'
+      - '.github/workflows/apple-core-macos.yml'
+  push:
+    # All branches: every commit gets the cheap first Swift signal, tip or not.
+    # Same paths as pull_request above (kept in sync: GitHub workflow YAML does not
+    # support merge keys, so the list is duplicated instead of anchored).
+    paths: *apple_core_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# P2 (docs/research/apple-ci-speed.md): own group, cancel-in-progress true — evidence here
+# is a cheap fast signal, not the WF-02 simulator evidence apple-simulator.yml protects, so
+# a newer commit supersedes the in-progress run instead of queueing behind it.
+concurrency:
+  group: apple-core-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: SmushCore swift test (macOS host)
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      # A local action is only resolvable after the repository is checked out.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # xcodegen: false — `swift test` builds the SmushCore SwiftPM package directly and
+      # never opens Smush.xcodeproj, so the XcodeGen install and project generation steps
+      # are skipped (apple-simulator.yml keeps the default and is unchanged).
+      - name: Shared Apple setup
+        uses: ./.github/actions/apple-setup
+        with:
+          xcodegen: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Start live TLS test server
+        run: |
+          set -euo pipefail
+          tls_dir="$RUNNER_TEMP/livetls"
+          mkdir -p "$tls_dir"
+          {
+            echo "SMUSH_TLS_DIR=$tls_dir"
+            echo "SMUSH_TLS_DESCRIPTOR=$tls_dir/descriptor.json"
+          } >> "$GITHUB_ENV"
+
+          cat > "$tls_dir/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = req_distinguished_name
+          x509_extensions = v3_req
+          prompt = no
+
+          [req_distinguished_name]
+          CN = smush-live-tls-test
+
+          [v3_req]
+          basicConstraints = critical,CA:FALSE
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = serverAuth
+          subjectAltName = @alt_names
+
+          [alt_names]
+          IP.1 = 127.0.0.1
+          EOF
+
+          for name in a b; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -keyout "$tls_dir/leaf-${name}.key" \
+              -out "$tls_dir/leaf-${name}.crt" \
+              -days 1 -sha256 \
+              -config "$tls_dir/san.cnf" -extensions v3_req
+          done
+
+          pin_a="sha256:$(openssl x509 -in "$tls_dir/leaf-a.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+          pin_b="sha256:$(openssl x509 -in "$tls_dir/leaf-b.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+
+          go build -o "$tls_dir/livetls-server" ./scripts/livetls
+          "$tls_dir/livetls-server" \
+            -cert-a "$tls_dir/leaf-a.crt" -key-a "$tls_dir/leaf-a.key" \
+            -cert-b "$tls_dir/leaf-b.crt" -key-b "$tls_dir/leaf-b.key" \
+            -descriptor "$tls_dir/descriptor.json" \
+            >"$tls_dir/server.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$tls_dir/server.pid"
+
+          for _ in $(seq 1 100); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$tls_dir/server.log" >&2 || true
+              exit 1
+            fi
+            if [ -s "$tls_dir/descriptor.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+
+          if [ ! -s "$tls_dir/descriptor.json" ]; then
+            cat "$tls_dir/server.log" >&2 || true
+            exit 1
+          fi
+
+          # WF-06: read the two ports out of the descriptor instead of `eval`ing the
+          # helper's output, so nothing read off disk can become shell source.
+          port_line="$(python3 - "$tls_dir/descriptor.json" "$pin_a" "$pin_b" <<'PY'
+          import json, sys
+
+          desc = json.load(open(sys.argv[1], encoding="utf-8"))
+          want_a, want_b = sys.argv[2], sys.argv[3]
+          assert desc["pinA"] == want_a, f"pinA mismatch: {desc['pinA']} != {want_a}"
+          assert desc["pinB"] == want_b, f"pinB mismatch: {desc['pinB']} != {want_b}"
+          assert desc["pinA"] != desc["pinB"], "expected distinct pins"
+          print(desc["portA"], desc["portB"])
+          PY
+          )"
+          read -r port_a port_b <<< "$port_line"
+          for port in "$port_a" "$port_b"; do
+            case "$port" in ''|*[!0-9]*) echo "descriptor port is not numeric: ${port:-<empty>}" >&2; exit 1;; esac
+          done
+          PORT_A="$port_a"
+          PORT_B="$port_b"
+
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ping" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ping" >/dev/null
+
+      - name: Start real replay test server
+        run: |
+          set -euo pipefail
+          replay_dir="$RUNNER_TEMP/smush-replay"
+          mkdir -p "$replay_dir"
+          echo "SMUSH_REPLAY_DIR=$replay_dir" >> "$GITHUB_ENV"
+          echo "SMUSH_TESTSERVER_DESCRIPTOR=$replay_dir/descriptor.json" >> "$GITHUB_ENV"
+          go build -o "$replay_dir/testserver" ./scripts/testserver
+          "$replay_dir/testserver" -out "$replay_dir/descriptor.json" >"$replay_dir/server.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$replay_dir/server.pid"
+          # Wait the full bounded startup budget: childReadyTimeout (5 min) + warm-up +
+          # fixture setup (RR17-002). 4200 x 0.1 s = 420 s.
+          for _ in $(seq 1 4200); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$replay_dir/server.log" >&2
+              exit 1
+            fi
+            [ -s "$replay_dir/descriptor.json" ] && break
+            sleep 0.1
+          done
+          if [ ! -s "$replay_dir/descriptor.json" ]; then
+            cat "$replay_dir/server.log" >&2
+            exit 1
+          fi
+
+      - name: Run SmushCoreTests on macOS host
+        working-directory: clients/apple/Packages/SmushCore
+        env:
+          # `swift test` hands the step env to the host test runner verbatim — no
+          # TEST_RUNNER_ prefix (that is the simulator xcodebuild convention) — and the
+          # tests read the unprefixed names (LiveTLSTests, RealServerReplayTests).
+          SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
+          SMUSH_TESTSERVER_DESCRIPTOR: ${{ env.SMUSH_TESTSERVER_DESCRIPTOR }}
+        run: |
+          set -euo pipefail
+          build_dir="$GITHUB_WORKSPACE/clients/apple/build"
+          mkdir -p "$build_dir"
+          # The CQuickJS C target is built by SwiftPM directly (the same target the
+          # simulator lane builds through Xcode's SwiftPM integration), so no
+          # xcodebuild fallback is needed. macOS routes URLSession through custom
+          # URLProtocol subclasses (unlike watchOS), so no test classes are skipped.
+          swift test --xunit-output "$build_dir/smush-core-macos-tests.xml" \
+            2>&1 | tee "$build_dir/smush-core-macos-tests.log"
+
+      - name: Stop real replay test server
+        if: always()
+        run: |
+          if [ -n "${SMUSH_REPLAY_DIR:-}" ] && [ -f "$SMUSH_REPLAY_DIR/server.pid" ]; then
+            pid="$(cat "$SMUSH_REPLAY_DIR/server.pid")"
+            kill "$pid" 2>/dev/null || true
+          fi
+
+      - name: Stop live TLS test server and remove throwaway certs
+        if: always()
+        run: |
+          if [ -n "${SMUSH_TLS_DIR:-}" ]; then
+            if [ -f "$SMUSH_TLS_DIR/server.pid" ]; then
+              pid="$(cat "$SMUSH_TLS_DIR/server.pid")"
+              if [ -n "$pid" ]; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 20); do
+                  kill -0 "$pid" 2>/dev/null || break
+                  sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$SMUSH_TLS_DIR"
+          fi
+
+      # `swift test` does not produce an .xcresult bundle; the full test log plus the
+      # xunit XML are this lane's evidence (the simulator lanes keep the xcresult
+      # pipeline). 7-day retention: a fast signal, not the WF-02 evidence artifacts.
+      - name: Upload macOS test log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-core-macos-results
+          path: |
+            clients/apple/build/smush-core-macos-tests.log
+            clients/apple/build/smush-core-macos-tests.xml
+          retention-days: 7
+          if-no-files-found: warn

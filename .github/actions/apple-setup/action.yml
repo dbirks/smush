@@ -4,8 +4,15 @@
 # download still verifies a pinned sha256 digest before unpacking (WF-04).
 name: Apple setup
 description: >-
-  Pinned Xcode 26.6 (the caller checks out first), QuickJS-NG fetch + Apple engine sync, pinned XcodeGen 2.49.0
-  and Xcode project generation, shared by all apple-simulator.yml lanes.
+  Pinned Xcode 26.6 (the caller checks out first), QuickJS-NG fetch + Apple engine sync, and — when
+  xcodegen is 'true' (the default) — pinned XcodeGen 2.49.0 and Xcode project generation. Shared by all
+  apple-simulator.yml lanes; apple-core-macos.yml passes xcodegen: false because `swift test` builds the
+  SmushCore SwiftPM package directly and never opens Smush.xcodeproj.
+inputs:
+  xcodegen:
+    description: Install pinned XcodeGen 2.49.0 and generate clients/apple/Smush.xcodeproj (default true).
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -24,6 +31,7 @@ runs:
         ./clients/apple/scripts/sync-engine.sh
 
     - name: Install pinned XcodeGen 2.49.0
+      if: ${{ inputs.xcodegen == 'true' }}
       env:
         # Pinned release archive, verified by sha256 before it is unpacked or executed
         # (WF-04, mirroring the gitleaks pin in security.yml). The digest is the one GitHub
@@ -50,6 +58,7 @@ runs:
         "$HOME/.local/xcodegen/bin/xcodegen" --version
 
     - name: Generate Xcode project
+      if: ${{ inputs.xcodegen == 'true' }}
       working-directory: clients/apple
       shell: bash
       run: xcodegen generate
