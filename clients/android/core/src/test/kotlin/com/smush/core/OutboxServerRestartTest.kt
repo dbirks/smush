@@ -154,8 +154,10 @@ class OutboxServerRestartTest {
         try {
             val path = dir.resolve("outbox.bin")
             val pairing = OutboxPairing(env.base, "server")
-            // Delta assertion: the testserver may already hold jobs from earlier runs.
-            val jobsBefore = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray.size
+            // Delta assertion: the shared testserver's app may already hold jobs from other
+            // tests in this JVM or from an earlier run, so record the baseline job IDs.
+            val jobsBefore = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray
+                .map { it.jsonObject.getValue("id").jsonPrimitive.content }
             var clock = System.currentTimeMillis()
             Outbox(FileStore(path), { clock }, { 1.0 }).enqueue(env.app, pairing, 1, "jobs.submit",
                 """{"type":"research","input":{"text":"fake"}}""", "fake-restart-key-001")
@@ -179,8 +181,11 @@ class OutboxServerRestartTest {
             assertEquals(1, item.attempts)
             // Exactly one server-side effect despite two deliveries across the restart.
             val jobs = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray
-            assertEquals(jobsBefore + 1, jobs.size)
-            assertEquals("research", jobs.last().jsonObject.getValue("type").jsonPrimitive.content)
+            assertEquals(jobsBefore.size + 1, jobs.size)
+            // The list is newest first, so identify the fresh job by ID diff, not by position.
+            val fresh = jobs.filter { it.jsonObject.getValue("id").jsonPrimitive.content !in jobsBefore }
+            assertEquals(1, fresh.size)
+            assertEquals("research", fresh.single().jsonObject.getValue("type").jsonPrimitive.content)
         } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir) }
     }
 }

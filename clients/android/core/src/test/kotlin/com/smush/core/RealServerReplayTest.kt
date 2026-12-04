@@ -33,6 +33,15 @@ private fun doAdmin(client: OkHttpClient, base: String, adminToken: String,
     }
 }
 
+/** Find the handle route's "count" field wherever the API wraps the backend response. */
+private fun count(body: JsonObject): Int {
+    fun find(e: JsonElement): Int? = when (e) {
+        is JsonObject -> (e["count"] as? JsonPrimitive)?.int ?: e.values.mapNotNull { find(it) }.firstOrNull()
+        else -> null
+    }
+    return checkNotNull(find(body)) { "no count in $body" }
+}
+
 class RealServerReplayTest {
     // A durable JVM store used to exercise Outbox independently of Android's SQLite APIs.
     private class FileStore(private val path: Path) : OutboxStore {
@@ -170,10 +179,17 @@ class RealServerReplayTest {
         val env = env()
         val dir = Files.createTempDirectory("smush-replay-")
         try {
+            // Delta assertions: the shared testserver's app may already hold jobs from other
+            // tests in this JVM (e.g. OutboxServerRestartTest) or from an earlier run, so
+            // record the baseline job IDs and require exactly one new job.
+            val jobsBefore = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray
+                .map { it.jsonObject.getValue("id").jsonPrimitive.content }
             flushLostAndRetry(env, dir, "jobs.submit", """{"type":"research","input":{"text":"fake"}}""", "fake-replay-key-001")
             val jobs = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray
-            assertEquals(1, jobs.size)
-            assertEquals("research", jobs.single().jsonObject.getValue("type").jsonPrimitive.content)
+            assertEquals(jobsBefore.size + 1, jobs.size)
+            val fresh = jobs.filter { it.jsonObject.getValue("id").jsonPrimitive.content !in jobsBefore }
+            assertEquals(1, fresh.size)
+            assertEquals("research", fresh.single().jsonObject.getValue("type").jsonPrimitive.content)
         } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 
@@ -181,6 +197,9 @@ class RealServerReplayTest {
         val env = env()
         val dir = Files.createTempDirectory("smush-replay-")
         try {
+            // Delta assertion: other tests may already have hit the echo path, so the replay
+            // must add exactly one upstream hit on top of the baseline.
+            val echoBefore = env.counters().getValue("paths").jsonObject["POST /api/echo"]?.jsonPrimitive?.int ?: 0
             // Without the Idempotency-Key the device route would answer 400, so delivery plus the
             // single upstream hit below proves the key was sent and the retry hit the receipt.
             flushLostAndRetry(
@@ -188,7 +207,7 @@ class RealServerReplayTest {
                 """{"alias":"${env.connectionAlias}","method":"POST","path":"/api/echo","body":{"text":"fake"}}""",
                 "fake-rr11-conn-0001")
             val paths = env.counters().getValue("paths").jsonObject
-            assertEquals(1, paths.getValue("POST /api/echo").jsonPrimitive.int)
+            assertEquals(echoBefore + 1, paths.getValue("POST /api/echo").jsonPrimitive.int)
         } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 
@@ -209,15 +228,17 @@ class RealServerReplayTest {
         val env = env()
         val dir = Files.createTempDirectory("smush-replay-")
         try {
+            // The seeded handle route counts invocations in the app DB, which survives other
+            // tests and server restarts, so probe it before and after: the before-probe, the
+            // single device effect, and the after-probe must raise it by exactly 2 (the
+            // lost-response retry was answered from the idempotency receipt, not re-executed).
+            val before = count(env.admin("POST", "/apps/${env.app}/backend/echo", buildJsonObject { put("text", "probe") }))
             flushLostAndRetry(
                 env, dir, "backend.request",
                 """{"method":"POST","path":"/echo","body":{"text":"fake"}}""",
                 "fake-rr11-be-0001")
-            // The seeded handle route counts invocations in the app DB. A fresh admin key re-runs
-            // it, so count 2 means the device effect happened exactly once (the lost-response
-            // retry was answered from the idempotency receipt, not re-executed).
             val probe = env.admin("POST", "/apps/${env.app}/backend/echo", buildJsonObject { put("text", "probe") })
-            assertTrue("expected backend counter 2 in $probe", probe.toString().contains("\"count\":2"))
+            assertEquals("expected backend counter $before + 2 in $probe", before + 2, count(probe))
         } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 }
