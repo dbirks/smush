@@ -26,7 +26,7 @@ adb shell dumpsys deviceidle whitelist +com.smush.app || true
 run_phase() {
   local phase=$1
   local log="build/outputs/androidTest-results/scheduled-pd-$phase.log"
-  if ! timeout 600 adb shell am instrument -w -r -e class com.smush.app.ScheduledNotificationProcessDeathTest -e smushPhase "$phase" "$component" > "$log" 2>&1; then
+  if ! timeout 600 adb shell am instrument -w -r -e class "com.smush.app.ScheduledNotificationProcessDeathTest#${phase}Phase" -e smushPhase "$phase" "$component" > "$log" 2>&1; then
     cat "$log"
     return 1
   fi
