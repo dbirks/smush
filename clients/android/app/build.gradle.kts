@@ -17,6 +17,5 @@ dependencies {
     androidTestImplementation(platform("androidx.compose:compose-bom:2026.11.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation(libs.androidx.test.ext)
-    androidTestImplementation("com.google.crypto.tink:tink:1.24.0")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
