@@ -249,6 +249,10 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 		dbh := bctx.DB
 		attach(db, "get", func(this *qjs.This) {
 			key := strArg(c, this.Args(), 0)
+			if g.takeOOMSafe() {
+				rejectErr(c, this, qjs.ErrOutOfMemory)
+				return
+			}
 			v, found, err := dbh.Get(dbCtx, key)
 			if err != nil {
 				rejectErr(c, this, err)
@@ -291,6 +295,10 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 		})
 		attach(db, "list", func(this *qjs.This) {
 			prefix := strArg(c, this.Args(), 0)
+			if g.takeOOMSafe() {
+				rejectErr(c, this, qjs.ErrOutOfMemory)
+				return
+			}
 			limit := 100
 			if len(this.Args()) > 1 && this.Args()[1] != nil && this.Args()[1].IsNumber() {
 				limit = int(this.Args()[1].Int64())

@@ -444,7 +444,8 @@ func TestRereview2ClosedEnginePaths(t *testing.T) {
 
 type rereview2GetOnlyDB struct {
 	rereviewMemDB
-	getCalls int
+	getCalls  int
+	listCalls int
 }
 
 func (d *rereview2GetOnlyDB) Get(ctx context.Context, k string) (json.RawMessage, bool, error) {
@@ -452,6 +453,13 @@ func (d *rereview2GetOnlyDB) Get(ctx context.Context, k string) (json.RawMessage
 	d.getCalls++
 	d.mu.Unlock()
 	return d.rereviewMemDB.Get(ctx, k)
+}
+
+func (d *rereview2GetOnlyDB) List(ctx context.Context, prefix string, limit int) ([]string, error) {
+	d.mu.Lock()
+	d.listCalls++
+	d.mu.Unlock()
+	return d.rereviewMemDB.List(ctx, prefix, limit)
 }
 
 // TestRereview2OpenFindings records newly discovered open findings (QJS-SW-20..22)
@@ -520,6 +528,15 @@ func TestRereview2OpenFindings(t *testing.T) {
 						return "probe_key";
 					}
 				});
+				return { status: 200, body: "ok" };
+			}
+			if (m === "/db-list-after-swallow") {
+				await ctx.db.list({ toString() {
+					Reflect.defineProperty(new Float64Array(1), 0, {
+						value: { valueOf() { new ArrayBuffer(100 * 1024 * 1024); return 1; } }
+					});
+					return "probe_prefix";
+				} });
 				return { status: 200, body: "ok" };
 			}
 			if (m === "/host-log-strarg-catch-spin") {
@@ -601,14 +618,21 @@ func TestRereview2OpenFindings(t *testing.T) {
 		}
 	})
 
-	// QJS-SW-21 (Low): smush.db.get (and smush.db.list) does not re-check TakeOutOfMemory after strArg(),
-	// allowing a read-only host DB call after OOM during key marshalling (overall Invoke still ends as OOM).
+	// QJS-SW-21: argument conversion must not dispatch a read after OOM.
 	t.Run("sw21/db-get-after-strarg-oom", func(t *testing.T) {
 		before := db.getCalls
 		_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/db-get-after-swallow"})
 		assertProblemCode(t, err, httpx.CodeInternal, false, "sandbox out of memory")
-		if db.getCalls != before+1 {
-			t.Fatalf("expected db.get to run after strArg OOM swallow, getCalls=%d->%d", before, db.getCalls)
+		if db.getCalls != before {
+			t.Fatalf("db.get ran after strArg OOM, getCalls=%d->%d", before, db.getCalls)
+		}
+	})
+	t.Run("sw21/db-list-after-strarg-oom", func(t *testing.T) {
+		before := db.listCalls
+		_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/db-list-after-swallow"})
+		assertProblemCode(t, err, httpx.CodeInternal, false, "sandbox out of memory")
+		if db.listCalls != before {
+			t.Fatalf("db.list ran after strArg OOM, listCalls=%d->%d", before, db.listCalls)
 		}
 	})
 

@@ -77,6 +77,11 @@ Reviewed against commit `afee43c624b842cc2e4fc1c96cb27440f58af033`:
 ## Checks Run
 
 - `go run third_party/qjs-wasm/check-exports.go internal/backend/wasm/qjs-0.18.0.wasm third_party/qjs-wasm/exports-target.txt`: **PASS** — `ABI OK: 127 manifest entries; memory min=20 max=none stack=1048576`
+
+## Fixes (fix-qjs-sw20)
+
+- QJS-SW-21: `smush.db.get` and `smush.db.list` now check the OOM latch after converting their string arguments and before calling the database. Regression probes cover both reads.
+- QJS-SW-20 and QJS-SW-22 remain open. The current embedded engine exposes a clearing OOM read; observing OOM before a spinning module closes and preserving the engine flag require further work. Engine patch 04 has not been implemented or validated.
 - `make test-engine`: **PASS** — `SUMMARY: 17 cases, 0 failed checks`
 - `node scripts/check-engine-versions.mjs`: **FAIL (unrelated dirty-tree preview bump)** — `native 0.18.0`, `wasm 0.18.0`, `preview 0.18.0` (another worker's uncommitted `packages/preview/package.json` / `pnpm-lock.yaml` / `packages/preview/vendor/` edit caused `preview` to disagree with `fixtures/engine-versions.json` `0.12.1`).
 - `node scripts/license-audit.mjs`: **FAIL (unrelated dirty-tree workflow edit)** — `license audit: 288 components ... VIOLATIONS (1): [freshness] docs/THIRD-PARTY.md is stale` (only diff is `XcodeGen` removed by another worker's uncommitted edit to `.github/workflows/apple-simulator.yml`; clean at `afee43c`).
