@@ -1,0 +1,11 @@
+{"Time":"2026-01-02T03:04:08Z","Action":"start","Package":"github.com/dbirks/smush/internal/backend/wasm"}
+{"Time":"2026-01-02T03:04:09Z","Action":"run","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestMemBombContained"}
+{"Time":"2026-01-02T03:04:10Z","Action":"output","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestMemBombContained","Output":"membomb contained in 1.2s\n"}
+{"Time":"2026-01-02T03:04:11Z","Action":"pass","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestMemBombContained","Elapsed":1}
+{"Time":"2026-01-02T03:04:12Z","Action":"run","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestLoopTerminates"}
+{"Time":"2026-01-02T03:04:13Z","Action":"output","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestLoopTerminates","Output":"    driver_test.go:42: loop took 3s, budget+1s exceeded\n"}
+{"Time":"2026-01-02T03:04:14Z","Action":"fail","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestLoopTerminates","Elapsed":2}
+{"Time":"2026-01-02T03:04:15Z","Action":"run","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestFSWriteMutationsFailHonestly/sub"}
+{"Time":"2026-01-02T03:04:16Z","Action":"pass","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestFSWriteMutationsFailHonestly/sub","Elapsed":1}
+{"Time":"2026-01-02T03:04:17Z","Action":"pass","Package":"github.com/dbirks/smush/internal/backend/wasm","Test":"TestFSWriteMutationsFailHonestly","Elapsed":1}
+{"Time":"2026-01-02T03:04:18Z","Action":"pass","Package":"github.com/dbirks/smush/internal/backend/wasm","Elapsed":9}

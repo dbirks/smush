@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.smush.quickjs.QuickJsEngineTest" tests="4" skipped="1" failures="1" errors="0" timestamp="2026-01-02T03:04:06.000Z" hostname="box" time="1.0">
+  <testcase name="commitsAndDeliversEvents" classname="com.smush.quickjs.QuickJsEngineTest" time="0.1"/>
+  <testcase name="interruptsInfiniteLoop" classname="com.smush.quickjs.QuickJsEngineTest" time="0.2">
+    <failure message="java.lang.AssertionError: expected an interrupt" type="java.lang.AssertionError">trace</failure>
+  </testcase>
+  <testcase name="containsOutOfMemory" classname="com.smush.quickjs.QuickJsEngineTest" time="0.3"/>
+  <testcase name="commitsCounterAndHandlesEvent" classname="com.smush.quickjs.QuickJsEngineTest" time="0.0">
+    <skipped message="org.junit.AssumptionViolatedException: no emulator" type="org.junit.AssumptionViolatedException"/>
+  </testcase>
+</testsuite>

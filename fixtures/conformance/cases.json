@@ -1,0 +1,214 @@
+{
+  "$comment": [
+    "AC-30 shared cross-platform conformance case list.",
+    "Each case names, per runtime, the real test identifier that covers it. The identifier formats are:",
+    "  mock    '<file> > <test name>' as reported by `vitest run --reporter=junit` (packages/testing)",
+    "  android '<fully.qualified.Class>#<method>' from Gradle JUnit XML (JVM tests and instrumentation XML)",
+    "  apple   '<Suite>/<method>' from a JUnit XML converted out of the .xcresult bundle, or from",
+    "          `xcrun xcresulttool get test-results tests --format json` output (extension .json)",
+    "  go      '<package path>.<TestName>' from `go test -json` (subtests aggregate under the parent test)",
+    "A runtime may list several identifiers; the cell reports the worst result. A case with no identifier",
+    "for a runtime renders 'n/a': that runtime has no coverage for the case (never a pass).",
+    "Mock cells are mock evidence only; they never substitute for a native run (AC-30, SDK-07)."
+  ],
+  "ac": "AC-30",
+  "runtimes": [
+    { "id": "mock", "label": "Mock runtime", "evidence": "mock", "kind": "@smush/testing mock host in Node (vitest)" },
+    { "id": "android", "label": "Android", "evidence": "native", "kind": "QuickJS-NG JNI engine, Gradle JVM + instrumentation tests" },
+    { "id": "apple", "label": "Apple", "evidence": "native", "kind": "CQuickJS shim, SmushCoreTests on the iOS/watchOS simulators" },
+    { "id": "go", "label": "Go server wasm", "evidence": "native", "kind": "wazero QuickJS-NG wasm backend, go test -json" }
+  ],
+  "required": ["mock", "go"],
+  "requiredComment": "Any report must contain mock + go results; CI adds --require mock,go,android,apple once the native artifacts are downloadable.",
+  "cases": [
+    {
+      "id": "stale-instance-event-dropped",
+      "title": "An event addressed to another running instance is dropped",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events addressed to another instance"],
+        "apple": ["DebugSessionClientTests/testCrossAppRefRejectedAndLogsAreScopedToCurrentApp"]
+      }
+    },
+    {
+      "id": "stale-revision-event-dropped",
+      "title": "Events for a stale or future tree revision are dropped, the previous commit stays deliverable",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores stale and future revisions, tolerating the previous commit"],
+        "apple": ["DebugSessionClientTests/testEnabledSnapshotAndTapIncrementCounterDemoWithTokenRefresh"]
+      }
+    },
+    {
+      "id": "unknown-handler-event-dropped",
+      "title": "Events whose handler is not in the committed tree, or that arrive before any commit, are dropped",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events whose handler is not in the committed tree or before any commit"]
+      }
+    },
+    {
+      "id": "stale-generation-rejected",
+      "title": "A stopped or stale guest generation cannot serve an invocation",
+      "tests": {
+        "go": ["internal/backend/wasm.TestWrongGeneration", "internal/backend/wasm.TestNoStateAcrossRequests"]
+      }
+    },
+    {
+      "id": "timeout-interrupts-runaway-script",
+      "title": "An infinite loop is interrupted by the time budget and the runtime stays usable",
+      "tests": {
+        "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
+        "android": ["com.smush.quickjs.QuickJsEngineTest#interruptsInfiniteLoop"],
+        "apple": ["EngineTests/testInfiniteLoopIsInterrupted"],
+        "go": ["internal/backend/wasm.TestLoopTerminates"]
+      }
+    },
+    {
+      "id": "cancellation-stops-inflight-work",
+      "title": "Cancelling the caller's context or shutting the host down stops in-flight work",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > stops every call with CANCELLED after shutdown and restores globals on dispose"],
+        "apple": ["ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging"],
+        "go": ["internal/backend/wasm.TestLoopTerminates"]
+      }
+    },
+    {
+      "id": "timer-fault-reports-fatal-and-disposes",
+      "title": "A runaway timer reports a fatal envelope and the engine is disposed, not silently killed",
+      "tests": {
+        "android": ["com.smush.quickjs.QuickJsEngineFaultTest#timerFaultIsReportedToHostAndDisposesEngine"],
+        "apple": ["EngineTests/testTimerInterruptReportsFatal"]
+      }
+    },
+    {
+      "id": "interrupt-disposes-engine",
+      "title": "After an interrupt the engine refuses new work and the host process stays healthy",
+      "tests": {
+        "android": ["com.smush.quickjs.QuickJsEngineFaultTest#defaultSliceStillInterruptsLongEval"],
+        "apple": ["EngineTests/testEventInterruptIsReported"]
+      }
+    },
+    {
+      "id": "memory-budget-contained",
+      "title": "Exceeding the JS heap budget is an out-of-memory fault, contained by the host",
+      "tests": {
+        "android": ["com.smush.quickjs.QuickJsEngineTest#containsOutOfMemory"],
+        "apple": ["EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine"],
+        "go": ["internal/backend/wasm.TestMemBombContained"]
+      }
+    },
+    {
+      "id": "budget-defaults-declared",
+      "title": "The declared per-target resource budgets are the ones the engines enforce",
+      "tests": {
+        "mock": ["packages/testing/test/units.test.ts > registry helpers > exposes the registry rows and the limits the fakes budget against"],
+        "android": ["com.smush.core.CapabilityRegistryParityTest#generatedTableMatchesCanonicalRegistryExactly"],
+        "apple": ["EngineTests/testWatchDefaultLimitsMatchBudget"]
+      }
+    },
+    {
+      "id": "denied-vs-unavailable-distinct",
+      "title": "Denied, unimplemented and unknown bridge methods produce distinct codes",
+      "tests": {
+        "mock": [
+          "packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures",
+          "packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a method that is not in the registry with UNAVAILABLE"
+        ],
+        "android": ["com.smush.core.CapabilityDenialTest#everyGrantMethodWithoutItsGrantReturnsDenied", "com.smush.core.CapabilityDenialTest#unknownMethodFailsClosedAsUnavailable"],
+        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity"],
+        "go": ["internal/backend/wasm.TestLifecycleAndLogs"]
+      }
+    },
+    {
+      "id": "invalid-argument-rejected",
+      "title": "Argument validation rejects bad args before the handler or the fake runs",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > validates arguments against the registry input schema before the fake runs"],
+        "android": ["com.smush.core.CapabilityBrokerTest#storageKeysDeniedWithoutGrantAndValidatesArgs"],
+        "apple": ["DebugSessionClientTests/testUnknownKindAndEvalReturnErrorResult"],
+        "go": ["internal/backend/wasm.TestRequestLimits"]
+      }
+    },
+    {
+      "id": "response-contract-violation-contained",
+      "title": "A handler result that breaks the response contract is an error, never a partial response",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > reports a fake result that violates the registry output schema as INTERNAL"],
+        "android": ["com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope"],
+        "apple": ["TreeValidatorTests/testRejectsUnknownNodeTypeAndHandlerInjection"],
+        "go": ["internal/backend/wasm.TestResponseContractViolations"]
+      }
+    },
+    {
+      "id": "bridge-error-text-without-host-stack",
+      "title": "Guest error text reaches the host verbatim without leaking host internals",
+      "tests": {
+        "android": ["com.smush.quickjs.QuickJsEngineFaultTest#hostFatalEnvelopeIsJsonWithArbitraryText", "com.smush.quickjs.QuickJsEngineFaultTest#errorMessageWithEmojiRoundTrips"],
+        "go": ["internal/backend/wasm.TestThrowsNoHostStack"]
+      }
+    },
+    {
+      "id": "storage-quota-budget",
+      "title": "Going over the storage byte quota fails the write and changes nothing",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > storage fakes > answers QUOTA when a write would pass the app byte quota, changing nothing"],
+        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+      }
+    },
+    {
+      "id": "jobs-budget-quota",
+      "title": "The per-hour job budget and the per-app outbox quotas are enforced",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > jobs fakes > enforces the per-hour job budget with QUOTA"],
+        "android": ["com.smush.core.OutboxTest#quotas"],
+        "apple": ["OutboxTests/testQuotasRowsAndBytesPerApp"],
+        "go": ["internal/backend/wasm.TestConcurrencyLimit"]
+      }
+    },
+    {
+      "id": "pending-call-quota",
+      "title": "The pending-call ceiling answers QUOTA instead of queueing forever",
+      "tests": {
+        "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"]
+      }
+    },
+    {
+      "id": "transaction-rollback-atomic",
+      "title": "A failing transaction op rolls the whole batch back",
+      "tests": {
+        "mock": [
+          "packages/testing/test/fakes.test.ts > storage fakes > applies storage.transaction all-or-nothing",
+          "packages/testing/test/fakes.test.ts > db fakes > rolls the whole db.transaction back when one op fails"
+        ],
+        "android": ["com.smush.core.CapabilityBrokerTest#storageTransactionRollsBackEveryOpWhenOneFails", "com.smush.app.HostBridgeMethodsTest#transactionAppliesAtomicallyAndRollsBackThroughTheBridge"],
+        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+      }
+    },
+    {
+      "id": "queued-work-cancel",
+      "title": "Queued jobs and outbox items cancel idempotently",
+      "tests": {
+        "mock": [
+          "packages/testing/test/fakes.test.ts > jobs fakes > cancels queued work, is idempotent and refuses finished jobs",
+          "packages/testing/test/fakes.test.ts > outbox fakes > cancels pending work, is idempotent and enforces the queue capacity"
+        ],
+        "android": ["com.smush.core.OutboxTest#duplicateAndCancel"],
+        "apple": ["OutboxTests/testDuplicateKeyAndCancelRules"]
+      }
+    },
+    {
+      "id": "shared-ui-fixtures-validated",
+      "title": "The shared protocol UI fixtures validate identically on every runtime",
+      "tests": {
+        "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
+        "android": ["com.smush.core.FixtureTest#uiFixtures"],
+        "apple": ["TreeValidatorTests/testRejectsInvalidUIFixturesFromProtocol", "TreeValidatorTests/testAcceptsValidUIFixturesAndAllR03NodeTypes"]
+      }
+    },
+    {
+      "id": "mock-evidence-labelled",
+      "title": "Mock results are labelled mock evidence and never claim a device",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > mock host plumbing > reports itself as mock evidence only"]
+      }
+    }
+  ]
+}

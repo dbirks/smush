@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.smush.app.HostBridgeMethodsTest" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-01-02T03:04:07.000Z" hostname="box" time="0.1">
+  <testcase name="responsesAlwaysCarryRequestIdAndContractEnvelope" classname="com.smush.app.HostBridgeMethodsTest" time="0.05"/>
+</testsuite>

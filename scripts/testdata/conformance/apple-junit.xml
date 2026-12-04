@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="1" skipped="0">
+  <testsuite name="EngineTests" tests="3" failures="1">
+    <testcase classname="EngineTests" name="testInfiniteLoopIsInterrupted()" time="0.5"/>
+    <testcase classname="EngineTests" name="testWatchDefaultLimitsMatchBudget()" time="0.1"/>
+    <testcase classname="EngineTests" name="testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine()" time="0.6">
+      <failure message="XCTFail: expected out of memory" />
+    </testcase>
+  </testsuite>
+  <testsuite name="ReleaseCacheTests" tests="1" failures="0">
+    <testcase classname="ReleaseCacheTests" name="testBootWatchdogCancellationResolvesWithoutHanging()" time="0.7"/>
+  </testsuite>
+</testsuites>

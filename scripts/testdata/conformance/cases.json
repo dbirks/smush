@@ -1,0 +1,54 @@
+{
+  "ac": "AC-30",
+  "runtimes": [
+    { "id": "mock", "label": "Mock runtime", "evidence": "mock" },
+    { "id": "android", "label": "Android", "evidence": "native" },
+    { "id": "apple", "label": "Apple", "evidence": "native" },
+    { "id": "go", "label": "Go server wasm", "evidence": "native" }
+  ],
+  "required": ["mock"],
+  "cases": [
+    {
+      "id": "timeout-interrupts-runaway-script",
+      "title": "An infinite loop is interrupted",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events addressed to another instance"],
+        "android": ["com.smush.quickjs.QuickJsEngineTest#interruptsInfiniteLoop"],
+        "apple": ["EngineTests/testInfiniteLoopIsInterrupted"],
+        "go": ["internal/backend/wasm.TestLoopTerminates"]
+      }
+    },
+    {
+      "id": "storage-quota-budget",
+      "title": "Storage quota",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > storage fakes > answers QUOTA when a write would pass the app byte quota, changing nothing"],
+        "apple": ["EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine"]
+      }
+    },
+    {
+      "id": "queued-work-cancel",
+      "title": "Queued work cancels",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a method that is not in the registry with UNAVAILABLE"],
+        "android": ["com.smush.quickjs.QuickJsEngineTest#commitsCounterAndHandlesEvent"],
+        "apple": ["ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging"],
+        "go": ["internal/backend/wasm.TestMemBombContained"]
+      }
+    },
+    {
+      "id": "envelope-contract",
+      "title": "Bridge responses carry the contract envelope",
+      "tests": {
+        "android": ["com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope"],
+        "apple": ["EngineTests/testTimerInterruptReportsFatal"]
+      }
+    },
+    { "id": "no-coverage-here", "title": "Only the mock runtime covers this", "tests": {} },
+    {
+      "id": "renamed-away",
+      "title": "A test that no longer exists",
+      "tests": { "android": ["com.smush.core.DeletedTest#gone"], "go": ["internal/backend/wasm.TestNeverWritten"] }
+    }
+  ]
+}

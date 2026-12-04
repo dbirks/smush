@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="3" failures="0" errors="0" time="0.4">
+    <testsuite name="test/host.test.ts" timestamp="2026-01-02T03:04:05.000Z" hostname="box" tests="2" failures="0" errors="0" skipped="0" time="0.2">
+        <testcase classname="test/host.test.ts" name="host event dispatch and staleness (AC-30) &gt; ignores events addressed to another instance" time="0.01">
+        </testcase>
+        <testcase classname="test/host.test.ts" name="registry-driven defaults (SDK-03) &gt; answers a method that is not in the registry with UNAVAILABLE" time="0.02">
+        </testcase>
+    </testsuite>
+    <testsuite name="test/fakes.test.ts" timestamp="2026-01-02T03:04:05.000Z" hostname="box" tests="1" failures="0" errors="0" skipped="0" time="0.2">
+        <testcase classname="test/fakes.test.ts" name="storage fakes &gt; answers QUOTA when a write would pass the app byte quota, changing nothing" time="0.03">
+        </testcase>
+    </testsuite>
+</testsuites>

@@ -1,0 +1,32 @@
+{
+  "result": {
+    "nodeType": "Test Plan",
+    "children": [
+      {
+        "nodeType": "Suite",
+        "name": "SmushCoreTests",
+        "children": [
+          {
+            "nodeType": "Test Case",
+            "name": "testInfiniteLoopIsInterrupted()",
+            "nodeIdentifier": "SmushCoreTests/EngineTests/testInfiniteLoopIsInterrupted()",
+            "result": "Passed"
+          },
+          {
+            "nodeType": "Test Case",
+            "name": "testTimerInterruptReportsFatal()",
+            "nodeIdentifier": "SmushCoreTests/EngineTests/testTimerInterruptReportsFatal()",
+            "result": "Failed",
+            "failReason": "EngineTests.swift:170: failed: expected fatal envelope"
+          },
+          {
+            "nodeType": "Test Case",
+            "name": "testBootWatchdogCancellationResolvesWithoutHanging()",
+            "nodeIdentifier": "SmushCoreTests/ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging()",
+            "result": "Skipped"
+          }
+        ]
+      }
+    ]
+  }
+}
