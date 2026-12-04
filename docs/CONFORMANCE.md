@@ -10,6 +10,26 @@ evidence only and never stands in for a device or simulator run; the other colum
 > Android and Apple are `not-run` in this historical report. Android CI publishes separate `conformance-android-build` and `conformance-android-emulator` JSON and Markdown artifacts from each job’s JUnit XML. The `--partial` option marks missing tests `not-run`, including cases that require tests from both jobs; a matching failure or skip is retained. Apple results can be supplied as JUnit XML or JSON from `xcrun xcresulttool get test-results tests --format json`.
 > Case list: `fixtures/conformance/cases.json` (21 cases, every identifier grepped from the tree). No test on a runtime is `n/a`; a listed test absent from supplied results is `missing` and fails the report.
 
+## Note: the `files.*` cases (added after the run above)
+
+The shared case list now carries **24** cases: `files-sandboxed-per-app`, `files-path-escape-refused` and
+`files-per-file-limit` were added on top of the 21 rows above, so they are absent from this historical table and
+render `not-run` until Android and Apple artefacts are supplied (`--android 'clients/android/**/build/test-results/**/*.xml'`,
+plus the instrumentation results, `--apple build/conformance/*.json`). Their identifiers are the real
+`AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation`,
+`AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall`,
+`AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge` and
+`AppDataIsolationTests/testFilesAreSandboxedPerApp`; the Android JVM quota assertion runs at an injected 4-byte
+per-file cap, while the 1 MiB default it exercises is `AppFiles.kt:18`. The browser preview covers the same three
+behaviours (`packages/preview/test/files.test.ts`: `rejects escaping and invalid paths with INVALID_ARGUMENT`,
+`reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact`,
+`gates on the storage.files permission and reports status honestly`) but the report has no `preview` runtime, so
+those tests are evidence here rather than a matrix cell; `packages/testing` has no `files.*` fake yet, so those
+cells are `n/a`, never a mock pass. Note the honest limits of the native rows: the Android JVM test asserts `QUOTA`
+at an injected 4-byte per-file cap (the 1 MiB default is `AppFiles.kt:18` and is asserted at its real size only by
+the preview and Apple tests), and one XCTest covers all three cases, so a `pass` there is one test's word for three
+behaviours.
+
 ## Results
 
 | Case | Mock runtime | Android | Apple | Go server wasm |

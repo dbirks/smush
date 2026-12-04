@@ -9,7 +9,9 @@
     "  go      '<package path>.<TestName>' from `go test -json` (subtests aggregate under the parent test)",
     "A runtime may list several identifiers; the cell reports the worst result. A case with no identifier",
     "for a runtime renders 'n/a': that runtime has no coverage for the case (never a pass).",
-    "Mock cells are mock evidence only; they never substitute for a native run (AC-30, SDK-07)."
+    "Mock cells are mock evidence only; they never substitute for a native run (AC-30, SDK-07).",
+    "The report has no 'preview' runtime, so the browser preview's files.* tests in",
+    "packages/preview/test/files.test.ts (see docs/CONFORMANCE.md) are recorded there rather than in a cell."
   ],
   "ac": "AC-30",
   "runtimes": [
@@ -151,6 +153,30 @@
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > storage fakes > answers QUOTA when a write would pass the app byte quota, changing nothing"],
         "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+      }
+    },
+    {
+      "id": "files-sandboxed-per-app",
+      "title": "One app's files.* surface cannot read, list or delete another app's files",
+      "tests": {
+        "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "files-path-escape-refused",
+      "title": "Escaping, absolute and symlinked files.* paths are refused and never leak another app's bytes",
+      "tests": {
+        "android": ["com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "files-per-file-limit",
+      "title": "A file over the per-file limit is refused with QUOTA and the previous content stays intact",
+      "tests": {
+        "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
     },
     {
