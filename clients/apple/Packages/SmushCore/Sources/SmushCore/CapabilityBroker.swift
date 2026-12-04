@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
@@ -81,7 +82,6 @@ public actor CapabilityBroker {
     public let maxStorageBytes: Int
     private var databases: [String: AppStorageDB] = [:]
     private var liveGrants: [String: Set<String>] = [:]
-    private var notificationTimes: [String: [Date]] = [:]
     private var logRing: [LogEntry] = []
     private let maxLogEntries = 200
     private var outboxStore: (any OutboxStore)?
@@ -157,7 +157,7 @@ public actor CapabilityBroker {
         try rejectSymbolicStoragePath(appId: appId)
         let dbBytes = try existingDatabaseStoredBytes(for: appId)
         let filesBytes = try fileSandbox(for: appId).totalStoredBytes()
-        return dbBytes + filesBytes
+        return dbBytes + filesBytes + (try voiceBytes(for: appId))
     }
 
     public func setGrants(_ capabilities: Set<String>, for appId: String) {
@@ -260,6 +260,10 @@ public actor CapabilityBroker {
                   capability.range(of: "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$", options: .regularExpression) != nil else {
                 return invalidArg(request.requestId, "Missing or invalid capability")
             }
+            let knownNames = Set(Self.registryMetadata.map { $0.id }).union(Set(Self.registryMetadata.compactMap { $0.grant })).union(Set(Self.registryMetadata.map { String($0.id.split(separator: ".")[0]) }))
+            guard knownNames.contains(capability) else {
+                return .failure(requestId: request.requestId, error: SmushError(code: .NOT_FOUND, message: "Unknown capability"))
+            }
             if request.method == "permissions.request" {
                 if capability == "permissions" || capability.hasPrefix("permissions.") {
                     return denied(request.requestId, grant: "permissions")
@@ -337,13 +341,9 @@ public actor CapabilityBroker {
                     if permission == "denied" { return denied(request.requestId, grant: "notifications") }
                     return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Notifications unavailable"))
                 }
-                let current = nowProvider()
-                var times = notificationTimes[context.appId, default: []].filter { current.timeIntervalSince($0) < 3600 }
-                guard times.count < 10 else {
+                guard try consumeNotificationSlot(appId: context.appId, now: nowProvider()) else {
                     return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Notification rate limit exceeded"))
                 }
-                times.append(current)
-                notificationTimes[context.appId] = times
                 let id = UUID().uuidString.lowercased()
                 let content = UNMutableNotificationContent()
                 let displayName = (try? await releaseCache?.state(for: context.appId).displayName) ?? context.appId
@@ -380,19 +380,19 @@ public actor CapabilityBroker {
             guard grants.contains("storage.local") else {
                 return denied(request.requestId, grant: "storage.local")
             }
-            return handleStorage(request, context: context)
+            return AppStorageReservations.shared.withLock { handleStorage(request, context: context) }
 
         case "files.read", "files.write", "files.list", "files.remove":
             guard grants.contains(request.method) || grants.contains("storage.files") else {
                 return denied(request.requestId, grant: "storage.files")
             }
-            return handleFiles(request, context: context)
+            return AppStorageReservations.shared.withLock { handleFiles(request, context: context) }
 
         case "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction":
             guard grants.contains(request.method) || grants.contains("storage.db") else {
                 return denied(request.requestId, grant: "storage.db")
             }
-            return handleDB(request, context: context)
+            return AppStorageReservations.shared.withLock { handleDB(request, context: context) }
 
         case "haptics.play":
             return await handleHaptics(request)
@@ -830,7 +830,7 @@ public actor CapabilityBroker {
                     path: path,
                     data: data,
                     encoding: encoding,
-                    otherUsedBytes: dbBytes
+                    otherUsedBytes: dbBytes + (try voiceBytes(for: context.appId)) + AppStorageReservations.shared.reserved(reservationKey(for: context.appId))
                 )
                 return .success(
                     requestId: request.requestId,
@@ -1397,7 +1397,18 @@ public actor CapabilityBroker {
                     seconds = value
                 } else { seconds = 120 }
                 guard let hostUI else { return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Host UI unavailable")) }
-                let recorded = await hostUI.record(appId: context.appId, maxSeconds: seconds)
+                let reservations = AppStorageReservations.shared
+                let key = reservationKey(for: context.appId)
+                let cap = try reservations.withLock { () throws -> Int in
+                    try pruneVoiceRecordings(in: directory, now: nowProvider())
+                    let remaining = maxStorageBytes - (try storageUsageBytes(appId: context.appId)) - reservations.reserved(key)
+                    guard remaining >= 4096 else { throw SmushError(code: .QUOTA, message: "App storage quota exceeded") }
+                    let cap = min(10_485_760, remaining)
+                    reservations.add(cap, for: key)
+                    return cap
+                }
+                defer { reservations.withLock { reservations.remove(cap, for: key) } }
+                let recorded = await hostUI.record(appId: context.appId, maxSeconds: seconds, maxBytes: cap)
                 guard let source = recorded.fileURL else {
                     return .failure(requestId: request.requestId, error: SmushError(code: .DENIED, message: "Microphone permission denied"))
                 }
@@ -1405,7 +1416,7 @@ public actor CapabilityBroker {
                 if recorded.cancelled { return .success(requestId: request.requestId, result: .object(["cancelled": .bool(true)])) }
                 let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
                 let bytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
-                guard bytes <= 10_485_760 else { return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Recording exceeds size limit")) }
+                guard bytes <= cap else { return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Recording exceeds size limit")) }
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 try rejectSymbolicStoragePath(appId: context.appId)
                 try AppFileSandbox.rejectSymbolicPathComponents([directory.path])
@@ -1413,7 +1424,12 @@ public actor CapabilityBroker {
                 var generator = SystemRandomNumberGenerator()
                 let handle = String((0..<16).map { _ in alphabet.randomElement(using: &generator)! })
                 let destination = directory.appendingPathComponent(handle + ".m4a")
-                try FileManager.default.moveItem(at: source, to: destination)
+                do {
+                    try reservations.withLock { try FileManager.default.moveItem(at: source, to: destination) }
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw error
+                }
                 return .success(requestId: request.requestId, result: .object(["cancelled": .bool(false), "handle": .string(handle), "durationMs": .number(Double(max(0, min(120_000, recorded.durationMs)))), "bytes": .number(Double(bytes))]))
             }
             guard Set(request.args.keys).isSubset(of: ["handle", "provider"]), let handle = request.args["handle"]?.stringValue,
@@ -1928,10 +1944,12 @@ public actor CapabilityBroker {
         try rejectSymbolicStoragePath(appId: appId)
         let dbURL = appDirectory(for: appId).appendingPathComponent("storage.sqlite", isDirectory: false)
         let filesDir = filesDirectory(for: appId)
+        let voiceDir = appDirectory(for: appId).appendingPathComponent("voice", isDirectory: true)
+        let reservationKey = reservationKey(for: appId)
         let db = try AppStorageDB(
             dbURL: dbURL,
             maxStorageBytes: maxStorageBytes,
-            externalUsedBytes: { try AppFileSandbox.totalStoredBytes(in: filesDir) }
+            externalUsedBytes: { try AppFileSandbox.totalStoredBytes(in: filesDir) + AppFileSandbox.totalStoredBytes(in: voiceDir) + AppStorageReservations.shared.reserved(reservationKey) }
         )
         databases[appId] = db
         return db
@@ -1955,6 +1973,57 @@ public actor CapabilityBroker {
             rootComponents: ["apps", appId, "files"],
             maxStorageBytes: maxStorageBytes
         )
+    }
+
+    private func reservationKey(for appId: String) -> String {
+        appDirectory(for: appId).standardizedFileURL.path
+    }
+
+    private func voiceBytes(for appId: String) throws -> Int {
+        try AppFileSandbox.totalStoredBytes(in: appDirectory(for: appId).appendingPathComponent("voice", isDirectory: true))
+    }
+
+    private func pruneVoiceRecordings(in directory: URL, now: Date) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return }
+        try AppFileSandbox.rejectSymbolicPathComponents([directory.path])
+        let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
+        var recordings: [(URL, Date)] = []
+        for url in urls where url.pathExtension == "m4a" {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
+            guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
+            recordings.append((url, values.contentModificationDate ?? .distantPast))
+        }
+        recordings.sort { $0.1 > $1.1 }
+        for (index, item) in recordings.enumerated() where index >= 20 || now.timeIntervalSince(item.1) > 7 * 24 * 3600 {
+            try fm.removeItem(at: item.0)
+        }
+    }
+
+    // flock serializes read-modify-write across broker instances and processes.
+    func consumeNotificationSlot(appId: String, now: Date) throws -> Bool {
+        guard isSafeAppId(appId) else { throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId") }
+        try rejectSymbolicStoragePath(appId: appId)
+        let directory = appDirectory(for: appId)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockPath = directory.appendingPathComponent("notifications.lock").path
+        let dataURL = directory.appendingPathComponent("notifications.json")
+        try AppFileSandbox.rejectSymbolicPathComponents([lockPath, dataURL.path])
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { throw SmushError(code: .INTERNAL, message: "Unable to open notification lock") }
+        defer { _ = Darwin.close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw SmushError(code: .INTERNAL, message: "Unable to lock notification store") }
+        defer { _ = flock(fd, LOCK_UN) }
+        let times: [Double]
+        if FileManager.default.fileExists(atPath: dataURL.path) {
+            times = try JSONDecoder().decode([Double].self, from: Data(contentsOf: dataURL))
+        } else { times = [] }
+        let current = now.timeIntervalSince1970
+        var recent = times.filter { current - $0 < 3600 }
+        guard recent.count < 10 else { return false }
+        recent.append(current)
+        try JSONEncoder().encode(recent).write(to: dataURL, options: .atomic)
+        return true
     }
 
     private func filesDirectory(for appId: String) -> URL {

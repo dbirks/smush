@@ -34,6 +34,9 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     var listInstalledCallCount: Int = 0
 
     var recordingBytes: Int? = 4
+    var recordingCap: Int?
+    var recordingGate: CheckedContinuation<Void, Never>?
+    var pauseRecording = false
     var cancelRecording = false
     var nextDictationResult: (cancelled: Bool, text: String?) = (false, "hello")
     var dictationCalls: [(String, String?, Int)] = []
@@ -51,7 +54,9 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
         return nextAlertResult
     }
 
-    func record(appId: String, maxSeconds: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
+    func record(appId: String, maxSeconds: Int, maxBytes: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
+        recordingCap = maxBytes
+        if pauseRecording { await withCheckedContinuation { recordingGate = $0 } }
         guard let recordingBytes else { return (true, nil, 0) }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try? Data(repeating: 42, count: recordingBytes).write(to: url)
@@ -158,6 +163,54 @@ final class HostUICapabilityTests: XCTestCase {
         host.recordingBytes = 10_485_761
         let quota = await broker.handle(request, context: context)
         XCTAssertEqual(quota.error?.code, .QUOTA)
+    }
+
+    @MainActor
+    func testRecordingReservationBlocksOtherBrokerWritesAndReleases() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let host = FakeCapabilityHostUI()
+        host.pauseRecording = true
+        let first = CapabilityBroker(baseDirectory: dir, maxStorageBytes: 8192, hostUI: host)
+        let second = CapabilityBroker(baseDirectory: dir, maxStorageBytes: 8192)
+        let context = CapabilityBroker.AppContext(appId: "test.voice", grantedCapabilities: ["voice", "storage.files"])
+        let task = Task { await first.handle(BridgeRequest(requestId: "record", method: "voice.record"), context: context) }
+        while host.recordingGate == nil { await Task.yield() }
+        XCTAssertEqual(host.recordingCap, 8192)
+        let write = BridgeRequest(requestId: "write", method: "files.write", args: ["path": "a", "data": "hello"])
+        let blocked = await second.handle(write, context: context)
+        XCTAssertEqual(blocked.error?.code, .QUOTA)
+        host.recordingGate?.resume()
+        host.recordingGate = nil
+        let result = await task.value
+        XCTAssertTrue(result.ok)
+        let accepted = await second.handle(write, context: context)
+        XCTAssertTrue(accepted.ok)
+    }
+
+    @MainActor
+    func testRecordingPrunesOldAndExcessFiles() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let voice = dir.appendingPathComponent("apps/test.voice/voice")
+        try FileManager.default.createDirectory(at: voice, withIntermediateDirectories: true)
+        let now = Date()
+        for i in 0..<22 {
+            let file = voice.appendingPathComponent("\(i).m4a")
+            try Data([1]).write(to: file)
+            let age = i == 0 ? 8 * 24 * 3600 : i
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-Double(age))], ofItemAtPath: file.path)
+        }
+        let host = FakeCapabilityHostUI()
+        host.cancelRecording = true
+        let broker = CapabilityBroker(baseDirectory: dir, hostUI: host)
+        let context = CapabilityBroker.AppContext(appId: "test.voice", grantedCapabilities: ["voice"])
+        let result = await broker.handle(BridgeRequest(requestId: "record", method: "voice.record"), context: context)
+        XCTAssertTrue(result.ok)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: voice.path)
+        XCTAssertEqual(remaining.count, 20)
+        XCTAssertFalse(remaining.contains("0.m4a"))
+        XCTAssertFalse(remaining.contains("21.m4a"))
     }
 
     @MainActor

@@ -44,3 +44,14 @@ final class CapabilityBrokerPermissionStatusTests: XCTestCase {
     }
 
 }
+
+extension CapabilityBrokerPermissionStatusTests {
+    func testUnknownCapabilityReturnsNotFound() async {
+        let broker = CapabilityBroker()
+        let context = CapabilityBroker.AppContext(appId: "test.app")
+        for method in ["permissions.status", "permissions.request"] {
+            let result = await broker.handle(BridgeRequest(requestId: "unknown", method: method, args: ["capability": "voice.unknown"]), context: context)
+            XCTAssertEqual(result.error?.code, .NOT_FOUND)
+        }
+    }
+}

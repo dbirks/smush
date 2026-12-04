@@ -235,6 +235,7 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
     private var recordingContinuation: CheckedContinuation<(cancelled: Bool, fileURL: URL?, durationMs: Int), Never>?
     private var recordingURL: URL?
     private var recordingTimeoutTask: Task<Void, Never>?
+    private var recordingSizeTask: Task<Void, Never>?
     private var dictationTimeoutTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
@@ -1289,7 +1290,7 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
         box?.resolve(validIndex)
     }
 
-    public func record(appId: String, maxSeconds: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
+    public func record(appId: String, maxSeconds: Int, maxBytes: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
         #if canImport(AVFoundation) && (os(iOS) || os(watchOS))
         let permitted = await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in continuation.resume(returning: granted) }
@@ -1305,7 +1306,10 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 22050,
                 AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
             ])
-            guard recorder.record() else { return (true, nil, 0) }
+            guard recorder.record() else {
+                try? FileManager.default.removeItem(at: url)
+                return (true, nil, 0)
+            }
             audioRecorder = recorder
             recordingURL = url
             let state = HostRecordingState(appId: appId, maxSeconds: maxSeconds)
@@ -1314,6 +1318,18 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
                 try? await Task.sleep(for: .seconds(maxSeconds))
                 guard !Task.isCancelled, self?.pendingRecording?.id == state.id else { return }
                 self?.resolvePendingRecording(cancelled: false)
+            }
+            recordingSizeTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled, self?.pendingRecording?.id == state.id else { return }
+                    let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+                    let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+                    if size >= maxBytes {
+                        self?.resolvePendingRecording(cancelled: false)
+                        return
+                    }
+                }
             }
             return await withCheckedContinuation { recordingContinuation = $0 }
         } catch {
@@ -1329,6 +1345,8 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
         guard let continuation = recordingContinuation, let url = recordingURL else { return }
         recordingTimeoutTask?.cancel()
         recordingTimeoutTask = nil
+        recordingSizeTask?.cancel()
+        recordingSizeTask = nil
         #if canImport(AVFoundation)
         let duration = Int((audioRecorder?.currentTime ?? 0) * 1000)
         audioRecorder?.stop()
