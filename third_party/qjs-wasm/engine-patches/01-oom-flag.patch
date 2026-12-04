@@ -9,16 +9,7 @@
      /* true if inside build_backtrace, to avoid recursing */
      bool in_build_stack_trace;
      /* true if inside JS_FreeRuntime */
-@@ -8002,6 +8004,8 @@
- JSValue JS_Throw(JSContext *ctx, JSValue obj)
- {
-     JSRuntime *rt = ctx->rt;
-+    if (!rt->in_out_of_memory)
-+        rt->smush_out_of_memory = false;
-     JS_FreeValue(ctx, rt->current_exception);
-     rt->current_exception = obj;
-     return JS_EXCEPTION;
-@@ -8570,9 +8574,18 @@
+@@ -8570,9 +8572,18 @@
          JS_ThrowInternalError(ctx, "out of memory");
          rt->in_out_of_memory = false;
      }
