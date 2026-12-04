@@ -9,7 +9,13 @@
 //
 // Usage: node scripts/check-engine-versions.mjs [--repo=<path>]
 // Pure parsers are exported for scripts/check-engine-versions.test.mjs.
+//
+// QJS-PV-01: when the preview dependency is a vendored `file:` tarball, the check goes further than
+// the version literal and re-hashes the provenance records beside it — the tarball against
+// PREVIEW-BUILD.json `tarballSha256` and against SHA256SUMS, and the wasm we actually execute
+// against `inspection.wasm_sha256` — so a swapped tarball that keeps the embedded version cannot pass.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -217,6 +223,175 @@ export function compare(found, fixture) {
   return { ok: problems.length === 0, problems };
 }
 
+/**
+ * Cross-check the pnpm-lock resolution of the preview QuickJS dependency against the specifier
+ * package.json asks for. A registry pin must lock to itself; a vendored `file:./x.tgz` pin (the
+ * ADR-0033 preview build) must lock to that same file spelled relative to the workspace root
+ * (`file:packages/preview/x.tgz`). Anything else — a diverging registry version, another `file:`
+ * spelling, a different tarball — fails (QJS-PV-06).
+ */
+export function checkPreviewPin(dep, lock) {
+  const vendored = vendoredTarballPath(dep.specifier);
+  const ok = lock.specifier === dep.specifier && (lock.version === lock.specifier ||
+    (vendored !== null && lock.version === vendored.lockVersion));
+  return {
+    ok,
+    message: `packages/preview/package.json asks for ${dep.name}@${dep.specifier} but pnpm-lock.yaml resolves ` +
+      `${lock.specifier}/${lock.version} — the engine version above was read from the locked resolution`,
+  };
+}
+
+/**
+ * `file:./x/y.tgz` (the only vendored spelling we accept) → the paths it implies; null for a
+ * registry specifier or any other `file:` form (those fail `checkPreviewPin`).
+ */
+export function vendoredTarballPath(specifier) {
+  const prefix = 'file:./';
+  if (typeof specifier !== 'string' || !specifier.startsWith(prefix)) return null;
+  const relToPreview = specifier.slice(prefix.length);
+  if (!relToPreview || relToPreview.startsWith('/') || relToPreview.split('/').includes('..')) return null;
+  const tarballRel = path.posix.join('packages/preview', relToPreview);
+  return {
+    tarballRel,
+    manifestRel: path.posix.join(path.posix.dirname(tarballRel), 'PREVIEW-BUILD.json'),
+    sumsRel: path.posix.join(path.posix.dirname(tarballRel), 'SHA256SUMS'),
+    lockVersion: `file:${tarballRel}`,
+  };
+}
+
+/** `sha256sum`-style listing (`<64 hex>[ ]<name>`, one per line) → { name: lowercase hash }. */
+export function parseSha256Sums(text) {
+  const out = {};
+  for (const line of String(text).split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = /^([0-9a-fA-F]{64})\s+([\s\S]*)$/.exec(trimmed);
+    if (!match) throw new Error(`not a SHA256SUMS line: ${JSON.stringify(trimmed)}`);
+    const name = match[2].trim().replace(/^\*/, ''); // GNU coreutils: ' ' text mode, '*' binary mode
+    if (!name) throw new Error(`SHA256SUMS line has no file name: ${JSON.stringify(trimmed)}`);
+    out[name] = match[1].toLowerCase();
+  }
+  return out;
+}
+
+/** Parse and validate the provenance manifest that ships beside a vendored engine tarball. */
+export function parsePreviewBuildManifest(jsonText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(jsonText));
+  } catch (err) {
+    throw new Error(`PREVIEW-BUILD.json is not valid JSON: ${err.message}`);
+  }
+  const fail = (why) => {
+    throw new Error(`PREVIEW-BUILD.json ${why}`);
+  };
+  if (parsed?.kind !== 'preview-engine-build') fail(`has kind ${JSON.stringify(parsed?.kind)}`);
+  if (typeof parsed.tarball !== 'string' || !parsed.tarball) fail('has no tarball file name');
+  const isHash = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+  if (!isHash(parsed.tarballSha256)) fail('tarballSha256 is not 64 hex digits');
+  if (!isHash(parsed.inspection?.wasm_sha256)) fail('inspection.wasm_sha256 is not 64 hex digits');
+  return parsed;
+}
+
+/** sha256 of bytes as lowercase hex. */
+export function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * QJS-PV-01: bind a vendored preview engine to its provenance. When the preview dependency is a
+ * `file:` tarball, the committed bytes are re-hashed on every run and must equal
+ * `tarballSha256` in the `PREVIEW-BUILD.json` beside them, must equal the tarball's line in the
+ * `SHA256SUMS` beside them, and the manifest's `inspection.wasm_sha256` must equal the sha256 of
+ * the wasm we actually execute. A swapped tarball that keeps the embedded version literal can no
+ * longer pass. Returns `{ ok, message }` cross-checks (fail closed).
+ */
+export function verifyVendoredEngine({
+  repo,
+  tarballRel,
+  manifestRel,
+  sumsRel,
+  installedWasmBytes,
+  installedWasmLabel = 'the installed preview engine',
+  readFileSync = (p) => fs.readFileSync(p),
+  hash = sha256Hex,
+}) {
+  const checks = [];
+  const read = (rel) => readFileSync(path.join(repo, rel));
+  let manifest = null;
+  let tarballHash = null;
+  try {
+    manifest = parsePreviewBuildManifest(read(manifestRel).toString('utf8'));
+  } catch (err) {
+    checks.push({
+      ok: false,
+      message: `${manifestRel} cannot prove the provenance of ${tarballRel}: ${err.message} — ` +
+        'restore it from the preview-engine-build artifact or re-vendor a reviewed build',
+    });
+  }
+  try {
+    tarballHash = hash(read(tarballRel));
+  } catch (err) {
+    checks.push({
+      ok: false,
+      message: `cannot read the pinned tarball ${tarballRel}: ${err.message} — the preview dependency ` +
+        'is a file: pin but the tarball it points at is gone',
+    });
+  }
+  if (manifest && tarballHash) {
+    const base = path.posix.basename(tarballRel);
+    if (manifest.tarball !== base) {
+      checks.push({
+        ok: false,
+        message: `${manifestRel} documents tarball ${JSON.stringify(manifest.tarball)} but the pinned ` +
+          `tarball is ${JSON.stringify(base)} — the vendored file is not the build the manifest describes`,
+      });
+    }
+    checks.push({
+      ok: tarballHash === manifest.tarballSha256,
+      message: `${tarballRel} sha256 is ${tarballHash} but ${manifestRel} tarballSha256 says ` +
+        `${manifest.tarballSha256} — the committed tarball is not the recorded CI build; restore it from ` +
+        'the preview-engine-build artifact, or re-vendor and re-attest',
+    });
+    let sums = null;
+    try {
+      sums = parseSha256Sums(read(sumsRel).toString('utf8'));
+    } catch (err) {
+      checks.push({
+        ok: false,
+        message: `cannot read ${sumsRel}: ${err.message} — the vendored tarball has no checksum listing`,
+      });
+    }
+    if (sums) {
+      const want = sums[base];
+      checks.push({
+        ok: want !== undefined && want === tarballHash,
+        message: want === undefined
+          ? `${sumsRel} has no line for ${base} — every vendored tarball must be listed there`
+          : `${tarballRel} sha256 is ${tarballHash} but ${sumsRel} says ${want} — the committed tarball ` +
+            'and its checksum listing disagree; restore both from the reviewed build',
+      });
+      if (want !== undefined) {
+        checks.push({
+          ok: want === manifest.tarballSha256,
+          message: `${sumsRel} says ${want} for ${base} but ${manifestRel} tarballSha256 says ` +
+            `${manifest.tarballSha256} — the two provenance records disagree`,
+        });
+      }
+    }
+    if (installedWasmBytes) {
+      const got = hash(installedWasmBytes);
+      checks.push({
+        ok: got === manifest.inspection.wasm_sha256,
+        message: `${installedWasmLabel} sha256s to ${got} but ${manifestRel} ` +
+          `inspection.wasm_sha256 says ${manifest.inspection.wasm_sha256} — the engine we execute is not ` +
+          'the engine the build attested (re-run pnpm install, or re-vendor and re-attest)',
+      });
+    }
+  }
+  return checks;
+}
+
 /** Read the three sources from a repository tree. Missing files become `{ error }` entries. */
 export function collect(repo, { readFileSync = (p) => fs.readFileSync(p) } = {}) {
   const rel = (p) => path.join(repo, p);
@@ -268,15 +443,23 @@ export function collect(repo, { readFileSync = (p) => fs.readFileSync(p) } = {})
     const deps = parsePackageJsonDeps(text('packages/preview/package.json'));
     const dep = findQuickjsWasmDependency(deps);
     const lock = parsePnpmLockDependency(text('pnpm-lock.yaml'), 'packages/preview', dep.name);
-    const crossChecks = [{
-      // A registry pin locks to itself; a vendored `file:./x.tgz` pin (ADR-0033 preview build) locks to the
-      // same file spelled relative to the workspace root (`file:packages/preview/x.tgz`).
-      ok: lock.specifier === dep.specifier && (lock.version === lock.specifier ||
-        (dep.specifier.startsWith('file:./') && lock.version === `file:packages/preview/${dep.specifier.slice('file:./'.length)}`)),
-      message: `packages/preview/package.json asks for ${dep.name}@${dep.specifier} but pnpm-lock.yaml resolves ` +
-        `${lock.specifier}/${lock.version} — the engine version above was read from the locked resolution`,
-    }];
+    const crossChecks = [checkPreviewPin(dep, lock)];
     const binary = readQuickjsWasmBinary(repo, dep.name, readFileSync);
+    // QJS-PV-01: a vendored engine is only as trustworthy as its hashes, so re-verify them here.
+    // The manifest attested the bytes inside this tarball, so they are checked whether the engine
+    // was read from the installed copy or from the build output vite copied out of node_modules.
+    const vendored = vendoredTarballPath(dep.specifier);
+    if (vendored) {
+      crossChecks.push(...verifyVendoredEngine({
+        repo,
+        tarballRel: vendored.tarballRel,
+        manifestRel: vendored.manifestRel,
+        sumsRel: vendored.sumsRel,
+        installedWasmBytes: binary.bytes,
+        installedWasmLabel: `${binary.path} (via ${dep.name}@${lock.version})`,
+        readFileSync,
+      }));
+    }
     return {
       version: engineVersionFromBinary(binary.bytes),
       crossChecks,
@@ -341,6 +524,7 @@ export function readQuickjsWasmBinary(repo, depName, readFileSync = (p) => fs.re
   const first = readable[0];
   return {
     bytes: first.bytes,
+    source,
     path: source === 'installed' ? first.rel : `${first.rel} [build output; run pnpm install for the installed copy]`,
   };
 }

@@ -97,3 +97,26 @@ with no host or cross-VM blast radius. No Critical or High findings against this
 QJS-PV-01 (add the sha256 gate — cheap, closes the one real supply-chain hole), QJS-PV-02 (assert-enabled
 wasm + missing OOM→dispose regression test), QJS-PV-04 (in-builtin interrupt test), QJS-PV-05 (docs refresh);
 QJS-PV-03/06/07 are Low.
+
+## Fixes (fix-qjs-preview-review, flash; recorded by the orchestrator)
+
+- **QJS-PV-01** — fixed. `scripts/check-engine-versions.mjs` now binds a vendored `file:` tarball to the
+  `tarballSha256` in PREVIEW-BUILD.json and to SHA256SUMS, and the installed wasm to `inspection.wasm_sha256`.
+  A temp-copy tamper (+1 byte to either file) fails with rc 1. The check already runs in `make verify`.
+- **QJS-PV-02** — mitigated. The error dump is freed in `try/finally`, and in-flight timer handles are freed by
+  `dispose()` before the runtime. That handle leak was reachable when a timer callback raised a fatal error. A
+  12-times-OOM regression test is green. The assert-enabled wasm itself is unchanged: a `-DNDEBUG` rebuild is a
+  follow-up for the preview-engine workflow.
+- **QJS-PV-04** — tested, with a new finding. The deadline fires inside Array methods that call guest code
+  (`sort(cmp)`, `map`, `forEach`, `Array.from`). A comparator-less `a.sort()` over 1M strings is **not**
+  interrupted: it ran 587 ms against a 60 ms slice and completed. **QJS-PV-08 (Low)**: native builtins that never
+  call back into guest code can overrun the time slice. The impact is limited to the author's own preview tab,
+  because guest memory is still capped, and the slice resumes afterwards.
+- **QJS-PV-06** — fixed. Unit tests cover the `file:` pin branch and the hash checks (20 pass).
+- **QJS-PV-07** — fixed. An emscripten `Aborted(` error disposes the VM and reports "Script failed with an engine
+  abort".
+- **QJS-PV-03** — Low, consequence-free, unchanged.
+- **QJS-PV-05** — the docs were updated earlier (README, ARCHITECTURE).
+
+Checks: `pnpm --filter @smush/preview test` passes 17 files and 124 tests; typecheck and lint are clean;
+`check-engine-versions` matches 3/3.

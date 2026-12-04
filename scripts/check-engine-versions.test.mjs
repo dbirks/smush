@@ -1,8 +1,13 @@
 // node:test for the parsers in scripts/check-engine-versions.mjs (R-01). Inline strings only:
 // no repository files, no network, so the parsers are exercised independently of the current pins.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
+  checkPreviewPin,
   compare,
   engineVersionFromBinary,
   findQuickjsWasmDependency,
@@ -10,10 +15,18 @@ import {
   parseGoStringConst,
   parseArgs,
   parsePackageJsonDeps,
+  parsePreviewBuildManifest,
   parsePnpmLockDependency,
+  parseSha256Sums,
   parseVersionPinFile,
+  readQuickjsWasmBinary,
+  sha256Hex,
+  vendoredTarballPath,
+  verifyVendoredEngine,
   versionFromTag,
 } from './check-engine-versions.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const VERSION_FILE = [
   'name=quickjs-ng',
@@ -212,4 +225,157 @@ test('parseArgs accepts only --repo', () => {
   assert.equal(typeof parseArgs([]).repo, 'string');
   assert.equal(parseArgs(['--repo=/tmp/other']).repo, '/tmp/other');
   assert.throws(() => parseArgs(['--verbose']), /unknown argument/);
+});
+
+// --- QJS-PV-06: the `file:` pin acceptance branch --------------------------------------------
+
+const VENDOR_TGZ = 'file:./vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz';
+const VENDOR_LOCK = 'file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz';
+const DEP = { name: '@jitl/quickjs-ng-wasmfile-release-sync', specifier: VENDOR_TGZ };
+
+test('checkPreviewPin accepts a vendored file: pin locked to the same tarball', () => {
+  const check = checkPreviewPin(DEP, { specifier: VENDOR_TGZ, version: VENDOR_LOCK });
+  assert.equal(check.ok, true);
+});
+
+test('checkPreviewPin rejects a file: pin locked to a different tarball name', () => {
+  const check = checkPreviewPin(DEP, { specifier: VENDOR_TGZ, version: 'file:packages/preview/vendor/quickjs-emscripten/other-0.32.0.tgz' });
+  assert.equal(check.ok, false);
+  assert.match(check.message, /pnpm-lock\.yaml resolves/);
+});
+
+test('checkPreviewPin rejects a file: pin whose lock version is a registry version', () => {
+  assert.equal(checkPreviewPin(DEP, { specifier: VENDOR_TGZ, version: '0.32.0' }).ok, false);
+});
+
+test('checkPreviewPin rejects a registry pin that diverges from package.json', () => {
+  const dep = { name: DEP.name, specifier: '0.32.0' };
+  assert.equal(checkPreviewPin(dep, { specifier: '0.32.0', version: '0.32.0' }).ok, true);
+  assert.equal(checkPreviewPin(dep, { specifier: '0.32.0', version: '0.33.0' }).ok, false);
+  assert.equal(checkPreviewPin(dep, { specifier: '0.32.0', version: VENDOR_LOCK }).ok, false);
+  assert.equal(checkPreviewPin(dep, { specifier: '0.33.0', version: '0.32.0' }).ok, false);
+});
+
+test('checkPreviewPin rejects other file: spellings and escapes', () => {
+  for (const specifier of ['file:../outside/x.tgz', 'file:/abs/x.tgz', 'file:x.tgz', 'link:./x']) {
+    const dep = { name: DEP.name, specifier };
+    assert.equal(checkPreviewPin(dep, { specifier, version: VENDOR_LOCK }).ok, false, specifier);
+    assert.equal(vendoredTarballPath(specifier), null, specifier);
+  }
+  assert.deepEqual(vendoredTarballPath(VENDOR_TGZ), {
+    tarballRel: 'packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz',
+    manifestRel: 'packages/preview/vendor/quickjs-emscripten/PREVIEW-BUILD.json',
+    sumsRel: 'packages/preview/vendor/quickjs-emscripten/SHA256SUMS',
+    lockVersion: VENDOR_LOCK,
+  });
+});
+
+// --- QJS-PV-01: hash gate on the vendored tarball and the installed wasm ---------------------
+
+test('parseSha256Sums reads sha256sum output and rejects junk', () => {
+  assert.deepEqual(parseSha256Sums(`${'a'.repeat(64)}  x.tgz\n`), { 'x.tgz': 'a'.repeat(64) });
+  assert.deepEqual(parseSha256Sums(`${'b'.repeat(64)} *y.tgz`), { 'y.tgz': 'b'.repeat(64) });
+  assert.deepEqual(parseSha256Sums(`# comment\n\n${'c'.repeat(64)} sub/dir/z.tgz\n`), { 'sub/dir/z.tgz': 'c'.repeat(64) });
+  assert.throws(() => parseSha256Sums('aa  x.tgz'), /not a SHA256SUMS line/);
+  assert.throws(() => parseSha256Sums('not a sums line'), /not a SHA256SUMS line/);
+  assert.throws(() => parseSha256Sums(`${'c'.repeat(64)}  *`), /no file name/);
+  assert.throws(() => parseSha256Sums(`${'c'.repeat(64)}`), /not a SHA256SUMS line/);
+});
+
+test('parsePreviewBuildManifest requires the fields the hash gate depends on', () => {
+  const good = { kind: 'preview-engine-build', tarball: 'x.tgz', tarballSha256: 'a'.repeat(64), inspection: { wasm_sha256: 'b'.repeat(64) } };
+  assert.deepEqual(parsePreviewBuildManifest(JSON.stringify(good)), good);
+  assert.throws(() => parsePreviewBuildManifest(JSON.stringify({ ...good, kind: 'other' })), /has kind "other"/);
+  assert.throws(() => parsePreviewBuildManifest(JSON.stringify({ ...good, tarball: '' })), /no tarball file name/);
+  assert.throws(() => parsePreviewBuildManifest(JSON.stringify({ ...good, tarballSha256: 'nope' })), /tarballSha256 is not 64 hex digits/);
+  assert.throws(() => parsePreviewBuildManifest(JSON.stringify({ ...good, inspection: {} })), /inspection\.wasm_sha256 is not 64 hex digits/);
+  assert.throws(() => parsePreviewBuildManifest('{'), /not valid JSON/);
+});
+
+test('verifyVendoredEngine passes when tarball, SHA256SUMS and the installed wasm all match', (t) => {
+  // A throwaway repo layout with a synthetic vendored engine (NOT the real vendor dir), so the
+  // hash gate is exercised against bytes this test controls.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smush-pv01-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tarballRel = 'packages/preview/vendor/quickjs-emscripten/engine.tgz';
+  const tarballPath = path.join(dir, tarballRel);
+  fs.mkdirSync(path.dirname(tarballPath), { recursive: true });
+  const tarball = Buffer.from('synthetic vendored tarball bytes\n');
+  fs.writeFileSync(tarballPath, tarball);
+  const wasm = Buffer.from(`wasm\x000.18.0\x00`, 'latin1');
+  const sumsRel = 'packages/preview/vendor/quickjs-emscripten/SHA256SUMS';
+  const manifestRel = 'packages/preview/vendor/quickjs-emscripten/PREVIEW-BUILD.json';
+  fs.writeFileSync(path.join(dir, sumsRel), `${sha256Hex(tarball)}  engine.tgz\n`);
+  fs.writeFileSync(path.join(dir, manifestRel), JSON.stringify({
+    kind: 'preview-engine-build',
+    tarball: 'engine.tgz',
+    tarballSha256: sha256Hex(tarball),
+    inspection: { wasm_sha256: sha256Hex(wasm), wasm_engine_version: '0.18.0' },
+  }));
+  const args = {
+    repo: dir,
+    tarballRel,
+    manifestRel,
+    sumsRel,
+    installedWasmBytes: wasm,
+  };
+  assert.deepEqual(verifyVendoredEngine(args).filter((c) => !c.ok), []);
+
+  // One byte in the committed tarball must be caught, and it must be caught against BOTH records.
+  fs.writeFileSync(tarballPath, Buffer.from('synthetic vendored tarball bytes\r'));
+  const tampered = verifyVendoredEngine(args).filter((c) => !c.ok);
+  assert.equal(tampered.length, 2, 'both the PREVIEW-BUILD.json gate and the SHA256SUMS gate must fail');
+  assert.match(tampered[0].message, /sha256 is [0-9a-f]{64} but packages.*PREVIEW-BUILD\.json tarballSha256 says/);
+  assert.match(tampered[1].message, /SHA256SUMS says/);
+
+  // A swapped installed wasm (tarball untouched) fails only the wasm gate.
+  fs.writeFileSync(tarballPath, tarball);
+  const wasmSwap = verifyVendoredEngine({ ...args, installedWasmBytes: Buffer.from('other wasm') }).filter((c) => !c.ok);
+  assert.equal(wasmSwap.length, 1);
+  assert.match(wasmSwap[0].message, /inspection\.wasm_sha256 says/);
+
+  // Missing provenance records fail closed.
+  fs.rmSync(path.join(dir, manifestRel));
+  assert.match(verifyVendoredEngine(args)[0].message, /cannot prove the provenance/);
+  fs.writeFileSync(path.join(dir, manifestRel), JSON.stringify({
+    kind: 'preview-engine-build',
+    tarball: 'engine.tgz',
+    tarballSha256: sha256Hex(tarball),
+    inspection: { wasm_sha256: sha256Hex(wasm) },
+  }));
+  fs.rmSync(path.join(dir, sumsRel));
+  assert.ok(verifyVendoredEngine(args).some((c) => !c.ok && /cannot read .*SHA256SUMS/.test(c.message)));
+
+  // A manifest documenting a different tarball name than the pin cannot launder bytes.
+  fs.writeFileSync(path.join(dir, sumsRel), `${sha256Hex(tarball)}  engine.tgz\n`);
+  fs.writeFileSync(path.join(dir, manifestRel), JSON.stringify({
+    kind: 'preview-engine-build',
+    tarball: 'something-else.tgz',
+    tarballSha256: sha256Hex(tarball),
+    inspection: { wasm_sha256: sha256Hex(wasm) },
+  }));
+  assert.ok(verifyVendoredEngine(args).some((c) => !c.ok && /documents tarball "something-else\.tgz"/.test(c.message)));
+});
+
+test('the real vendored engine satisfies the QJS-PV-01 hash gate', (t) => {
+  const vendored = vendoredTarballPath(VENDOR_TGZ);
+  let binary;
+  try {
+    binary = readQuickjsWasmBinary(REPO, '@jitl/quickjs-ng-wasmfile-release-sync');
+  } catch (err) {
+    t.skip(`no installed preview engine to hash (${err.message})`);
+    return;
+  }
+  const checks = verifyVendoredEngine({
+    repo: REPO,
+    ...vendored,
+    installedWasmBytes: binary.bytes,
+    installedWasmLabel: binary.path,
+  });
+  assert.deepEqual(checks.filter((c) => !c.ok), []);
+  assert.ok(checks.length >= 4, 'expected tarball-name, tarball, sums, cross-record and wasm gates');
+  assert.equal(
+    sha256Hex(fs.readFileSync(path.join(REPO, vendored.tarballRel))),
+    parsePreviewBuildManifest(fs.readFileSync(path.join(REPO, vendored.manifestRel), 'utf8')).tarballSha256,
+  );
 });

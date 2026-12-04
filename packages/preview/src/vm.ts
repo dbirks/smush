@@ -16,6 +16,10 @@ export const EVAL_SLICE_MS = 2000;
 export const EXECUTION_SLICE_MS = 100;
 export const MAX_PENDING_TIMERS = 256;
 export const INTERRUPT_ERROR_MESSAGE = "Script exceeded time slice (infinite loop?)";
+// QJS-PV-07: an emscripten abort (a C assert inside the engine) kills the whole WebAssembly
+// instance, so the VM cannot survive it: reported as a fatal with the VM disposed, exactly like
+// the OOM / opaque-exception cases.
+export const ENGINE_ABORT_ERROR_MESSAGE = "Script failed with an engine abort";
 
 const encoder = new TextEncoder();
 
@@ -73,6 +77,15 @@ export async function loadQuickJSModule(wasmUrl?: string): Promise<QuickJSWASMMo
   return cached;
 }
 
+/**
+ * Whether an exception escaping the engine is an emscripten abort: the message emscripten throws
+ * for `abort()` starts with `Aborted(`, and a wasm trap surfaces as `WebAssembly.RuntimeError`.
+ */
+export function isEngineAbort(err: unknown, message: string): boolean {
+  if (err instanceof WebAssembly.RuntimeError) return true;
+  return /^(?:Error:\s*)?Aborted\(/.test(message);
+}
+
 interface PendingTimer {
   timerId: ReturnType<typeof setTimeout>;
   fnHandle: QuickJSHandle;
@@ -89,6 +102,8 @@ export class SmushVm {
   private deadlineMs = Number.POSITIVE_INFINITY;
   private interrupted = false;
   private disposed = false;
+  /** The timer whose callback is running now; freed by dispose() before the runtime. */
+  private inFlight: PendingTimer | null = null;
 
   private constructor(
     rt: QuickJSRuntime,
@@ -236,6 +251,7 @@ export class SmushVm {
   }
 
   private fireTimer(entry: PendingTimer): void {
+    this.inFlight = entry;
     try {
       if (this.disposed) return;
       this.runWithDeadline(this.limits.sliceMs, () => {
@@ -244,9 +260,36 @@ export class SmushVm {
         this.drainJobsWithinDeadline();
       });
     } finally {
-      entry.fnHandle.dispose();
-      for (const h of entry.argHandles) h.dispose();
+      // `dispose()` frees the in-flight handles before it frees the runtime (QJS-PV-02), so only
+      // free them here while the runtime is still alive; freeing them after JS_FreeRuntimeContext
+      // would itself be a use-after-free.
+      const stillLive = !this.disposed;
+      this.inFlight = null;
+      if (stillLive) this.disposeHandles(entry.fnHandle, entry.argHandles);
     }
+  }
+
+  /**
+   * Free a timer's callback/argument handles, collecting instead of stopping at the first failure:
+   * one handle that cannot be freed must not leave the rest live when `dispose()` reaches
+   * JS_FreeContext/JS_FreeRuntime (the assert-enabled preview wasm aborts the whole WebAssembly
+   * instance on a live handle there). Errors only escape while the runtime is still usable.
+   */
+  private disposeHandles(handle: QuickJSHandle, rest: QuickJSHandle[]): void {
+    let firstError: unknown = null;
+    try {
+      handle.dispose();
+    } catch (err) {
+      firstError = err;
+    }
+    for (const h of rest) {
+      try {
+        h.dispose();
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+    }
+    if (firstError !== null && !this.disposed) throw firstError;
   }
 
   evalBundle(code: string, filename = "bundle.js"): boolean {
@@ -324,29 +367,52 @@ export class SmushVm {
       return true;
     } catch (err) {
       if (this.interrupted) {
-        this.dispose();
-        this.callbacks.onFatal(INTERRUPT_ERROR_MESSAGE);
+        this.fatalWithDispose(INTERRUPT_ERROR_MESSAGE);
         return false;
       }
       const message = err instanceof Error ? err.message : String(err);
+      if (isEngineAbort(err, message)) {
+        // QJS-PV-07: the engine itself aborted (an assert firing inside eval, see QJS-PV-02).
+        // Dispose like every other containment path so no later call can reach the dead runtime
+        // and report further fatals.
+        this.fatalWithDispose(ENGINE_ABORT_ERROR_MESSAGE);
+        return false;
+      }
       const opaque = message === "null" || message === "undefined";
       if (message.includes("out of memory") || message.includes("OutOfMemory") || (opaque && this.isHeapExhaustion())) {
-        this.dispose();
-        this.callbacks.onFatal(`Script exceeded memory limit (${Math.round(this.limits.memoryBytes / (1024 * 1024))} MiB)`);
+        this.fatalWithDispose(`Script exceeded memory limit (${Math.round(this.limits.memoryBytes / (1024 * 1024))} MiB)`);
         return false;
       }
       if (opaque) {
         // An unreadable exception value means an uncatchable internal engine error (in 0.18.0
         // the guest cannot even catch it). The runtime state after one cannot be trusted — a
         // fresh context on the same runtime can crash — so contain it the same way as OOM.
-        this.dispose();
-        this.callbacks.onFatal("Script failed with an unreadable engine error");
+        this.fatalWithDispose("Script failed with an unreadable engine error");
         return false;
       }
       this.callbacks.onFatal(message);
       return false;
     } finally {
       this.deadlineMs = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  /**
+   * Dispose the VM, then report the fatal. If disposing itself aborts the wasm instance (the
+   * QJS-PV-02 assert path: a JSValue handle still live at JS_FreeRuntime), the requested fatal is
+   * still reported and the abort is reported after it, so a guest OOM can never surface as an
+   * escaping `Aborted(...)` error.
+   */
+  private fatalWithDispose(message: string): void {
+    let disposeFailure: string | null = null;
+    try {
+      this.dispose();
+    } catch (err) {
+      disposeFailure = err instanceof Error ? err.message : String(err);
+    }
+    this.callbacks.onFatal(message);
+    if (disposeFailure !== null) {
+      this.callbacks.onFatal(`${ENGINE_ABORT_ERROR_MESSAGE} (${disposeFailure})`);
     }
   }
 
@@ -375,14 +441,26 @@ export class SmushVm {
     return this.memoryUsedBytes() >= this.limits.memoryBytes - slack;
   }
 
+  /**
+   * Read a handle's message and ALWAYS free it before returning or throwing (QJS-PV-02): the
+   * assert-enabled preview wasm aborts the whole WebAssembly instance in JS_FreeRuntime when a
+   * handle is still live at dispose time, and the OOM path disposes right after this returns.
+   */
+  private takeErrorMessage(handle: QuickJSHandle): string {
+    let dumped: unknown;
+    try {
+      dumped = this.ctx.dump(handle);
+    } finally {
+      handle.dispose();
+    }
+    return typeof dumped === "object" && dumped !== null && "message" in dumped
+      ? String((dumped as { message: unknown }).message)
+      : String(dumped);
+  }
+
   private checkEvalResult(res: ReturnType<QuickJSContext["evalCode"]>): void {
     if (res.error) {
-      const dumped = this.ctx.dump(res.error);
-      res.error.dispose();
-      const message =
-        typeof dumped === "object" && dumped !== null && "message" in dumped
-          ? String((dumped as { message: unknown }).message)
-          : String(dumped);
+      const message = this.takeErrorMessage(res.error);
       if (this.interrupted || message === "interrupted") {
         this.interrupted = true;
         throw new Error(INTERRUPT_ERROR_MESSAGE);
@@ -396,12 +474,7 @@ export class SmushVm {
     while (this.rt.hasPendingJob()) {
       const jobRes = this.rt.executePendingJobs(16);
       if (jobRes.error) {
-        const dumped = this.ctx.dump(jobRes.error);
-        jobRes.error.dispose();
-        const message =
-          typeof dumped === "object" && dumped !== null && "message" in dumped
-            ? String((dumped as { message: unknown }).message)
-            : String(dumped);
+        const message = this.takeErrorMessage(jobRes.error);
         if (this.interrupted || message === "interrupted") {
           this.interrupted = true;
           throw new Error(INTERRUPT_ERROR_MESSAGE);
@@ -417,11 +490,19 @@ export class SmushVm {
     this.deadlineMs = Number.POSITIVE_INFINITY;
     for (const entry of this.timers.values()) {
       clearTimeout(entry.timerId);
-      entry.fnHandle.dispose();
-      for (const h of entry.argHandles) h.dispose();
+      this.disposeHandles(entry.fnHandle, entry.argHandles);
     }
     this.timers.clear();
-    this.rt.removeInterruptHandler();
+    if (this.inFlight) {
+      this.disposeHandles(this.inFlight.fnHandle, this.inFlight.argHandles);
+      this.inFlight = null;
+    }
+    try {
+      this.rt.removeInterruptHandler();
+    } catch {
+      // The wasm instance is already dead; nothing left to unregister.
+    }
+    // Every handle that can still reference a live JSValue is freed above, before the runtime.
     this.ctx.dispose();
     this.rt.dispose();
   }
@@ -452,8 +533,14 @@ export async function evalInIsolatedContext(
   try {
     const res = ctx.evalCode(code, "debug-eval.js", { type: "global", strict: false });
     if (res.error) {
-      const dumped = ctx.dump(res.error);
-      res.error.dispose();
+      // Always free the handle before the `finally` frees the runtime (QJS-PV-02): the
+      // assert-enabled preview wasm aborts the whole instance on a live handle in JS_FreeRuntime.
+      let dumped: unknown;
+      try {
+        dumped = ctx.dump(res.error);
+      } finally {
+        res.error.dispose();
+      }
       if (interrupted) {
         return { ok: false, error: INTERRUPT_ERROR_MESSAGE };
       }
