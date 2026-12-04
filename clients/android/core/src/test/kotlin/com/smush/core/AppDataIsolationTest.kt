@@ -7,6 +7,7 @@ import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
 import java.util.Base64
+import java.util.Comparator
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
@@ -18,6 +19,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -133,6 +135,18 @@ class AppDataIsolationTest {
     private fun JsonObject.code(): String? = this["error"]?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull
 
     private fun json(value: String): String = Json.encodeToString(JsonElement.serializer(), JsonPrimitive(value))
+
+    /**
+     * Deletes the temp dir every test was handed. Deleted without following symbolic links
+     * (`java.nio.file.Files.walk` default), because the symlink-quarantine test leaves a quarantined
+     * symlink inside `root` pointing at a directory inside `root` as well.
+     */
+    @After fun deleteTempRoot() {
+        if (!Files.exists(root)) return
+        Files.walk(root).use { paths ->
+            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
 
     @Test fun perInstallDataIsIsolatedAndSurvivesAHostRestart() {
         val storeA = FileStore(root, appA)

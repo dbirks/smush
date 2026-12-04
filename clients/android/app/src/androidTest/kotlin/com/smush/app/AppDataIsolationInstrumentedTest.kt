@@ -8,11 +8,18 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.smush.core.DeviceConfig
+import com.smush.core.ReleaseCache
+import com.smush.core.ReleaseVerifier
+import com.smush.core.SignedRelease
 import com.smush.core.StorageOp
 import com.smush.quickjs.QuickJsEngine
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.Signature
+import java.util.Base64
+import java.util.Comparator
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -20,6 +27,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -35,7 +43,10 @@ import org.junit.runner.RunWith
  * per-install file directory, never see each other's bytes — neither across a host restart (fresh
  * `AppStorage`/cache over the same files) nor across an Activity relaunch — and a guest running in the
  * production QuickJS engine behind the production bridge cannot name a path or a key that reaches the
- * other install.
+ * other install, not even through a real symlink planted on disk in app A's directory and pointing into
+ * app B's. The release layout itself is proven over the production `ReleaseCache` in
+ * [releaseCacheRefusesAndQuarantinesASymlinkedForeignRelease], the instrumented mirror of the JVM
+ * `AppDataIsolationTest.releaseFilesStayScopedToTheirInstallAcrossRestartAndSymlink`.
  *
  * The installs are the signed fixtures the launcher tests already use ([InstalledFixture]), so the
  * layout under test (`databases/smush-<sha256(appId)>.db`, `files/releases/<sha256(appId)>/`) is the one
@@ -52,6 +63,8 @@ class AppDataIsolationInstrumentedTest {
     private lateinit var fixture: InstalledFixture
     private val context: Context get() = fixture.context
     private val filesDir: Path get() = context.filesDir.toPath()
+    /** The symlink [guestCannotReachAnotherInstallsDataThroughTheBridge] plants; removed in [tearDown]. */
+    private var plantedSymlink: Path? = null
 
     @Before fun setUp() {
         fixture = InstalledFixture()
@@ -67,6 +80,9 @@ class AppDataIsolationInstrumentedTest {
     }
 
     @After fun tearDown() {
+        // Delete the planted link itself (never through it) before anything deletes the release dirs.
+        plantedSymlink?.let { link -> runCatching { Files.deleteIfExists(link) } }
+        plantedSymlink = null
         for (id in listOf(APP_A, APP_B)) {
             runCatching { context.deleteDatabase(storeName(id)) }
             runCatching { Files.deleteIfExists(AppConfigCache.pathFor(filesDir, id)) }
@@ -121,9 +137,9 @@ class AppDataIsolationInstrumentedTest {
         val configA = AppConfigCache.pathFor(filesDir, APP_A)
         val configB = AppConfigCache.pathFor(filesDir, APP_B)
         assertNotEquals("two installs must not share a config file", configA.toString(), configB.toString())
-        assertTrue(Files.readString(configA).contains(MARK_A))
-        assertFalse("app A's config file must not hold app B's value", Files.readString(configA).contains(MARK_B))
-        assertFalse("app B's config file must not hold app A's value", Files.readString(configB).contains(MARK_A))
+        assertTrue(String(Files.readAllBytes(configA)).contains(MARK_A))
+        assertFalse("app A's config file must not hold app B's value", String(Files.readAllBytes(configA)).contains(MARK_B))
+        assertFalse("app B's config file must not hold app A's value", String(Files.readAllBytes(configB)).contains(MARK_A))
         assertEquals(DeviceConfig.EMPTY_RESULT, AppConfigCache.read(filesDir, APP_C))
 
         // Activity relaunch: the launcher still knows both installs and both datasets are intact.
@@ -152,6 +168,13 @@ class AppDataIsolationInstrumentedTest {
         }
         assertTrue(AppConfigCache.write(filesDir, APP_A, configWith(MARK_A)))
         assertTrue(AppConfigCache.write(filesDir, APP_B, configWith(MARK_B)))
+        // Give the `symlink-name` probe a real symlink to face, planted in app A's release directory and
+        // pointing into app B's, so its refusal comes from isolation and not from an empty directory
+        // where there was nothing to follow.
+        val dirB = AppConfigCache.releaseDir(filesDir, APP_B)
+        val link = AppConfigCache.releaseDir(filesDir, APP_A).resolve("link-to-b")
+        plantedSymlink = link
+        Files.createSymbolicLink(link, dirB)
         val bHash = sha256Hex(APP_B)
         val bStore = storeName(APP_B)
 
@@ -215,6 +238,80 @@ class AppDataIsolationInstrumentedTest {
         }
         assertTrue("app B's database file still holds app B's own value",
             context.getDatabasePath(bStore).readBytes().decodeLatin1().contains(MARK_B))
+        // The planted symlink is exactly as it was planted: refused without being followed, removed or replaced.
+        assertTrue("the planted symlink must still be a symlink", Files.isSymbolicLink(link))
+        assertEquals("the planted symlink must still point at app B's directory", dirB, Files.readSymbolicLink(link))
+        Files.delete(link)
+        plantedSymlink = null
+    }
+
+    /**
+     * AC-09 on the install file layout, over the production `ReleaseCache`: the instrumented mirror of
+     * the JVM `AppDataIsolationTest.releaseFilesStayScopedToTheirInstallAcrossRestartAndSymlink`. App B
+     * can neither stage app A's release into its own cache nor be served it through a symlink planted in
+     * app B's directory and pointing into app A's; the refusal quarantines the link, leaves app A's bytes
+     * untouched, leaves app B's cache usable for app B's own release, and app A's bundle still serves
+     * after a restart. Ed25519 key generation needs API 33; this class runs on the API 35 CI emulator.
+     */
+    @Test fun releaseCacheRefusesAndQuarantinesASymlinkedForeignRelease() {
+        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val verifier = ReleaseVerifier(mapOf("key" to pair.public.encoded.takeLast(32).toByteArray()))
+        fun hash(bytes: ByteArray) = "sha256:" + MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        fun release(uuid: String, bundle: ByteArray): SignedRelease {
+            val manifest = """{"schemaVersion":1,"appId":"$uuid","appUuid":"$uuid","generation":1,"runtimeRange":"*",""" +
+                """"sdkVersion":"1.0.0","uiProtocolVersion":1,"targets":["android"],"entryKind":"script",""" +
+                """"entryObject":"${hash(bundle)}","entryBytes":${bundle.size},"assets":[],"requestedCapabilities":[],""" +
+                """"storageSchemaVersion":0,"createdAt":"2026-01-01T00:00:00Z"}"""
+            val signer = Signature.getInstance("Ed25519")
+            signer.initSign(pair.private)
+            signer.update(manifest.toByteArray())
+            return SignedRelease(manifest, Base64.getEncoder().encodeToString(signer.sign()), "key", "Ed25519")
+        }
+        val bundleA = "APP-A-BUNDLE-INSTRUMENTED-6b2b".toByteArray()
+        val bundleB = "APP-B-BUNDLE-INSTRUMENTED-c1a9".toByteArray()
+        // Scratch copy of the host layout (`releases/<sha256(appId)>/`) so the fixture installs the
+        // launcher reads stay out of it; the cache, verifier and layout under test are production.
+        val testRoot = filesDir.resolve("isolation-release-cache-test")
+        val rootA = testRoot.resolve("releases").resolve(sha256Hex(APP_A))
+        val rootB = testRoot.resolve("releases").resolve(sha256Hex(APP_B))
+        assertNotEquals("two installs must not share a release directory", rootA, rootB)
+        try {
+            val cacheA = ReleaseCache(rootA, verifier, appId = APP_A)
+            cacheA.stage(release(APP_A, bundleA), bundleA)
+            val bundleAPath = cacheA.beginBoot()
+            cacheA.ready(1, "App A")
+            assertArrayEquals(bundleA, Files.readAllBytes(bundleAPath))
+            val releaseId = bundleAPath.parent.fileName.toString()
+
+            // (a) App B cannot install app A's release into its own cache.
+            val cacheB = ReleaseCache(rootB, verifier, appId = APP_B)
+            cacheB.stage(release(APP_A, bundleA), bundleA)
+            assertTrue("app B's cache must refuse app A's release at boot", runCatching { cacheB.beginBoot() }.isFailure)
+            rootB.resolve(releaseId).toFile().deleteRecursively()
+
+            // (b) Nor through a symlink planted in app B's own directory: the foreign release directory
+            // is refused by the app-id binding and quarantined, and app A's files are left alone.
+            Files.createSymbolicLink(rootB.resolve(releaseId), bundleAPath.parent)
+            Files.write(rootB.resolve("journal.json"), """{"current":"$releaseId","sequence":1,"appId":"$APP_B","name":"App B"}""".toByteArray())
+            assertNull("app B must not be served app A's bundle through a symlink", ReleaseCache(rootB, verifier, appId = APP_B).current())
+            assertTrue("the refused symlink must have been quarantined, not followed", Files.notExists(rootB.resolve(releaseId)))
+            assertFalse("app B's journal may not keep the foreign pointer", String(Files.readAllBytes(rootB.resolve("journal.json"))).contains(releaseId))
+            assertArrayEquals("app A's bytes must be untouched by app B's refusal", bundleA, Files.readAllBytes(bundleAPath))
+
+            // (c) App B's cache still works for app B's own release, and app A's files survive a restart.
+            cacheB.stage(release(APP_B, bundleB), bundleB)
+            val bundleBPath = cacheB.beginBoot()
+            cacheB.ready(2, "App B")
+            assertArrayEquals(bundleB, Files.readAllBytes(bundleBPath))
+            val restartedA = ReleaseCache(rootA, verifier, appId = APP_A).recover()
+            assertArrayEquals("app A's own bundle survives a restart", bundleA,
+                restartedA?.let { Files.readAllBytes(it) })
+        } finally {
+            // Delete without following the quarantined symlink `current()` left inside rootB.
+            Files.walk(testRoot).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
     }
 
     /** One guest bridge request as the guest saw it answered. */
