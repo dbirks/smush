@@ -70,6 +70,59 @@ describe("bridge fixtures", () => {
     expect(result.ok, firstError(result)).toBe(true);
   });
 
+  it("request-db-insert.json is a valid bridge request", () => {
+    const request = load("bridge", "request-db-insert.json") as { method: string; args: Record<string, unknown> };
+    expect(request.method).toBe("db.insert");
+    expect(request.args["collection"]).toBe("ideas");
+    const result = validateBridgeRequest(request);
+    expect(result.ok, firstError(result)).toBe(true);
+  });
+
+  it("response-db-insert.json answers request-db-insert.json", () => {
+    const request = load("bridge", "request-db-insert.json") as { requestId: string };
+    const response = load("bridge", "response-db-insert.json") as { requestId: string; ok: boolean; result: Record<string, unknown> };
+    expect(response.requestId).toBe(request.requestId);
+    expect(response.ok).toBe(true);
+    expect(response.result).toEqual({ id: "i0001", created: true });
+    const result = validateBridgeResponse(response);
+    expect(result.ok, firstError(result)).toBe(true);
+  });
+
+  it("request-db-query.json is a valid bridge request", () => {
+    const request = load("bridge", "request-db-query.json") as { method: string };
+    expect(request.method).toBe("db.query");
+    const result = validateBridgeRequest(request);
+    expect(result.ok, firstError(result)).toBe(true);
+  });
+
+  it("response-db-query.json answers request-db-query.json", () => {
+    const request = load("bridge", "request-db-query.json") as { requestId: string };
+    const response = load("bridge", "response-db-query.json") as {
+      requestId: string;
+      ok: boolean;
+      result: { records: unknown[]; truncated: boolean };
+    };
+    expect(response.requestId).toBe(request.requestId);
+    expect(response.ok).toBe(true);
+    expect(response.result.records).toHaveLength(1);
+    expect(response.result.truncated).toBe(false);
+    const result = validateBridgeResponse(response);
+    expect(result.ok, firstError(result)).toBe(true);
+  });
+
+  it("response-error-denied-db.json is a DENIED response for the storage.db grant", () => {
+    const response = load("bridge", "response-error-denied-db.json") as {
+      ok: boolean;
+      error: { code: string; message: string; details?: Record<string, unknown> };
+    };
+    expect(response.ok).toBe(false);
+    expect(response.error.code).toBe("DENIED");
+    expect(response.error.message).toContain("storage.db");
+    expect(response.error.details?.["method"]).toBe("db.insert");
+    const result = validateBridgeResponse(response);
+    expect(result.ok, firstError(result)).toBe(true);
+  });
+
   it("event-press.json is a valid ui.event payload", () => {
     const result = validateEvent(load("bridge", "event-press.json"));
     expect(result.ok, firstError(result)).toBe(true);

@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "requestId": "r3002",
+  "ok": true,
+  "result": {
+    "records": [
+      {
+        "id": "i0001",
+        "text": "idea: bridge retry",
+        "status": "captured",
+        "capturedAt": "2026-02-04T09:00:00Z"
+      }
+    ],
+    "truncated": false
+  }
+}

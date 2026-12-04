@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "requestId": "r3003",
+  "ok": false,
+  "error": {
+    "code": "DENIED",
+    "message": "grant storage.db is not granted to this app",
+    "retryable": false,
+    "details": {
+      "method": "db.insert",
+      "grant": "storage.db"
+    }
+  }
+}
