@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "requestId": "r4002",
+  "method": "outbox.enqueue",
+  "methodVersion": 1,
+  "args": {
+    "operation": "backend.request",
+    "payload": {
+      "path": "/v1/entries"
+    },
+    "idempotencyKey": "tiny"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "requestId": "r4011",
+  "ok": true,
+  "result": {
+    "items": [
+      {
+        "id": "3f2a1b6c-0d0e-4a5b-8c9d-00000000e001",
+        "operation": "backend.request",
+        "status": "queued_local",
+        "attempts": 0,
+        "target": "backend",
+        "capturedAt": "2026-02-04T09:00:00Z"
+      },
+      {
+        "id": "3f2a1b6c-0d0e-4a5b-8c9d-00000000e002",
+        "operation": "jobs.submit",
+        "status": "delivered",
+        "attempts": 1,
+        "capturedAt": "2026-02-04T08:50:00Z"
+      }
+    ],
+    "pending": 1
+  }
+}

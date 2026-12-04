@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "requestId": "r4032",
+  "ok": false,
+  "error": {
+    "code": "INVALID_ARGUMENT",
+    "message": "outbox.retry: id must be a lowercase UUID",
+    "retryable": false,
+    "details": {
+      "method": "outbox.retry",
+      "field": "id"
+    }
+  }
+}

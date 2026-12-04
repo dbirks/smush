@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r4012",
+  "method": "outbox.status",
+  "methodVersion": 1,
+  "args": {
+    "id": "not-a-uuid"
+  }
+}

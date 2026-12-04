@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r4022",
+  "method": "outbox.cancel",
+  "methodVersion": 1,
+  "args": {
+    "id": "not-a-uuid"
+  }
+}

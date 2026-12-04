@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r4032",
+  "method": "outbox.retry",
+  "methodVersion": 1,
+  "args": {
+    "id": "not-a-uuid"
+  }
+}

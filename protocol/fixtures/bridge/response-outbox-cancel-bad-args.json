@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "requestId": "r4022",
+  "ok": false,
+  "error": {
+    "code": "INVALID_ARGUMENT",
+    "message": "outbox.cancel: id must be a lowercase UUID",
+    "retryable": false,
+    "details": {
+      "method": "outbox.cancel",
+      "field": "id"
+    }
+  }
+}

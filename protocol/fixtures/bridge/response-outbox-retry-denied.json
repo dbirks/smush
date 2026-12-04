@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "requestId": "r4033",
+  "ok": false,
+  "error": {
+    "code": "DENIED",
+    "message": "grant outbox is not granted to this app",
+    "retryable": false,
+    "details": {
+      "method": "outbox.retry",
+      "grant": "outbox"
+    }
+  }
+}

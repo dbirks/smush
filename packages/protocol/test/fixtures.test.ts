@@ -3,7 +3,16 @@
 
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { LIMITS, validateBridgeRequest, validateBridgeResponse, validateEvent, validateTree } from "../src/index.js";
+import {
+  LIMITS,
+  validateBridgeRequest,
+  validateBridgeResponse,
+  validateEvent,
+  validateTree,
+  validateWithSchema,
+  type SchemaMap,
+  type ValidationResult,
+} from "../src/index.js";
 
 const FIXTURES = new URL("../../../protocol/fixtures/", import.meta.url);
 
@@ -134,4 +143,120 @@ describe("bridge fixtures", () => {
       expect(text.length).toBeLessThanOrEqual(LIMITS.maxMessageBytes);
     }
   });
+});
+
+interface RegistryMethod {
+  id: string;
+  version: number;
+  grant: string;
+  input: Record<string, unknown>;
+  output: Record<string, unknown>;
+  errors: string[];
+}
+
+interface BridgeRequestFixture {
+  v: number;
+  requestId: string;
+  method: string;
+  methodVersion: number;
+  args: Record<string, unknown>;
+}
+
+interface BridgeResponseFixture {
+  v: number;
+  requestId: string;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  error?: { code: string; message: string; retryable: boolean; details?: Record<string, unknown> };
+}
+
+function listErrors(result: ValidationResult): string[] {
+  return result.ok === true ? [] : result.errors.map((e) => `${e.path}: ${e.message}`);
+}
+
+// outbox.* goldens (J-02): the wire envelope for the offline intent queue. Shapes come
+// strictly from protocol/capabilities/outbox.json; success results are also checked
+// against the registry output schema, so a host cannot drift and stay green.
+const OUTBOX_REGISTRY = JSON.parse(
+  readFileSync(new URL("../../../protocol/capabilities/outbox.json", import.meta.url), "utf8"),
+) as { methods: RegistryMethod[] };
+const OUTBOX_BY_ID = new Map(OUTBOX_REGISTRY.methods.map((method) => [method.id, method]));
+const OUTBOX_VECTORS = [
+  "outbox.enqueue",
+  "outbox.status",
+  "outbox.retry",
+  "outbox.cancel",
+].flatMap((id) => [id, `${id}#bad-args`, `${id}#denied`]);
+
+describe("outbox bridge fixtures", () => {
+  const requests = filesIn("bridge")
+    .filter((name) => name.startsWith("request-outbox-"))
+    .sort();
+
+  it("has one success, one bad-args and one denied vector per outbox method", () => {
+    const names = requests.map((name) =>
+      `outbox.${name.slice("request-outbox-".length, -".json".length)}`.replace(/-(bad-args|denied)$/, "#$1"),
+    );
+    expect([...names].sort()).toEqual([...OUTBOX_VECTORS].sort());
+  });
+
+  for (const requestFile of requests) {
+    const suffix = requestFile.slice("request-".length, -".json".length);
+    const request = load("bridge", requestFile) as BridgeRequestFixture;
+    const method = OUTBOX_BY_ID.get(request.method);
+    const badArgs = suffix.endsWith("-bad-args");
+    const denied = suffix.endsWith("-denied");
+    const response = load("bridge", `response-${suffix}.json`) as BridgeResponseFixture;
+
+    it(`${requestFile} is a valid request whose args ${badArgs ? "violate" : "match"} the ${request.method} input schema`, () => {
+      expect(method, request.method).toBeDefined();
+      if (method === undefined) return;
+      expect(request.v).toBe(1);
+      expect(request.methodVersion).toBe(method.version);
+      const envelope = validateBridgeRequest(request);
+      expect(envelope.ok, listErrors(envelope).join("; ")).toBe(true);
+      // The registry input schema carries its own $defs, so it is its own root document.
+      const args = validateWithSchema(request.args, method.input, method.input, {} as SchemaMap, "$.args").map(
+        (e) => `${e.path}: ${e.message}`,
+      );
+      if (badArgs) {
+        // The one argument the vector gets wrong is the one the response names.
+        const field = String(response.error?.details?.["field"]);
+        expect(field).not.toBe("undefined");
+        expect(args.join("; "), request.method).toContain(`$.args.${field}`);
+      } else {
+        expect(args).toEqual([]);
+      }
+    });
+
+    it(`response-${suffix}.json answers ${requestFile} within the ${request.method} contract`, () => {
+      expect(method, request.method).toBeDefined();
+      if (method === undefined) return;
+      expect(response.requestId).toBe(request.requestId);
+      const envelope = validateBridgeResponse(response);
+      expect(envelope.ok, listErrors(envelope).join("; ")).toBe(true);
+
+      if (denied) {
+        expect(response.ok).toBe(false);
+        expect(response.error?.code).toBe("DENIED");
+        expect(response.error?.message).toContain(method.grant);
+        expect(response.error?.details?.["method"]).toBe(method.id);
+        expect(response.error?.details?.["grant"]).toBe(method.grant);
+        expect(response.error?.retryable).toBe(false);
+        expect(method.errors).toContain("DENIED");
+      } else if (badArgs) {
+        expect(response.ok).toBe(false);
+        expect(response.error?.code).toBe("INVALID_ARGUMENT");
+        expect(response.error?.details?.["method"]).toBe(method.id);
+        expect(method.errors).toContain("INVALID_ARGUMENT");
+      } else {
+        expect(response.ok).toBe(true);
+        const result = validateWithSchema(response.result, method.output, method.output, {} as SchemaMap, "$.result").map(
+          (e) => `${e.path}: ${e.message}`,
+        );
+        expect(result).toEqual([]);
+        expect(method.errors).toEqual(expect.arrayContaining(["DENIED", "INVALID_ARGUMENT"]));
+      }
+    });
+  }
 });

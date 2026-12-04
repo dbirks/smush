@@ -1,0 +1,7 @@
+{
+  "v": 1,
+  "requestId": "r4011",
+  "method": "outbox.status",
+  "methodVersion": 1,
+  "args": {}
+}
