@@ -21,6 +21,7 @@ import (
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
+	"github.com/dbirks/smush/internal/web"
 )
 
 type syncBuffer struct {
@@ -276,15 +277,35 @@ func TestServerLifecycleInfoAndRestartPreservesID(t *testing.T) {
 		t.Fatalf("preview /.keep status = %d, want 404", resp.StatusCode)
 	}
 
-	// Console SPA placeholder check
+	// Console SPA fallback: an unknown non-API GET must serve the console shell, not a JSON 404.
+	// Whether the shell is the built console or the "assets not built" placeholder depends on the
+	// gitignored internal/web/dist content that go:embed picked up, so branch on the same predicate
+	// the handler uses (web.HasDistAssets) and assert the right class in both states.
 	resp, err = http.Get(adminURL + "/apps/some-id")
 	if err != nil {
 		t.Fatal(err)
 	}
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), `<div id="root">`) || !strings.Contains(string(bodyBytes), "Console assets not built") {
-		t.Fatalf("unexpected console fallback response (%d): %s", resp.StatusCode, string(bodyBytes))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("console fallback status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("console fallback content-type = %q, want text/html", ct)
+	}
+	consoleBody := string(bodyBytes)
+	if !strings.Contains(consoleBody, `<div id="root">`) {
+		t.Fatalf("console fallback must serve the SPA shell mount point, got (%d):\n%s", resp.StatusCode, consoleBody)
+	}
+	if web.HasDistAssets() {
+		if !strings.Contains(consoleBody, "/assets/") {
+			t.Fatalf("console fallback with built assets must serve the built shell referencing /assets/, got:\n%s", consoleBody)
+		}
+		if strings.Contains(consoleBody, "Console assets not built") {
+			t.Fatalf("console fallback served the placeholder although built assets are embedded:\n%s", consoleBody)
+		}
+	} else if !strings.Contains(consoleBody, "Console assets not built") {
+		t.Fatalf("console fallback must serve the not-built placeholder when no assets are embedded, got:\n%s", consoleBody)
 	}
 
 	// Unknown /api/v1 path -> 404 NOT_FOUND JSON
