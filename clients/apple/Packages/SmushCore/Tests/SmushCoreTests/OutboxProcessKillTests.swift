@@ -123,8 +123,9 @@ final class OutboxProcessKillTests: XCTestCase {
                 accessToken: device.accessToken, deviceKey: deviceKey, apiClient: env.client)
             let jobs = try await env.jobs()
             guard jobs.items.count == baseline + 1 else { throw NSError(domain: "KillJobCount", code: jobs.items.count) }
-            try Data("ready".utf8).write(to: dir.appendingPathComponent("killed.marker"), options: .atomic)
-            kill(getpid(), SIGKILL)
+            // The workflow kills this exact test host while the outbox is still flushing.
+            try Data("\(getpid())".utf8).write(to: dir.appendingPathComponent("killed.marker"), options: .atomic)
+            sleep(120)
             throw NSError(domain: "KillFailed", code: 1)
         }
         XCTFail("Expected SIGKILL")

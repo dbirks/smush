@@ -279,7 +279,8 @@ jobs:
           set -euo pipefail
           for target in phone watch; do
             kill_dir="$(mktemp -d /tmp/smush-kill-${target}.XXXXXX)"
-            trap 'rm -rf "$kill_dir"' EXIT
+            build_pid=""
+            trap 'if [ -n "$build_pid" ]; then kill "$build_pid" 2>/dev/null || true; wait "$build_pid" 2>/dev/null || true; fi; rm -rf "$kill_dir"' EXIT
             export TEST_RUNNER_SMUSH_PROCESS_KILL_DIR="$kill_dir"
             if [ "$target" = phone ]; then
               args=(-project Smush.xcodeproj -scheme SmushPhone
@@ -290,16 +291,44 @@ jobs:
                 CODE_SIGNING_ALLOWED=NO)
               cd Packages/SmushCore
             fi
-            if TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
+            phase1="$kill_dir/phase1.xcresult"
+            phase2="$kill_dir/phase2.xcresult"
+            TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
               -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase1EnqueueSendThenDie \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600; then
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+              -resultBundlePath "$phase1" > "$kill_dir/phase1.log" 2>&1 &
+            build_pid=$!
+            for _ in $(seq 1 600); do
+              [ -s "$kill_dir/killed.marker" ] && break
+              kill -0 "$build_pid" 2>/dev/null || break
+              sleep 1
+            done
+            test -s "$kill_dir/killed.marker" || { cat "$kill_dir/phase1.log"; echo "Phase 1 did not reach the kill handshake" >&2; exit 1; }
+            host_pid="$(cat "$kill_dir/killed.marker")"
+            case "$host_pid" in ''|*[!0-9]*|0|1) echo "Invalid test host PID" >&2; exit 1;; esac
+            kill -9 "$host_pid" || { echo "Could not SIGKILL test host $host_pid" >&2; exit 1; }
+            if wait "$build_pid"; then
               echo "Phase 1 unexpectedly succeeded" >&2
+              build_pid=""
               exit 1
             fi
-            test -s "$kill_dir/killed.marker" || { echo "Phase 1 did not reach SIGKILL" >&2; exit 1; }
+            build_pid=""
+            cat "$kill_dir/phase1.log"
+            grep -Eiq 'Restarting after unexpected exit, crash, or test timeout|terminated (by|with|due to) signal 9' "$kill_dir/phase1.log" || { echo "Phase 1 did not report a test host crash" >&2; exit 1; }
+            if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.log"; then
+              echo "Phase 1 reached its post-kill failure" >&2; exit 1
+            fi
+            xcrun xcresulttool get test-results tests --path "$phase1" > "$kill_dir/phase1.json"
+            jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase1EnqueueSendThenDie")))] | length == 1 and .[0].result == "Failed"' "$kill_dir/phase1.json" >/dev/null || { echo "Phase 1 test was not recorded as failed" >&2; exit 1; }
+            if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.json"; then
+              echo "Phase 1 result contains its post-kill failure" >&2; exit 1
+            fi
             TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=2 xcodebuild test "${args[@]}" \
               -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase2RecoverAfterKill \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+              -resultBundlePath "$phase2"
+            xcrun xcresulttool get test-results tests --path "$phase2" > "$kill_dir/phase2.json"
+            jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase2RecoverAfterKill")))] | length == 1 and .[0].result == "Passed" and ([.[0] | .. | objects | select(.nodeType? == "Repetition")] | length <= 1) and ([.[0] | .. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run") | select(.result? != "Passed")] | length == 0)' "$kill_dir/phase2.json" >/dev/null || { echo "Phase 2 recovery test did not run exactly once and pass" >&2; exit 1; }
             if [ "$target" = watch ]; then cd "$GITHUB_WORKSPACE/clients/apple"; fi
             rm -rf "$kill_dir"
             trap - EXIT
