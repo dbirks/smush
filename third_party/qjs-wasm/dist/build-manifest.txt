@@ -6,4 +6,4 @@ cmake version 3.31.6
 ninja 1.13.2
 clang version 21.1.4-wasi-sdk (https://github.com/llvm/llvm-project 222fc11f2b8f25f6a0f4976272ef1bb7bf49521d)
 wasm-opt version 133 (version_133)
-95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753  qjs.wasm
+1504d309cb472ea0c3f99a9ef12865b7537d85b4afc920a864fef14db44fc426  qjs.wasm

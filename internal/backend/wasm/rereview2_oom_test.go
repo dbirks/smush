@@ -2,10 +2,8 @@ package wasm
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -596,18 +594,12 @@ func TestRereview2OpenFindings(t *testing.T) {
 		"/custom-promise-try-spin",
 	} {
 		t.Run("sw20/invoke"+path, func(t *testing.T) {
-			if fmt.Sprintf("%x", sha256.Sum256(QuickJSWasmBytes())) == "95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753" {
-				t.Skip("needs engine patch 04 (rebuilt qjs.wasm)")
-			}
 			_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: path})
 			assertProblemCode(t, err, httpx.CodeInternal, false, "sandbox out of memory")
 		})
 	}
 	for _, jt := range []string{"consoleLogSwallowSpin", "reflectDefineTypedArraySpin", "iteratorCloseSpin"} {
 		t.Run("sw20/job/"+jt, func(t *testing.T) {
-			if fmt.Sprintf("%x", sha256.Sum256(QuickJSWasmBytes())) == "95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753" {
-				t.Skip("needs engine patch 04 (rebuilt qjs.wasm)")
-			}
 			_, err := d.InvokeJob(context.Background(), bctx, backend.JobRequest{
 				ID: "j1", Type: jt, Attempt: 1, Payload: json.RawMessage(`{}`),
 			})
@@ -642,17 +634,17 @@ func TestRereview2OpenFindings(t *testing.T) {
 		}
 	})
 
-	// QJS-SW-22 (Low): Handle.String() -> Context.Exception() -> TakeOutOfMemory() clears rt->smush_out_of_memory in C
-	// while latching c.outOfMemory in Go; if OOM occurs inside host strArg(), try/catch catches the resulting Error
-	// and can burn the full wall-time budget (overall Invoke still ends as OOM thanks to Go latch).
+	// QJS-SW-22 (Low), fixed: Smush_TakeOutOfMemory no longer clears the C flag (engine patch 01 as amended; guest
+	// runtimes are single-use), so an OOM inside host strArg() stays uncatchable (patch 03) and the guest cannot
+	// catch it and spin. The run must end as OOM well inside the wall budget.
 	for _, path := range []string{"/host-log-strarg-catch-spin", "/host-dbset-strarg-catch-spin"} {
 		t.Run("sw22"+path, func(t *testing.T) {
 			start := time.Now()
 			_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: path})
 			elapsed := time.Since(start)
 			assertProblemCode(t, err, httpx.CodeInternal, false, "sandbox out of memory")
-			if elapsed < wall/2 {
-				t.Fatalf("expected catch-spin to burn wall budget (%v), elapsed=%v", wall, elapsed)
+			if elapsed >= wall/2 {
+				t.Fatalf("OOM inside strArg was caught and spun: elapsed=%v of a %v wall budget", elapsed, wall)
 			}
 		})
 	}

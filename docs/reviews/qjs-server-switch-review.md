@@ -204,3 +204,21 @@ Re-reviewed against `HEAD` (`4f3d7a9`, commits `923d22e`, `e57a503`, `4f3d7a9`) 
 Patch 04 adds OOM guards to the six synchronous engine paths in QJS-SW-20. It has been checked against the pinned v0.18.0 source after patches 01–03 and syntax-checked in the pinned amalgamation; the server WASM has not been rebuilt or runtime-tested with patch 04. The SW-20 engine regression assertions skip specifically for the currently embedded SHA-256 `95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753`.
 
 The Go defence for QJS-SW-20 remains open: the embedded module can spin in a WASM call without invoking a host function, and wazero closes it at the deadline before Go can call `Smush_TakeOutOfMemory`. That export clears the flag, and the current ABI exposes neither a non-clearing read nor an OOM-aware interrupt callback. QJS-SW-22 likewise remains open: `Context.Exception` uses the context latch, but `Smush_TakeOutOfMemory` clears the engine flag before the guest unwinds. Its existing timing probes still document the unfixed behavior. QJS-SW-21's host read checks were committed separately.
+
+## Engine rebuild with patches 01–04 (orchestrator)
+
+Codex stopped twice with SW-20 and SW-22 open: no non-clearing read of the C flag existed, and the only read cleared
+it. The orchestrator amended patch 01 so that `Smush_TakeOutOfMemory` reads the flag and never clears it. Smush
+guest runtimes are single-use, so the flag never needs resetting. Patch 02's context was updated to match.
+Patches 01–04 were checked to apply with `git apply --check` on quickjs-ng `d7215b0` and the result passes
+`cc -fsyntax-only`.
+
+qjs-wasm-build run 47437193475 rebuilt the engine: double build, SHA-256
+`1504d309cb472ea0c3f99a9ef12865b7537d85b4afc920a864fef14db44fc426`, ABI OK with 127 entries. It is vendored. Results:
+
+- The SW-20 probes no longer skip and all end as non-retryable OOM: seven Invoke paths and three InvokeJob paths.
+- The SW-22 probe is inverted. It now requires the run to end as OOM well inside the wall budget; it finishes in
+  about 30 ms where it used to spin for 5 s.
+- `go test -race ./internal/backend/...` passes and `make test-engine` reports 17/17.
+
+SW-20, SW-21 and SW-22 are closed.

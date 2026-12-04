@@ -36,7 +36,7 @@ embeds a copy of the pinned module and verifies its SHA-256 at process init.
 
 The workflow builds twice at the same work path and compares bytes; CMake and
 Ninja versions are recorded but depend on the runner image. Run 47411753451
-produced identical wasm and manifests before its ABI check failed. The vendored artifact comes from run 47430179380 (engine patches 02 and 03; the first adopted build was run 47422370594). See `docs/research/qjs-optionA-feasibility.md` and
+produced identical wasm and manifests before its ABI check failed. The vendored artifact comes from run 47437193475 (engine patches 02-04, flag never cleared; the first adopted build was run 47422370594). See `docs/research/qjs-optionA-feasibility.md` and
 `docs/research/qjs-server-ci-build.md` for the remaining risks.
 
 fastschema/qjs is MIT licensed, copyright (c) 2025 Nguyen Ngoc Phuong and
@@ -45,12 +45,13 @@ the QuickJS-NG Unicode-3.0 notice is in the repository's `NOTICE`.
 
 Engine patches, applied in order by `build.sh` from `engine-patches/`:
 
-- `01-oom-flag.patch` adds a sticky runtime OOM flag, set only in `JS_ThrowOutOfMemory` (even when allocating its
-  exception fails) and cleared only by the exported `Smush_TakeOutOfMemory`.
+- `01-oom-flag.patch` adds a runtime OOM flag, set in `JS_ThrowOutOfMemory` (even when allocating its exception
+  fails) and never cleared; the exported `Smush_TakeOutOfMemory` only reads it (a guest runtime is single-use).
 - `02-await-abort-on-oom.patch` makes the libc job pumps (`js_std_loop`, the pending-job drain and `js_std_await`)
   stop as soon as the flag is set.
 - `03-oom-uncatchable.patch` makes the flag uncatchable in the interpreter, async-function resume and promise
   reaction jobs.
+- `04-oom-sync-callbacks.patch` stops six synchronous C callback paths from running guest code after OOM.
 
-The vendored artifact (run 47430179380, SHA-256 `95a02d92…`) carries all three patches. The Go binding latches the
+The vendored artifact (run 47437193475, SHA-256 `1504d309…`) carries all four patches. The Go binding latches the
 flag for the guest's lifetime (`docs/reviews/qjs-server-switch-review.md`).
