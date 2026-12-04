@@ -1,64 +1,206 @@
 # Smush Release Checklist (Local / Private Only — P-18)
 
 > [!WARNING]
-> **Release classification: prototype, not production-ready.** Spec M9 requires physical watch evidence or this classification. Physical watchOS, iOS and Android tests and signing remain owner-run and unchecked. Open Critical/High trust-boundary findings also block release under SEC-04. No external publication without separate authorization (P-18).
+> **Release classification: prototype, not production-ready.** Spec M9 requires physical watch evidence or this
+> classification. Physical watchOS, iOS and Android tests and signing remain owner-run and unchecked. Open
+> Critical/High trust-boundary findings also block release under SEC-04. Nothing in this file publishes anything:
+> no package registry, no container registry, no GitHub Release, no App Store / Play submission and no public
+> disclosure happens without separate authorization (P-18). CI and these steps only build, test, sign locally and
+> install onto the owner's own devices.
+
+Every command, Makefile target, script path, CLI subcommand and flag below was checked against the tree at
+`543704d`: Makefile targets from the `Makefile`, script paths on disk, CLI subcommands and flags from
+`go run ./cmd/smush <cmd> --help`, workflow job names, action pins and permissions from the files under
+`.github/workflows/`, and ADR references from `docs/DECISIONS.md`. Apple and Android tooling commands
+(`xcodebuild`, `xcrun`, `keytool`, `zipalign`, `apksigner`, `adb`, `sdkmanager`) are listed as the supported form and
+matched to the repo's pinned versions (`clients/android/app/build.gradle.kts`, `clients/apple/project.yml`, the CI
+setup steps); they were not executed on this Linux host. Refresh this file whenever a cited command changes.
 
 ## Release gates
 
-- [x] **Recorded Linux core verification** — run 47091883166 passed `make verify` on commit `a7c5d05`; see `docs/TEST-MATRIX.md`. This is historical CI evidence, not a green run on current HEAD or a fresh-clone claim.
-- [x] **Recorded Android build and emulator tests** — run 47091883095 on `a7c5d05`; `android-instrumentation-reports`. Emulator evidence only.
-- [x] **Recorded hosted Apple simulator tests** — run 47089630188 on `3bd3f8b`; `apple-simulator-results`. Simulator evidence only; one core test skipped according to `docs/STATUS.md`.
-- [ ] **Current revision and full CI gates** — rerun Linux core, Android and Apple on the release commit; obtain green security and OCI integration workflows. The cited runs do not establish current HEAD or physical-device behavior.
-- [ ] **Server completion and acceptance** — `24e0392` wires releases and sync; `2f9dcb8` wires jobs, permissions and snapshots. Pairing, devices and backend WASM work is incomplete; complete and verify them and outstanding acceptance rows in `docs/STATUS.md`.
-- [ ] **Threat model: zero open Critical/High findings and independent re-review** — see `docs/THREAT-MODEL.md` findings register, including open server, build, native and M8 findings. A fix commit alone is not re-review evidence.
-- [x] **License and notice files present** — `LICENSE`, `NOTICE`, and `docs/THIRD-PARTY.md` refreshed in `5958979`.
-- [ ] **License audit, `govulncheck`, and `pnpm audit` pass in security CI** — obtain and record a green security run for the release commit and verify notice drift.
-- [ ] **`gitleaks` clean on full history** — run `scripts/secret-scan.sh` and the full-history security job; resolve M9-001 and M9-002 before relying on scan/log evidence.
-- [ ] **QR pairing (`AC-22`) on a TLS server with a physical iPhone** — owner follows step 2.3 below and records the pin-match and pairing result; watch pairing stays phrase-only.
-- [ ] **SBOM and binary checksums archived** — collect `dist/sbom.json`, `dist/license-audit.json`, and `out/SHA256SUMS.txt` from the release-commit CI artifacts and record run IDs.
-- [ ] **Apple signed archives and physical watchOS/iOS verification** — owner follows steps 1–2 below and records commit, hardware, OS, TLS, connectivity, offline, voice and recovery results in `docs/STATUS.md`.
-- [ ] **Android signed APK and physical Android verification** — owner follows step 3 below and records commit, hardware, OS, LAN enrollment, counter and offline results in `docs/STATUS.md`.
+- [x] **Recorded Linux core verification (historical)** — run `47109444005` (`c7eeb94`) is the newest completed
+  green `linux-core.yml` `verify` job; its job set predates the `standalone scaffold`, `e2e preview` and
+  `agent workflow` jobs. `47091883166` (`a7c5d05`) is an older green `verify`; `47131156572` (`7339bf1`) was green
+  in the extra jobs while its `verify` job failed at `third-party` until `d6486a8`. None of this is a green run on
+  current HEAD or a fresh-clone claim.
+- [x] **Recorded Android build + emulator tests (historical, emulator only)** — newest completed green
+  `android.yml` run at refresh time: `47238288549` (`8e86e31`), artifact `android-instrumentation-reports`.
+  Emulator evidence only — never hardware.
+- [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — newest completed green
+  `apple-simulator.yml` run at refresh time: `47238288700` (`8e86e31`), artifact `apple-simulator-results`. That
+  workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus seven `URLProtocol`-mock
+  network classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`, `SecurityHardeningTests`,
+  `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`) that cannot intercept `URLSession` on
+  watchOS — those same classes run on iOS. Simulator evidence only.
+- [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
+  exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
+  the same SHA. Note `android.yml` and `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
+  release SHA (`gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>`).
+  See [CI gates](#ci-gates-three-required-workflows).
+- [ ] **Server completion and acceptance** — pairing, devices, backend WASM, jobs, permissions, snapshots and
+  releases are wired (`internal/api/wire.go`, `24e0392`, `2f9dcb8`) and integration-tested; what remains for
+  release is the open `docs/THREAT-MODEL.md` findings and the `open:` gaps recorded per row in `docs/STATUS.md`.
+- [ ] **Threat model: zero open Critical/High findings and independent re-review** — see the
+  `docs/THREAT-MODEL.md` findings register (SEC-04: open Highs block release; a fix commit alone is not re-review
+  evidence).
+- [x] **License and notice files present** — `LICENSE`, `NOTICE`, `docs/THIRD-PARTY.md` (`5958979`); freshness is
+  enforced by the `third-party` step of `scripts/verify.sh` and by the `license audit + SBOM` job. `M0-004`
+  (Unicode Terms-of-Use notice for the fetched QuickJS-NG source) is still open.
+- [ ] **License audit, `govulncheck`, and `pnpm audit` pass in the Security workflow** — run the commands in
+  [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
+  obtain a green Security run for the release commit and record its run ID.
+- [ ] **`gitleaks` clean on full history** — `make secret-scan` locally, `SCAN_TREE=head make secret-scan` for the
+  committed tree, plus the `secret scan (full history)` job; resolve `M9-001`/`M9-002` before relying on
+  scan/log evidence.
+- [ ] **SBOM and binary checksums archived** — from the release-commit runs collect artifact `sbom`
+  (`dist/sbom.json`, `dist/license-audit.json`) from the `license audit + SBOM` job and artifact
+  `smush-<goos>-<goarch>` (which contains `out/SHA256SUMS.txt`) from each `binary <os>/<arch>` job; record run IDs.
+  Archive only — do not publish.
+- [ ] **QR pairing (`AC-22`) on a TLS server with a physical iPhone** — owner follows step 3 of
+  [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012) and records the
+  pin-match and pairing result; watch pairing stays phrase-only.
+- [ ] **Apple signed archives and physical watchOS/iOS verification** — owner follows
+  [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011) and
+  [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012) (plus §4 for
+  capture and §5 for debug sessions) and records commit SHA, device model/OS and the evidence fields listed there.
+- [ ] **Android signed APK and physical Android verification** — owner follows
+  [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) (plus §4/§5) and records commit SHA,
+  device model/OS and the evidence fields listed there.
 
-### Automated pre-release gates (local Linux tooling; run on the release commit and record the run)
+## CI gates (three required workflows)
 
-These are the automated checks that must be green for the release commit. None of them is physical-device or
+Three workflows are required for a release commit (AC-19, T-01, P-08). All three are read-only, all actions are
+pinned to full commit SHAs with the human-readable tag in a trailing comment, and every workflow declares
+`permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
+signs and never publishes**: Apple jobs build and test with `CODE_SIGNING_ALLOWED=NO` on simulators only
+(ADR-0011), and no workflow pushes packages, container images or release assets — the only uploads are
+`actions/upload-artifact` of test results and screenshots, SBOM/audit JSON and cross-compiled binaries for
+local installation.
+
+| Workflow | Jobs to be green | Evidence artifact |
+|---|---|---|
+| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
+| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, `CODE_SIGNING_ALLOWED=NO`) | `apple-simulator-results` |
+
+Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
+(`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
+`.github/workflows/oci-integration.yml` (`oci`, rootless Podman; the job prints `BLOCKED` and fails if rootless
+Podman is unavailable).
+
+Record the run IDs with:
+
+```bash
+gh run list --repo dbirks/smush --workflow=linux-core.yml --branch main --limit 5
+gh run list --repo dbirks/smush --workflow=android.yml --branch main --limit 5
+gh run list --repo dbirks/smush --workflow=apple-simulator.yml --branch main --limit 5
+gh run list --repo dbirks/smush --workflow=security.yml --branch main --limit 5
+gh run list --repo dbirks/smush --workflow=oci-integration.yml --branch main --limit 5
+gh run view <run-id> --repo dbirks/smush --json name,headSha,status,conclusion,jobs
+gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>
+gh api -X POST repos/dbirks/smush/actions/workflows/apple-simulator.yml/dispatches -f ref=<release-sha>
+```
+
+(`gh workflow run <file>.yml --repo dbirks/smush` also works but always dispatches the workflow's default branch;
+the `gh api ... /dispatches -f ref=…` form above is what pins the dispatch to the release SHA.)
+
+`android.yml` triggers automatically only on `clients/android/**`, `engines/**`, `protocol/**` or its own file, and
+`apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**` or its own file, so a docs-only
+release commit needs the explicit dispatch above to produce release evidence. Emulator and simulator runs are
+**not** hardware evidence: they are recorded in separate `docs/STATUS.md` rows from the physical-device rows below.
+
+### CI snapshot observed for this refresh
+
+Observed 2026-12-04 with the commands above on `main` at `543704d`; re-run them for the release commit and paste
+the results into `docs/STATUS.md` rather than trusting this list. A release commit needs all of these green, so
+what follows is a to-do list, not evidence.
+
+- `Linux core` on `543704d`: run `47240943031` **failure**. Newest completed green `verify`: `47109444005`
+  (`c7eeb94`) — that run predates the `standalone scaffold`, `e2e preview` and `agent workflow` jobs, so a green
+  run of the current job set is still outstanding.
+- `Android` on `543704d`: run `47240942960` **failure** (`build` success, `emulator` failure). Newest run with both
+  jobs green: `47238288549` (`8e86e31`).
+- `Apple Simulator CI` on `543704d`: run `47240943009` **failure** (`apple-simulators`). Newest green:
+  `47238288700` (`8e86e31`); `47136995654` (`d9f6017`) failed the AC-24 watch UI test.
+- `Security` on `543704d`: run `47240942959` success. `OCI integration` on `543704d`: run `47240942948` success.
+
+## Automated pre-release gates (local Linux tooling)
+
+Run every gate below on the release commit and record the results; none of them is physical-device or
 signing evidence, and none is a CI-green claim until its run ID is recorded in `docs/STATUS.md`.
 
-- `make verify` (`scripts/verify.sh`) — the single Linux entry point. Steps, in order, first failure aborts:
-  `fmt` (gofmt over `cmd internal`), `test-redaction` (`scripts/test-verify-redaction.sh` drives the shipped
-  log-redaction filter via `--redact-stdin`; M8-002/M9-002), `third-party` (`docs/THIRD-PARTY.md` must match
-  `node scripts/license-audit.mjs --markdown`), `test-go`, `test-ts`, `sdk-fixture`
-  (`scripts/regen-sdk-fixture.sh --check` — the SDK-built counter fixture must regenerate byte-identical),
-  `test-engine`, `build`, `test-e2e`, then the release-binary `smoke` step (skippable with `SKIP_SMOKE=1`).
+- `make verify` (`scripts/verify.sh`) — the single Linux entry point; exports `CGO_ENABLED=0`, first failing step
+  aborts. Steps in order: `fmt` (`gofmt -l cmd internal` must print nothing), `test-redaction`
+  (`scripts/test-verify-redaction.sh` drives the shipped log-redaction filter via `--redact-stdin`; M8-002/M9-002),
+  `third-party` (`docs/THIRD-PARTY.md` must match `node scripts/license-audit.mjs --markdown`), `test-go`
+  (`go vet ./...`, `go test ./...`, `CGO_ENABLED=1 go test -race ./...` when a C compiler exists), `test-ts`
+  (`pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm sdk:check`), `sdk-fixture`
+  (`scripts/regen-sdk-fixture.sh --check`), `a2ui-android-fixture` (`scripts/regen-a2ui-android-fixture.sh --check`),
+  `test-engine` (`scripts/fetch-quickjs.sh` + the shim harness), `build`, `test-e2e`, then the release-binary
+  `smoke` step. `third-party` needs `scripts/fetch-quickjs.sh` to have run first. Skip the smoke step with
+  `SKIP_SMOKE=1 make verify`; select steps with `ONLY_STEPS=<step,step> make verify`.
 - `make e2e-preview` (`scripts/e2e-preview.sh` + `scripts/e2e-preview.mjs`, `6242f26`) — out-of-repo evidence for
   AC-01/AC-03/W-02: packs the SDK kit, installs and deploys Hello/Counter/Idea Inbox into a temp dir outside the
   repo, serves them from a `smush serve` whose `PATH` has no `node`/`npm`/`npx`/`pnpm`/`corepack`, and drives the
-  console preview in Chromium across the watch, iPhone and Android profiles (taps and dictation capture included);
-  the `6242f26` commit message records 34/34 checks, and `docs/TEST-MATRIX.md` records 31/31 on `7d4430a` from a dirty
-  working tree — rerun on the release commit and record it. Screenshots land in `.work-e2e-preview/` (uncommitted).
-  Browser evidence only — it emulates device viewports, it is not hardware.
-- `make license-audit` / `make secret-scan` — `7428929` extends the license audit to Android Gradle and Apple
-  dependencies with a POM-verified map and checks the MIT license text inside the fetched QuickJS-NG source
-  (M0-004); `scripts/secret-scan.sh` runs gitleaks over the push range plus the working or HEAD tree (`SCAN_TREE=head`).
+  console preview in Chromium across the watch, iPhone and Android profiles (taps and simulated dictation capture
+  included). `E2E_INBOX_CAPTURE=0` skips the dictation step, `E2E_OUT=DIR` moves the screenshots (default
+  `.work-e2e-preview/`, uncommitted). Browser evidence only — it emulates device viewports, it is not hardware.
+- `bash scripts/test-standalone-scaffold.sh` (AC-25/PKG-03) and `bash scripts/test-agent-workflow.sh` (AC-18/M8-003;
+  the latter executes every `$ ` command in `docs/AGENT-WORKFLOW.md` against a throwaway instance and writes
+  evidence to `.work-agent-workflow/`).
+- `make license-audit` / `make secret-scan` — `node scripts/license-audit.mjs` classifies every dependency license
+  (Go, pnpm, Android Gradle and Apple dependencies via the POM-verified map in `scripts/license-map-native.json`,
+  plus the MIT text inside the fetched QuickJS-NG source); `scripts/secret-scan.sh [range]` runs gitleaks over the
+  push range plus the working tree, and `SCAN_TREE=head make secret-scan` scans the committed HEAD tree instead.
+  The Security workflow adds `node scripts/license-audit.mjs --require-engine-source`, `--sbom dist/sbom.json` and
+  `--json > dist/license-audit.json`.
+- Platform gates that cannot run in the Linux `verify` entry point: `make test-oci` (needs rootless Podman; the CI
+  job prints `BLOCKED` and fails when it is unavailable), `make test-apple` (macOS only; prints a skip notice
+  elsewhere and never downgrades to build-only), and the Android gate. `make test-android` is the short local form;
+  the CI `build` job instead runs `scripts/fetch-quickjs.sh` and then, in `clients/android`:
+  `./gradlew :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`
+  `:app:assembleDebugAndroidTest :quickjs:assembleDebug`.
 
 ---
 
-## Owner Steps for Blocked Items
+## Blocked items → owner procedure
+
+| Blocked `docs/STATUS.md` row | Procedure |
+|---|---|
+| Apple signing (`P-09`, `N-04`, `M6` Apple half, `AC-04` Apple half) | [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011) |
+| Physical Apple Watch + iPhone LAN (`AC-04`, `AC-05`, `AC-22`, `S-04`, `P-08`, `N-01`, `N-02`, `M3`, `M9`) | [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012) |
+| Physical Android (`AC-04`, `P-08`, `N-03`, `M6` Android half) | [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) |
+| Voice / capture measurement (`AC-10`, `AC-21`, `V-01`, `V-02`, `M5`) | [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) |
+| Physical-device debug session (`AC-23`) | [§5](#5-physical-device-debug-session-and-screenshot-ac-23) |
+| CI matrix on the release commit (`AC-19`, `T-01`, `M0-005`) | [CI gates](#ci-gates-three-required-workflows) |
 
 ### 1. Apple Code Signing & Archive (Hosted macOS or Owner Mac — `P-09`, ADR-0011)
-No signing team, certificates, or provisioning profiles exist in this environment. Never commit `.p12`, `.mobileprovision`, or API keys to git.
-Per `docs/DECISIONS.md` **ADR-0011**, CI never signs: hosted macOS runs build/test with `CODE_SIGNING_ALLOWED=NO` on simulators only,
-device signing happens on the owner's own Mac, and no certificate, profile or App Store Connect key is ever stored in the repo or in
-Actions secrets. Simulator results are recorded separately and never presented as device evidence.
+No signing team, certificates, or provisioning profiles exist in this environment. Never commit `.p12`,
+`.mobileprovision`, or API keys to git.
+Per `docs/DECISIONS.md` **ADR-0011**, CI never signs: hosted macOS runs build/test with `CODE_SIGNING_ALLOWED=NO` on
+simulators only, device signing happens on the owner's own Mac, and no certificate, profile or App Store Connect key
+is ever stored in the repo or in Actions secrets. Simulator results are recorded separately and never presented as
+device evidence.
 
-1. Choose your Apple Developer Program Team ID (`<TEAM_ID>`) and ensure provisioning profiles / automatic signing exist for `dev.smush.local.phone` and `dev.smush.local.watch` (from `clients/apple/project.yml`), or override `PRODUCT_BUNDLE_IDENTIFIER` locally.
-2. Fetch the pinned QuickJS-NG amalgamation, sync into `SmushCore`, and generate the Xcode project:
+1. Record the exact release SHA you are signing: `git rev-parse HEAD`. Everything you paste into `docs/STATUS.md`
+   must name this SHA.
+2. Choose your Apple Developer Program Team ID (`<TEAM_ID>`) and make sure automatic signing can provision
+   `dev.smush.local.phone` and `dev.smush.local.watch` (bundle ids from `clients/apple/project.yml`), or override
+   `PRODUCT_BUNDLE_IDENTIFIER` locally. Register the two physical devices in your developer account first.
+3. Fetch the pinned QuickJS-NG amalgamation, sync it into `SmushCore`, and generate the Xcode project (XcodeGen
+   2.49.0, the version CI pins):
    ```bash
    ./scripts/fetch-quickjs.sh
    ./clients/apple/scripts/sync-engine.sh
    cd clients/apple && xcodegen generate
    ```
-3. Archive signed builds (pass `DEVELOPMENT_TEAM=<TEAM_ID>` and allow code signing):
+4. Run the unsigned simulator gate on your Mac first so the same sources you sign are known to pass, and list the
+   destinations your Xcode actually offers (N-04: never assume simulator names):
+   ```bash
+   make test-apple
+   cd clients/apple && xcodebuild -showdestinations -project Smush.xcodeproj -scheme SmushPhone
+   ```
+5. Archive signed builds (pass `DEVELOPMENT_TEAM=<TEAM_ID>` and allow code signing):
    ```bash
    xcodebuild archive \
      -project Smush.xcodeproj \
@@ -78,13 +220,40 @@ Actions secrets. Simulator results are recorded separately and never presented a
      DEVELOPMENT_TEAM=<TEAM_ID> \
      CODE_SIGNING_ALLOWED=YES
    ```
-4. Export/install locally onto your paired iPhone and Apple Watch via Xcode Organizer / `devicectl` (personal development / internal-only per `P-18`).
+6. Export the archives and install onto your own paired devices only (personal development / internal-only per
+   P-18): Xcode Organizer → Distribute App → *Development*, or export first
+   (`xcodebuild -exportArchive -archivePath build/SmushPhone.xcarchive -exportOptionsPlist <plist> -exportPath build/export`),
+   then:
+   ```bash
+   xcrun devicectl list devices
+   xcrun devicectl device install app --device <iPhone-UDID> build/export/SmushPhone.app
+   ```
+   Do not run App Store Connect upload, TestFlight distribution or any notarization step: that would be external
+   distribution and needs separate authorization (P-18).
+7. Evidence to paste into the `P-09` / `N-04` / `AC-04` rows of `docs/STATUS.md`: release SHA, Xcode version
+   (`xcodebuild -version`), Team ID last four characters only, both bundle ids, both archive paths and their
+   `codesign --verify --deep --strict` results, device models + OS versions installed (`Settings → General → About`),
+   install command and its output. Never paste a certificate, profile or key material.
 
 ### 2. Physical Apple Watch & iPhone LAN Verification (`AC-04`, `AC-05`, `AC-10`, `AC-21`, `AC-22`; ADR-0012)
-Follow the plan in `docs/DECISIONS.md` **ADR-0012**: LAN HTTPS with a locally trusted CA and an out-of-band SPKI pin checked on first
-contact, ATS/cleartext left disabled, no relay or public exposure in V1. Results are owner-recorded; nothing below has been executed.
+Follow the plan in `docs/DECISIONS.md` **ADR-0012** (LAN HTTPS with a locally trusted CA) and **ADR-0015** (device
+TLS trust comes from the pairing QR's leaf SPKI pin; a plain URL never acquires a pin). ATS and Android cleartext
+policies stay disabled (both Apple plists set `NSAllowsArbitraryLoads = false`; Android sets
+`cleartextTrafficPermitted="false"`), with no relay or public exposure in V1. Results are owner-recorded; nothing
+below has been executed. Begin by recording the release SHA (`git rev-parse HEAD`), the host machine, and the LAN
+address/port you will serve on.
 
-1. Provision a LAN HTTPS certificate for the Smush host and trust its local CA root on both iPhone and Apple Watch (`Settings -> General -> About -> Certificate Trust Settings`). Both Apple plist files disable arbitrary loads; the first-use pinning issue NATIVE-002 remains open, so supply and verify an out-of-band server SPKI pin when pairing.
+1. Provision a LAN HTTPS certificate with a SAN matching the address devices will use, and trust its local CA root
+   on the iPhone (`Settings → General → About → Certificate Trust Settings`, enable full trust). The Watch inherits
+   trust from its paired iPhone. Compute the pin out-of-band so you can compare it with what the device sees. The
+   QR's `spki=` value is the SHA-256 of the leaf certificate's SubjectPublicKeyInfo in unpadded base64url
+   (`internal/pairing/qr.go`); the padded standard base64 printed below is the same digest in another encoding, and
+   both native hosts normalize the two forms to one pin:
+   ```bash
+   openssl x509 -in /etc/smush/host.pem -pubkey -noout \
+     | openssl pkey -pubin -outform der \
+     | openssl dgst -sha256 -binary | openssl enc -base64 -A; echo
+   ```
 2. Start the server on your LAN host. `smush serve` has no `--public-url` flag (`smush serve --help` lists
    `--listen`, `--preview-listen`, `--tls-cert`, `--tls-key`, `--data-dir`, `--dev-insecure-http`, `--no-open`);
    the URL devices use is the `public_url` key in `<config>/server.toml` (under `$SMUSH_HOME`, or the platform
@@ -99,36 +268,83 @@ contact, ATS/cleartext left disabled, no relay or public exposure in V1. Results
    ```bash
    smush serve --listen <LAN_IP>:8443 --tls-cert /etc/smush/host.pem --tls-key /etc/smush/host.key
    ```
-   This LAN setup has not been executed by the documentation pass that fixed M9-003; the commands above are the
-   supported form, not recorded evidence. Do not mark this gate satisfied until the owner runs it on a test host
-   and records the observed results in `docs/STATUS.md`.
-3. **QR pairing (`AC-22`)** — on the TLS-enabled server, open the console **Pair a device** page (`/devices/pair`, `0322a80`), which
-   renders `GET /admin/pairing/qr` (admin-scoped; the server refuses a non-https `public_url`, and the `spki` field is
-   absent when TLS is not configured). The QR carries a `smush://pair?v=1&url=…&spki=…` payload — discovery
-   URL plus leaf SPKI pin only, no long-lived credential. Scan it from the iPhone scanner (`afbadfb`; the scanner parses the payload and
-   prefills the server URL and pin, with a paste-link fallback), confirm the pin matches the server certificate you provisioned in step 1,
-   and complete pairing; the watch stays phrase-only. Record the device, OS, server commit, pin match/mismatch outcome and any refusal in
-   `docs/STATUS.md`. Unchecked until run: no physical QR pairing evidence exists.
-4. Pair iPhone and Apple Watch using one-time enrollment phrases, deploy the signed Hello/Counter release (`AC-04`), and verify:
-   - Counter increment state matches preview/Android.
-   - Watch connectivity works with iPhone nearby and independently over Watch Wi-Fi (`AC-05`; record routing behavior and limitations).
-   - Dictation/recording capture saves and survives offline queuing (`AC-10`; record action count and latency).
-5. Record exact commit hash, commands, device OS versions, and observed results in `docs/STATUS.md`.
+   Check what the server itself concludes about that setup and keep the output:
+   `smush doctor network --json` (S-04). This LAN setup has not been executed by the documentation pass that fixed
+   `M9-003`; the commands above are the supported form, not recorded evidence. Do not mark this gate satisfied
+   until the owner runs it on a test host and records the observed results. To give the CLI a session against that
+   origin, follow the documented first-run order (see `docs/AGENT-WORKFLOW.md`): start the server once, capture the
+   one-time `Token:` line it prints, stop it, set the admin password
+   (`smush admin set-password --username admin` — it takes the instance lock, so the server must be down), restart
+   it, then redeem the bootstrap token and reuse the stored token afterwards:
+   ```bash
+   printf '%s\n' "$BOOTSTRAP_TOKEN" \
+     | smush login --server https://<LAN_HOST>:8443 --bootstrap
+   printf '%s\n' "$(cat "$SMUSH_HOME/config/admin-token")" \
+     | smush login --server https://<LAN_HOST>:8443 --token-stdin
+   ```
+3. **QR pairing (`AC-22`)** — sign in to the console over HTTPS, open **Pair a device** (`https://<LAN_HOST>:8443/#/devices/pair`,
+   `0322a80`), which renders `GET /api/v1/admin/pairing/qr` (admin-scoped; the server refuses a non-https
+   `public_url`, and the `spki` field is absent when TLS is not configured). The QR carries
+   `smush://pair?v=1&url=…&spki=…` — discovery URL plus leaf SPKI pin only, no long-lived credential. In the iPhone
+   app use **Scan QR** (or paste the link into **Paste pairing link** → **Apply Pairing Link**, the fallback path),
+   confirm the `Server Cert SPKI:` value the device shows equals the pin from step 1, then approve the device from
+   the console **Devices** page (`Pending enrollments` → Approve) or on the server host:
+   ```bash
+   smush pair "<phrase shown by the device>"
+   ```
+   Record iPhone model, iOS version, watch model, watchOS version, the pin as the device reported it, whether the
+   pin matched, and any refusal (`pair-server-spki` / `pair-link-error` text). The watch stays phrase-only: no QR
+   scanner there. No physical QR pairing evidence exists yet, so `AC-22` and `NATIVE-002` owner evidence stay open.
+4. Deploy the release examples to both devices and confirm the console agrees:
+   ```bash
+   smush devices list --json
+   smush deploy examples/hello --device <device-id> --json
+   smush deploy examples/counter --device <device-id> --json
+   smush deploy status dev.smush.example.counter --device <device-id> --json
+   smush apps inspect dev.smush.example.counter --json
+   ```
+   (`AC-04`: `dev.smush.example.hello`, `dev.smush.example.counter` and `dev.smush.example.idea-inbox` are the app
+   ids in `examples/*/smush.toml`; the same signed generation goes to all three hosts.)
+5. Verify on the devices and record each result:
+   - Counter increments and the value matches the browser preview and the Android device (§3).
+   - Watch connectivity with the iPhone nearby, then independently over Watch Wi-Fi (`AC-05`); record routing,
+     VLAN/relay limitations and what failed when the iPhone was unavailable.
+   - Kill the server (or airplane-mode the phone), keep interacting, restart the server, and confirm the outbox
+     replayed exactly once per action (`AC-11` client half).
+   - Capture flow: run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) on this pairing.
+   - Debug session: run [§5](#5-physical-device-debug-session-and-screenshot-ac-23) on this pairing (`AC-23`).
+6. Evidence to paste into the `AC-04` / `AC-05` / `AC-22` / `S-04` / `P-08` / `N-01` / `N-02` / `M3` rows of
+   `docs/STATUS.md`: release SHA, server command line, `public_url`, certificate issuer/SAN and the SPKI pin,
+   `smush doctor network --json` output, device models + OS versions, pairing route used (QR scan vs paste vs
+   phrase), pin match/mismatch, device ids from `smush devices list --json`, deployed generations + deployment
+   sequences from `smush deploy status`, counter values before/after on each host, the offline/online routing
+   observations, and the §4/§5 blocks. Still no signing material, no tokens, no personal data.
 
 ### 3. Android Signed Release APK (Local Keystore — Never Commit Keys)
-`clients/android/app/src/main/res/xml/network_security_config.xml` enforces `cleartextTrafficPermitted="false"`. Keep keystores outside the repository directory.
+`clients/android/app/src/main/res/xml/network_security_config.xml` enforces `cleartextTrafficPermitted="false"` and
+the manifest sets `usesCleartextTraffic="false"`. The config declares no `<trust-anchors>` override, so a
+user-installed CA is **not** trusted by the release build: the release-APK LAN test therefore depends on the
+leaf SPKI pin that comes from the pairing QR (ADR-0015) against a certificate the platform trust store also
+accepts, or on a CA installed in the system trust store (rooted device). Record whichever you used and the exact
+failure text if the handshake is refused — do not weaken the config to make the step pass. Keep keystores outside
+the repository directory.
 
-1. Create or locate your local keystore outside the repo (for example `~/.smush/android-release.jks`):
+1. Record the release SHA you are building (`git rev-parse HEAD`) and the Android SDK/NDK versions
+   (`"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed`); CI uses `platforms;android-37.1`,
+   `build-tools;37.0.0`, `ndk;30.0.16248370`, `cmake;4.1.2` and Java 21.
+2. Create or locate your local keystore outside the repo:
    ```bash
    keytool -genkeypair -v -keystore ~/.smush/android-release.jks \
      -keyalg RSA -keysize 2048 -validity 10000 -alias smush-release
    ```
-2. Fetch QuickJS-NG and build the release APK:
+3. Fetch QuickJS-NG and build the release APK (no signing config exists in `clients/android/app/build.gradle.kts`,
+   so the output is the unsigned artifact):
    ```bash
    ./scripts/fetch-quickjs.sh
    cd clients/android && ./gradlew :app:assembleRelease
    ```
-3. Sign and align the APK locally with Android build-tools (`37.0.0`):
+4. Sign and align the APK locally with the pinned build-tools (37.0.0, matching
+   `buildToolsVersion = "37.0.0"`):
    ```bash
    "$ANDROID_HOME/build-tools/37.0.0/zipalign" -v -p 4 \
      clients/android/app/build/outputs/apk/release/app-release-unsigned.apk \
@@ -139,5 +355,92 @@ contact, ATS/cleartext left disabled, no relay or public exposure in V1. Results
      --ks-key-alias smush-release \
      --out /tmp/smush-app-release-signed.apk \
      /tmp/smush-app-aligned.apk
+
+   "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs \
+     /tmp/smush-app-release-signed.apk
    ```
-4. Install on a physical Android device (`adb install -r /tmp/smush-app-release-signed.apk`), enroll over LAN HTTPS, run the Hello/Counter + offline outbox checks, and record the evidence in `docs/STATUS.md`.
+5. Install on your own physical device (local install only, never Play Store upload — P-18):
+   ```bash
+   adb devices
+   adb install -r /tmp/smush-app-release-signed.apk
+   ```
+6. Pair over LAN HTTPS: open the app's **Pair server** screen and paste the `smush://pair?v=1&url=…&spki=…` link
+   from the console **Pair a device** page (§2 step 3) — pasting the bare HTTPS URL pairs with **no** pin, which is
+   a finding, not a shortcut. Approve the phrase the device prints
+   (`smush pair "<phrase>"`, or Approve on the console **Devices** page), then deploy:
+   ```bash
+   smush devices list --json
+   smush deploy examples/hello --device <device-id> --json
+   smush deploy examples/counter --device <device-id> --json
+   ```
+7. Verify and record:
+   - Counter state matches the Apple devices and the preview (`AC-04`).
+   - Force-stop the app mid-action, relaunch with the server unreachable, restore connectivity, and confirm the
+     outbox replayed each action exactly once (`AC-11` client half).
+   - Run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) (Android dictation/recording
+     branch) and [§5](#5-physical-device-debug-session-and-screenshot-ac-23) (`AC-23`), and note any SDK/API
+     restriction you hit.
+8. Evidence to paste into the `AC-04` / `P-08` / `N-03` / `M6` rows of `docs/STATUS.md`: release SHA, device model
+   (`adb shell getprop ro.product.model`) and `ro.build.version.release`/`sdk`, keystore path + key alias (never the
+   keystore contents), `apksigner verify --print-certs` output, APK SHA-256
+   (`sha256sum /tmp/smush-app-release-signed.apk`), install command output, pin source and match result, deployed
+   generations, offline outbox results and the exact error text for anything that failed.
+
+### 4. Watch capture and dictation measurement (`AC-10`, `AC-21`, `V-01`, `V-02`)
+The sheet to fill in is `docs/hardware/watch-capture.md` (owner edits it in the same commit as the `STATUS.md`
+update). Nothing has been measured on real hardware; simulator results must never be entered there.
+
+1. Complete §1 and §2 first (signed Watch build installed, paired over LAN HTTPS), then deploy the capture app and
+   confirm it opens to the **Capture idea** button:
+   ```bash
+   smush deploy examples/idea-inbox --device <watch-or-iphone-device-id> --json
+   ```
+2. In Shortcuts on the Watch or the paired iPhone, find Smush's **Capture idea** action (the `smush://capture` App
+   Intent, `9539ce6`) and add it to the Smart Stack, or assign it to the Action button on a supported Watch.
+   Availability and setup depend on the Watch model and watchOS version; record what your device actually offered.
+3. Run at least five trials from a wrist-down, asleep display: raise wrist → invoke the shortcut → reach text
+   entry or dictation. Count every tap or button press, including opening the Smart Stack and starting capture, and
+   record the route used, the tap count and the delay for each trial (spec V-02 targets ≤2 intentional actions —
+   report the real number, never the target).
+4. Capture one idea online, then one with the server unreachable, and confirm on the server host that exactly one
+   record arrived per capture and the offline one replayed once:
+   ```bash
+   smush logs --app dev.smush.example.idea-inbox --device <device-id> --json
+   ```
+   Record action counts, end-to-end latency, and whether native dictation or recorded-audio upload was used
+   (V-01: they are different paths; a remote transcription endpoint requires explicit consent).
+5. On Android, repeat steps 3–4 with the system speech recognizer where supported and the audio-recorder fallback,
+   and record which path your device took.
+6. Evidence to paste into the `AC-10` / `AC-21` / `V-01` / `V-02` / `M5` rows of `docs/STATUS.md` (and the Results
+   section of `docs/hardware/watch-capture.md`): release SHA, watch model + watchOS version (and Android model + OS
+   for the Android branch), shortcut route used, per-trial tap counts and delays, online vs offline capture results,
+   server-side action/job counts with the `smush logs` output, transcription path and consent state.
+
+### 5. Physical-device debug session and screenshot (`AC-23`)
+Server-side debug sessions are tested (`internal/debugsess`, `DebugSessionClientTests` on the iOS simulator); no
+authorized physical-device evidence exists. The `dev` scope is required and sessions expire.
+
+1. With the device paired and online (§2 or §3), start a session and keep its id:
+   ```bash
+   smush debug start --app <deployed-app-id> --device <device-id> --ttl 15m --json
+   smush debug stop <session-id>
+   ```
+   (The console **Devices** page offers the same **Start debug session** / close controls.)
+2. Queue a screenshot and fetch the result (there is no CLI verb for commands yet — this is the documented API
+   path; issue it as an admin token, not a device token):
+   ```bash
+   ADMIN_TOKEN=$(cat "$SMUSH_HOME/config/admin-token")   # written by `smush login`
+   curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+     -d '{"kind":"screenshot","args":{}}' \
+     "https://<LAN_HOST>:8443/api/v1/debug/sessions/<session-id>/commands"
+   curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+     "https://<LAN_HOST>:8443/api/v1/debug/sessions/<session-id>/commands/<command-id>?wait=20"
+   ```
+   Valid `kind` values are `snapshot`, `tap`, `input`, `scroll`, `wait`, `screenshot`, `inspect`, `logs`.
+3. Record whether the screenshot was app-owned (never a system/other-app surface), whether the session closed when
+   the app was backgrounded, and every SDK/platform restriction that blocked a command; `AC-23` is explicitly
+   "if the SDK permits", so a documented refusal is valid evidence and a silent skip is not.
+4. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
+   generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256 and
+   where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission
+   behaviour observed.
