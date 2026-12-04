@@ -426,15 +426,12 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    smush debug stop <session-id>
    ```
    (The console **Devices** page offers the same **Start debug session** / close controls.)
-2. Queue a screenshot and fetch the result (there is no CLI verb for commands yet — this is the documented API
-   path; issue it as an admin token, not a device token):
+2. Queue a screenshot and save it (the CLI posts the command and polls for the device's result):
    ```bash
-   ADMIN_TOKEN=$(cat "$SMUSH_HOME/config/admin-token")   # written by `smush login`
-   curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
-     -d '{"kind":"screenshot","args":{}}' \
-     "https://<LAN_HOST>:8443/api/v1/debug/sessions/<session-id>/commands"
-   curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
-     "https://<LAN_HOST>:8443/api/v1/debug/sessions/<session-id>/commands/<command-id>?wait=20"
+   smush debug list
+   smush debug command <session-id> screenshot --output ac23-screenshot.png --wait 30s
+   smush debug command <session-id> snapshot --json
+   smush debug command <session-id> tap --args-json '{"ref":"e3"}'
    ```
    Valid `kind` values are `snapshot`, `tap`, `input`, `scroll`, `wait`, `screenshot`, `inspect`, `logs`.
 3. Record whether the screenshot was app-owned (never a system/other-app surface), whether the session closed when
