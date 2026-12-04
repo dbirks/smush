@@ -53,22 +53,13 @@ public actor SyncService {
     private var dirtyPendingAckAppIds: Set<String> = []
     private var busyAckAppIds: Set<String> = []
     private var ackWaitersByAppId: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var overflowAcksByAppId: [String: [DeviceAckRequest]] = [:]
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<(acks: [DeviceAckRequest], discarded: Bool), Error>)] = [:]
 
     static let maxAckDetailScalars = 512
     private static let maxPendingAckSequences = 64
     private static let maxPendingAckEntries = 64 * 8
     private static let maxAckWaiters = 256
-
-    private struct AckDedupeKey: Hashable {
-        let sequence: Int
-        let status: DeviceAckStatus
-
-        init(_ ack: DeviceAckRequest) {
-            self.sequence = ack.sequence
-            self.status = ack.status
-        }
-    }
 
     private struct AckSequenceKey: Hashable {
         let appUuid: String
@@ -714,10 +705,17 @@ public actor SyncService {
 
     private static func enqueueAck(_ ack: DeviceAckRequest, into queue: inout [DeviceAckRequest]) {
         let bounded = boundedAck(ack)
-        let key = AckDedupeKey(bounded)
-        if let existingIndex = queue.firstIndex(where: { AckDedupeKey($0) == key }) {
-            // Preserve causal order (e.g. failed before rolled_back) while refreshing the latest detail.
-            queue[existingIndex] = bounded
+        let key = AckSequenceKey(bounded)
+        if let existingIndex = queue.firstIndex(where: { AckSequenceKey($0) == key && $0.status == bounded.status }) {
+            let generation = bounded.observedGeneration ?? queue[existingIndex...].reversed()
+                .first(where: { AckSequenceKey($0) == key && $0.observedGeneration != nil })?.observedGeneration
+            queue = queue.enumerated().filter { item in
+                item.offset <= existingIndex || AckSequenceKey(item.element) != key
+            }.map { $0.element }
+            queue[existingIndex] = DeviceAckRequest(
+                appUuid: bounded.appUuid, sequence: bounded.sequence, status: bounded.status,
+                observedGeneration: generation, detail: bounded.detail
+            )
         } else {
             queue.append(bounded)
         }
@@ -871,19 +869,29 @@ public actor SyncService {
         return pendingAcksByAppId[appId] ?? []
     }
 
-    private func acquireAckQueue(forAppId appId: String) async throws {
-        if busyAckAppIds.insert(appId).inserted { return }
+    func ackWaiterCount(forAppId appId: String) -> Int {
+        ackWaitersByAppId[appId]?.count ?? 0
+    }
+
+    private func acquireAckQueue(forAppId appId: String) async -> Bool {
+        if busyAckAppIds.insert(appId).inserted { return true }
         guard (ackWaitersByAppId[appId]?.count ?? 0) < Self.maxAckWaiters else {
-            throw APIClientError.httpError(statusCode: 503, problem: SmushError(
-                code: .UNAVAILABLE, message: "Acknowledgement queue is busy", retryable: true
-            ))
+            return false
         }
         await withCheckedContinuation { continuation in
             ackWaitersByAppId[appId, default: []].append(continuation)
         }
+        return true
+    }
+
+    private func mergeOverflowAcks(forAppId appId: String) {
+        guard let overflow = overflowAcksByAppId.removeValue(forKey: appId), !overflow.isEmpty else { return }
+        setInMemoryPendingAcks(Self.normalizedPendingAcks((pendingAcksByAppId[appId] ?? []) + overflow), forAppId: appId)
+        dirtyPendingAckAppIds.insert(appId)
     }
 
     private func releaseAckQueue(forAppId appId: String) {
+        mergeOverflowAcks(forAppId: appId)
         if var waiters = ackWaitersByAppId[appId], !waiters.isEmpty {
             let next = waiters.removeFirst()
             ackWaitersByAppId[appId] = waiters.isEmpty ? nil : waiters
@@ -893,14 +901,20 @@ public actor SyncService {
         }
     }
 
+    /// Throws when undelivered acknowledgements could not be made durable. Some earlier
+    /// acknowledgements in the batch may already have been delivered when this happens.
     func deliverOrQueueAcks(
         _ acks: [DeviceAckRequest],
         forAppId appId: String,
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
     ) async throws {
-        try await acquireAckQueue(forAppId: appId)
+        guard await acquireAckQueue(forAppId: appId) else {
+            overflowAcksByAppId[appId] = Self.normalizedPendingAcks((overflowAcksByAppId[appId] ?? []) + acks)
+            return
+        }
         defer { releaseAckQueue(forAppId: appId) }
+        mergeOverflowAcks(forAppId: appId)
         let wasDirty = dirtyPendingAckAppIds.contains(appId)
         var previous = pendingAcksByAppId[appId] ?? []
         var staged = previous
@@ -995,8 +1009,9 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async throws {
-        try await acquireAckQueue(forAppId: appId)
+        guard await acquireAckQueue(forAppId: appId) else { return }
         defer { releaseAckQueue(forAppId: appId) }
+        mergeOverflowAcks(forAppId: appId)
         await loadPendingAcksIfNeeded(forAppId: appId)
         guard loadedPendingAckAppIds.contains(appId) else { return }
         do {
