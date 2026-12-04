@@ -62,20 +62,22 @@ device class, deliberately not a fingerprint (K-01).
 
 `@smush/preview` runs the same compiled bundle in QuickJS-NG (WASM) inside a
 sandboxed worker on a separate origin (ARCHITECTURE §9). Its provider registry
-(`packages/preview/src/providers/`) implements 47 of the 53 methods:
+(`packages/preview/src/providers/`) implements all 53 methods:
 `ai.*`, `apps.listInstalled`, `backend.request`, `capabilities.*`, `config.get`,
 `connections.*`, `db.*`, `device.*`, `files.*`, `haptics.play`, `jobs.*`, `log.*`,
-`outbox.*`, `permissions.*`, `storage.*`, `ui.alert`, `ui.toast`, `voice.*`.
+`navigation.*`, `notifications.*`, `outbox.*`, `permissions.*`, `storage.*`,
+`ui.alert`, `ui.toast`, `voice.*`.
 `files.*` is an in-memory app sandbox honouring the registry limits (1 MiB per file,
 20 MiB per app, utf8/base64, `created`/`deleted` flags, deterministic `list`) and is
 gated on the `storage.files` grant like every other granted method.
 
-Anything else answers `UNAVAILABLE: Capability method '…' is not available in
-preview` — as of HEAD that means **`navigation.*` and `notifications.*` have no preview
-provider** (the 6 accepted preview gaps the target-matrix gate prints; work is in progress
-to close them). Preview is meanwhile the only host that serves `ai.models`, which the native
-brokers leave `UNAVAILABLE` (see below). Server-located methods need fixtures in
-the preview session and fail `OFFLINE` while `SimSettings.offline` is on. Preview
+Anything the provider registry does not know answers `UNAVAILABLE: Capability method '…' is
+not available in preview` — as of HEAD **no registry method is missing a preview provider**:
+the target-matrix gate records zero preview gaps, and the only accepted gap left anywhere is
+`ai.models` on the native brokers (see below). Preview is meanwhile the only host that
+serves `ai.models`, which the native brokers leave `UNAVAILABLE`. Server-located methods
+need fixtures in the preview session and fail `OFFLINE` while `SimSettings.offline` is on.
+Preview
 profiles are approximate: watch 184×224, iPhone 390×844, Android 412×915 CSS px
 (W-02) — a preview screenshot is not a simulator result, let alone a device one.
 
@@ -86,22 +88,22 @@ scripts/check-target-matrix.mjs` (verify step `target-matrix`, SDK-07) parses th
 dispatch switch in `CapabilityBroker.swift`, the Android `SUPPORTED` set in
 `CapabilityBroker.kt` and the preview provider registrations, compares all three with the
 registry `targets`, and fails unless every remaining hole is recorded in
-`protocol/target-gaps.json` with a reason and owner task. At `8db82ac` it prints:
+`protocol/target-gaps.json` with a reason and owner task. At `0d43f67` it prints:
 
 ```text
 Target     Claimed  Implemented  Accepted gaps
 watchos         53           52              1
 ios             53           52              1
 android         53           52              1
-preview         53           47              6
+preview         53           53              0
 target-matrix: OK
 ```
 
 **Both native brokers dispatch 52 of the 53 registry methods — the same 52, method for
 method.** `ai.models` is the only native gap left (`Admin-only route; no device API`, owner
 task `native-ai-models`): both hosts know its registry row, so it still shows up in
-`capabilities.describe`, but a call answers `UNAVAILABLE`. Preview is the host with real
-holes today: `navigation.*` (4) and `notifications.*` (2) have no preview provider.
+`capabilities.describe`, but a call answers `UNAVAILABLE`. Preview has no holes: it
+dispatches all 53.
 
 | Namespace | watchOS / iOS host (`CapabilityBroker.swift`) | Android host (`CapabilityBroker.kt`) |
 | --- | --- | --- |
@@ -138,10 +140,10 @@ Both hosts implement AC-23 remote debug sessions (`DebugSessionClient.swift` /
 `PixelCopy` on Android, per the research in
 [android-debug-parity.md](../research/android-debug-parity.md).
 
-Anything a host does not dispatch (today that is `ai.models` on both native brokers, and
-`navigation.*` / `notifications.*` in preview) still has its registry contract: the method
-name, args, errors and timeout are stable, so apps can feature-detect today and light up when
-the host adds it. Grant gating follows the registry on both hosts:
+Anything a host does not dispatch (today that is `ai.models` alone, on both native brokers)
+still has its registry contract: the method name, args, errors and timeout are stable, so
+apps can feature-detect today and light up when the host adds it. Grant gating follows the
+registry on both hosts:
 methods whose registry `grant` is `null` (`device.*`, `log.*`, `haptics.play` and
 the other `—` rows above) are served with no grant at all, while `storage.*`
 requires `storage.local` and `outbox.*` requires `outbox` — anything else is

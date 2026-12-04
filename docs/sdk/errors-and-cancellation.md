@@ -68,8 +68,9 @@ simulation fails `OFFLINE`.
 
 ## Timeouts
 
-- Each registry row carries `timeoutMs` (53 methods; many are 30 000, some are
-  shorter/longer — see the generated [capabilities.md](capabilities.md)).
+- Each registry row carries `timeoutMs` (53 methods; 39 device-local calls are
+  5 000 or 10 000, the 9 server-located calls are 30 000, the 5 user-initiated
+  calls are 130 000 — see the generated [capabilities.md](capabilities.md)).
   `invoke()` passes it to the bridge; the runtime default
   `DEFAULT_CALL_TIMEOUT_MS` is 30 000 ms when unspecified.
 - A timeout settles the promise with `TIMEOUT` (`retryable: true`,

@@ -123,23 +123,20 @@ a real claimed (but unimplemented) method/target pair:
     "watchos": "Admin-only route; no device API (native-ai-models)",
     "ios": "Admin-only route; no device API (native-ai-models)",
     "android": "Admin-only route; no device API (native-ai-models)"
-  },
-  "navigation.push": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
   }
 }
 ```
 
-That is the shape today's file uses; the current accepted set is `ai.models` on all three native targets and
-`navigation.*` / `notifications.*` on `preview`. The check prints the counts it derived, which are the numbers to
-quote when documenting host support (`docs/sdk/devices.md` defers to this gate):
+That is the shape today's file uses; the current accepted set is `ai.models` on all three native targets
+and nothing on `preview`, which dispatches all 53. The check prints the counts it derived, which are the
+numbers to quote when documenting host support (`docs/sdk/devices.md` defers to this gate):
 
 ```text
 Target     Claimed  Implemented  Accepted gaps
 watchos         53           52              1
 ios             53           52              1
 android         53           52              1
-preview         53           47              6
+preview         53           53              0
 target-matrix: OK
 ```
 
