@@ -80,9 +80,7 @@
         "security": [],
         "x-smush-root": true,
         "description": "Root path, unauthenticated. Returns 503 with `{status:\"not_ready\",reason}` when migrations are pending or the DB is unreachable.",
-        "x-smush-error-codes": [
-          "INTERNAL"
-        ],
+        "x-smush-error-codes": [],
         "responses": {
           "200": {
             "description": "All migrations applied and the DB answers.",
@@ -94,13 +92,14 @@
               }
             }
           },
-          "500": {
-            "$ref": "#/components/responses/Internal"
+          "503": {
+            "$ref": "#/components/responses/NotReady"
           },
           "default": {
             "$ref": "#/components/responses/Error"
           }
-        }
+        },
+        "x-smush-no-error-envelope": true
       }
     },
     "/info": {
@@ -206,7 +205,9 @@
         "x-smush-error-codes": [
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "UNAUTHENTICATED",
+          "FORBIDDEN"
         ],
         "responses": {
           "200": {
@@ -221,6 +222,12 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -256,7 +263,8 @@
         "x-smush-error-codes": [
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "UNAUTHENTICATED"
         ],
         "responses": {
           "200": {
@@ -271,6 +279,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -467,7 +478,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "NOT_FOUND"
         ],
         "responses": {
           "201": {
@@ -488,6 +500,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -533,7 +548,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -551,6 +567,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -587,7 +606,9 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "200": {
@@ -605,6 +626,12 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -646,7 +673,9 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "CONFLICT",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "201": {
@@ -667,6 +696,12 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -712,7 +747,9 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "200": {
@@ -730,6 +767,12 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -828,7 +871,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "CONFLICT"
         ],
         "responses": {
           "200": {
@@ -849,6 +893,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -894,7 +941,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -920,6 +968,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -963,7 +1014,10 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "TIMEOUT",
+          "UNAVAILABLE"
         ],
         "responses": {
           "200": {
@@ -984,6 +1038,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1045,7 +1105,10 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED",
+          "TIMEOUT",
+          "UNAVAILABLE"
         ],
         "responses": {
           "200": {
@@ -1073,6 +1136,12 @@
           "500": {
             "$ref": "#/components/responses/Internal"
           },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -1099,6 +1168,16 @@
             "type": "integer",
             "format": "int64",
             "minimum": 1
+          }
+        },
+        {
+          "name": "path...",
+          "in": "path",
+          "required": true,
+          "description": "Free-form backend path: one or more URL segments forwarded verbatim to the app backend (Go mux catch-all `{path...}`; segments may contain slashes).",
+          "x-smush-wildcard": true,
+          "schema": {
+            "type": "string"
           }
         }
       ],
@@ -1130,7 +1209,8 @@
           "QUOTA",
           "TIMEOUT",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "CANCELLED"
         ],
         "responses": {
           "200": {
@@ -1161,11 +1241,17 @@
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
+          "499": {
+            "$ref": "#/components/responses/ClientClosedRequest"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1208,7 +1294,8 @@
           "QUOTA",
           "TIMEOUT",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "CANCELLED"
         ],
         "responses": {
           "200": {
@@ -1239,11 +1326,17 @@
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
+          "499": {
+            "$ref": "#/components/responses/ClientClosedRequest"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1286,7 +1379,8 @@
           "QUOTA",
           "TIMEOUT",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "CANCELLED"
         ],
         "responses": {
           "200": {
@@ -1317,11 +1411,17 @@
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
+          "499": {
+            "$ref": "#/components/responses/ClientClosedRequest"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1364,7 +1464,8 @@
           "QUOTA",
           "TIMEOUT",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "CANCELLED"
         ],
         "responses": {
           "200": {
@@ -1395,11 +1496,17 @@
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
+          "499": {
+            "$ref": "#/components/responses/ClientClosedRequest"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1442,7 +1549,8 @@
           "QUOTA",
           "TIMEOUT",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "CANCELLED"
         ],
         "responses": {
           "200": {
@@ -1473,11 +1581,17 @@
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
+          "499": {
+            "$ref": "#/components/responses/ClientClosedRequest"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1631,7 +1745,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "204": {
@@ -1642,6 +1757,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -1684,7 +1802,11 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND",
+          "DENIED",
+          "TIMEOUT",
+          "UNAVAILABLE"
         ],
         "responses": {
           "200": {
@@ -1703,8 +1825,17 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1760,7 +1891,11 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED",
+          "NOT_FOUND",
+          "TIMEOUT",
+          "UNAVAILABLE"
         ],
         "responses": {
           "200": {
@@ -1782,11 +1917,20 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1830,7 +1974,12 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "NOT_FOUND",
+          "TIMEOUT",
+          "UNAVAILABLE",
+          "QUOTA"
         ],
         "responses": {
           "200": {
@@ -1849,8 +1998,20 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/QuotaExceeded"
+          },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -2049,7 +2210,6 @@
         },
         "x-smush-error-codes": [
           "NOT_FOUND",
-          "STALE_REVISION",
           "UNAUTHENTICATED",
           "FORBIDDEN",
           "INTERNAL",
@@ -2078,9 +2238,6 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -2725,7 +2882,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "TIMEOUT"
         ],
         "responses": {
           "200": {
@@ -2746,6 +2904,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -2786,7 +2947,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "TIMEOUT"
         ],
         "responses": {
           "200": {
@@ -2807,6 +2969,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -2932,7 +3097,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "NOT_FOUND"
         ],
         "responses": {
           "201": {
@@ -2953,6 +3119,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -3067,7 +3236,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -3093,6 +3263,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -3147,7 +3320,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "NOT_FOUND"
         ],
         "responses": {
           "201": {
@@ -3168,6 +3342,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -3231,7 +3408,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -3249,6 +3427,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -3286,7 +3467,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -3304,6 +3486,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -3353,7 +3538,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "NOT_FOUND"
         ],
         "responses": {
           "200": {
@@ -3382,6 +3568,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -3468,7 +3657,8 @@
         "x-smush-error-codes": [
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "INVALID_ARGUMENT"
         ],
         "responses": {
           "200": {
@@ -3480,6 +3670,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3757,7 +3950,10 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED",
+          "UNAVAILABLE",
+          "TIMEOUT"
         ],
         "responses": {
           "201": {
@@ -3790,6 +3986,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -3849,7 +4051,10 @@
           "NOT_FOUND",
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "UNAVAILABLE",
+          "TIMEOUT"
         ],
         "responses": {
           "200": {
@@ -3873,6 +4078,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -3916,7 +4127,10 @@
           "NOT_FOUND",
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "UNAVAILABLE",
+          "TIMEOUT"
         ],
         "responses": {
           "200": {
@@ -3940,6 +4154,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -3984,7 +4204,10 @@
           "CONFLICT",
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "UNAVAILABLE",
+          "TIMEOUT"
         ],
         "responses": {
           "200": {
@@ -4011,6 +4234,12 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4052,7 +4281,9 @@
           "UNAVAILABLE",
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "200": {
@@ -4073,6 +4304,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -4121,7 +4355,9 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "201": {
@@ -4145,6 +4381,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -4326,7 +4565,9 @@
           "UNAVAILABLE",
           "UNAUTHENTICATED",
           "FORBIDDEN",
-          "INTERNAL"
+          "INTERNAL",
+          "DENIED",
+          "INCOMPATIBLE"
         ],
         "responses": {
           "200": {
@@ -4344,6 +4585,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -5998,7 +6242,8 @@
           "FORBIDDEN",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "STALE_REVISION"
         ],
         "responses": {
           "200": {
@@ -6353,7 +6598,9 @@
           "CONFLICT",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED",
+          "UNAVAILABLE"
         ],
         "responses": {
           "200": {
@@ -6372,6 +6619,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
           },
@@ -6380,6 +6630,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -6468,7 +6721,8 @@
           "NOT_FOUND",
           "INTERNAL",
           "INVALID_ARGUMENT",
-          "QUOTA"
+          "QUOTA",
+          "DENIED"
         ],
         "responses": {
           "200": {
@@ -6483,6 +6737,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -6802,6 +7059,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -7103,7 +7363,7 @@
               "NOT_FOUND",
               "CANCELLED"
             ],
-            "description": "Stable machine code; internal constants live in internal/httpx/httpx.go."
+            "description": "Stable machine code; internal constants live in internal/httpx/httpx.go. CANCELLED (HTTP 499) can arise on any endpoint when the request context is cancelled (client disconnect); the server maps that in httpx.WriteError. OFFLINE is never returned over HTTP: it is a client/CLI-side code (CLI exit-code table); httpx.Status maps it to 503 only so shared client code can reuse the mapping."
           },
           "message": {
             "type": "string",
@@ -10282,6 +10542,37 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "GatewayTimeout": {
+        "description": "Upstream provider or backend timed out (code TIMEOUT).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ClientClosedRequest": {
+        "description": "The client cancelled the request before a response was produced (code CANCELLED, HTTP 499).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotReady": {
+        "description": "Readiness probe failure body `{\"status\":\"not_ready\",\"reason\":\u2026}`; this endpoint reports readiness, not an API error, so it does not use the shared Error envelope.",
+        "x-smush-no-error-envelope": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StatusResponse"
             }
           }
         }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,7 +31,10 @@ var specMethods = map[string]bool{
 	"OPTIONS": true, "HEAD": true, "PATCH": true, "TRACE": true,
 }
 
-var pathParamRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+// pathParamRe extracts {name} templates, including the Go mux catch-all wildcard {name...}
+// (audit §4.4): the five /apps/{id}/backend/{path...} operations declare a free-form "path..."
+// parameter, and the regex must bite on it so an undeclared wildcard fails the check.
+var pathParamRe = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*(?:\.\.\.)?)\}`)
 
 type openAPIDoc struct {
 	OpenAPI    string                    `json:"openapi"`
@@ -215,6 +222,148 @@ func TestOpenAPIPathParameters(t *testing.T) {
 	}
 }
 
+// TestOpenAPIErrorCodesHaveStatusEntries is audit recommendation 7(d): every code in an
+// operation's x-smush-error-codes maps to an HTTP status through httpx.Status, and that status
+// must appear as a response entry of the operation. Without this, a documented TIMEOUT could
+// silently lack a 504 entry and generated clients would treat the real response as undocumented.
+// Operations marked x-smush-no-error-envelope (e.g. GET /readyz, whose 503 body is the readiness
+// status document, not an Error) carry no codes and are skipped.
+func TestOpenAPIErrorCodesHaveStatusEntries(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+	for path, item := range doc.Paths {
+		for method, v := range item {
+			m := strings.ToUpper(method)
+			if !specMethods[m] {
+				continue
+			}
+			op, _ := v.(map[string]any)
+			codes, _ := op["x-smush-error-codes"].([]any)
+			if len(codes) == 0 && boolOr(op["x-smush-no-error-envelope"]) {
+				continue
+			}
+			responses, _ := op["responses"].(map[string]any)
+			for _, c := range codes {
+				code, _ := c.(string)
+				status := strconv.Itoa(httpx.Status(code))
+				if _, ok := responses[status]; !ok {
+					t.Errorf("%s %s: code %s maps to HTTP %s via httpx.Status, but responses has no %q entry",
+						m, path, code, status, status)
+				}
+			}
+		}
+	}
+}
+
+// ownerCodeExclusions lists codes a route-group owner package emits in non-test Go that are
+// honestly absent from that owner's operations, with the reason each does not belong there.
+// It is the escape hatch of TestOpenAPIEmittedCodesDocumented and must stay small and justified.
+var ownerCodeExclusions = map[string]map[string]string{
+	// internal/api is shared plumbing, not a domain package: middleware.go answers unmounted paths
+	// under /api/v1 with NOT_FOUND (not an operation; audit §4.3/recommendation 5 models it), and
+	// wire.go's lookupAppSchema helper surfaces NOT_FOUND through appconfig's
+	// GET /apps/{id}/config/schema, where it is documented.
+	"api": {httpx.CodeNotFound: "shared catch-all (middleware.go) and a helper surfaced under another owner's operation (wire.go lookupAppSchema)"},
+}
+
+// TestOpenAPIEmittedCodesDocumented is audit recommendation 7(c): every httpx.Code* literal in a
+// route group's owning package (including its subpackages, e.g. backend/wasm) must appear in the
+// x-smush-error-codes of at least one operation owned by that package. This catches packages that
+// grow new error paths without the spec learning about them.
+func TestOpenAPIEmittedCodesDocumented(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+	groups := openAPIInventoryGroups(t)
+
+	httpxConsts := map[string]string{
+		"CodeUnavailable": httpx.CodeUnavailable, "CodeDenied": httpx.CodeDenied,
+		"CodeOffline": httpx.CodeOffline, "CodeQuota": httpx.CodeQuota,
+		"CodeTimeout": httpx.CodeTimeout, "CodeInvalidArgument": httpx.CodeInvalidArgument,
+		"CodeConflict": httpx.CodeConflict, "CodeStaleRevision": httpx.CodeStaleRevision,
+		"CodeIncompatible": httpx.CodeIncompatible, "CodeInternal": httpx.CodeInternal,
+		"CodeUnauthenticated": httpx.CodeUnauthenticated, "CodeForbidden": httpx.CodeForbidden,
+		"CodeNotFound": httpx.CodeNotFound, "CodeCancelled": httpx.CodeCancelled,
+	}
+
+	documented := map[string]map[string]bool{}
+	for _, g := range groups {
+		if documented[g.owner] == nil {
+			documented[g.owner] = map[string]bool{}
+		}
+		for _, rt := range g.routes {
+			path, method := splitRoute(routeKey(rt))
+			op, ok := doc.Paths[path][strings.ToLower(method)].(map[string]any)
+			if !ok {
+				continue // the drift test reports it
+			}
+			for _, c := range opCodes(op) {
+				documented[g.owner][c] = true
+			}
+		}
+	}
+
+	for _, g := range groups {
+		dir := filepath.Join("..", g.owner)
+		emitted := packageEmittedCodes(t, dir, httpxConsts)
+		for code := range emitted {
+			if documented[g.owner][code] {
+				continue
+			}
+			if reason := ownerCodeExclusions[g.owner][code]; reason != "" {
+				continue
+			}
+			t.Errorf("owner %q: package %s emits %s but no %s-owned operation documents it in x-smush-error-codes; fix the spec", g.owner, dir, code, g.owner)
+		}
+	}
+}
+
+// packageEmittedCodes AST-scans the non-test Go files of a package directory (recursively, so
+// driver subpackages count) for httpx.Code* selector literals and returns the code values used.
+func packageEmittedCodes(t *testing.T, dir string, consts map[string]string) map[string]bool {
+	t.Helper()
+	out := map[string]bool{}
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		file, perr := parser.ParseFile(token.NewFileSet(), p, nil, 0)
+		if perr != nil {
+			return fmt.Errorf("parse %s: %w", p, perr)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			x, ok := sel.X.(*ast.Ident)
+			if !ok || x.Name != "httpx" {
+				return true
+			}
+			if v, ok := consts[sel.Sel.Name]; ok {
+				out[v] = true
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Errorf("scan %s: %v", dir, err)
+	}
+	return out
+}
+
+func opCodes(op map[string]any) []string {
+	list, _ := op["x-smush-error-codes"].([]any)
+	var out []string
+	for _, c := range list {
+		if s, ok := c.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // TestOpenAPIPlannedEntriesAreDocumented checks the planned-route inventory shape, and that no
 // planned entry is also documented as a live operation.
 func TestOpenAPIPlannedEntriesAreDocumented(t *testing.T) {
@@ -368,7 +517,7 @@ func checkResponses(t *testing.T, key string, doc openAPIDoc, op map[string]any)
 				t.Errorf("%s: error response %s references unknown component %q", key, code, name)
 				continue
 			}
-			if !strings.Contains(string(mustJSON(t, entry)), "#/components/schemas/Error") {
+			if !boolOr(asMap(entry)["x-smush-no-error-envelope"]) && !strings.Contains(string(mustJSON(t, entry)), "#/components/schemas/Error") {
 				t.Errorf("%s: components.responses.%s does not carry the Error envelope schema", key, name)
 			}
 		}
@@ -380,8 +529,8 @@ func checkResponses(t *testing.T, key string, doc openAPIDoc, op map[string]any)
 		t.Errorf("%s: no default error response documented", key)
 	}
 	codes, _ := op["x-smush-error-codes"].([]any)
-	if len(codes) == 0 {
-		t.Errorf("%s: x-smush-error-codes is empty; list the codes that can occur (API-01)", key)
+	if len(codes) == 0 && !boolOr(op["x-smush-no-error-envelope"]) {
+		t.Errorf("%s: x-smush-error-codes is empty; list the codes that can occur (API-01), or mark the operation x-smush-no-error-envelope if it never returns one", key)
 	}
 	known := map[string]bool{}
 	var schema struct {
