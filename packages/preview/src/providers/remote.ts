@@ -1,4 +1,76 @@
-import { fail, ok, type MethodMetadata } from "./types.js";
+import { fail, ok, type MethodMetadata, type ProviderResult } from "./types.js";
+
+/** `alias` pattern from protocol/capabilities/{ai,connections}.json. */
+const ALIAS_RE = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** Registry output `maxItems` for ai.models. */
+const MAX_MODEL_ROWS = 64;
+/** Registry output `maxItems` for the capability flags of one ai.models row. */
+const MAX_MODEL_CAPABILITIES = 8;
+/** ai.models capability enum (protocol/capabilities/ai.json). */
+const MODEL_CAPABILITIES = new Set(["chat", "streaming", "vision", "tools", "audio", "json_mode"]);
+/** connections.list method enum (protocol/capabilities/connections.json). */
+const CONNECTION_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+/** connections.list pathPrefixes item pattern and maxItems. */
+const PATH_PREFIX_RE = /^\/[A-Za-z0-9._\/-]{0,255}$/;
+const MAX_PATH_PREFIXES = 16;
+/** Rows the preview reports when a fixture declares no grants of its own. */
+const DEFAULT_METHODS = ["GET", "POST"];
+const DEFAULT_PATH_PREFIXES = ["/"];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Both ai.models and connections.list declare `input: { type: "object", properties: {},
+ * additionalProperties: false }`, so any argument key is unknown and INVALID_ARGUMENT is declared.
+ * Same shape of unknown-key check as db.ts's `hasOnlyKeys()`.
+ */
+function rejectArguments(method: string, args: Record<string, unknown>): ProviderResult | null {
+  const key = Object.keys(args)[0];
+  if (key === undefined) return null;
+  return fail("INVALID_ARGUMENT", `${method} takes no arguments (received '${key}')`);
+}
+
+/** Keep the fixture entries of an array that the registry allows, up to its maxItems. */
+function registryStrings(value: unknown, allowed: (item: string) => boolean, maxItems: number): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && allowed(item)).slice(0, maxItems);
+}
+
+/**
+ * Project one ai.models fixture row to exactly the registry-declared properties. The registry sets
+ * `additionalProperties: false` on the item, so undeclared fixture fields (an operator-configured
+ * credential, say) must never be echoed to the app; rows that cannot satisfy the item schema are
+ * dropped rather than emitted broken.
+ */
+function projectModelRow(row: unknown): { alias: string; capabilities: string[] } | null {
+  if (!isPlainObject(row)) return null;
+  const alias = row["alias"];
+  if (typeof alias !== "string" || !ALIAS_RE.test(alias)) return null;
+  return {
+    alias,
+    capabilities: registryStrings(row["capabilities"], (item) => MODEL_CAPABILITIES.has(item), MAX_MODEL_CAPABILITIES),
+  };
+}
+
+/**
+ * Project one connections fixture entry to a connections.list row, honouring the per-connection
+ * `methods` / `pathPrefixes` a preview fixture may grant and falling back to the platform defaults.
+ * Only the safe alias row is emitted — never the canned response, headers or secrets.
+ */
+function projectConnectionRow(alias: string, fixture: unknown): { alias: string; methods: string[]; pathPrefixes: string[] } {
+  const row = isPlainObject(fixture) ? fixture : {};
+  const methods = registryStrings(row["methods"], (item) => CONNECTION_METHODS.has(item), CONNECTION_METHODS.size);
+  const pathPrefixes = registryStrings(row["pathPrefixes"], (item) => PATH_PREFIX_RE.test(item), MAX_PATH_PREFIXES);
+  return {
+    alias,
+    methods: methods.length > 0 ? methods : [...DEFAULT_METHODS],
+    // pathPrefixes declares minItems: 1, so an empty/invalid grant falls back to the root prefix.
+    pathPrefixes: pathPrefixes.length > 0 ? pathPrefixes : [...DEFAULT_PATH_PREFIXES],
+  };
+}
 
 export const remoteAndMiscMethods: MethodMetadata[] = [
   {
@@ -7,16 +79,19 @@ export const remoteAndMiscMethods: MethodMetadata[] = [
     grant: "connections",
     location: "device",
     offline: "works",
-    handler(_args, ctx) {
+    handler(args, ctx) {
+      const bad = rejectArguments("connections.list", args);
+      if (bad) return bad;
       const conns = ctx.fixtures.connections;
       if (!conns) return ok([]);
-      return ok(
-        Object.keys(conns).map((alias) => ({
-          alias,
-          methods: ["GET", "POST"],
-          pathPrefixes: ["/"],
-        })),
-      );
+      const rows: Array<{ alias: string; methods: string[]; pathPrefixes: string[] }> = [];
+      for (const [key, fixture] of Object.entries(conns)) {
+        // connections.request also accepts "alias:METHOD /path" canned-response keys; those are not
+        // aliases and would break the output schema's alias pattern, so skip them here.
+        if (!ALIAS_RE.test(key)) continue;
+        rows.push(projectConnectionRow(key, fixture));
+      }
+      return ok(rows);
     },
   },
   {
@@ -82,13 +157,21 @@ export const remoteAndMiscMethods: MethodMetadata[] = [
     grant: "ai.chat",
     location: "server",
     offline: "unavailable",
-    handler(_args, ctx) {
+    handler(args, ctx) {
+      const bad = rejectArguments("ai.models", args);
+      if (bad) return bad;
       const ai = ctx.fixtures.ai;
       if (!ai) {
         return fail("UNAVAILABLE", "No AI fixtures configured in preview");
       }
       const models = ai["models"];
-      return ok(Array.isArray(models) ? models : [{ alias: "default", capabilities: ["chat"] }]);
+      if (!Array.isArray(models)) return ok([{ alias: "default", capabilities: ["chat"] }]);
+      return ok(
+        models
+          .map(projectModelRow)
+          .filter((row): row is { alias: string; capabilities: string[] } => row !== null)
+          .slice(0, MAX_MODEL_ROWS),
+      );
     },
   },
   {

@@ -210,12 +210,11 @@ describe("ai.models provider", () => {
     expect(errorCode(host.invokeProvider("ai.models", {}))).toBe("OFFLINE");
   });
 
-  // Registry skip: protocol/capabilities/ai.json declares ai.models items with
-  // additionalProperties: false, but remote.ts passes ctx.fixtures.ai["models"] through verbatim, so a
-  // fixture row carrying an extra property (for example a credential the operator configured
-  // server-side) is echoed to the app and breaks the registry output schema. The provider should
-  // project every row to { alias, capabilities }.
-  it.skip("strips fields the registry does not declare from configured model rows", () => {
+  // Registry fidelity: protocol/capabilities/ai.json declares ai.models items with
+  // additionalProperties: false, so the provider projects every configured row to
+  // { alias, capabilities } and never echoes undeclared fields (for example a credential the
+  // operator configured server-side).
+  it("strips fields the registry does not declare from configured model rows", () => {
     const host = makeHost({
       grants: ["ai.chat"],
       fixtures: { ai: { models: [{ alias: "default", capabilities: ["chat"], apiKey: "sk-fake-never-forward" }] } },
@@ -269,11 +268,11 @@ describe("connections.list provider", () => {
     expect(errorCode(host.invokeProvider("connections.list", {}))).toBe("DENIED");
   });
 
-  // Registry skip: the registry declares allowed methods and path prefixes as per-connection data
-  // (see the connections.list example: methods ["GET"], pathPrefixes ["/v1/forecast"]), but preview
-  // connection fixtures only map alias -> canned response, so remote.ts emits the same hardcoded
-  // ["GET","POST"] / ["/"] row for every alias and ignores any per-alias grant a fixture declares.
-  it.skip("reports each connection's granted methods and path prefixes", () => {
+  // Registry fidelity: the registry declares allowed methods and path prefixes as per-connection
+  // data (see the connections.list example: methods ["GET"], pathPrefixes ["/v1/forecast"]), so a
+  // preview fixture that grants them per alias is reported as granted; aliases without grants keep
+  // the ["GET","POST"] / ["/"] defaults.
+  it("reports each connection's granted methods and path prefixes", () => {
     const host = makeHost({
       grants: ["connections"],
       fixtures: { connections: { weather: { methods: ["GET"], pathPrefixes: ["/v1/forecast"], body: { ok: true } } } },
@@ -285,10 +284,9 @@ describe("connections.list provider", () => {
 });
 
 describe("ai.models and connections.list argument validation", () => {
-  // Registry skip: both methods declare `input: { type: "object", properties: {},
-  // additionalProperties: false }` and list INVALID_ARGUMENT, so any argument should be rejected. The
-  // preview handlers ignore their arguments entirely and return the fixture rows instead.
-  it.skip("rejects unknown arguments with INVALID_ARGUMENT", () => {
+  // Both methods declare `input: { type: "object", properties: {}, additionalProperties: false }`
+  // and list INVALID_ARGUMENT, so any argument key is rejected before the fixture rows are read.
+  it("rejects unknown arguments with INVALID_ARGUMENT", () => {
     const host = makeHost({
       grants: ["ai.chat", "connections"],
       fixtures: { ai: { models: AI_MODELS }, ...connectionFixtures() },
