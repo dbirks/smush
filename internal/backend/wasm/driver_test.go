@@ -308,7 +308,10 @@ func TestMemBombContained(t *testing.T) {
 	// The wall budget is generous on purpose: this test is about the heap cap. Under -race on a
 	// slow CI runner the guest needs more than 5 s to reach 8 MiB, and a TIMEOUT there would hide
 	// whether the memory budget is enforced.
-	d := newDriver(t, backend.Limits{MemoryBytes: 8 << 20, WallTime: 30 * time.Second})
+	d := newDriver(t, backend.Limits{MemoryBytes: 8 << 20, WallTime: 5 * time.Second})
+	// New clamps WallTime to the 5 s BE-02 maximum and guest start-up counts against it, so lift it
+	// past the clamp for this test only.
+	wasm.SetWallTimeForTest(d, 30*time.Second)
 	startBundle(t, d, "app-bomb", 1, "membomb.js")
 	startBundle(t, d, "app-ok", 1, "hello.js")
 
