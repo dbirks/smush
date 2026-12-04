@@ -127,12 +127,11 @@ class ApiClient internal constructor(private val base: String, private val key: 
             if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, nowSeconds() + clockOffsetSeconds, nonce))
             val call = httpClient.newCall(builder.build())
             activeCall?.set(call)
+            if (activeCall != null && Thread.currentThread().isInterrupted) call.cancel()
             return try {
                 call.execute()
             } catch (failure: IOException) {
                 throw (pinMismatch(failure) ?: failure)
-            } finally {
-                activeCall?.compareAndSet(call, null)
             }
         }
         val first = send(dpopNonce)
@@ -200,6 +199,8 @@ class ApiClient internal constructor(private val base: String, private val key: 
     }, proof = false)
     fun poll(deviceCode: String): JsonObject = request("/enrollments/poll", buildJsonObject { put("deviceCode", deviceCode) })
     fun refresh(refreshToken: String): JsonObject = request("/auth/refresh", buildJsonObject { put("refreshToken", refreshToken) })
+    internal fun refresh(refreshToken: String, activeCall: AtomicReference<Call?>): JsonObject =
+        request("/auth/refresh", buildJsonObject { put("refreshToken", refreshToken) }, activeCall = activeCall)
     fun sync(accessToken: String): JsonObject = request("/device/sync", token = accessToken)
     fun ack(accessToken: String, body: JsonObject): JsonObject = request("/device/ack", body, accessToken)
 
@@ -235,6 +236,7 @@ class ApiClient internal constructor(private val base: String, private val key: 
         accessToken: String,
         sessionId: String,
         payload: DebugCommandResultPayload,
+        activeCall: AtomicReference<Call?>? = null,
     ): DebugResultAcceptedResponse {
         require(
             sessionId.isNotEmpty() &&
@@ -247,7 +249,7 @@ class ApiClient internal constructor(private val base: String, private val key: 
         if (encodedBytes.size > DebugProtocol.MAX_RESULT_BODY_BYTES) {
             throw ApiException(413, DebugErrorCode.QUOTA, null, "Debug result exceeds 2 MiB limit")
         }
-        val json = request("/debug/sessions/$sessionId/results", body = body, token = accessToken, method = "POST")
+        val json = request("/debug/sessions/$sessionId/results", body = body, token = accessToken, method = "POST", activeCall = activeCall)
         return DebugJson.decodeFromJsonElement<DebugResultAcceptedResponse>(json)
     }
 

@@ -442,11 +442,11 @@ class DebugSessionClientTest {
 
         val crossTap = client.execute(DebugCommandEnvelope("ct1", "sess-1", "tap", buildJsonObject { put("ref", incRefA2) }))
         assertFalse(crossTap.ok)
-        assertEquals(DebugErrorCode.STALE_REVISION, crossTap.error?.code)
+        assertEquals(DebugErrorCode.DENIED, crossTap.error?.code)
 
         val crossInspect = client.execute(DebugCommandEnvelope("ci1", "sess-1", "inspect", buildJsonObject { put("ref", incRefA2) }))
         assertFalse(crossInspect.ok)
-        assertEquals(DebugErrorCode.STALE_REVISION, crossInspect.error?.code)
+        assertEquals(DebugErrorCode.DENIED, crossInspect.error?.code)
 
         val crossAppSnap = client.execute(
             DebugCommandEnvelope("cs1", "sess-1", "snapshot", buildJsonObject { put("appId", "dev.smush.counter") }),

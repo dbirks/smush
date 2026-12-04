@@ -4,10 +4,8 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.view.PixelCopy
-import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
@@ -20,7 +18,6 @@ import com.smush.core.RenderedScreenshot
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -41,6 +38,9 @@ class WindowScreenshotCapture(
 
     @Throws(DebugCommandException::class)
     override fun capture(maxBytes: Int): RenderedScreenshot {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            throw DebugCommandException(DebugErrorCode.UNAVAILABLE, "Screenshot capture requires a background thread")
+        }
         val activity = activityProvider()
             ?: throw DebugCommandException(DebugErrorCode.UNAVAILABLE, "No active window")
         ensureForeground(activity)
@@ -89,46 +89,19 @@ class WindowScreenshotCapture(
                 }
                 val windowBounds = Rect(0, 0, decorView.width, decorView.height)
                 val requested = surfaceRectProvider()
-                val clamped = if (requested != null) {
-                    Rect(requested).also {
+                    ?: throw DebugCommandException(DebugErrorCode.UNAVAILABLE, "App surface bounds unavailable")
+                val clamped = Rect(requested).also {
                         if (!it.intersect(windowBounds)) {
                             it.setEmpty()
                         }
                     }
-                } else {
-                    windowBounds
-                }
                 if (clamped.width() <= 0 || clamped.height() <= 0) {
                     throw DebugCommandException(DebugErrorCode.UNAVAILABLE, "App surface bounds are empty")
                 }
                 windowRef.set(window)
                 rectRef.set(clamped)
 
-                if (Looper.myLooper() == Looper.getMainLooper()) {
-                    drawLatch.countDown()
-                } else {
-                    val vto = decorView.viewTreeObserver
-                    if (vto.isAlive) {
-                        val fired = AtomicBoolean(false)
-                        val listener = object : ViewTreeObserver.OnDrawListener {
-                            override fun onDraw() {
-                                if (fired.compareAndSet(false, true)) {
-                                    decorView.post {
-                                        val currentVto = decorView.viewTreeObserver
-                                        if (currentVto.isAlive) {
-                                            currentVto.removeOnDrawListener(this)
-                                        }
-                                        drawLatch.countDown()
-                                    }
-                                }
-                            }
-                        }
-                        vto.addOnDrawListener(listener)
-                        decorView.invalidate()
-                    } else {
-                        decorView.post { drawLatch.countDown() }
-                    }
-                }
+                drawLatch.countDown()
             } catch (e: DebugCommandException) {
                 errorRef.set(e)
                 drawLatch.countDown()
@@ -177,35 +150,39 @@ class WindowScreenshotCapture(
 
             bitmapAllocations.incrementAndGet()
             val bitmap = Bitmap.createBitmap(dstWidth, dstHeight, Bitmap.Config.ARGB_8888)
-            var handlerThread: HandlerThread? = null
+            val bitmapLock = Any()
+            var abandoned = false
+            var completed = false
             try {
-                val callbackHandler = if (Looper.myLooper() != Looper.getMainLooper()) {
-                    Handler(Looper.getMainLooper())
-                } else {
-                    HandlerThread("smush-pixelcopy").also {
-                        it.start()
-                        handlerThread = it
-                    }.let { Handler(it.looper) }
-                }
-
+                val callbackHandler = Handler(Looper.getMainLooper())
                 val latch = CountDownLatch(1)
                 val copyCode = AtomicInteger(PixelCopy.ERROR_UNKNOWN)
-                try {
-                    PixelCopy.request(
-                        window,
-                        srcRect,
-                        bitmap,
-                        { result ->
-                            copyCode.set(result)
+                callbackHandler.post {
+                    try {
+                        ensureForeground(activity)
+                        if ((window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0) {
+                            synchronized(bitmapLock) {
+                                completed = true
+                                if (abandoned) bitmap.recycle()
+                            }
                             latch.countDown()
-                        },
-                        callbackHandler,
-                    )
-                } catch (e: IllegalArgumentException) {
-                    throw DebugCommandException(
-                        DebugErrorCode.UNAVAILABLE,
-                        e.message ?: "Window surface unavailable for PixelCopy",
-                    )
+                        } else {
+                            PixelCopy.request(window, srcRect, bitmap, { result ->
+                                copyCode.set(result)
+                                synchronized(bitmapLock) {
+                                    completed = true
+                                    if (abandoned) bitmap.recycle()
+                                }
+                                latch.countDown()
+                            }, callbackHandler)
+                        }
+                    } catch (_: Exception) {
+                        synchronized(bitmapLock) {
+                            completed = true
+                            if (abandoned) bitmap.recycle()
+                        }
+                        latch.countDown()
+                    }
                 }
 
                 if (!latch.await(5_000L, TimeUnit.MILLISECONDS)) {
@@ -227,8 +204,10 @@ class WindowScreenshotCapture(
                     )
                 }
             } finally {
-                handlerThread?.quitSafely()
-                bitmap.recycle()
+                synchronized(bitmapLock) {
+                    abandoned = true
+                    if (completed) bitmap.recycle()
+                }
             }
             try {
                 Thread.sleep(50L)

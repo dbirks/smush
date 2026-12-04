@@ -87,6 +87,23 @@ class DebugSessionInstrumentedTest {
         )
     }
 
+    @Test
+    fun windowCaptureRefusesMissingSurfaceBounds() {
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            val capture = AtomicReference<WindowScreenshotCapture>()
+            scenario.onActivity { activity ->
+                capture.set(WindowScreenshotCapture({ activity }, { null }))
+            }
+            try {
+                capture.get().capture()
+                fail("Expected missing bounds to be refused")
+            } catch (error: DebugCommandException) {
+                assertEquals(DebugErrorCode.UNAVAILABLE, error.code)
+                assertEquals(0, capture.get().bitmapAllocations.get())
+            }
+        }
+    }
+
     // 11. windowCaptureProducesPngOfAppSurface
     @Test
     fun windowCaptureProducesPngOfAppSurface() {

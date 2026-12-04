@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity() {
         val safe = intent.getBooleanExtra("smush.safeMode", false)
         val demo = intent.getStringExtra("smush.demo")?.takeIf { it == "hello" || it == "counter" }
         DebugTargets.isSafeMode = safe
+        DebugTargets.surfaceRectInWindow = null
         DebugTargets.activityRef = WeakReference(this)
         remoteDebuggingStore = SharedPrefsRemoteDebuggingStore(this)
         debugSessionStore = CredentialDebugSessionStore(this)
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
         }
         if (DebugTargets.activityRef?.get() === this) {
             DebugTargets.activityRef = null
+            DebugTargets.surfaceRectInWindow = null
         }
         super.onDestroy()
     }
@@ -143,10 +145,8 @@ class MainActivity : ComponentActivity() {
             }
             val key = DebugSessionClient.serverKey(session)
             val saved = remoteDebuggingStore.isEnabled(key)
-            remoteDebuggingEnabled = saved
-            if (saved && !inSafeMode) {
-                debugSessionClient.resumeAfterForeground()
-            } else {
+            remoteDebuggingEnabled = saved && debugSessionClient.isEnabled && !inSafeMode
+            if (!saved || inSafeMode) {
                 debugSessionClient.setEnabled(false)
             }
         }

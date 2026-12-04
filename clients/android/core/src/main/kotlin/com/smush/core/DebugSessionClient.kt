@@ -75,7 +75,7 @@ class DebugSessionClient(
     private val stateLock = Any()
     private val refLock = Any()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
-    private val activeCall = AtomicReference<Call?>(null)
+    private var activeCall = AtomicReference<Call?>(null)
 
     private var pollThread: Thread? = null
     private var sessionGeneration: Long = 0L
@@ -156,7 +156,9 @@ class DebugSessionClient(
             lastError = null
             sessionGeneration++
             val gen = sessionGeneration
-            val thread = Thread({ runPollingLoop(gen) }, "smush-debug-poll-$gen").apply {
+            val calls = AtomicReference<Call?>(null)
+            activeCall = calls
+            val thread = Thread({ runPollingLoop(gen, calls) }, "smush-debug-poll-$gen").apply {
                 isDaemon = true
             }
             pollThread = thread
@@ -270,7 +272,7 @@ class DebugSessionClient(
 
     // MARK: - Polling Loop
 
-    private fun runPollingLoop(generation: Long) {
+    private fun runPollingLoop(generation: Long, activeCall: AtomicReference<Call?>) {
         var idleAttempt = 0
         var errorAttempt = 0
 
@@ -304,7 +306,7 @@ class DebugSessionClient(
 
                 val api = clientFor(session, deviceKey)
                 try {
-                    val maybeCommand = executeWithRefresh(session, api) { accessToken ->
+                    val maybeCommand = executeWithRefresh(session, api, activeCall) { accessToken ->
                         api.nextDebugCommand(
                             accessToken = accessToken,
                             waitSeconds = configuration.boundedPollWaitSeconds,
@@ -334,6 +336,7 @@ class DebugSessionClient(
                             session = currentSession,
                             api = api,
                             generation = generation,
+                            activeCall = activeCall,
                         )
                         if (!shouldContinue) return
                     } else {
@@ -418,13 +421,14 @@ class DebugSessionClient(
     private fun <T> executeWithRefresh(
         session: DebugServerSession,
         api: ApiClient,
+        activeCall: AtomicReference<Call?>,
         block: (String) -> T,
     ): T {
         return try {
             block(session.accessToken)
         } catch (e: ApiException) {
             if (e.status != 401) throw e
-            val rotated = api.refresh(session.refreshToken)
+            val rotated = api.refresh(session.refreshToken, activeCall)
             val newAccess = rotated["accessToken"]?.jsonPrimitive?.contentOrNull ?: throw e
             val newRefresh = rotated["refreshToken"]?.jsonPrimitive?.contentOrNull
             sessionStore.updateTokens(newAccess, newRefresh)
@@ -439,10 +443,11 @@ class DebugSessionClient(
         session: DebugServerSession,
         api: ApiClient,
         generation: Long,
+        activeCall: AtomicReference<Call?>,
     ): Boolean {
         return try {
-            executeWithRefresh(session, api) { accessToken ->
-                api.postDebugCommandResult(accessToken, sessionId, payload)
+            executeWithRefresh(session, api, activeCall) { accessToken ->
+                api.postDebugCommandResult(accessToken, sessionId, payload, activeCall)
             }
             true
         } catch (e: ApiException) {
@@ -461,8 +466,8 @@ class DebugSessionClient(
                 )
                 val latest = runCatching { sessionStore.load() }.getOrNull() ?: session
                 runCatching {
-                    executeWithRefresh(latest, api) { accessToken ->
-                        api.postDebugCommandResult(accessToken, sessionId, fallback)
+                    executeWithRefresh(latest, api, activeCall) { accessToken ->
+                        api.postDebugCommandResult(accessToken, sessionId, fallback, activeCall)
                     }
                 }
             } else {
@@ -539,7 +544,9 @@ class DebugSessionClient(
             is TargetResolution.Failure -> RefResolution.Failure(ctx.error)
             is TargetResolution.Success -> synchronized(refLock) {
                 val node = activeRefs[ref]
-                if (snapshotAppId == ctx.appId &&
+                if (node != null && snapshotAppId != ctx.appId) {
+                    RefResolution.Failure(DebugError(DebugErrorCode.DENIED, "Cross-app debug access denied"))
+                } else if (snapshotAppId == ctx.appId &&
                     snapshotInstanceToken === ctx.target.instanceToken &&
                     snapshotInstanceId == ctx.tree.instanceId &&
                     snapshotRevision == ctx.tree.revision &&
@@ -701,6 +708,9 @@ class DebugSessionClient(
             is RefResolution.Success -> {
                 val node = resolved.node
                 val tree = resolved.tree
+                if (node.props.boolOrNull("disabled") == true) {
+                    return DebugCommandResultPayload.failure(command.id, DebugError(DebugErrorCode.DENIED, "Element is disabled"))
+                }
                 val text = command.args.stringOrNull("text")
                 if (text == null || text.toByteArray(Charsets.UTF_8).size > DebugProtocol.MAX_INPUT_BYTES) {
                     return DebugCommandResultPayload.failure(
@@ -824,6 +834,9 @@ class DebugSessionClient(
             is RefResolution.Success -> {
                 val node = resolved.node
                 val tree = resolved.tree
+                if (node.props.boolOrNull("disabled") == true) {
+                    return DebugCommandResultPayload.failure(command.id, DebugError(DebugErrorCode.DENIED, "Element is disabled"))
+                }
                 val direction = command.args.stringOrNull("direction")
                 if (direction !in SCROLL_DIRECTIONS) {
                     return DebugCommandResultPayload.failure(
