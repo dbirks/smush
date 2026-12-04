@@ -48,6 +48,10 @@ interface HostContextSource {
  * `config` backs `config.get` (CFG-01). Callers that know their app id pass one; the default reads
  * the cache of whichever install this bridge's outbox bridge was issued for, so an app never sees
  * another app's configuration.
+ *
+ * `appId` additionally scopes this bridge's guest `log.*` calls into the debug log ring (AC-23).
+ * Passing null is not a way to log across apps: the id is then taken from the same outbox bridge
+ * `config.get` uses, and calls from a bridge that names no install reach logcat only.
  */
 internal class HostBridge(
     storage: KeyValueStorage,
@@ -55,10 +59,19 @@ internal class HostBridge(
     outbox: OutboxBridge? = null,
     sinks: BridgeSinks = BridgeSinks.forStorage(storage),
     config: () -> JsonElement = { InstallScopedConfig.forBridge(outbox, storage) },
+    appId: String? = HostRepository.installScope(outbox),
     deliver: (String) -> Unit,
 ) : AutoCloseable {
+    /**
+     * The sink the broker is given: the platform sink first, then the same line in this install's
+     * debug ring when the install is known (AC-23). The ring clamps the text itself.
+     */
+    private val logWithRing: (String, String, JsonElement?) -> Unit = { level, message, data ->
+        sinks.log(level, message, data)
+        recordGuestLog(appId, level, AndroidLogSink.lineOf(message, data))
+    }
     private val dispatcher = BridgeDispatcher({
-        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox, config, (storage as? AppStorage)?.files)
+        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, logWithRing, outbox, config, (storage as? AppStorage)?.files, (storage as? AppStorage)?.collections)
     }, deliver)
 
     fun post(message: String) = dispatcher.post(message)
@@ -147,9 +160,7 @@ internal class AndroidLogSink(
     private val maxDataBytes: Int = MAX_DATA_BYTES,
 ) : (String, String, JsonElement?) -> Unit {
     override fun invoke(level: String, message: String, data: JsonElement?) {
-        val line = StringBuilder(truncateUtf8(message, maxMessageBytes))
-        if (data != null) line.append(' ').append(truncateUtf8(data.toString(), maxDataBytes))
-        val text = line.toString()
+        val text = lineOf(message, data, maxMessageBytes, maxDataBytes)
         when (level) {
             "debug" -> Log.d(TAG, text)
             "warn" -> Log.w(TAG, text)
@@ -162,6 +173,18 @@ internal class AndroidLogSink(
         const val TAG = "SmushGuest"
         const val MAX_MESSAGE_BYTES = 4096
         const val MAX_DATA_BYTES = 8192
+
+        /** The one line a `log.*` call produces: bounded message plus optional bounded data. */
+        fun lineOf(
+            message: String,
+            data: JsonElement?,
+            maxMessageBytes: Int = MAX_MESSAGE_BYTES,
+            maxDataBytes: Int = MAX_DATA_BYTES,
+        ): String {
+            val line = StringBuilder(truncateUtf8(message, maxMessageBytes))
+            if (data != null) line.append(' ').append(truncateUtf8(data.toString(), maxDataBytes))
+            return line.toString()
+        }
 
         /** Byte-bounded truncation that never splits a UTF-16 surrogate pair. */
         fun truncateUtf8(value: String, maxBytes: Int): String {

@@ -22,10 +22,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Bounded per-app log ring (200 entries per app id) supplying the `logs` debug command (AC-23).
+ * Bounded per-app log ring supplying the `logs` debug command (AC-23): at most
+ * [DebugProtocol.LOG_LIMIT] entries and [LogRing.MAX_ENTRY_BYTES] bytes per entry per app id.
  *
- * HostBridge's log sink can call `DebugTargets.logRing.append(appId, level, message)` to record
- * guest logs alongside logcat.
+ * Everything the ring keeps comes from one install: [HostBridge]'s `log.*` sink records guest
+ * capability calls, [recordGuestLog] records guest console output, and `MainActivity` records
+ * host-side failures. [append] clamps the text, so no writer has to.
  */
 class LogRing(private val maxEntriesPerApp: Int = DebugProtocol.LOG_LIMIT) : LogSource {
     private val lock = Any()
@@ -38,13 +40,15 @@ class LogRing(private val maxEntriesPerApp: Int = DebugProtocol.LOG_LIMIT) : Log
         message: String,
         timestampIso: String = Instant.now().toString(),
     ) {
+        // Guest text is unbounded before it gets here, so one entry never costs more than the cap.
+        val text = AndroidLogSink.truncateUtf8(message, MAX_ENTRY_BYTES)
         synchronized(lock) {
             val deque = byApp.getOrPut(appId) { ArrayDeque() }
             deque.addLast(
                 DebugLogEntry(
                     timestampIso = timestampIso,
                     level = level,
-                    message = message,
+                    message = text,
                     appId = appId,
                 ),
             )
@@ -70,6 +74,34 @@ class LogRing(private val maxEntriesPerApp: Int = DebugProtocol.LOG_LIMIT) : Log
             if (appId == null) byApp.clear() else byApp.remove(appId)
         }
     }
+
+    companion object {
+        /** Longest text one entry keeps, in UTF-8 bytes; longer guest output is cut, never dropped. */
+        const val MAX_ENTRY_BYTES = 2048
+    }
+}
+
+/**
+ * Records one guest log line for [appId] in [DebugTargets.logRing] so the `logs` debug command can
+ * read it back (AC-23, `RR11-003`).
+ *
+ * Both guest paths land here: the bridge's `log.*` sink, whose level is the method's suffix, and the
+ * QuickJS `type == "log"` message `console.log` produces, whose level is guest-chosen. A guest
+ * controls both fields, so an unknown level records as `info`, an empty line records nothing, and
+ * the text is clamped by [LogRing.append].
+ *
+ * Recording is unconditional: the ring is bounded and is the only place a debug session reads from,
+ * so a host with no session active simply holds the last window of its own logs.
+ */
+internal fun recordGuestLog(appId: String?, level: String?, text: String?) {
+    val install = appId ?: return
+    val line = text ?: return
+    if (line.isEmpty()) return
+    val normalised = when (level) {
+        "debug", "warn", "error" -> level
+        else -> "info"
+    }
+    DebugTargets.logRing.append(install, normalised, line)
 }
 
 class AppDebugTarget(

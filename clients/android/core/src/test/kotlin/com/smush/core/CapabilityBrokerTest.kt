@@ -385,4 +385,116 @@ class CapabilityBrokerTest {
         assertEquals("UNAVAILABLE", code { broker().call("nope.method", args("""{}""")) })
         assertEquals("UNAVAILABLE", code { broker(grants = setOf("outbox")).call("outbox.enqueue", args("""{}""")) })
     }
+
+    // ---- db.* (K-03) and capabilities.* (SDK-04) ----
+
+    private class FakeCollections(var badResultFor: String? = null) : AppCollectionStorage {
+        var lastQuery: Triple<List<DbWhereClause>, List<DbOrderByKey>, Int>? = null
+        override fun collections(): JsonElement =
+            if (badResultFor == "db.collections") JsonPrimitive("not-an-array")
+            else Json.parseToJsonElement("""[{"name":"notes","primaryKey":"id","fields":[{"name":"id","type":"string","indexed":false,"required":true}],"recordCount":1}]""")
+        override fun createCollection(name: String, fields: JsonObject, primaryKey: String?): JsonElement =
+            if (badResultFor == "db.createCollection") buildJsonObject { put("ok", true) }
+            else buildJsonObject { put("name", name); put("created", true); put("version", 1) }
+        override fun query(collection: String, where: List<DbWhereClause>, orderBy: List<DbOrderByKey>, limit: Int, cursor: String?): JsonElement {
+            lastQuery = Triple(where, orderBy, limit)
+            return if (badResultFor == "db.query") buildJsonObject { put("records", JsonArray(emptyList())) }
+            else buildJsonObject {
+                put("records", Json.parseToJsonElement("""[{"id":"n1","body":"hi"}]"""))
+                put("truncated", false)
+            }
+        }
+        override fun insert(collection: String, record: JsonObject): JsonElement =
+            if (badResultFor == "db.insert") buildJsonObject { put("id", "bad id"); put("created", true) }
+            else buildJsonObject { put("id", "n1"); put("created", true) }
+        override fun update(collection: String, id: String, patch: JsonObject): JsonElement =
+            buildJsonObject { put("id", id); put("updated", true) }
+        override fun delete(collection: String, id: String): JsonElement =
+            buildJsonObject { put("id", id); put("deleted", false) }
+        override fun transaction(ops: List<DbTransactionOp>): JsonElement =
+            buildJsonObject { put("applied", true); put("count", ops.size) }
+    }
+
+    @Test fun dbRequiresGrantThenPortAndValidatesArgsAndResults() {
+        val sampleCalls = listOf(
+            "db.collections" to """{}""",
+            "db.createCollection" to """{"name":"notes","fields":{"id":{"type":"string"}}}""",
+            "db.query" to """{"collection":"notes"}""",
+            "db.insert" to """{"collection":"notes","record":{"id":"n1"}}""",
+            "db.update" to """{"collection":"notes","id":"n1","patch":{"id":"n1"}}""",
+            "db.delete" to """{"collection":"notes","id":"n1"}""",
+            "db.transaction" to """{"ops":[{"op":"delete","collection":"notes","id":"n1"}]}""",
+        )
+        // Ungranted -> DENIED even when the port is null (AC-27).
+        val ungranted = broker(grants = emptySet())
+        for ((method, rawArgs) in sampleCalls) {
+            assertEquals("$method without storage.db must be DENIED", "DENIED", code { ungranted.call(method, args(rawArgs)) })
+        }
+        // Granted with null port -> UNAVAILABLE.
+        val nullPort = broker(grants = setOf("storage.db"))
+        for ((method, rawArgs) in sampleCalls) {
+            assertEquals("$method with null port must be UNAVAILABLE", "UNAVAILABLE", code { nullPort.call(method, args(rawArgs)) })
+        }
+        // Granted with fake port -> OK with validated registry shapes.
+        val fake = FakeCollections()
+        val wired = CapabilityBroker(MapStorage(), setOf("storage.db"), { info() }, collections = fake)
+        for ((method, rawArgs) in sampleCalls) {
+            assertEquals("$method with port must be OK", "OK", code { wired.call(method, args(rawArgs)) })
+        }
+        assertEquals(Triple(emptyList<DbWhereClause>(), emptyList<DbOrderByKey>(), DbArgs.MAX_LIMIT), fake.lastQuery)
+
+        // Argument validation rejects bad identifiers, bounds, and malformed where/ops.
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.createCollection", args("""{"name":"Notes","fields":{"id":{"type":"string"}}}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","where":null}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","where":[]}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","where":[{"field":"a","op":"in","value":1}]}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","where":[{"field":"a","op":"prefix","value":1}]}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","orderBy":[]}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","limit":501}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.query", args("""{"collection":"notes","cursor":"${"c".repeat(257)}"}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.insert", args("""{"collection":"notes","record":{}}""")) })
+        assertEquals("INVALID_ARGUMENT", code { wired.call("db.delete", args("""{"collection":"notes","id":"bad id"}""")) })
+
+        // Contract violations from the port are caught as INTERNAL, never forwarded.
+        for (method in listOf("db.collections", "db.createCollection", "db.query", "db.insert")) {
+            fake.badResultFor = method
+            assertEquals("$method malformed port output must fail as INTERNAL", "INTERNAL",
+                code { wired.call(method, args(sampleCalls.first { it.first == method }.second)) })
+        }
+    }
+
+    @Test fun capabilitiesDescribeAndStatusEvaluateGrantAndConfiguration() {
+        val noGrantsNullPort = broker(grants = emptySet())
+        val described = noGrantsNullPort.call("capabilities.describe", args("""{"method":"db"}""")).jsonObject
+        val ids = described.getValue("methods").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content }.toSet()
+        assertEquals(
+            setOf("db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction"),
+            ids,
+        )
+        assertEquals("NOT_FOUND", code { noGrantsNullPort.call("capabilities.describe", args("""{"method":"nope"}""")) })
+
+        val ungrantedStatus = noGrantsNullPort.call("capabilities.status", args("""{"method":"db.query"}""")).jsonObject
+        assertTrue(ungrantedStatus.getValue("supported").jsonPrimitive.boolean)
+        assertFalse(ungrantedStatus.getValue("granted").jsonPrimitive.boolean)
+        assertFalse(ungrantedStatus.getValue("configured").jsonPrimitive.boolean)
+        assertFalse(ungrantedStatus.getValue("available").jsonPrimitive.boolean)
+        assertEquals("not_granted", ungrantedStatus.getValue("reason").jsonPrimitive.content)
+
+        val grantedNullPort = broker(grants = setOf("storage.db"))
+        val unconfigured = grantedNullPort.call("capabilities.status", args("""{"method":"db.query"}""")).jsonObject
+        assertTrue(unconfigured.getValue("supported").jsonPrimitive.boolean)
+        assertTrue(unconfigured.getValue("granted").jsonPrimitive.boolean)
+        assertFalse(unconfigured.getValue("configured").jsonPrimitive.boolean)
+        assertEquals("not_configured", unconfigured.getValue("reason").jsonPrimitive.content)
+
+        val wired = CapabilityBroker(MapStorage(), setOf("db.query"), { info() }, collections = FakeCollections())
+        val ready = wired.call("capabilities.status", args("""{"method":"db.query"}""")).jsonObject
+        assertTrue(ready.getValue("available").jsonPrimitive.boolean)
+        assertNull(ready["reason"])
+
+        val unsupported = wired.call("capabilities.status", args("""{"method":"ai.chat"}""")).jsonObject
+        assertFalse(unsupported.getValue("supported").jsonPrimitive.boolean)
+        assertFalse(unsupported.getValue("available").jsonPrimitive.boolean)
+        assertEquals("not_supported", unsupported.getValue("reason").jsonPrimitive.content)
+    }
 }

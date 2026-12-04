@@ -67,6 +67,7 @@ class CapabilityBroker(
     private val outbox: OutboxBridge? = null,
     private val config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
     private val files: AppFileStorage? = null,
+    private val collections: AppCollectionStorage? = null,
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -84,6 +85,9 @@ class CapabilityBroker(
         return when {
             method.startsWith("files.") -> (files ?: throw CapabilityException("UNAVAILABLE", "files are unavailable")).call(method, args)
             method.startsWith("outbox.") -> (outbox ?: throw CapabilityException("UNAVAILABLE", "outbox is unavailable")).call(method, args)
+            method.startsWith("db.") -> dbResult(method, args)
+            method == "capabilities.describe" -> capabilitiesDescribeResult(args)
+            method == "capabilities.status" -> capabilitiesStatusResult(args)
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
             method == "device.capabilities" -> deviceCapabilitiesResult()
@@ -93,6 +97,135 @@ class CapabilityBroker(
             method == "storage.transaction" -> storageTransactionResult(args)
             else -> storageResult(method, args)
         }
+    }
+
+    // ---- db (K-03) ----
+
+    /**
+     * `db.*` dispatch after the grant check: a null port keeps the AC-27 UNAVAILABLE answer for a
+     * granted-but-unwired surface, port exceptions keep their registry codes, and every result is
+     * validated against the registry output schema before it reaches the guest.
+     */
+    private fun dbResult(method: String, args: JsonObject): JsonElement {
+        val port = collections ?: throw CapabilityException("UNAVAILABLE", "db collections are not available on this host")
+        val produced = try {
+            when (method) {
+                "db.collections" -> {
+                    rejectUnexpected(args, emptySet())
+                    port.collections()
+                }
+                "db.createCollection" -> {
+                    rejectUnexpected(args, setOf("name", "fields", "primaryKey"))
+                    val primaryKey = args["primaryKey"]?.let { element ->
+                        DbArgs.name((element as? JsonPrimitive)?.takeIf { it.isString }?.content, "primaryKey")
+                    }
+                    port.createCollection(DbArgs.name(args.stringValue("name"), "collection name"), DbArgs.fields(args["fields"]), primaryKey)
+                }
+                "db.query" -> {
+                    rejectUnexpected(args, setOf("collection", "where", "orderBy", "limit", "cursor"))
+                    port.query(
+                        DbArgs.name(args.stringValue("collection"), "collection name"),
+                        args["where"]?.let { DbArgs.where(it) } ?: emptyList(),
+                        args["orderBy"]?.let { DbArgs.orderBy(it) } ?: emptyList(),
+                        DbArgs.limit(args["limit"]),
+                        DbArgs.cursor(args["cursor"]),
+                    )
+                }
+                "db.insert" -> {
+                    rejectUnexpected(args, setOf("collection", "record"))
+                    port.insert(DbArgs.name(args.stringValue("collection"), "collection name"), DbArgs.record(args["record"], "record"))
+                }
+                "db.update" -> {
+                    rejectUnexpected(args, setOf("collection", "id", "patch"))
+                    port.update(DbArgs.name(args.stringValue("collection"), "collection name"), DbArgs.id(args.stringValue("id")), DbArgs.record(args["patch"], "patch"))
+                }
+                "db.delete" -> {
+                    rejectUnexpected(args, setOf("collection", "id"))
+                    port.delete(DbArgs.name(args.stringValue("collection"), "collection name"), DbArgs.id(args.stringValue("id")))
+                }
+                "db.transaction" -> {
+                    rejectUnexpected(args, setOf("ops"))
+                    port.transaction(DbArgs.ops(args["ops"]))
+                }
+                else -> throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available on this host")
+            }
+        } catch (denied: CapabilityException) {
+            throw denied
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "db operation failed")
+        }
+        return when (method) {
+            "db.collections" -> DbResults.collections(produced)
+            "db.createCollection" -> DbResults.createCollection(produced)
+            "db.query" -> DbResults.query(produced)
+            "db.insert" -> DbResults.insert(produced)
+            "db.update" -> DbResults.update(produced)
+            "db.delete" -> DbResults.delete(produced)
+            else -> DbResults.transaction(produced)
+        }
+    }
+
+    private fun rejectUnexpected(args: JsonObject, allowed: Set<String>) {
+        for (unknown in args.keys - allowed) {
+            throw CapabilityException("INVALID_ARGUMENT", "unexpected argument '$unknown'")
+        }
+    }
+
+    // ---- capabilities (SDK-04: availability is evaluated by the trusted host) ----
+
+    private fun capabilitiesDescribeResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("method"))
+        val filter = capabilitiesMethodArg(args, allowNamespace = true)
+        val matched = if (CAPABILITY_NAMESPACE.matches(filter)) {
+            CAPABILITY_INFO.filter { row -> row["id"]!!.jsonPrimitive.content == filter || row["id"]!!.jsonPrimitive.content.startsWith("$filter.") }
+        } else CAPABILITY_INFO.filter { row -> row["id"]!!.jsonPrimitive.content == filter }
+        if (matched.isEmpty()) throw CapabilityException("NOT_FOUND", "capability '$filter' is not in the registry")
+        return buildJsonObject { put("methods", JsonArray(matched)) }
+    }
+
+    private fun capabilitiesStatusResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("method"))
+        val method = capabilitiesMethodArg(args, allowNamespace = false)
+        val entry = CapabilityRegistry.entryFor(method)
+        val supported = entry != null && method in SUPPORTED
+        val granted = entry == null || entry.grant == null || entry.grant in grants || method in grants
+        val configured = when {
+            method.startsWith("db.") -> collections != null
+            method.startsWith("files.") -> files != null
+            method.startsWith("outbox.") -> outbox != null
+            else -> true
+        }
+        // Every method this host implements is device-local and offline: works; server-located
+        // methods are not implemented here, so not_supported is their answer instead of a
+        // connectivity claim.
+        val online = true
+        val available = supported && granted && configured && online
+        return buildJsonObject {
+            put("supported", supported)
+            put("configured", configured)
+            put("granted", granted)
+            put("online", online)
+            put("available", available)
+            if (!available) {
+                val reason = when {
+                    !supported -> "not_supported"
+                    !granted -> "not_granted"
+                    !online -> "offline"
+                    else -> "not_configured"
+                }
+                put("reason", reason)
+            }
+        }
+    }
+
+    private fun capabilitiesMethodArg(args: JsonObject, allowNamespace: Boolean): String {
+        val method = (args["method"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw CapabilityException("INVALID_ARGUMENT", "method must be a string")
+        val pattern = if (allowNamespace) CAPABILITY_NAMESPACE_OR_METHOD else CAPABILITY_METHOD_ID
+        if (!pattern.matches(method) || method.length > 64) {
+            throw CapabilityException("INVALID_ARGUMENT", "invalid capability method '$method'")
+        }
+        return method
     }
 
     // ---- log ----
@@ -269,11 +402,83 @@ class CapabilityBroker(
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
             "config.get",
+            "capabilities.describe", "capabilities.status",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "files.read", "files.write", "files.list", "files.remove",
+            "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play",
         )
 
+        /** `capabilities.status` method id (full id) and `capabilities.describe` filter shapes. */
+        private val CAPABILITY_METHOD_ID: Regex = Regex("^[a-z][a-zA-Z]*\\.[a-z][a-zA-Z]*$")
+        private val CAPABILITY_NAMESPACE: Regex = Regex("^[a-z][a-zA-Z]*$")
+        private val CAPABILITY_NAMESPACE_OR_METHOD: Regex = Regex("^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$")
+
+        /**
+         * Safe registry rows for `capabilities.describe` (SDK-03): the twelve output fields of
+         * `protocol/capabilities/capabilities.json` for every registered method, regenerated from
+         * the canonical registry. `CapabilityDescribeParityTest` re-reads the registry and fails
+         * on drift, the same way `CapabilityRegistryParityTest` does for the grant table.
+         */
+        internal val CAPABILITY_INFO: List<JsonObject> by lazy {
+            CAPABILITY_INFO_LINES.map { line -> Json.parseToJsonElement(line).jsonObject }
+        }
+
+        private val CAPABILITY_INFO_LINES = listOf(
+        "{\"id\":\"ai.chat\",\"version\":1,\"grant\":\"ai.chat\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"INCOMPATIBLE\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"QUOTA\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Send a bounded message list to a configured provider alias and return one assistant reply.\",\"consent\":\"ai-provider\"}",
+        "{\"id\":\"ai.models\",\"version\":1,\"grant\":\"ai.chat\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"query\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List configured provider aliases with the capability flags this app may rely on.\"}",
+        "{\"id\":\"apps.listInstalled\",\"version\":1,\"grant\":\"launcher\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List installed apps with id, display name, active generation and optional icon reference.\"}",
+        "{\"id\":\"backend.request\",\"version\":1,\"grant\":\"backend\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"QUOTA\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Send one request to this app's own backend route, optionally idempotent via a caller key.\"}",
+        "{\"id\":\"capabilities.describe\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Return the safe registry subset for one method or one namespace; never leaks other apps' scope.\"}",
+        "{\"id\":\"capabilities.status\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Report evaluated availability as separate supported/configured/granted/online/available flags.\"}",
+        "{\"id\":\"config.get\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Read validated nonsecret configuration values for this app install, served from cache offline.\"}",
+        "{\"id\":\"connections.list\",\"version\":1,\"grant\":\"connections\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List safe connection aliases, allowed methods and path prefixes granted to this app.\"}",
+        "{\"id\":\"connections.request\",\"version\":1,\"grant\":\"connections\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"QUOTA\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Issue one brokered HTTP request to a granted connection alias; credentials never reach the device.\"}",
+        "{\"id\":\"db.collections\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Describe every collection this app declared, with fields, types, indexes and primary key.\"}",
+        "{\"id\":\"db.createCollection\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Declare a new versioned collection with typed fields, optional indexes and a primary key.\"}",
+        "{\"id\":\"db.delete\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Delete one record by primary key; deleting an absent record succeeds.\"}",
+        "{\"id\":\"db.insert\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Insert one validated record into a collection and return its primary key.\"}",
+        "{\"id\":\"db.query\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Run a validated, parameterized selection with filters, ordering, limit and cursor pagination.\"}",
+        "{\"id\":\"db.transaction\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Apply a batch of insert/update/delete operations atomically in one SQLite transaction.\"}",
+        "{\"id\":\"db.update\",\"version\":1,\"grant\":\"storage.db\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Apply a partial patch to one record by primary key.\"}",
+        "{\"id\":\"device.capabilities\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List the capability targets and protocol versions this host advertises for the running app.\"}",
+        "{\"id\":\"device.info\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Report minimal non-identifying platform and device-class information for the active host.\"}",
+        "{\"id\":\"files.list\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List entries under one app-relative directory, defaulting to the sandbox root.\"}",
+        "{\"id\":\"files.read\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Read one app-relative file as UTF-8 text or base64.\"}",
+        "{\"id\":\"files.remove\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Delete one app-relative file; removing an absent file succeeds.\"}",
+        "{\"id\":\"files.write\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Write or replace one app-relative file atomically from UTF-8 text or base64 data.\"}",
+        "{\"id\":\"haptics.play\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"UNAVAILABLE\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Play one bounded haptic pattern; preview hosts return a simulated acknowledgement.\"}",
+        "{\"id\":\"jobs.cancel\",\"version\":1,\"grant\":\"jobs.submit\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Request cancellation of a queued or running job owned by this app.\"}",
+        "{\"id\":\"jobs.get\",\"version\":1,\"grant\":\"jobs.submit\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"query\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Fetch one job's state, attempt count and result metadata by id.\"}",
+        "{\"id\":\"jobs.list\",\"version\":1,\"grant\":\"jobs.submit\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"query\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List this app's jobs, optionally filtered by state, newest first with a cursor.\"}",
+        "{\"id\":\"jobs.submit\",\"version\":1,\"grant\":\"jobs.submit\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"queued\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"QUOTA\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Submit a job of a declared type with an idempotency key so retries never duplicate work.\"}",
+        "{\"id\":\"log.debug\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Append a debug-level message and optional structured data to this app's log ring.\"}",
+        "{\"id\":\"log.error\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Append an error-level message and optional structured data to this app's log ring.\"}",
+        "{\"id\":\"log.info\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Append an info-level message and optional structured data to this app's log ring.\"}",
+        "{\"id\":\"log.warn\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Append a warning-level message and optional structured data to this app's log ring.\"}",
+        "{\"id\":\"navigation.openApp\",\"version\":1,\"grant\":\"launcher\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"UNAVAILABLE\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Hand off to another installed app through the launcher (requires the launcher grant).\"}",
+        "{\"id\":\"navigation.pop\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Pop the top screen of this app's navigation stack.\"}",
+        "{\"id\":\"navigation.push\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"UNAVAILABLE\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Push one declared screen of this app onto the navigation stack.\"}",
+        "{\"id\":\"navigation.replace\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"UNAVAILABLE\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Replace the top screen of this app's navigation stack with another declared screen.\"}",
+        "{\"id\":\"notifications.permission\",\"version\":1,\"grant\":\"notifications\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"user-initiated\",\"offline\":\"works\",\"timeoutMs\":130000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"CANCELLED\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Ask the operating system for notification permission and report the resulting state.\",\"consent\":\"os-notifications\"}",
+        "{\"id\":\"notifications.request\",\"version\":1,\"grant\":\"notifications\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Request one local notification now or at a future time after OS permission is granted.\",\"consent\":\"os-notifications\"}",
+        "{\"id\":\"outbox.cancel\",\"version\":1,\"grant\":\"outbox\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Cancel an unsent outbox item; delivered items cannot be recalled.\"}",
+        "{\"id\":\"outbox.enqueue\",\"version\":1,\"grant\":\"outbox\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Persist an operation and payload in the local outbox before returning, replaying it online.\"}",
+        "{\"id\":\"outbox.retry\",\"version\":1,\"grant\":\"outbox\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"OFFLINE\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Retry one outbox item now without rewriting its captured payload.\"}",
+        "{\"id\":\"outbox.status\",\"version\":1,\"grant\":\"outbox\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Report outbox items, all or one, with attempts and next retry time.\"}",
+        "{\"id\":\"permissions.request\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"user-initiated\",\"offline\":\"works\",\"timeoutMs\":130000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"UNAVAILABLE\",\"CANCELLED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Prompt the user or operating system for one capability; requests for permissions itself are denied.\"}",
+        "{\"id\":\"permissions.status\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Report the OS/user approval state for one capability without prompting.\"}",
+        "{\"id\":\"storage.delete\",\"version\":1,\"grant\":\"storage.local\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Remove one app-scoped key; deleting an absent key succeeds.\"}",
+        "{\"id\":\"storage.get\",\"version\":1,\"grant\":\"storage.local\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Read one app-scoped value by key, reporting absence rather than erroring.\"}",
+        "{\"id\":\"storage.keys\",\"version\":1,\"grant\":\"storage.local\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List app-scoped keys, optionally filtered by prefix, in ascending order with a cursor.\"}",
+        "{\"id\":\"storage.set\",\"version\":1,\"grant\":\"storage.local\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Store one JSON value under an app-scoped key, overwriting any previous value.\"}",
+        "{\"id\":\"storage.transaction\",\"version\":1,\"grant\":\"storage.local\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Apply a batch of set/delete operations atomically, all committing or none.\"}",
+        "{\"id\":\"ui.alert\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"user-initiated\",\"offline\":\"works\",\"timeoutMs\":130000,\"errors\":[\"INVALID_ARGUMENT\",\"UNAVAILABLE\",\"CANCELLED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Show a short app-local alert with up to three buttons and resolve with the chosen index.\"}",
+        "{\"id\":\"ui.toast\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"UNAVAILABLE\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Show a brief non-blocking app-local toast describing an outcome.\"}",
+        "{\"id\":\"voice.dictate\",\"version\":1,\"grant\":\"voice\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"user-initiated\",\"offline\":\"platform-dependent\",\"timeoutMs\":130000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"CANCELLED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Present the platform dictation UI and return the transcript, typed fallback, or a cancellation.\",\"consent\":\"os-microphone\"}",
+        "{\"id\":\"voice.record\",\"version\":1,\"grant\":\"voice\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"user-initiated\",\"offline\":\"platform-dependent\",\"timeoutMs\":130000,\"errors\":[\"INVALID_ARGUMENT\",\"DENIED\",\"UNAVAILABLE\",\"CANCELLED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Capture microphone audio to an app-owned opaque handle for later server transcription.\",\"consent\":\"os-microphone\"}",
+        "{\"id\":\"voice.transcribe\",\"version\":1,\"grant\":\"voice\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"queued\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"QUOTA\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":true,\"idempotent\":false,\"description\":\"Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.\",\"consent\":\"ai-provider\"}",
+        )
         /**
          * Methods this Android host implements; everything else in the registry is permitted (when its
          * grant is held) but answered UNAVAILABLE. Grant requirements themselves come from

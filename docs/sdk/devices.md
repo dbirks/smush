@@ -79,18 +79,28 @@ profiles are approximate: watch 184×224, iPhone 390×844, Android 412×915 CSS 
 
 ## Native hosts: what the brokers dispatch today
 
-Dispatch tables read from the host sources:
+Dispatch tables read from the host sources (`CapabilityBroker.swift` / `CapabilityBroker.kt`).
+Both native brokers currently dispatch the same 30 methods (the `yes` rows
+below); everything else answers `UNAVAILABLE` after the AC-27 grant check:
 
 | Namespace | watchOS / iOS host (`CapabilityBroker.swift`) | Android host (`CapabilityBroker.kt`) |
 | --- | --- | --- |
-| `device.info` | yes | yes |
-| `device.capabilities` | yes | yes |
-| `storage.*` | `get`, `set`, `delete`, `keys`, `transaction` | `get`, `set`, `delete`, `keys`, `transaction` (`keys` pages with `prefix`/`limit`/`cursor`; `transaction` is one SQLite transaction) |
+| `device.*` | yes (`info`, `capabilities`) | yes (`info`, `capabilities`) |
 | `log.*` | yes (4 levels) | yes (4 levels, `android.util.Log` under tag `SmushGuest`, message truncated to the registry bound) |
+| `capabilities.describe`, `capabilities.status` | yes (safe registry rows, grant-aware status) | yes (grant-aware status; registry table guarded by `CapabilityDescribeParityTest`) |
+| `config.get` | yes (per-install release-cache config, grant-free) | yes (per-install cached config, CFG-01, grant-free) |
+| `storage.*` | `get`, `set`, `delete`, `keys`, `transaction` | `get`, `set`, `delete`, `keys`, `transaction` (`keys` pages with `prefix`/`limit`/`cursor`; `transaction` is one SQLite transaction) |
+| `files.*` | yes (4) — per-app sandbox behind the `storage.files` grant | yes (4) — per-app sandbox under `noBackupFilesDir`, in the `SUPPORTED` set |
+| `db.*` | yes (7) — SQLite collections behind the `storage.db` grant | yes (7) — in `SUPPORTED`; dispatch needs a wired `AppCollectionStorage` port, an unwired host answers `UNAVAILABLE` |
 | `haptics.play` | yes (registry patterns `success`, `failure`, `warning`, `click`, `start`, `stop`) | yes (same registry patterns; `View.performHapticFeedback` with `Vibrator` fallback, bounded to `maxPerSecond` 5 → `QUOTA`) |
 | `outbox.*` | yes (4) — durable SQLite store, see [offline.md](offline.md) | yes (4) |
-| `jobs.submit`, `ai.chat`, `connections.request`, `backend.request` | not dispatched locally; enqueued as outbox operations and replayed by `SyncService` | not implemented |
-| everything else | default branch → `UNAVAILABLE` | `supported` set → `UNAVAILABLE` |
+| `jobs.*`, `ai.*`, `connections.*`, `backend.*` | not dispatched as capability calls; `jobs.submit`, `connections.request`, `ai.chat`, `backend.request` are enqueueable outbox operations replayed by `SyncService` | same four outbox operations, replayed by `ApiClient.replay`; no direct dispatch, and `jobs.get`/`jobs.list`/`jobs.cancel`/`connections.list`/`ai.models` are `UNAVAILABLE` |
+| everything else (`apps`, `navigation`, `notifications`, `permissions`, `ui`, `voice`) | default branch: missing grant → `DENIED`, otherwise `UNAVAILABLE` | same AC-27 order: registry lookup, grant check, then the `SUPPORTED` set → `UNAVAILABLE` |
+
+Both hosts implement AC-23 remote debug sessions (`DebugSessionClient.swift` /
+`DebugSessionClient.kt`), including app-window screenshots — captured via
+`PixelCopy` on Android, per the research in
+[android-debug-parity.md](../research/android-debug-parity.md).
 
 Anything not yet in a broker still has its registry contract: the method name,
 args, errors and timeout are stable, so apps can feature-detect today and light
@@ -111,7 +121,8 @@ Per-platform notes:
 - **iOS 17** (`SmushPhone`): same shared `SmushCore` package, phone layout, budget
   ≤ 2000 nodes.
 - **Android** (minSdk 26, Compose, NDK QuickJS): same protocol (§6.1), same
-  fixtures. Currently the smallest broker surface of the three.
+  fixtures. The broker now matches Apple's dispatch surface (the same 30
+  methods); the preview remains the broadest host.
 - All four hosts are required to pass the same shared fixtures in
   `protocol/fixtures/` and the conformance runner in `@smush/testing`; the runner
   reports every scenario as `mock` evidence because it does not touch hardware.

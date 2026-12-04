@@ -471,6 +471,11 @@ class MainActivity : ComponentActivity() {
                 when (obj["type"]?.jsonPrimitive?.content) {
                     "bridge.request" -> dispatcher.post(message)
                     "fatal" -> fail(obj["message"]?.jsonPrimitive?.content ?: "App failed")
+                    "log" -> recordGuestLog(
+                        appId,
+                        (obj["level"] as? JsonPrimitive)?.contentOrNull,
+                        (obj["message"] as? JsonPrimitive)?.contentOrNull,
+                    )
                     "ui.commit" -> {
                         val candidate = decodeUiCommit(obj)
                         require(TreeValidator.validate(candidate)) { "Invalid UI tree" }
@@ -482,7 +487,11 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) { fail(e.message ?: "Invalid guest message") }
         } }
-        dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId)) { response -> runCatching { engine.deliver(response) } } }
+        dispatcher = remember(engine) {
+            HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId), appId = appId) { response ->
+                runCatching { engine.deliver(response) }
+            }
+        }
         val debugTarget = remember(appId, engine) {
             AppDebugTarget(
                 appId = appId,

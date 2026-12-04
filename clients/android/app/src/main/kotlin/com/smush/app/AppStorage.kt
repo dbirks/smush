@@ -16,12 +16,26 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override val context: Context get() = hostContext
     private val name = MessageDigest.getInstance("SHA-256").digest(appId.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
-    private val quotaLock = lockFor(name)
-    val files = JvmFileStorage(context.noBackupFilesDir.toPath(), appId, maxAppBytes = QUOTA_BYTES, otherBytes = { kvBytes() }, lock = quotaLock)
-    private val helper = object : SQLiteOpenHelper(context, "smush-$name.db", null, 1) {
-        override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") }
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    internal val quotaLock = lockFor(name)
+    val files = JvmFileStorage(
+        context.noBackupFilesDir.toPath(), appId, maxAppBytes = QUOTA_BYTES,
+        otherBytes = { kvBytes(readable) + collections.collectionsBytes(readable) }, lock = quotaLock,
+    )
+    internal val collections = AppCollectionsSqlite(this)
+    private val helper = object : SQLiteOpenHelper(context, "smush-$name.db", null, CollectionsSchema.VERSION) {
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            CollectionsSchema.create(db)
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < CollectionsSchema.VERSION) CollectionsSchema.create(db)
+        }
     }
+
+    /** The install's one physical database (K-03); the collections store shares it. */
+    internal val db: SQLiteDatabase get() = helper.writableDatabase
+    internal val readable: SQLiteDatabase get() = helper.readableDatabase
 
     override fun get(key: String): String? = helper.readableDatabase.rawQuery("SELECT value FROM kv WHERE key = ?", arrayOf(key)).use {
         if (it.moveToFirst()) it.getString(0) else null
@@ -30,7 +44,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override fun set(key: String, value: String) = synchronized(quotaLock) {
         val db = helper.writableDatabase
         db.inTransactionKeepingCause {
-            if (projectedBytes(db, mapOf(key to value)) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA")
+            if (projectedBytes(db, mapOf(key to value)) + collections.collectionsBytes(db) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA")
             db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
         }
     }
@@ -65,7 +79,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
                 "delete" -> staged[op.key] = null
                 else -> throw CapabilityException("INVALID_ARGUMENT", "unsupported storage op '${op.op}'")
             }
-            if (projectedBytes(db, staged) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
+            if (projectedBytes(db, staged) + collections.collectionsBytes(db) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
             for ((key, value) in staged) {
                 if (value == null) db.delete("kv", "key = ?", arrayOf(key))
                 else db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
@@ -84,15 +98,26 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
         return untouched + staged.entries.sumOf { (key, value) -> rowBytes(key, value) }
     }
 
-    private fun kvBytes(): Long = helper.readableDatabase.rawQuery(
+    private fun kvBytes(db: SQLiteDatabase): Long = db.rawQuery(
         "SELECT COALESCE(SUM(length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))), 0) FROM kv", null,
     ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
+    /**
+     * The install's shared byte budget (K-03): KV rows + collection rows and definitions + files,
+     * enforced by every write surface; a genuinely full disk surfaces as QUOTA, not INTERNAL (AC-09).
+     */
+    internal fun storedBytes(db: SQLiteDatabase): Long = kvBytes(db) + collections.collectionsBytes(db) + files.usedBytes()
 
     private fun rowBytes(key: String, value: String?): Long =
         if (value == null) 0L
         else key.toByteArray(Charsets.UTF_8).size.toLong() + value.toByteArray(Charsets.UTF_8).size.toLong()
 
-    fun wipe() { helper.writableDatabase.delete("kv", null, null) }
+    fun wipe() {
+        synchronized(quotaLock) {
+            collections.wipe()
+            helper.writableDatabase.delete("kv", null, null)
+        }
+    }
     override fun close() = helper.close()
 
     companion object {

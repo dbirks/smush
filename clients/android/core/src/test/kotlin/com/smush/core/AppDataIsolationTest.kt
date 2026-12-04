@@ -11,14 +11,18 @@ import java.util.Comparator
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -101,6 +105,132 @@ class AppDataIsolationTest {
         fun bytes(): String = if (Files.exists(file)) Files.readString(file) else ""
     }
 
+    /**
+     * Per-install persistent collection store over one file: the JVM stand-in for
+     * `AppCollectionsSqlite`'s per-install database tables.
+     */
+    private class FileCollectionStore(root: Path, appId: String) : AppCollectionStorage {
+        private val file = root.resolve("smush-" + sha256Hex(appId) + "-collections.json")
+        private val defs = linkedMapOf<String, Pair<String, JsonObject>>() // name -> (primaryKey, fields)
+        private val rows = linkedMapOf<String, LinkedHashMap<String, JsonObject>>() // name -> (id -> record)
+
+        init {
+            Files.createDirectories(root)
+            if (Files.exists(file)) {
+                val saved = Json.parseToJsonElement(Files.readString(file)).jsonObject
+                for ((name, raw) in saved) {
+                    val col = raw.jsonObject
+                    val pk = col.getValue("primaryKey").jsonPrimitive.content
+                    val fields = col.getValue("fields").jsonObject
+                    defs[name] = pk to fields
+                    val map = linkedMapOf<String, JsonObject>()
+                    for ((id, rec) in col.getValue("rows").jsonObject) map[id] = rec.jsonObject
+                    rows[name] = map
+                }
+            }
+        }
+
+        private fun flush() {
+            val payload = buildJsonObject {
+                for ((name, pair) in defs) {
+                    put(name, buildJsonObject {
+                        put("primaryKey", pair.first)
+                        put("fields", pair.second)
+                        put("rows", JsonObject(rows.getValue(name)))
+                    })
+                }
+            }.toString()
+            val temp = Files.createTempFile(file.parent, ".colstore-", ".tmp")
+            Files.writeString(temp, payload)
+            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }
+
+        fun path(): Path = file
+        fun bytes(): String = if (Files.exists(file)) Files.readString(file) else ""
+
+        override fun collections(): JsonElement = synchronized(defs) {
+            buildJsonArray {
+                for (name in defs.keys.sorted()) {
+                    val (pk, fields) = defs.getValue(name)
+                    add(buildJsonObject {
+                        put("name", name)
+                        put("primaryKey", pk)
+                        put("fields", buildJsonArray {
+                            for (fieldName in fields.keys.sorted()) {
+                                val def = fields.getValue(fieldName).jsonObject
+                                add(buildJsonObject {
+                                    put("name", fieldName)
+                                    put("type", def.getValue("type"))
+                                })
+                            }
+                        })
+                        put("recordCount", rows.getValue(name).size)
+                    })
+                }
+            }
+        }
+
+        override fun createCollection(name: String, fields: JsonObject, primaryKey: String?): JsonElement = synchronized(defs) {
+            val pk = primaryKey ?: "id"
+            val existing = defs[name]
+            if (existing != null) {
+                if (existing != (pk to fields)) throw CapabilityException("CONFLICT")
+                return@synchronized buildJsonObject { put("name", name); put("created", false); put("version", 1) }
+            }
+            defs[name] = pk to fields
+            rows[name] = linkedMapOf()
+            flush()
+            buildJsonObject { put("name", name); put("created", true); put("version", 1) }
+        }
+
+        override fun query(collection: String, where: List<DbWhereClause>, orderBy: List<DbOrderByKey>, limit: Int, cursor: String?): JsonElement = synchronized(defs) {
+            val map = rows[collection] ?: throw CapabilityException("NOT_FOUND")
+            val records = map.values.filter { record ->
+                where.all { clause -> record[clause.field] == clause.value }
+            }.take(limit)
+            buildJsonObject {
+                put("records", JsonArray(records))
+                put("truncated", false)
+            }
+        }
+
+        override fun insert(collection: String, record: JsonObject): JsonElement = synchronized(defs) {
+            val (pk, _) = defs[collection] ?: throw CapabilityException("NOT_FOUND")
+            val map = rows.getValue(collection)
+            val id = record[pk]?.jsonPrimitive?.content ?: "auto-${map.size + 1}"
+            if (id in map) throw CapabilityException("CONFLICT")
+            map[id] = JsonObject(record + (pk to JsonPrimitive(id)))
+            flush()
+            buildJsonObject { put("id", id); put("created", true) }
+        }
+
+        override fun update(collection: String, id: String, patch: JsonObject): JsonElement = synchronized(defs) {
+            val map = rows[collection] ?: throw CapabilityException("NOT_FOUND")
+            val prev = map[id] ?: throw CapabilityException("NOT_FOUND")
+            map[id] = JsonObject(prev + patch)
+            flush()
+            buildJsonObject { put("id", id); put("updated", true) }
+        }
+
+        override fun delete(collection: String, id: String): JsonElement = synchronized(defs) {
+            val map = rows[collection] ?: throw CapabilityException("NOT_FOUND")
+            val removed = map.remove(id) != null
+            if (removed) flush()
+            buildJsonObject { put("id", id); put("deleted", removed) }
+        }
+
+        override fun transaction(ops: List<DbTransactionOp>): JsonElement = synchronized(defs) {
+            for (op in ops) {
+                when (op.op) {
+                    "insert" -> insert(op.collection, requireNotNull(op.record))
+                    "update" -> update(op.collection, requireNotNull(op.id), requireNotNull(op.patch))
+                    "delete" -> delete(op.collection, requireNotNull(op.id))
+                }
+            }
+            buildJsonObject { put("applied", true); put("count", ops.size) }
+        }
+    }
+
     private val root = Files.createTempDirectory("smush-iso-core")
     private val appA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     private val appB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -119,8 +249,13 @@ class AppDataIsolationTest {
     )
 
     /** The seam a guest uses: one dispatcher, one broker, one install's own store. */
-    private fun guest(grants: Set<String>, store: KeyValueStorage, files: AppFileStorage? = null) = BridgeDispatcher(
-        { CapabilityBroker(store, grants, { info() }, files = files) },
+    private fun guest(
+        grants: Set<String>,
+        store: KeyValueStorage,
+        files: AppFileStorage? = null,
+        collections: AppCollectionStorage? = null,
+    ) = BridgeDispatcher(
+        { CapabilityBroker(store, grants, { info() }, files = files, collections = collections) },
     ) { responses.add(it) }
 
     private fun call(dispatcher: BridgeDispatcher, method: String, argsJson: String, requestId: String): Pair<JsonObject, String> {
@@ -209,7 +344,16 @@ class AppDataIsolationTest {
         // On the KV surface only arguments that actually carry a separator or an encoding can try to
         // become a path; `link-then-escape` is a legal key and is asserted separately below.
         val escapingKeys = escapes.filter { '/' in it || '\\' in it || '%' in it }
-        val granted = guest(setOf("storage.local", "storage.files", "storage.db", "device", "log", "haptics"), storeA, JvmFileStorage(root, appA))
+        val colA = FileCollectionStore(root, appA)
+        val colB = FileCollectionStore(root, appB)
+        colB.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string"},"body":{"type":"string"}}""").jsonObject, "id")
+        colB.insert("notes", Json.parseToJsonElement("""{"id":"b1","body":${json(secretB)}}""").jsonObject)
+        colB.createCollection("other_only", Json.parseToJsonElement("""{"id":{"type":"string"},"body":{"type":"string"}}""").jsonObject, "id")
+        colB.insert("other_only", Json.parseToJsonElement("""{"id":"b2","body":${json(secretB)}}""").jsonObject)
+        val granted = guest(
+            setOf("storage.local", "storage.files", "storage.db", "device", "log", "haptics"),
+            storeA, JvmFileStorage(root, appA), colA,
+        )
         val ungranted = guest(setOf("storage.local"), storeA)
         val seen = StringBuilder()
         var index = 0
@@ -252,10 +396,62 @@ class AppDataIsolationTest {
             val response = result("storage.get", """{"key":${json(name)}}""", "plain-$at", granted)
             assertFalse("'$name' must not resolve to another install's data", response.getValue("found").jsonPrimitive.boolean)
         }
+        // Escaping / invalid collection identifiers are refused on every db.* verb and never write.
+        val escapingCollections = listOf("Notes", "notes;drop", "notes--", "notes/injection", "../$appB", "9notes", "", "n" + "a".repeat(64), appB)
+        for ((at, bad) in escapingCollections.withIndex()) {
+            for ((method, rawArgs) in listOf(
+                "db.createCollection" to """{"name":${json(bad)},"fields":{"id":{"type":"string"}}}""",
+                "db.query" to """{"collection":${json(bad)}}""",
+                "db.insert" to """{"collection":${json(bad)},"record":{"id":"x"}}""",
+                "db.update" to """{"collection":${json(bad)},"id":"x","patch":{"id":"x"}}""",
+                "db.delete" to """{"collection":${json(bad)},"id":"x"}""",
+                "db.transaction" to """{"ops":[{"op":"delete","collection":${json(bad)},"id":"x"}]}""",
+            )) {
+                val (resp, raw) = call(granted, method, rawArgs, "esc-db-$method-$at")
+                seen.append(raw)
+                assertEquals("$method '$bad' must be INVALID_ARGUMENT", "INVALID_ARGUMENT", resp.code())
+            }
+            val (noDbGrant, _) = call(ungranted, "db.query", """{"collection":${json(bad)}}""", "esc-db-nogrant-$at")
+            assertEquals("db.query '$bad' without storage.db must be DENIED", "DENIED", noDbGrant.code())
+        }
+        // Valid-looking collection names belonging only to app B yield nothing in app A.
+        assertEquals("NOT_FOUND", call(granted, "db.query", """{"collection":"other_only"}""", "db-other-only").first.code())
+        assertEquals("NOT_FOUND", call(granted, "db.query", """{"collection":"notes"}""", "db-other-notes").first.code())
+        assertEquals(0, call(granted, "db.collections", """{}""", "db-a-cols").first.getValue("result").jsonArray.size)
         assertFalse("no response to app A may carry app B's bytes", seen.contains(secretB))
         assertEquals("no escape attempt wrote anything into app A's store", emptyList<String>(), storeA.persistedKeys())
         assertEquals("app B's own data is untouched", json(secretB), storeB.get("smash-bro"))
         granted.close(); ungranted.close()
+    }
+
+    @Test fun collectionsAreIsolatedAndSurviveHostRestart() {
+        val colA = FileCollectionStore(root, appA)
+        val colB = FileCollectionStore(root, appB)
+        assertFalse("two installs must not share a collection file", colA.path() == colB.path())
+
+        val a = guest(setOf("storage.db"), FileStore(root, appA), collections = colA)
+        val b = guest(setOf("storage.db"), FileStore(root, appB), collections = colB)
+        assertTrue(result("db.createCollection", """{"name":"notes","fields":{"id":{"type":"string"},"body":{"type":"string"}}}""", "a-cc", a)
+            .getValue("created").jsonPrimitive.boolean)
+        result("db.insert", """{"collection":"notes","record":{"id":"n1","body":"written by app A"}}""", "a-ins", a)
+        result("db.createCollection", """{"name":"notes","fields":{"id":{"type":"string"},"secret":{"type":"string"}}}""", "b-cc", b)
+        result("db.insert", """{"collection":"notes","record":{"id":"b1","secret":${json(secretB)}}}""", "b-ins", b)
+
+        val aRows = result("db.query", """{"collection":"notes"}""", "a-q", a).getValue("records").jsonArray
+        assertEquals(1, aRows.size)
+        assertEquals("written by app A", aRows[0].jsonObject.getValue("body").jsonPrimitive.content)
+        assertFalse("app A's collection file must not hold app B's secret", colA.bytes().contains(secretB))
+        assertFalse("app B's collection file must not hold app A's value", colB.bytes().contains("written by app A"))
+        a.close(); b.close()
+
+        // Host restart: fresh collection stores over the same files.
+        val a2 = guest(setOf("storage.db"), FileStore(root, appA), collections = FileCollectionStore(root, appA))
+        val b2 = guest(setOf("storage.db"), FileStore(root, appB), collections = FileCollectionStore(root, appB))
+        val aAfter = result("db.query", """{"collection":"notes"}""", "a-q2", a2).getValue("records").jsonArray
+        assertEquals("written by app A", aAfter[0].jsonObject.getValue("body").jsonPrimitive.content)
+        val bAfter = result("db.query", """{"collection":"notes"}""", "b-q2", b2).getValue("records").jsonArray
+        assertEquals(secretB, bAfter[0].jsonObject.getValue("secret").jsonPrimitive.content)
+        a2.close(); b2.close()
     }
 
     @Test fun fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation() {

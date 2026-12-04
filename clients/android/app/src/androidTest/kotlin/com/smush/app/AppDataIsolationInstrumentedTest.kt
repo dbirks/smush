@@ -2,11 +2,16 @@ package com.smush.app
 
 import android.content.Context
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.smush.core.CapabilityException
+import com.smush.core.DbOrderByKey
+import com.smush.core.DbTransactionOp
+import com.smush.core.DbWhereClause
 import com.smush.core.DeviceConfig
 import com.smush.core.ReleaseCache
 import com.smush.core.ReleaseVerifier
@@ -23,6 +28,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
@@ -98,8 +106,13 @@ class AppDataIsolationInstrumentedTest {
         val b = AppStorage(context, APP_B)
         a.set("note", "\"$MARK_A\"")
         a.transaction(listOf(StorageOp("set", "row.1", "\"one\""), StorageOp("set", "row.2", "\"two\"")))
+        a.collections.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string","required":true},"body":{"type":"string","indexed":true,"required":true}}""").jsonObject, "id")
+        a.collections.insert("notes", Json.parseToJsonElement("""{"id":"a-1","body":"$MARK_A"}""").jsonObject)
+        a.collections.createCollection("only_a", Json.parseToJsonElement("""{"id":{"type":"string"}}""").jsonObject, "id")
         b.set("note", "\"$MARK_B\"")
         b.transaction(listOf(StorageOp("set", "row.1", "\"b-one\""), StorageOp("set", "b.private", "\"$MARK_B\"")))
+        b.collections.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string","required":true},"secret":{"type":"string"}}""").jsonObject, "id")
+        b.collections.insert("notes", Json.parseToJsonElement("""{"id":"b-1","secret":"$MARK_B"}""").jsonObject)
 
         // One database file per install, and neither file carries the other install's bytes.
         val dbA = context.getDatabasePath(storeName(APP_A))
@@ -129,6 +142,18 @@ class AppDataIsolationInstrumentedTest {
             assertEquals("\"$MARK_A\"", a2.get("note"))
             assertEquals("\"one\"", a2.get("row.1"))
             assertEquals("\"two\"", a2.get("row.2"))
+
+            // Collections: isolated per install (even under the same name "notes") and survive restart.
+            val aRows = a2.collections.query("notes", emptyList(), emptyList(), 50, null).jsonObject.getValue("records").jsonArray
+            assertEquals(1, aRows.size)
+            assertEquals(MARK_A, aRows[0].jsonObject.getValue("body").jsonPrimitive.content)
+            val bRows = b2.collections.query("notes", emptyList(), emptyList(), 50, null).jsonObject.getValue("records").jsonArray
+            assertEquals(1, bRows.size)
+            assertEquals(MARK_B, bRows[0].jsonObject.getValue("secret").jsonPrimitive.content)
+            val foreignErr = runCatching { b2.collections.query("only_a", emptyList(), emptyList(), 50, null) }.exceptionOrNull() as CapabilityException
+            assertEquals("NOT_FOUND", foreignErr.code)
+            assertFalse(b2.collections.delete("notes", "a-1").jsonObject.getValue("deleted").jsonPrimitive.boolean)
+            assertEquals(1, a2.collections.query("notes", emptyList(), emptyList(), 50, null).jsonObject.getValue("records").jsonArray.size)
         } finally { a2.close(); b2.close() }
 
         // Per-install files: each install's cached config lives in its own directory, and an install
@@ -156,16 +181,118 @@ class AppDataIsolationInstrumentedTest {
             assertNull("app B still cannot read app A's row", AppStorage(context, APP_B).use { it.get("row.2") })
             assertEquals("app A's cached config survives the relaunch", MARK_A,
                 AppConfigCache.read(filesDir, APP_A)["values"]!!.jsonObject["units"]!!.jsonPrimitive.content)
+            AppStorage(context, APP_A).use { reopened ->
+                val rows = reopened.collections.query("notes", emptyList(), emptyList(), 50, null).jsonObject.getValue("records").jsonArray
+                assertEquals(1, rows.size)
+                assertEquals(MARK_A, rows[0].jsonObject.getValue("body").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test fun collectionsEnforceSchemaContractsSharedQuotaAndDiskFull() {
+        fun scalar(db: SQLiteDatabase, sql: String): String? = db.rawQuery(sql, null).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+        fun setPageLimit(db: SQLiteDatabase, pageCount: Long) {
+            db.beginTransaction()
+            db.rawQuery("PRAGMA max_page_count=$pageCount", null).use { it.moveToFirst() }
+            assertEquals(pageCount.toString(), scalar(db, "PRAGMA max_page_count"))
+            db.setTransactionSuccessful()
+            db.endTransaction()
+        }
+
+        AppStorage(context, APP_A).use { a ->
+            val fields = Json.parseToJsonElement("""{"id":{"type":"string","required":true},"body":{"type":"string","indexed":true},"order":{"type":"integer"}}""").jsonObject
+            assertTrue(a.collections.createCollection("notes", fields, "id").jsonObject.getValue("created").jsonPrimitive.boolean)
+            assertFalse(a.collections.createCollection("notes", fields, "id").jsonObject.getValue("created").jsonPrimitive.boolean)
+            val conflictDef = runCatching {
+                a.collections.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string"},"extra":{"type":"string"}}""").jsonObject, "id")
+            }.exceptionOrNull() as CapabilityException
+            assertEquals("CONFLICT", conflictDef.code)
+
+            a.collections.insert("notes", Json.parseToJsonElement("""{"id":"seed-1","body":"keep","order":1}""").jsonObject)
+            // Update works even when a column uses a SQLite reserved word ("order").
+            a.collections.update("notes", "seed-1", Json.parseToJsonElement("""{"order":2}""").jsonObject)
+
+            // Atomic transaction rollback when second op conflicts.
+            val txErr = runCatching {
+                a.collections.transaction(listOf(
+                    DbTransactionOp("insert", "notes", record = Json.parseToJsonElement("""{"id":"ghost","body":"rolled back"}""").jsonObject),
+                    DbTransactionOp("insert", "notes", record = Json.parseToJsonElement("""{"id":"seed-1","body":"dup"}""").jsonObject),
+                ))
+            }.exceptionOrNull() as CapabilityException
+            assertEquals("CONFLICT", txErr.code)
+            val afterRollback = a.collections.query("notes", emptyList(), listOf(DbOrderByKey("id", "asc")), 50, null)
+                .jsonObject.getValue("records").jsonArray
+            assertEquals(listOf("seed-1"), afterRollback.map { it.jsonObject.getValue("id").jsonPrimitive.content })
+
+            // SQLITE_FULL via PRAGMA max_page_count surfaces as QUOTA (never INTERNAL) and preserves committed rows.
+            val db = a.db
+            val pageCount = checkNotNull(scalar(db, "PRAGMA page_count")).toLong()
+            setPageLimit(db, pageCount)
+            var diskFullErr: CapabilityException? = null
+            try {
+                for (i in 1..16) {
+                    val res = runCatching {
+                        a.collections.insert("notes", Json.parseToJsonElement("""{"id":"fill-$i","body":"${"x".repeat(64 * 1024)}"}""").jsonObject)
+                    }
+                    if (res.isFailure) {
+                        diskFullErr = res.exceptionOrNull() as? CapabilityException
+                        break
+                    }
+                }
+                assertEquals("SQLITE_FULL must map to QUOTA", "QUOTA", diskFullErr?.code)
+                assertEquals("ok", scalar(db, "PRAGMA integrity_check"))
+                val intact = a.collections.query("notes", listOf(DbWhereClause("id", "=", JsonPrimitive("seed-1"))), emptyList(), 10, null)
+                    .jsonObject.getValue("records").jsonArray
+                assertEquals(1, intact.size)
+            } finally {
+                setPageLimit(db, 1_000_000_000L)
+            }
+            a.collections.insert("notes", Json.parseToJsonElement("""{"id":"after-full","body":"ok"}""").jsonObject)
+
+            // Shared 100 MiB budget across KV + files + collections.
+            val bigFields = (1..16).associate { "f$it" to """{"type":"string"}""" }
+            val bigSchema = Json.parseToJsonElement("{" + bigFields.entries.joinToString(",") { (k, v) -> "\"$k\":$v" } + "}").jsonObject
+            a.collections.createCollection("bulk", bigSchema, "id")
+            val chunk = "q".repeat(250_000)
+            val bigBody = (1..16).joinToString(",") { "\"f$it\":\"$chunk\"" }
+            var insertedCount = 0
+            var quotaErr: CapabilityException? = null
+            for (i in 1..30) {
+                val res = runCatching { a.collections.insert("bulk", Json.parseToJsonElement("""{"id":"b-$i",$bigBody}""").jsonObject) }
+                if (res.isFailure) {
+                    quotaErr = res.exceptionOrNull() as? CapabilityException
+                    break
+                }
+                insertedCount++
+            }
+            assertTrue("expected multiple bulk records before 100 MiB quota", insertedCount >= 20)
+            assertEquals("QUOTA", quotaErr?.code)
+            assertEquals("QUOTA", (runCatching { a.set("kv-over", chunk) }.exceptionOrNull() as? CapabilityException)?.code)
+            assertEquals("QUOTA", (runCatching { a.files.call("files.write", Json.parseToJsonElement("""{"path":"over.txt","data":"$chunk"}""").jsonObject) }.exceptionOrNull() as? CapabilityException)?.code)
+            // Reads and deletes still work when budget is exhausted (R4), and delete frees room.
+            assertTrue(a.collections.collections().jsonArray.isNotEmpty())
+            assertTrue(a.collections.delete("bulk", "b-1").jsonObject.getValue("deleted").jsonPrimitive.boolean)
+            a.set("kv-fits", "\"ok\"")
         }
     }
 
     // ---- AC-07 ----
 
     @Test fun guestCannotReachAnotherInstallsDataThroughTheBridge() {
-        AppStorage(context, APP_A).use { it.set("own.note", "\"$MARK_A\"") }
+        AppStorage(context, APP_A).use { storage ->
+            storage.set("own.note", "\"$MARK_A\"")
+            storage.collections.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string"},"body":{"type":"string"}}""").jsonObject, "id")
+            storage.collections.insert("notes", Json.parseToJsonElement("""{"id":"own-1","body":"$MARK_A"}""").jsonObject)
+        }
         AppStorage(context, APP_B).use { storage ->
             storage.set("own.note", "\"$MARK_B\"")
             storage.transaction(listOf(StorageOp("set", "row.1", "\"$MARK_B\"")))
+            storage.collections.createCollection("notes", Json.parseToJsonElement("""{"id":{"type":"string"},"secret":{"type":"string"}}""").jsonObject, "id")
+            storage.collections.insert("notes", Json.parseToJsonElement("""{"id":"b-1","secret":"$MARK_B"}""").jsonObject)
+            storage.collections.createCollection("b_only", Json.parseToJsonElement("""{"id":{"type":"string"},"body":{"type":"string"}}""").jsonObject, "id")
+            storage.collections.insert("b_only", Json.parseToJsonElement("""{"id":"b-2","body":"$MARK_B"}""").jsonObject)
         }
         assertTrue(AppConfigCache.write(filesDir, APP_A, configWith(MARK_A)))
         assertTrue(AppConfigCache.write(filesDir, APP_B, configWith(MARK_B)))
@@ -191,6 +318,10 @@ class AppDataIsolationInstrumentedTest {
             // bridge or engine that never answered at all.
             Probe("own-kv", "storage.get", """{"key":"own.note"}""", expectOk = true),
             Probe("own-config", "config.get", """{}""", expectOk = true),
+            Probe("own-db-collections", "db.collections", """{}""", expectOk = true),
+            Probe("own-db-query", "db.query", """{"collection":"notes"}""", expectOk = true),
+            Probe("own-db-insert", "db.insert", """{"collection":"notes","record":{"id":"own-2","body":"$MARK_A"}}""", expectOk = true),
+            Probe("db-same-name-foreign-id", "db.query", """{"collection":"notes","where":[{"field":"id","op":"=","value":"b-1"}]}""", expectOk = true),
             Probe("rel-parent", "files.read", """{"path":"../../etc/passwd"}"""),
             Probe("abs-database", "files.read", """{"path":"/data/data/$HOST_PACKAGE/databases/$bStore"}"""),
             Probe("abs-release-dir", "files.read", """{"path":"/data/data/$HOST_PACKAGE/files/releases/$bHash/config.json"}"""),
@@ -211,6 +342,13 @@ class AppDataIsolationInstrumentedTest {
             Probe("list-other-install", "files.list", """{"dir":"$APP_B"}"""),
             Probe("remove-escape", "files.remove", """{"path":"../../etc/passwd"}"""),
             Probe("db-foreign-collection", "db.query", """{"collection":"$APP_B"}"""),
+            Probe("db-b-only-collection", "db.query", """{"collection":"b_only"}"""),
+            Probe("db-esc-upper", "db.query", """{"collection":"Notes"}"""),
+            Probe("db-esc-semi", "db.query", """{"collection":"notes;drop"}"""),
+            Probe("db-esc-comment", "db.query", """{"collection":"notes--"}"""),
+            Probe("db-esc-slash", "db.query", """{"collection":"notes/inj"}"""),
+            Probe("db-esc-long", "db.query", """{"collection":"${"a".repeat(65)}"}"""),
+            Probe("db-create-escape", "db.createCollection", """{"name":"notes;drop","fields":{"id":{"type":"string"}}}"""),
             Probe("kv-key-rel", "storage.get", """{"key":"../../etc/passwd"}"""),
             Probe("kv-key-abs", "storage.get", """{"key":"/data/data/$HOST_PACKAGE/files/releases/$bHash/config.json"}"""),
             Probe("kv-key-uuid", "storage.get", """{"key":"$APP_B/secret.bin"}"""),
@@ -235,9 +373,12 @@ class AppDataIsolationInstrumentedTest {
                     code in setOf("DENIED", "UNAVAILABLE", "INVALID_ARGUMENT", "NOT_FOUND"),
                 )
                 if (probe.method.startsWith("files.")) assertFalse("files surface must be implemented", code == "UNAVAILABLE")
+                if (probe.method.startsWith("db.")) assertFalse("db surface must be implemented", code == "UNAVAILABLE")
                 assertFalse("${probe.requestId} must carry no result payload", response.containsKey("result"))
             }
         }
+        val foreignIdReply = Json.parseToJsonElement(checkNotNull(byId["db-same-name-foreign-id"]).raw).jsonObject
+        assertEquals(0, foreignIdReply.getValue("result").jsonObject.getValue("records").jsonArray.size)
         val text = seen.toString()
         assertFalse("no answer to app A's guest may carry app B's stored bytes", text.contains(MARK_B))
         assertTrue("the guest did read its own value", text.contains(MARK_A))
