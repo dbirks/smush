@@ -222,8 +222,8 @@ describe("db fakes", () => {
       await call("db.insert", { collection: "entries", record: { id: "1", body: "first", score: 1 } });
       expect(await call("db.update", { collection: "entries", id: "1", patch: { body: "second" } })).toEqual({ id: "1", updated: true });
       expect(await call("db.query", { collection: "entries" })).toMatchObject({ records: [{ id: "1", body: "second", score: 1 }] });
-      expect(await call("db.update", { collection: "entries", id: "nope", patch: { body: "x" } })).toEqual({ id: "nope", updated: false });
-      await expect(call("db.update", { collection: "entries", id: "1", patch: { id: "2" } })).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(call("db.update", { collection: "entries", id: "nope", patch: { body: "x" } })).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(call("db.update", { collection: "entries", id: "1", patch: { id: "2" } })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
       await expect(call("db.update", { collection: "entries", id: "1", patch: { body: 7 } })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
       expect(await call("db.delete", { collection: "entries", id: "1" })).toEqual({ id: "1", deleted: true });
       expect(await call("db.delete", { collection: "entries", id: "1" })).toEqual({ id: "1", deleted: false });

@@ -80,18 +80,34 @@ export function defaultResultFor(method: string): unknown {
       return { keys: ["entries:v1"], truncated: false };
     case "storage.transaction":
       return { ok: true };
+    // Registry-shaped (protocol/capabilities/db.json): `db.collections` is a top-level array,
+    // createCollection answers {name,created,version}, update/delete echo the id, and
+    // transaction answers {applied,count}. A mock that invents `{ok:true}` shapes lets a
+    // future conformance case go green against results the hosts must reject (AC-30).
     case "db.collections":
-      return { items: [{ name: "entries", fields: [{ name: "body", type: "string" }], recordCount: 1 }] };
+      return [
+        {
+          name: "entries",
+          primaryKey: "id",
+          fields: [
+            { name: "id", type: "string", indexed: false, required: true },
+            { name: "body", type: "string", indexed: false, required: true },
+          ],
+          recordCount: 1,
+        },
+      ];
     case "db.createCollection":
-      return { ok: true };
+      return { name: "entries", created: true, version: 1 };
     case "db.query":
       return { records: [{ id: "9a1b", body: "idea" }], truncated: false };
     case "db.insert":
       return { id: "9a1b", created: true };
     case "db.update":
+      return { id: "9a1b", updated: true };
     case "db.delete":
+      return { id: "9a1b", deleted: true };
     case "db.transaction":
-      return { ok: true };
+      return { applied: true, count: 2 };
     case "files.read":
       return { path: "notes/a.txt", encoding: "utf8", data: "hello", sizeBytes: 5 };
     case "files.write":

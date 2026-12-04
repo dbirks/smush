@@ -369,12 +369,14 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
         fail("INVALID_ARGUMENT", `${collection.name}: update needs a patch object`);
       }
-      if (Object.keys(patch as object).includes(collection.primaryKey)) {
-        fail("CONFLICT", `${collection.name}: the primary key "${collection.primaryKey}" is immutable`);
+      const pkPatch = (patch as Record<string, unknown>)[collection.primaryKey];
+      if (pkPatch !== undefined && pkPatch !== id) {
+        fail("INVALID_ARGUMENT", `${collection.name}: the primary key "${collection.primaryKey}" cannot be changed`);
       }
       validateRecord(collection, patch as Record<string, unknown>, true);
       const row = collection.rows.get(id);
-      if (row === undefined) return { id, updated: false };
+      // Matches Apple, Android and preview: updating an absent record is NOT_FOUND.
+      if (row === undefined) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
       Object.assign(row, patch);
       return { id, updated: true };
     },
