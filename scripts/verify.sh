@@ -128,6 +128,7 @@ step engine-versions bash -c 'node --test scripts/check-engine-versions.test.mjs
 step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts
+step target-matrix bash -c 'node --test scripts/check-target-matrix.test.mjs && node scripts/check-target-matrix.mjs'
 step sdk-fixture  bash scripts/regen-sdk-fixture.sh --check
 step a2ui-android-fixture bash scripts/regen-a2ui-android-fixture.sh --check
 step test-engine   make test-engine

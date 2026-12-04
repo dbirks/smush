@@ -104,3 +104,11 @@ Enforced invariants:
    generated output must be committed by the generation command, never written by hand.
 4. Additive changes only for a v1 method (new optional property, new example, widened `targets`). Anything
    breaking a v1 contract gets a new `version` record and keeps the old one until the compatibility window ends.
+
+## Target matrix (SDK-07)
+
+Run `node scripts/check-target-matrix.mjs` or `ONLY_STEPS=target-matrix bash scripts/verify.sh` to compare
+advertised targets with host dispatch and preview provider registrations. A claimed method missing from a host
+fails unless `protocol/target-gaps.json` records that method and target with a reason and owner task. Remove the gap as
+soon as the host implements it; stale or invalid entries fail the check. Implemented but unclaimed methods are
+warnings. This source-level check does not substitute for host conformance tests or hardware evidence.

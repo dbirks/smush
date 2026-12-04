@@ -1,0 +1,89 @@
+{
+  "ai.chat": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "ai.models": {
+    "watchos": "Admin-only route; no device API (native-ai-models)",
+    "ios": "Admin-only route; no device API (native-ai-models)",
+    "android": "Admin-only route; no device API (native-ai-models)"
+  },
+  "apps.listInstalled": {
+    "android": "Android host UI pending (native-android-methods)"
+  },
+  "backend.request": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "connections.list": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "connections.request": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "jobs.submit": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "jobs.get": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "jobs.list": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "jobs.cancel": {
+    "android": "Android server capability bridge pending (native-android-methods)"
+  },
+  "navigation.push": {
+    "android": "Android host UI pending (native-android-methods)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "navigation.pop": {
+    "android": "Android host UI pending (native-android-methods)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "navigation.replace": {
+    "android": "Android host UI pending (native-android-methods)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "navigation.openApp": {
+    "android": "Android host UI pending (native-android-methods)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "notifications.request": {
+    "watchos": "Needs on-device consent UX (native-consent-ux)",
+    "ios": "Needs on-device consent UX (native-consent-ux)",
+    "android": "Needs on-device consent UX (native-consent-ux)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "notifications.permission": {
+    "android": "Android permission status integration pending (native-android-methods)",
+    "preview": "Preview provider not implemented (preview-capabilities)"
+  },
+  "permissions.status": {
+    "android": "Android permission status integration pending (native-android-methods)"
+  },
+  "permissions.request": {
+    "watchos": "Needs on-device consent UX (native-consent-ux)",
+    "ios": "Needs on-device consent UX (native-consent-ux)",
+    "android": "Needs on-device consent UX (native-consent-ux)"
+  },
+  "ui.alert": {
+    "android": "Android host UI pending (native-android-methods)"
+  },
+  "ui.toast": {
+    "android": "Android host UI pending (native-android-methods)"
+  },
+  "voice.dictate": {
+    "watchos": "Needs on-device consent UX (native-consent-ux)",
+    "ios": "Needs on-device consent UX (native-consent-ux)",
+    "android": "Needs on-device consent UX (native-consent-ux)"
+  },
+  "voice.record": {
+    "watchos": "Needs on-device consent UX (native-consent-ux)",
+    "ios": "Needs on-device consent UX (native-consent-ux)",
+    "android": "Needs on-device consent UX (native-consent-ux)"
+  },
+  "voice.transcribe": {
+    "watchos": "Needs on-device consent UX (native-consent-ux)",
+    "ios": "Needs on-device consent UX (native-consent-ux)",
+    "android": "Needs on-device consent UX (native-consent-ux)"
+  }
+}
