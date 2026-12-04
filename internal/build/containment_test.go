@@ -298,3 +298,61 @@ func TestResolverHandsEsbuildTheVerifiedRealPath(t *testing.T) {
 		t.Fatalf("bundle: %s", res.Bundle)
 	}
 }
+
+// TestPackageDirOfIgnoresNodeModulesCase is the RR-003 case-insensitive half:
+// `Node_Modules/...` must still be attributed to a package directory, because on
+// a case-insensitive filesystem that spelling is the installed content and would
+// otherwise skip every node_modules policy check. The path keeps its original
+// spelling so diagnostics name the file the build actually read.
+func TestPackageDirOfIgnoresNodeModulesCase(t *testing.T) {
+	cases := map[string]string{
+		"Node_Modules/evil/index.js":                             "Node_Modules/evil",
+		"src/Node_Modules/@Scope/Pkg/lib/x.js":                   "src/Node_Modules/@Scope/Pkg",
+		"sub/NODE_MODULES/a/node_modules/b/lib/x.js":             "sub/NODE_MODULES/a/node_modules/b",
+		"node_modules/.pnpm/dep@1.0.0/Node_Modules/dep/index.js": "node_modules/.pnpm/dep@1.0.0/Node_Modules/dep",
+	}
+	for in, want := range cases {
+		got, ok := packageDirOf(in)
+		if !ok || got != want {
+			t.Errorf("packageDirOf(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"src/main.ts", "sub/Node_Modules", "node_modules", ""} {
+		if got, ok := packageDirOf(in); ok {
+			t.Errorf("packageDirOf(%q) = %q, true; want no package directory", in, got)
+		}
+	}
+}
+
+// TestInstalledPackageIDCanonicalizesDeniedName covers a denied package installed
+// under another case: identity checks look deniedPackages up by its canonical
+// lowercase key, so the installed identity must be reported under that key too
+// (SDK-01, M2-002).
+func TestInstalledPackageIDCanonicalizesDeniedName(t *testing.T) {
+	proj := t.TempDir()
+	for _, spelling := range []string{"@SMUSH/testing", "React-DOM", "REACT-NATIVE"} {
+		installPkg(t, proj, strings.ToLower("case-variant"), spelling, "1.0.0", "export default 1;")
+		id, err := installedPackageID(proj, "node_modules/case-variant")
+		if err != nil {
+			t.Fatalf("%s: %v", spelling, err)
+		}
+		if _, ok := deniedPackages[id.Name]; !ok {
+			t.Fatalf("installed package reporting %q was not reported as a denied package (got %q)", spelling, id.Name)
+		}
+		if _, ok := deniedPackageName(id); !ok {
+			t.Fatalf("deniedPackageName missed the case variant %q", spelling)
+		}
+		if err := os.RemoveAll(filepath.Join(proj, "node_modules", "case-variant")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An ordinary package keeps the name it reports.
+	installPkg(t, proj, "LeftPad-Lite", "LeftPad-Lite", "1.0.0", "export default 1;")
+	id, err := installedPackageID(proj, "node_modules/LeftPad-Lite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Name != "LeftPad-Lite" {
+		t.Fatalf("non-denied name was rewritten: %q", id.Name)
+	}
+}

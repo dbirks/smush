@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -39,8 +40,17 @@ func VerifyFrozenInstall(projectDir string) error {
 }
 
 // VerifyFrozenInstallWithOptions is VerifyFrozenInstall with a context and
-// options; it is the form bundle() calls.
+// options; it is the form bundle() calls. It first applies the node_modules
+// layout policy (checkNodeModulesLayout), then compares installed content.
 func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o FrozenInstallOptions) error {
+	// The node_modules layout policy runs before the SMUSH_BUILD_SKIP_FROZEN_INSTALL
+	// opt-out: that variable disables the *content comparison*, not the promise that
+	// the build can attribute every package directory esbuild may resolve. A nested
+	// or case-variant node_modules is unverifiable by construction, so the build is
+	// refused either way.
+	if err := checkNodeModulesLayout(projectDir); err != nil {
+		return err
+	}
 	if os.Getenv("SMUSH_BUILD_SKIP_FROZEN_INSTALL") == "1" {
 		return nil
 	}
@@ -82,6 +92,100 @@ func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o Fr
 	return nil
 }
 
+// nodeModulesLayoutProblem renders the rejection for one misplaced node_modules
+// directory. `why` explains what is unverifiable about it.
+func nodeModulesLayoutProblem(rel, why string) error {
+	return problem(httpx.CodeInvalidArgument,
+		fmt.Sprintf("frozen install verification: node_modules directory %q %s "+
+			"esbuild resolves bare imports from every node_modules between the importer and the "+
+			"filesystem root, so package content installed outside the project's own node_modules "+
+			"is bundled without ever being compared against pnpm-lock.yaml. Install the dependency "+
+			"into "+nodeModulesDirName+" at the project root instead (PKG-04).", rel, why),
+		map[string]any{"file": rel})
+}
+
+// checkNodeModulesLayout refuses a project whose installed content the frozen
+// install comparison cannot cover (M2-002 / RR-003).
+//
+// The comparison in frozenInstallCompare walks exactly one directory: the
+// project's own `node_modules`. Node-style resolution (which esbuild implements)
+// resolves a bare specifier from `sub/module.js` through `sub/node_modules` first,
+// so any node_modules below the project root can contribute bundled content that
+// is never compared — even when the root node_modules is absent, in which case
+// VerifyFrozenInstallWithOptions used to return nil and nothing was checked at all.
+//
+// Two fixes were possible: compare every node_modules directory esbuild could
+// resolve from, or refuse the layout. Refusal is chosen deliberately: a nested
+// node_modules in a generated app has no legitimate producer (`smush deps install`
+// installs into the project root, and pnpm's own nested node_modules directories
+// all live *inside* the root one), while comparing them would mean running the
+// frozen install in nested copies and guessing which lockfile authorizes which
+// directory. A case-variant root directory (`Node_Modules`) is refused for the
+// same reason: on a case-insensitive filesystem it is the install directory, but
+// every case-sensitive policy check (metafile attribution, denied packages, the
+// verification copy) would treat its content as ordinary project source.
+//
+// Only one location is accepted: `node_modules` at the project root, spelled
+// exactly that way and resolving to a directory (a link out of the project is
+// refused later, by the comparison itself). The `.git` subtree and the accepted
+// root directory are not descended into — the pnpm layout legitimately nests
+// node_modules directories below the root one.
+func checkNodeModulesLayout(projectDir string) error {
+	var bad []string
+	var walkErr error
+	root := filepath.Clean(projectDir)
+	err := filepath.WalkDir(projectDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			// A project directory that is not there at all is for the caller to
+			// report; anything else (unreadable subtree) fails closed.
+			if filepath.Clean(path) == root && os.IsNotExist(err) {
+				return filepath.SkipAll
+			}
+			walkErr = err
+			return err
+		}
+		rel, rerr := filepath.Rel(projectDir, path)
+		if rerr != nil || rel == "." {
+			return rerr
+		}
+		slash := filepath.ToSlash(rel)
+		base := slash[strings.LastIndexByte(slash, '/')+1:]
+		if !isNodeModulesName(base) {
+			if d.IsDir() && isDotGitName(base) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if slash == nodeModulesDirName {
+			// The one verifiable location. A symlinked root node_modules counts too:
+			// the comparison resolves it and refuses it when its real path leaves the
+			// project, so a link out of the project cannot hide content from it.
+			if st, serr := os.Stat(path); serr == nil && st.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		bad = append(bad, slash)
+		return filepath.SkipDir
+	})
+	if walkErr != nil {
+		return problem(httpx.CodeInvalidArgument,
+			fmt.Sprintf("frozen install verification cannot inspect the project's node_modules layout: %v", walkErr), nil)
+	}
+	if err != nil && !errors.Is(err, filepath.SkipAll) {
+		return problem(httpx.CodeInvalidArgument,
+			fmt.Sprintf("frozen install verification cannot inspect the project's node_modules layout: %v", err), nil)
+	}
+	sort.Strings(bad)
+	for _, rel := range bad {
+		if !strings.Contains(rel, "/") {
+			return nodeModulesLayoutProblem(rel,
+				fmt.Sprintf("is not the project's install directory, which must be a directory spelled exactly %q.", nodeModulesDirName))
+		}
+		return nodeModulesLayoutProblem(rel, "sits below the project root.")
+	}
+	return nil
+}
+
 var storeDirLine = regexp.MustCompile(`(?m)^\s*"?storeDir"?\s*:\s*"?([^"\r\n]+?)"?\s*,?\s*$`)
 var storeVersionSuffix = regexp.MustCompile(`[\\/]v[0-9]+$`)
 
@@ -113,7 +217,11 @@ func copyProjectForVerification(projectDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	skip := map[string]bool{"node_modules": true, ".git": true}
+	// The trusted copy carries no installed package content at all: pnpm recreates
+	// it. Component names are matched ignoring case (M2-002 / RR-003), because on a
+	// case-insensitive filesystem a `Node_Modules` directory is the installed
+	// content and must not be copied into the trusted side of the comparison.
+	skipName := func(name string) bool { return isNodeModulesName(name) || isDotGitName(name) }
 	err = filepath.WalkDir(projectDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -126,10 +234,10 @@ func copyProjectForVerification(projectDir string) (string, error) {
 			return nil
 		}
 		base := filepath.Base(filepath.FromSlash(rel))
-		if d.IsDir() && skip[base] {
+		if d.IsDir() && skipName(base) {
 			return filepath.SkipDir
 		}
-		if !d.IsDir() && skip[base] {
+		if !d.IsDir() && skipName(base) {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {

@@ -33,6 +33,53 @@ import (
 // the parent of the project".
 const sdkKitSubdir = "vendor/smush-sdk"
 
+// nodeModulesDirName is the canonical directory name installs use for package
+// content. Policy comparisons against it are case-insensitive on purpose
+// (M2-002 / RR-003): on a case-insensitive filesystem (macOS APFS, Windows
+// NTFS) `Node_Modules` *is* that directory, and esbuild records the specifier
+// case it was given in its metafile, so a case-sensitive comparison lets the
+// same content look like ordinary project source and skip every node_modules
+// policy check. Names matched for policy are therefore compared with
+// isNodeModulesName / isDotGitName / EqualFold below.
+const nodeModulesDirName = "node_modules"
+
+// isNodeModulesName reports whether one path component names the installed
+// package directory, ignoring case.
+func isNodeModulesName(name string) bool {
+	return strings.EqualFold(name, nodeModulesDirName)
+}
+
+// isDotGitName reports whether one path component names the git metadata
+// directory, ignoring case (it is never part of a verification copy).
+func isDotGitName(name string) bool {
+	return strings.EqualFold(name, ".git")
+}
+
+// lastNodeModulesComponent finds the last `node_modules` path component of the
+// slash-separated path p, ignoring case (the innermost one, which is what
+// node-style resolution resolves through). It reports the byte offsets of the
+// component itself; ok is false when no component matches, or when the match is
+// the final component and nothing follows it.
+func lastNodeModulesComponent(p string) (start, end int, ok bool) {
+	off := 0
+	for off <= len(p) {
+		rest := p[off:]
+		sep := strings.IndexByte(rest, '/')
+		seg := rest
+		if sep >= 0 {
+			seg = rest[:sep]
+		}
+		if isNodeModulesName(seg) && sep >= 0 {
+			start, end, ok = off, off+len(seg), true
+		}
+		if sep < 0 {
+			break
+		}
+		off += sep + 1
+	}
+	return start, end, ok
+}
+
 // authorizedRoots returns the directories bundle inputs may live in. The first
 // entry is always the project directory, which is also the display root used
 // for diagnostics.
@@ -116,15 +163,18 @@ func checkInputReal(roots []string, abs string) (real, rel string, err error) {
 // packageDirOf returns the project-relative node_modules package directory that
 // contains rel, so that containment and identity are judged once per package
 // instead of once per file. The last node_modules component wins, which is the
-// innermost (nested) package. The boolean is false for paths with `.`/`..`
-// components inside node_modules, which are rejected rather than guessed at.
+// innermost (nested) package, and it is matched ignoring case (M2-002 / RR-003:
+// `Node_Modules` must not read as ordinary project source). The path is returned
+// with its original spelling so diagnostics name the file the build read. The
+// boolean is false for paths with `.`/`..` components inside node_modules,
+// which are rejected rather than guessed at.
 func packageDirOf(rel string) (string, bool) {
 	p := filepath.ToSlash(rel)
-	i := strings.LastIndex(p, "node_modules/")
-	if i < 0 {
+	_, end, ok := lastNodeModulesComponent(p)
+	if !ok {
 		return "", false
 	}
-	segs := strings.Split(p[i+len("node_modules/"):], "/")
+	segs := strings.Split(p[end+1:], "/")
 	name := ""
 	for _, seg := range segs {
 		if seg == "." || seg == ".." || seg == "" {
@@ -146,7 +196,7 @@ func packageDirOf(rel string) (string, bool) {
 	// Keep the prefix: a pnpm package lives at
 	// node_modules/.pnpm/<id>/node_modules/<name>, and a transitive dependency
 	// has no top-level node_modules/<name> link at all.
-	return p[:i] + "node_modules/" + name, true
+	return p[:end] + "/" + name, true
 }
 
 // packageID is the identity a node_modules package reports for itself.
@@ -157,10 +207,27 @@ type packageID struct {
 	Path    string // verified real path of the package directory
 }
 
+// canonicalDeniedName maps an installed package name onto the denied-package
+// spelling it must be judged as, ignoring case (M2-002 / RR-003). deniedPackages
+// is keyed by the canonical lowercase names npm issues, so a `React-DOM` spelling
+// must hit the same entry as `react-dom`: on a case-insensitive filesystem the two
+// are the same package directory, and npm issues lowercase names only, so folding
+// towards the canonical key can never authorize something the deny list allows.
+func canonicalDeniedName(name string) (string, bool) {
+	for denied := range deniedPackages {
+		if strings.EqualFold(name, denied) {
+			return denied, true
+		}
+	}
+	return "", false
+}
+
 // installedPackageID reads package.json from an installed package directory,
 // after re-checking that the directory itself stays inside an authorized root
 // (M2-001 and M2-002 share this step: identity is only meaningful for a
-// directory whose real location is known).
+// directory whose real location is known). The name a package reports for itself
+// is canonicalized when it is a case variant of a denied package, so policy
+// lookups on it cannot be evaded by spelling.
 func installedPackageID(projectDir, relDir string) (packageID, error) {
 	roots := authorizedRoots(projectDir)
 	abs := filepath.Join(projectDir, filepath.FromSlash(relDir))
@@ -182,10 +249,14 @@ func installedPackageID(projectDir, relDir string) (packageID, error) {
 	if err := json.Unmarshal(data, &pj); err != nil {
 		return packageID{}, fmt.Errorf("%s/package.json is not valid JSON", relDir)
 	}
-	if strings.TrimSpace(pj.Name) == "" || strings.TrimSpace(pj.Version) == "" {
+	name, version := strings.TrimSpace(pj.Name), strings.TrimSpace(pj.Version)
+	if name == "" || version == "" {
 		return packageID{}, fmt.Errorf("%s/package.json does not state a name and version", relDir)
 	}
-	return packageID{Name: strings.TrimSpace(pj.Name), Version: strings.TrimSpace(pj.Version), RelDir: relDir, Path: real}, nil
+	if denied, ok := canonicalDeniedName(name); ok {
+		name = denied
+	}
+	return packageID{Name: name, Version: version, RelDir: relDir, Path: real}, nil
 }
 
 // treeDigest hashes the regular files below dir (relative path + content), plus

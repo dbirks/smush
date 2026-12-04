@@ -42,6 +42,10 @@ type DepsReport struct {
 
 const approvedRegistry = "https://registry.npmjs.org/"
 
+// pnpmfileHooks are the install-time hook files pnpm executes from the project
+// directory; names are compared with strings.EqualFold (see CheckDeps).
+var pnpmfileHooks = []string{".pnpmfile.cjs", ".pnpmfile.mjs", ".pnpmfile.js"}
+
 // CheckDeps parses package.json / pnpm-lock.yaml / .npmrc and applies the
 // PKG-04 default-deny rules without executing anything.
 func CheckDeps(dir string) (*DepsReport, error) {
@@ -106,10 +110,28 @@ func CheckDeps(dir string) (*DepsReport, error) {
 	}
 
 	// .pnpmfile.* hooks run inside pnpm even with --ignore-scripts (M1-R-005).
-	for _, hook := range []string{".pnpmfile.cjs", ".pnpmfile.mjs", ".pnpmfile.js"} {
-		if _, err := os.Stat(filepath.Join(dir, hook)); err == nil {
-			rep.Rejected = append(rep.Rejected, Diagnostic{File: hook, Kind: "error",
-				Text: fmt.Sprintf("%s is executed by pnpm during install even with --ignore-scripts and is not allowed for generated apps (PKG-04)", hook)})
+	// Matched against the directory listing with case-insensitive names: pnpm's own
+	// lookup also matches a differently spelled hook on a case-insensitive
+	// filesystem (macOS, Windows), and the reverse — a `.PNPMFILE.CJS` on Linux —
+	// must not read as an innocuous file (M2-002 / RR-003).
+	if entries, err := os.ReadDir(dir); err == nil {
+		seen := map[string]bool{}
+		for _, e := range entries {
+			for _, hook := range pnpmfileHooks {
+				if !seen[hook] && !e.IsDir() && strings.EqualFold(e.Name(), hook) {
+					seen[hook] = true
+					rep.Rejected = append(rep.Rejected, Diagnostic{File: hook, Kind: "error",
+						Text: fmt.Sprintf("%s is executed by pnpm during install even with --ignore-scripts and is not allowed for generated apps (PKG-04)", hook)})
+				}
+			}
+		}
+	} else {
+		// The listing is unavailable; fall back to naming the files directly.
+		for _, hook := range pnpmfileHooks {
+			if _, err := os.Stat(filepath.Join(dir, hook)); err == nil {
+				rep.Rejected = append(rep.Rejected, Diagnostic{File: hook, Kind: "error",
+					Text: fmt.Sprintf("%s is executed by pnpm during install even with --ignore-scripts and is not allowed for generated apps (PKG-04)", hook)})
+			}
 		}
 	}
 
