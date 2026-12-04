@@ -145,22 +145,198 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         XCTAssertNotNil(info.result?["locale"]?.stringValue)
     }
 
-    func testRegistryGrantParity() async {
+    private struct CatalogEntry: Decodable {
+        let id: String
+        let version: Int
+        let grant: String?
+        let targets: [String]
+    }
+
+    func testRegistryGrantParity() async throws {
+        let data = try TestResources.loadResource(name: "catalog", ext: "json", subdirectory: "capabilities")
+        let catalog = try JSONDecoder().decode([CatalogEntry].self, from: data)
+        XCTAssertFalse(catalog.isEmpty)
+
+        let ids = catalog.map(\.id)
+        XCTAssertEqual(Set(ids).count, ids.count, "catalog method ids must be unique")
+        XCTAssertEqual(ids, ids.sorted(), "catalog must be sorted by id")
+        XCTAssertTrue(catalog.allSatisfy { !$0.targets.isEmpty }, "every catalog entry must declare targets")
+
+        // Canonical id -> grant table matching protocol/capabilities/catalog.json and Android's CapabilityRegistryParityTest.
+        let canonicalGrants: [String: String?] = [
+            "ai.chat": "ai.chat",
+            "ai.models": "ai.chat",
+            "apps.listInstalled": "launcher",
+            "backend.request": "backend",
+            "capabilities.describe": nil,
+            "capabilities.status": nil,
+            "config.get": nil,
+            "connections.list": "connections",
+            "connections.request": "connections",
+            "db.collections": "storage.db",
+            "db.createCollection": "storage.db",
+            "db.delete": "storage.db",
+            "db.insert": "storage.db",
+            "db.query": "storage.db",
+            "db.transaction": "storage.db",
+            "db.update": "storage.db",
+            "device.capabilities": nil,
+            "device.info": nil,
+            "files.list": "storage.files",
+            "files.read": "storage.files",
+            "files.remove": "storage.files",
+            "files.write": "storage.files",
+            "haptics.play": nil,
+            "jobs.cancel": "jobs.submit",
+            "jobs.get": "jobs.submit",
+            "jobs.list": "jobs.submit",
+            "jobs.submit": "jobs.submit",
+            "log.debug": nil,
+            "log.error": nil,
+            "log.info": nil,
+            "log.warn": nil,
+            "navigation.openApp": "launcher",
+            "navigation.pop": nil,
+            "navigation.push": nil,
+            "navigation.replace": nil,
+            "notifications.permission": "notifications",
+            "notifications.request": "notifications",
+            "outbox.cancel": "outbox",
+            "outbox.enqueue": "outbox",
+            "outbox.retry": "outbox",
+            "outbox.status": "outbox",
+            "permissions.request": nil,
+            "permissions.status": nil,
+            "storage.delete": "storage.local",
+            "storage.get": "storage.local",
+            "storage.keys": "storage.local",
+            "storage.set": "storage.local",
+            "storage.transaction": "storage.local",
+            "ui.alert": nil,
+            "ui.toast": nil,
+            "voice.dictate": "voice",
+            "voice.record": "voice",
+            "voice.transcribe": "voice"
+        ]
+        let actualGrants = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.grant) })
+        XCTAssertEqual(actualGrants.count, canonicalGrants.count)
+        for (id, expectedGrant) in canonicalGrants {
+            XCTAssertEqual(actualGrants[id], expectedGrant, "grant drift for \(id)")
+        }
+
+        let storageRows = catalog.filter { $0.id.hasPrefix("storage.") }
+        XCTAssertFalse(storageRows.isEmpty)
+        for row in storageRows {
+            XCTAssertEqual(row.grant, "storage.local", row.id)
+        }
+        let outboxRows = catalog.filter { $0.id.hasPrefix("outbox.") }
+        XCTAssertFalse(outboxRows.isEmpty)
+        for row in outboxRows {
+            XCTAssertEqual(row.grant, "outbox", row.id)
+        }
+        for prefix in ["device.", "log."] {
+            let rows = catalog.filter { $0.id.hasPrefix(prefix) }
+            XCTAssertFalse(rows.isEmpty)
+            for row in rows {
+                XCTAssertNil(row.grant, row.id)
+            }
+        }
+        for grantFreeId in [
+            "config.get", "haptics.play", "navigation.push", "navigation.pop", "navigation.replace",
+            "ui.alert", "ui.toast", "permissions.request", "permissions.status",
+            "capabilities.describe", "capabilities.status"
+        ] {
+            let declaredGrant = try XCTUnwrap(actualGrants[grantFreeId], grantFreeId)
+            XCTAssertNil(declaredGrant, grantFreeId)
+        }
+
         let (broker, dir) = makeBroker()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let context = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: ["storage"])
-        for method in ["storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction"] {
-            let response = await broker.handle(BridgeRequest(requestId: method, method: method), context: context)
-            XCTAssertFalse(response.ok, method)
-            XCTAssertEqual(response.error?.code, .DENIED, method)
+        let implementedOnApple: Set<String> = [
+            "log.debug", "log.info", "log.warn", "log.error",
+            "device.info", "device.capabilities",
+            "config.get",
+            "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
+            "haptics.play",
+            "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
+        ]
+        let allGrants = Set(catalog.compactMap(\.grant))
+        let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
+        let fullyGranted = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: allGrants)
+
+        for entry in catalog {
+            let validArgs: [String: JSONValue]
+            if entry.id.hasPrefix("log.") {
+                validArgs = ["message": "parity"]
+            } else if entry.id == "haptics.play" {
+                validArgs = ["pattern": "success"]
+            } else if entry.id == "storage.get" {
+                validArgs = ["key": "parity"]
+            } else {
+                validArgs = [:]
+            }
+
+            if implementedOnApple.contains(entry.id) {
+                if let grant = entry.grant {
+                    let deniedUngranted = await broker.handle(
+                        BridgeRequest(requestId: "u-\(entry.id)", method: entry.id, args: validArgs),
+                        context: ungranted
+                    )
+                    XCTAssertFalse(deniedUngranted.ok, entry.id)
+                    XCTAssertEqual(deniedUngranted.error?.code, .DENIED, entry.id)
+
+                    let wrongGrant = grant == "storage.local" ? "storage" : "storage.local"
+                    let wrongCtx = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: [wrongGrant])
+                    let deniedWrong = await broker.handle(
+                        BridgeRequest(requestId: "w-\(entry.id)", method: entry.id, args: validArgs),
+                        context: wrongCtx
+                    )
+                    XCTAssertFalse(deniedWrong.ok, entry.id)
+                    XCTAssertEqual(deniedWrong.error?.code, .DENIED, entry.id)
+
+                    let ownCtx = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: [grant])
+                    let withGrant = await broker.handle(
+                        BridgeRequest(requestId: "g-\(entry.id)", method: entry.id, args: validArgs),
+                        context: ownCtx
+                    )
+                    XCTAssertNotEqual(withGrant.error?.code, .DENIED, entry.id)
+                    if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status" {
+                        XCTAssertTrue(withGrant.ok, entry.id)
+                    }
+                } else {
+                    let response = await broker.handle(
+                        BridgeRequest(requestId: "f-\(entry.id)", method: entry.id, args: validArgs),
+                        context: ungranted
+                    )
+                    XCTAssertTrue(response.ok, entry.id)
+                }
+            } else {
+                let ungrantedResponse = await broker.handle(
+                    BridgeRequest(requestId: "nu-\(entry.id)", method: entry.id),
+                    context: ungranted
+                )
+                XCTAssertFalse(ungrantedResponse.ok, entry.id)
+                XCTAssertEqual(ungrantedResponse.error?.code, .UNAVAILABLE, entry.id)
+
+                let grantedResponse = await broker.handle(
+                    BridgeRequest(requestId: "ng-\(entry.id)", method: entry.id),
+                    context: fullyGranted
+                )
+                XCTAssertFalse(grantedResponse.ok, entry.id)
+                XCTAssertEqual(grantedResponse.error?.code, .UNAVAILABLE, entry.id)
+            }
         }
 
-        let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
-        let haptics = await broker.handle(
-            BridgeRequest(requestId: "haptic", method: "haptics.play", args: ["pattern": "success"]),
-            context: ungranted
-        )
-        XCTAssertTrue(haptics.ok)
+        for unknown in ["nope.missing", "storage.getMethod", "storage.getx", "camera.takePhoto", "Storage.Get", "storage"] {
+            let response = await broker.handle(
+                BridgeRequest(requestId: "unk-\(unknown)", method: unknown),
+                context: fullyGranted
+            )
+            XCTAssertFalse(response.ok, unknown)
+            XCTAssertEqual(response.error?.code, .UNAVAILABLE, unknown)
+        }
+
+        try await broker.wipeAllStorage()
     }
 }
