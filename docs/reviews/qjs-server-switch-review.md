@@ -84,7 +84,7 @@ Reviewed against commit `afee43c624b842cc2e4fc1c96cb27440f58af033`:
 
 ## Fixes (fix-qjs-oom-async)
 
-- **QJS-SW-01 — partially addressed; follow-up required.** The Go panic path attempts to consume the OOM flag before classifying an interrupt or trap, and safely falls back to timeout when the module has already closed. An async allocation failure after `await` still leaves `js_std_await` spinning; a one-second deadline probe returned `TIMEOUT`, because wazero has already closed the module and the flag cannot be read. This is not an OOM classification and must not be considered closed.
+- **QJS-SW-01 — engine patch prepared; rebuild and runtime verification pending.** Engine patch 02 stops `js_std_await` and the wrapper’s `js_std_loop` job pump when the sticky OOM flag is set, preserving the exception and flag for Go. The async-after-`await` regression skips the currently embedded `8960746a…` engine until rebuilt. The Go panic path still safely falls back to timeout if a trapped or closed module cannot expose its flag.
 - **QJS-SW-02 — addressed.** Normalization consumes the OOM flag regardless of the returned value or pending exception. A detached microtask regression test exercises the successful-main-promise case.
 - **QJS-SW-03 — addressed at the Go return boundary.** A caught allocation failure is rejected using the flag, including job calls; OOM problems are non-retryable. This does not prevent catchable null from continuing to execute guest code before the boundary.
 - **QJS-SW-04 — addressed at the module configuration level.** The test verifies that the actual module configuration uses `crypto/rand.Reader`; QuickJS's `Math.random()` is time-seeded and there is no guest Web Crypto API in this build. The test relies on the pinned wazero configuration representation.
@@ -92,4 +92,4 @@ Reviewed against commit `afee43c624b842cc2e4fc1c96cb27440f58af033`:
 
 ### Follow-up
 
-Patch the WASM C implementation of `js_std_await` to stop pumping immediately when `JS_ExecutePendingJob` fails or the runtime OOM flag is set, preserving the flag and returning to Go before the wall-clock deadline closes the module. To prevent guest code from continuing after the catchable `JS_NULL` fallback, also make the runtime OOM flag uncatchable in `OP_catch`, `js_async_function_resume`, and `promise_reaction_job`. Rebuild and pin the WASM and add the async-after-`await` regression test; a Go read after module closure cannot recover the flag.
+Rebuild and pin the WASM with engine patch 02, then run the async-after-`await` regression and verify the exported ABI. To prevent guest code from continuing after the catchable `JS_NULL` fallback, make the runtime OOM flag uncatchable in `OP_catch`, `js_async_function_resume`, and `promise_reaction_job`. A Go read after module closure cannot recover the flag.

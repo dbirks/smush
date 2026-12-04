@@ -2,7 +2,9 @@ package wasm
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -36,5 +38,24 @@ func TestOOMFlagAcrossGuestResults(t *testing.T) {
 				t.Fatalf("forged OOM: %v", err)
 			}
 		})
+	}
+}
+
+func TestAsyncAfterAwaitOutOfMemory(t *testing.T) {
+	if fmt.Sprintf("%x", sha256.Sum256(embeddedEngine)) == "8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf" {
+		t.Skip("needs engine patch 02 (rebuilt qjs.wasm)")
+	}
+	warmEngine(guestConfig{denyDir: t.TempDir(), memoryBytes: 8 << 20})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g, err := newGuestUnreported(ctx, guestConfig{denyDir: t.TempDir(), memoryBytes: 8 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.close()
+	v, err := g.eval("async-oom", `(async () => { await 0; return new ArrayBuffer(100 * 1024 * 1024) })()`)
+	g.freeSafe(v)
+	if !errors.Is(err, qjs.ErrOutOfMemory) {
+		t.Fatalf("error = %v, want OOM", err)
 	}
 }

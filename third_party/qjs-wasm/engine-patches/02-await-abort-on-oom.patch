@@ -1,0 +1,75 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8576,6 +8576,12 @@
+     return JS_EXCEPTION;
+ }
+ 
++/* Internal helper for the libc job pumps; leaves the flag for the embedder. */
++int Smush_HasOutOfMemory(JSRuntime *rt)
++{
++    return rt->smush_out_of_memory;
++}
++
+ /* Consumed after a failed operation; does not allocate or touch the exception. */
+ JS_EXTERN int Smush_TakeOutOfMemory(JSContext *ctx)
+ {
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -4874,6 +4874,9 @@
+     }
+ }
+ 
++/* Internal to the Smush build; the embedder consumes the flag later. */
++extern int Smush_HasOutOfMemory(JSRuntime *rt);
++
+ /* main loop which calls the user JS callbacks */
+ int js_std_loop(JSContext *ctx)
+ {
+@@ -4883,9 +4886,13 @@
+     int err;
+ 
+     for(;;) {
++        if (Smush_HasOutOfMemory(rt))
++            goto done;
+         /* execute the pending jobs */
+         for(;;) {
+             err = JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1);
++            if (Smush_HasOutOfMemory(rt))
++                goto done;
+             if (err <= 0) {
+                 if (err < 0)
+                     goto done;
+@@ -4911,7 +4918,11 @@
+ 
+     /* execute all pending jobs */
+     for(;;) {
++        if (Smush_HasOutOfMemory(rt))
++            return -2;
+         err = JS_ExecutePendingJob(rt, &ctx1);
++        if (Smush_HasOutOfMemory(rt))
++            return -2;
+         if (err < 0)
+             return -2; /* error */
+         if (err == 0)
+@@ -4946,6 +4957,10 @@
+     int state;
+ 
+     for(;;) {
++        if (Smush_HasOutOfMemory(rt)) {
++            JS_FreeValue(ctx, obj);
++            return JS_EXCEPTION;
++        }
+         state = JS_PromiseState(ctx, obj);
+         if (state == JS_PROMISE_FULFILLED) {
+             ret = JS_PromiseResult(ctx, obj);
+@@ -4959,6 +4974,10 @@
+             JSContext *ctx1;
+             int err;
+             err = JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1);
++            if (Smush_HasOutOfMemory(rt)) {
++                JS_FreeValue(ctx, obj);
++                return JS_EXCEPTION;
++            }
+             if (err < 0) {
+                 js_std_dump_error(ctx1);
+             }
