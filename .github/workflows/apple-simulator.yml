@@ -263,7 +263,7 @@ jobs:
             -skip-testing:SmushCoreTests/RealServerReplayTests \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
-            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
+            CODE_SIGNING_ALLOWED=NO  # package tests have no host app; SwiftPM resource bundles cannot be ad-hoc signed (CI 47269650407)
 
       - name: Stop real replay test server
         if: always()
