@@ -12,7 +12,13 @@ import (
 )
 
 var secretKey = regexp.MustCompile(`(?i)(token|secret|password|authorization|cookie|dpop|key|prompt|audio)`)
-var secretValue = regexp.MustCompile(`(?i)(smush_adm_\S+|Bearer\s+\S+|DPoP\s+\S+)`)
+
+// secretValue matches credential-shaped substrings in log output. The smush_* prefixes are the
+// platform's own tokens: smush_adm_ (internal/auth.TokenPrefix), smush_dat_ and smush_drt_
+// (internal/devices.AccessPrefix / RefreshPrefix); each body is 43 base64url chars, so the {16,}
+// repetition separates real tokens from prose that merely names a prefix. Keep in sync with the
+// CI filter in scripts/verify.sh.
+var secretValue = regexp.MustCompile(`(?i)(smush_[a-z]+_[A-Za-z0-9_-]{16,}|Bearer\s+\S+|DPoP\s+\S+)`)
 
 func redact(s string) string { return secretValue.ReplaceAllString(s, "[redacted]") }
 func clean(a slog.Attr) slog.Attr {

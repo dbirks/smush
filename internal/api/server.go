@@ -23,6 +23,7 @@ import (
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/connections"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/idempotency"
 	"github.com/dbirks/smush/internal/jobs"
 	"github.com/dbirks/smush/internal/objects"
 	"github.com/dbirks/smush/internal/pairing"
@@ -460,6 +461,9 @@ func (s *Server) runJTIPurge(ctx context.Context) {
 			// RR8-002: dead enrollment rows (24h past expiry) on the same cadence.
 			if _, err := pairing.Purge(ctx, s.db, s.now().UTC()); err != nil && ctx.Err() == nil {
 				s.log.Warn("enrollment purge failed", "err", err)
+			}
+			if _, err := idempotency.Prune(ctx, s.db, s.now().UTC()); err != nil && ctx.Err() == nil {
+				s.log.Warn("idempotency receipt prune failed", "err", err)
 			}
 		}
 	}

@@ -26,12 +26,41 @@ func TestAllRedactionPatterns(t *testing.T) {
 			}
 		})
 	}
-	for _, v := range []string{"smush_adm_fakecredential", "Bearer fakecredential", "DPoP fakecredential"} {
+	for _, v := range []string{"smush_adm_fakefakefakefakefake", "Bearer fakecredential", "DPoP fakecredential"} {
 		var b bytes.Buffer
 		NewLogger(&b, slog.LevelInfo).Info("prefix "+v, "value", v)
-		if strings.Contains(b.String(), "fakecredential") {
+		if strings.Contains(b.String(), "fakecredential") || strings.Contains(b.String(), "fakefake") {
 			t.Fatal(b.String())
 		}
+	}
+}
+
+// TestSecretValueDeviceTokens covers the log-privacy audit finding that opaque device tokens
+// (smush_dat_ access, smush_drt_ refresh, internal/devices/tokens.go) survived message redaction.
+func TestSecretValueDeviceTokens(t *testing.T) {
+	long := "smush_dat_abcdefghijklmnopqrstuvwxyz0123456789"
+	refresh := "smush_drt_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+	for _, tc := range []struct {
+		name   string
+		input  string
+		want   string
+		absent string
+	}{
+		{name: "access in message", input: "sync rejected " + long, want: "sync rejected [redacted]", absent: long},
+		{name: "refresh in attribute", input: refresh, want: "[redacted]", absent: refresh},
+		{name: "prefix word kept", input: "rotate smush_dat_ on renewal", want: "rotate smush_dat_ on renewal", absent: "[redacted]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b bytes.Buffer
+			NewLogger(&b, slog.LevelInfo).Info(tc.input, "value", tc.input)
+			got := b.String()
+			if strings.Contains(got, tc.absent) {
+				t.Fatalf("leaked %q: %s", tc.absent, got)
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("want %q in %s", tc.want, got)
+			}
+		})
 	}
 }
 func TestMetricsGolden(t *testing.T) {

@@ -2,6 +2,7 @@ package com.smush.app
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -34,7 +35,7 @@ import kotlinx.serialization.json.put
 internal class BridgeSinks(
     val context: Context? = null,
     val haptic: (String) -> Boolean = AndroidHaptics(context),
-    val log: (String, String, JsonElement?) -> Unit = AndroidLogSink(),
+    val log: (String, String, JsonElement?) -> Unit = AndroidLogSink(context = context),
     val deviceInfo: () -> JsonElement = AndroidDeviceInfo(context),
     val hostUI: CapabilityHostUI? = context?.let { AndroidHostUI(it) },
 ) {
@@ -79,11 +80,12 @@ internal class HostBridge(
     private val toastTimes = mutableListOf<Long>()
     /**
      * The sink the broker is given: the platform sink first, then the same line in this install's
-     * debug ring when the install is known (AC-23). The ring clamps the text itself.
+     * debug ring when the install is known (AC-23). Guest text is sanitized before either write
+     * (log-privacy audit F-1/F-5) and the ring clamps the text itself.
      */
     private val logWithRing: (String, String, JsonElement?) -> Unit = { level, message, data ->
         sinks.log(level, message, data)
-        recordGuestLog(appId, level, AndroidLogSink.lineOf(message, data))
+        recordGuestLog(appId, level, AndroidLogSink.sanitize(AndroidLogSink.lineOf(message, data)))
     }
     private val dispatcher = BridgeDispatcher({
         CapabilityBroker(
@@ -211,13 +213,24 @@ internal class AndroidHaptics(private val context: Context?) : (String) -> Boole
     }
 }
 
-/** `log.*` into `android.util.Log` under one fixed tag, bounded by protocol/capabilities/log.json. */
+/**
+ * `log.*` into `android.util.Log` under one fixed tag, bounded by protocol/capabilities/log.json.
+ *
+ * Guest text is arbitrary app payload, so it is [sanitize]d before it is written, and it is mirrored
+ * to Logcat only on debuggable builds (per [debuggableOf]: the module has no `BuildConfig`, so the
+ * flag comes from `ApplicationInfo.FLAG_DEBUGGABLE`):
+ * release builds keep guest `log.*` in the in-memory ring via [recordGuestLog] alone, matching the
+ * Apple hosts (log-privacy audit F-1).
+ */
 internal class AndroidLogSink(
     private val maxMessageBytes: Int = MAX_MESSAGE_BYTES,
     private val maxDataBytes: Int = MAX_DATA_BYTES,
+    private val context: Context? = null,
+    private val debugMirror: () -> Boolean = { debuggableOf(context) },
 ) : (String, String, JsonElement?) -> Unit {
     override fun invoke(level: String, message: String, data: JsonElement?) {
-        val text = lineOf(message, data, maxMessageBytes, maxDataBytes)
+        if (!debugMirror()) return
+        val text = sanitize(lineOf(message, data, maxMessageBytes, maxDataBytes))
         when (level) {
             "debug" -> Log.d(TAG, text)
             "warn" -> Log.w(TAG, text)
@@ -230,6 +243,30 @@ internal class AndroidLogSink(
         const val TAG = "SmushGuest"
         const val MAX_MESSAGE_BYTES = 4096
         const val MAX_DATA_BYTES = 8192
+        const val REDACTED = "[redacted]"
+
+        /**
+         * Whether the hosting app is debuggable, the runtime equivalent of `BuildConfig.DEBUG`. The
+         * app module does not enable `buildFeatures.buildConfig`, so the flag is read from the
+         * [ApplicationInfo]; a missing context mirrors nothing.
+         */
+        fun debuggableOf(context: Context?): Boolean = context != null &&
+            context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+
+        // Client mirror of the server rules (internal/obs/log.go secretValue): platform token
+        // prefixes (smush_adm_, smush_dat_, smush_drt_; any smush_<word>_<43-char body) plus
+        // Authorization schemes, and a JWT-shaped header.payload.signature run.
+        private val SECRET_TOKEN = Regex("(?i)(smush_[a-z]+_)[A-Za-z0-9_-]{16,}")
+        private val SECRET_SCHEME = Regex("(?i)(Bearer|DPoP)\\s+\\S+")
+        private val JWT = Regex("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9._+/=-]{4,}")
+
+        /**
+         * Redacts platform tokens, Bearer/DPoP credentials and JWT-shaped strings in guest text,
+         * keeping the token prefix so a reader can tell which kind was hidden (as the server's
+         * internal/obs does).
+         */
+        fun sanitize(text: String): String =
+            JWT.replace(SECRET_SCHEME.replace(SECRET_TOKEN.replace(text, "$1$REDACTED"), REDACTED), REDACTED)
 
         /** The one line a `log.*` call produces: bounded message plus optional bounded data. */
         fun lineOf(

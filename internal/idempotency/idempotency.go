@@ -12,6 +12,10 @@
 // never call upstream again, so it is answered with 409 CONFLICT
 // (non-retryable) "previous attempt outcome unknown" and the client retries
 // only with a fresh key.
+//
+// Retention: receipts are not kept forever. Prune (prune.go) deletes settled
+// rows past the replay window and in_progress rows whose attempt was abandoned;
+// the server calls it from its periodic cleanup ticker.
 package idempotency
 
 import (

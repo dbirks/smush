@@ -11,8 +11,8 @@ import (
 func TestRedaction(t *testing.T) {
 	var b bytes.Buffer
 	l := NewLogger(&b, slog.LevelInfo)
-	l.With("password", "fake-password").Info("Bearer fake-bearer", "nested", map[string]any{"audio": "fake-audio", "message": "DPoP fake-dpop"}, "token", "fake-token", "other", "smush_adm_fake-token")
-	for _, s := range []string{"fake-password", "fake-audio", "fake-dpop", "fake-token", "fake-bearer"} {
+	l.With("password", "fake-password").Info("Bearer fake-bearer", "nested", map[string]any{"audio": "fake-audio", "message": "DPoP fake-dpop"}, "token", "fake-token", "other", "smush_adm_fakefakefakefakefakefake")
+	for _, s := range []string{"fake-password", "fake-audio", "fake-dpop", "fake-token", "fake-bearer", "fakefake"} {
 		if strings.Contains(b.String(), s) {
 			t.Fatalf("leaked %q: %s", s, b.String())
 		}

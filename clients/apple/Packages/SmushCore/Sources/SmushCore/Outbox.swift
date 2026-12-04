@@ -47,6 +47,7 @@ public actor Outbox {
     public static let maxBackoffMs: Int64 = 900_000
     public static let maxStatusItems = 512
     public static let terminalRetentionMs: Int64 = 7 * 24 * 60 * 60 * 1000
+    public static let maxTerminalItemsPerApp = 512
 
     private let store: any OutboxStore
     private let nowMs: Clock
@@ -419,13 +420,39 @@ public actor Outbox {
         }
     }
 
+    /// Delete terminal rows older than `terminalRetentionMs`, then enforce the per-app
+    /// `maxTerminalItemsPerApp` count cap by deleting the oldest terminal rows first.
+    /// Non-terminal rows (pending, sending, conflict) are never deleted.
     @discardableResult
     private static func pruneExpiredTerminalItems(in tx: any OutboxTransaction, nowMs: Int64) throws -> Int {
         let cutoffMs = nowMs - terminalRetentionMs
         var pruned = 0
-        for item in try tx.all() where item.status.isTerminal && item.createdAtMs < cutoffMs {
-            try tx.delete(id: item.id)
-            pruned += 1
+        var remaining: [OutboxItem] = []
+        for item in try tx.all() {
+            if item.status.isTerminal && item.createdAtMs < cutoffMs {
+                try tx.delete(id: item.id)
+                pruned += 1
+            } else {
+                remaining.append(item)
+            }
+        }
+
+        let terminalByApp = Dictionary(grouping: remaining.filter { $0.status.isTerminal }, by: \.appId)
+        for appTerminal in terminalByApp.values {
+            let excess = appTerminal.count - maxTerminalItemsPerApp
+            guard excess > 0 else {
+                continue
+            }
+            let oldestFirst = appTerminal.sorted { lhs, rhs in
+                if lhs.createdAtMs != rhs.createdAtMs {
+                    return lhs.createdAtMs < rhs.createdAtMs
+                }
+                return lhs.id < rhs.id
+            }
+            for item in oldestFirst.prefix(excess) {
+                try tx.delete(id: item.id)
+                pruned += 1
+            }
         }
         return pruned
     }

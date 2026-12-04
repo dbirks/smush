@@ -646,6 +646,100 @@ final class OutboxTests: XCTestCase {
         }
     }
 
+    func testPruneCapsTerminalRowsKeepingNewestAndNeverTouchesPending() async throws {
+        let cap = Outbox.maxTerminalItemsPerApp
+        let now: Int64 = 1_000_000_000
+        let pair = defaultPair
+
+        func seed(
+            _ store: InMemoryOutboxStore,
+            appId: String,
+            id: String,
+            status: OutboxStatus,
+            createdAtMs: Int64
+        ) throws {
+            try store.transaction { tx in
+                try tx.put(OutboxItem(
+                    id: id,
+                    appId: appId,
+                    serverId: pair.serverId,
+                    deviceId: pair.deviceId,
+                    targetGeneration: 1,
+                    operation: "jobs.submit",
+                    payload: "{}",
+                    idempotencyKey: "fake-key-\(id)",
+                    createdAtMs: createdAtMs,
+                    status: status
+                ))
+            }
+        }
+
+        let terminalStatuses: [OutboxStatus] = [.sent, .failed, .cancelled]
+        var terminalIds: [String] = []
+
+        let clock = TestClock(now)
+        let store = InMemoryOutboxStore()
+        let box = Outbox(store: store, nowMs: { clock.now() }, jitter: { 1.0 })
+
+        // cap + 10 in-window terminal rows, oldest first (all newer than the 7-day cutoff).
+        for i in 0..<(cap + 10) {
+            let id = String(format: "terminal-%04d", Int32(i))
+            terminalIds.append(id)
+            try seed(store, appId: "app-cap", id: id, status: terminalStatuses[i % 3],
+                     createdAtMs: now - Int64((cap + 10 - i) * 1_000))
+        }
+        // Non-terminal rows that must survive the count cap.
+        let nonTerminalIds: [(String, OutboxStatus)] = [
+            ("pending-0", .pending), ("pending-1", .pending), ("pending-2", .pending),
+            ("sending-0", .sending), ("conflict-0", .conflict),
+        ]
+        for (offset, entry) in nonTerminalIds.enumerated() {
+            try seed(store, appId: "app-cap", id: entry.0, status: entry.1,
+                     createdAtMs: now - Int64(offset) * 1_000)
+        }
+
+        // enqueue runs the prune first, so the trigger row itself must survive as pending.
+        _ = try await box.enqueue(
+            appId: "app-cap",
+            pairing: pair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-cap-trigger"
+        )
+
+        let rows = try await box.items(appId: "app-cap")
+        let keptTerminal = rows.filter { $0.status.isTerminal }
+        XCTAssertEqual(keptTerminal.count, cap)
+        // The 10 oldest terminal rows are gone; the newest cap survive.
+        XCTAssertEqual(Set(keptTerminal.map(\.id)), Set(terminalIds.suffix(cap)))
+        let keptIds = Set(rows.map(\.id))
+        for (id, _) in nonTerminalIds {
+            XCTAssertTrue(keptIds.contains(id), "\(id) must survive pruning")
+        }
+        // 3 seeded pending rows + the enqueue trigger remain pending; sending/conflict stay non-terminal.
+        XCTAssertEqual(rows.filter { $0.status == .pending }.count, 4)
+        XCTAssertEqual(rows.count, cap + nonTerminalIds.count + 1)
+
+        // flush enforces the same cap on its prune pass.
+        let flushStore = InMemoryOutboxStore()
+        let flushBox = Outbox(store: flushStore, nowMs: { now }, jitter: { 1.0 })
+        for i in 0..<(cap + 10) {
+            try seed(flushStore, appId: "app-cap", id: String(format: "terminal-%04d", Int32(i)),
+                     status: terminalStatuses[i % 3], createdAtMs: now - Int64((cap + 10 - i) * 1_000))
+        }
+        let report = try await flushBox.flush(
+            pairing: pair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { _ in }
+        )
+        XCTAssertEqual(report.attempted, 0)
+        let flushRows = try await flushBox.items(appId: "app-cap")
+        XCTAssertEqual(flushRows.count, cap)
+        XCTAssertTrue(flushRows.allSatisfy { $0.status.isTerminal })
+    }
+
     func testCapabilityBrokerOutboxMethodsAndGrants() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("smush-broker-outbox-\(UUID().uuidString)", isDirectory: true)
