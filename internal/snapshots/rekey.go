@@ -14,12 +14,15 @@ import (
 	"github.com/dbirks/smush/internal/store"
 )
 
-// RekeyResult summarizes one run of Service.RekeyBackups.
+// RekeyResult summarizes one run of Service.RekeyBackups. FailedBackupID is set when the pass
+// stopped part-way, so the caller can report how far the resumable run got (RR9-005). It carries
+// an id only — never key material.
 type RekeyResult struct {
-	ActiveKeyID string `json:"activeKeyId"`
-	Checked     int    `json:"checked"`
-	Rekeyed     int    `json:"rekeyed"`
-	Skipped     int    `json:"skipped"`
+	ActiveKeyID    string `json:"activeKeyId"`
+	Checked        int    `json:"checked"`
+	Rekeyed        int    `json:"rekeyed"`
+	Skipped        int    `json:"skipped"`
+	FailedBackupID string `json:"failedBackupId,omitempty"`
 }
 
 // DependentBackups counts stored backups (data or config) whose encrypted envelope still relies on
@@ -111,6 +114,7 @@ func (s *Service) rekeyBackupsWithHook(ctx context.Context, beforeCommit func(ct
 		}
 		rekeyed, err := s.rekeyOne(ctx, snap, activeID, beforeCommit)
 		if err != nil {
+			res.FailedBackupID = snap.ID
 			return res, err
 		}
 		if rekeyed {

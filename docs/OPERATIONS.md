@@ -61,7 +61,15 @@ unreadable (`UNAVAILABLE` on restore). Follow this sequence instead:
    curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE_URL/admin/backups/rekey"
    curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"confirm":true}' "$BASE_URL/admin/backups/rekey"
    ```
-   The operation is safe to rerun after a crash.
+   **Retry semantics.** Each backup is committed on its own, so a confirmed pass is incremental and
+   resumable: rerun the same `confirm` call after any failure or crash and already-migrated backups
+   are counted as `skipped` rather than rewritten. A pass that stops part-way answers with the
+   underlying failure code plus `error.details` carrying `checked`, `rekeyed`, `skipped`,
+   `activeKeyId`, `resumable` and `failedBackupId` (the backup where the pass stopped), and writes
+   the same progress to the audit trail as `backup.rekey-run` (outcome `error`, with the count under
+   `reencrypted`) and `backup.rekey-failed` (targeted at the failed backup). Nothing in the response
+   or the audit trail exposes key material. Fix or prune the named backup, then rerun until
+   `dependentBackups` for the old key reaches zero in step 4.
 4. **Verify zero dependent backups remain** for the key id you intend to retire using
    `curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/backups/keys"`.
    This check reads legacy envelope headers when necessary. Proceed only when the key's

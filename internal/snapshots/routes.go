@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -380,9 +381,60 @@ func (s *Service) handleBackupRekey(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		outcome = audit.Error
 	}
-	s.auditEvent(r.Context(), "backup.rekey-run", "backups", outcome, map[string]any{"actor": actorLabel(r)})
+	// RR9-005: each backup commits on its own, so a part-way failure leaves real progress behind.
+	// Report how far the run got. The context carries counts only, never key material.
+	ectx := map[string]any{"actor": actorLabel(r)}
+	for k, v := range result.progressContext() {
+		ectx[k] = v
+	}
+	s.auditEvent(r.Context(), "backup.rekey-run", "backups", outcome, ectx)
 	if err != nil {
-		return err
+		if result != nil && result.FailedBackupID != "" {
+			s.auditEvent(r.Context(), "backup.rekey-failed", result.FailedBackupID, audit.Error, result.progressContext())
+		}
+		return rekeyProgressError(err, result)
 	}
 	return httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+// progressContext returns the safe partial-progress fields of a rekey run for an audit event, or
+// nil for a run that never started. The count is named "reencrypted" rather than "rekeyed"
+// because the audit redactor hides every value under a key matching "key", and the failed backup
+// id travels as an event target because a bare UUID is redacted as a credential-shaped blob.
+func (r *RekeyResult) progressContext() map[string]any {
+	if r == nil {
+		return nil
+	}
+	return map[string]any{
+		"checked":     r.Checked,
+		"reencrypted": r.Rekeyed,
+		"skipped":     r.Skipped,
+		"resumable":   true,
+	}
+}
+
+// rekeyProgressError attaches partial progress to a failed rekey response so an operator can see
+// how far the resumable pass got. Problem errors keep their code and message and gain progress
+// details (counts plus the failed backup id, never key material); any other error is returned
+// unchanged so httpx renders its generic internal body instead of the underlying text.
+func rekeyProgressError(err error, res *RekeyResult) error {
+	var p *httpx.Problem
+	if !errors.As(err, &p) {
+		return err
+	}
+	details := map[string]any{}
+	for k, v := range p.Details {
+		details[k] = v
+	}
+	if res != nil {
+		details["activeKeyId"] = res.ActiveKeyID
+		details["checked"] = res.Checked
+		details["rekeyed"] = res.Rekeyed
+		details["skipped"] = res.Skipped
+		details["resumable"] = true
+		if res.FailedBackupID != "" {
+			details["failedBackupId"] = res.FailedBackupID
+		}
+	}
+	return &httpx.Problem{Code: p.Code, Message: p.Message, Retryable: p.Retryable, Details: details}
 }

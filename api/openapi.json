@@ -6970,6 +6970,15 @@
       "post": {
         "operationId": "rekeyBackups",
         "summary": "Preview or confirm re-encryption of backups.",
+        "description": "The confirmed pass commits each backup on its own, so it is incremental and resumable. A pass that stops part-way returns the underlying failure code with the progress in the Error envelope's details: activeKeyId, checked, rekeyed, skipped, resumable and failedBackupId (the backup where the pass stopped). Details never carry key material; the same progress is written to the audit trail as backup.rekey-run (outcome error, count under reencrypted) and backup.rekey-failed (targeted at the failed backup).",
+        "x-smush-error-details": {
+          "activeKeyId": "active backup key version the pass was aiming at",
+          "checked": "backups examined before the pass stopped",
+          "rekeyed": "backups already migrated by this pass",
+          "skipped": "backups that did not need migration",
+          "resumable": "always true; rerun POST /admin/backups/rekey to continue",
+          "failedBackupId": "id of the backup the pass stopped on"
+        },
         "requestBody": {
           "required": true,
           "content": {
@@ -7012,7 +7021,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Rekey counts."
+            "description": "Rekey counts (activeKeyId, checked, rekeyed, skipped; dry runs add dryRun and wouldRekey). failedBackupId is present only when a confirmed pass stopped part-way, and it is null on success."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"

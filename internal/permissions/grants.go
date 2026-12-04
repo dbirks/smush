@@ -71,11 +71,25 @@ func (s *Service) Grant(ctx context.Context, appID string, deviceID *string, cap
 		v := expires.UTC().Format(time.RFC3339Nano)
 		exp = v
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO grants (id,app_id,device_id,capability,decision,constraints,expires_at,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)`, g.ID, appID, deviceID, capability, decision, string(b), exp, by, g.CreatedAt.Format(time.RFC3339Nano))
+	// RR9-004: the grant row and its audit event commit together. A production auditor that
+	// supports RecordTx is written inside the transaction, so an audit write failure rolls the
+	// grant back instead of leaving an active but unaudited grant behind.
+	txAudit, transactional := s.audit.(interface {
+		RecordTx(context.Context, *sql.Tx, audit.Event) error
+	})
+	err = store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id,app_id,device_id,capability,decision,constraints,expires_at,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)`, g.ID, appID, deviceID, capability, decision, string(b), exp, by, g.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		if transactional {
+			return txAudit.RecordTx(ctx, tx, audit.Event{Action: "grant.create", Target: g.ID, Outcome: audit.OK})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if s.audit != nil {
+	if s.audit != nil && !transactional {
 		if err := s.audit.Record(ctx, audit.Event{Action: "grant.create", Target: g.ID, Outcome: audit.OK}); err != nil {
 			return nil, err
 		}
