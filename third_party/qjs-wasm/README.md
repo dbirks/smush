@@ -36,7 +36,7 @@ embeds a copy of the pinned module and verifies its SHA-256 at process init.
 
 The workflow builds twice at the same work path and compares bytes; CMake and
 Ninja versions are recorded but depend on the runner image. Run 47411753451
-produced identical wasm and manifests before its ABI check failed. The vendored artifact comes from run 47422370594. See `docs/research/qjs-optionA-feasibility.md` and
+produced identical wasm and manifests before its ABI check failed. The vendored artifact comes from run 47427268762 (engine patch 02; the first adopted build was run 47422370594). See `docs/research/qjs-optionA-feasibility.md` and
 `docs/research/qjs-server-ci-build.md` for the remaining risks.
 
 fastschema/qjs is MIT licensed, copyright (c) 2025 Nguyen Ngoc Phuong and

@@ -2,9 +2,7 @@ package wasm
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -42,9 +40,6 @@ func TestOOMFlagAcrossGuestResults(t *testing.T) {
 }
 
 func TestAsyncAfterAwaitOutOfMemory(t *testing.T) {
-	if fmt.Sprintf("%x", sha256.Sum256(embeddedEngine)) == "8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf" {
-		t.Skip("needs engine patch 02 (rebuilt qjs.wasm)")
-	}
 	warmEngine(guestConfig{denyDir: t.TempDir(), memoryBytes: 8 << 20})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

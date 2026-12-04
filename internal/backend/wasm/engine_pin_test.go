@@ -36,7 +36,7 @@ func TestEnginePinHintWorded(t *testing.T) {
 }
 
 func TestEnginePinSHA256(t *testing.T) {
-	const expectedSHA256 = "8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf"
+	const expectedSHA256 = "d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4"
 	if enginePinnedSHA256 != expectedSHA256 {
 		t.Fatalf("%s: pinned sha256 = %s, want %s", enginePinHint, enginePinnedSHA256, expectedSHA256)
 	}
