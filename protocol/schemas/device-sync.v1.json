@@ -167,6 +167,19 @@
         "isRollback": {
           "type": "boolean",
           "description": "True when this sequence deliberately re-publishes an older generation (G-01)"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "downloading",
+            "activating",
+            "healthy",
+            "failed",
+            "rolled_back",
+            "blocked"
+          ],
+          "description": "Current server status of the offered deployment sequence."
         }
       }
     },

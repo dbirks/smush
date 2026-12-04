@@ -54,6 +54,9 @@ func TestSyncRollbackAndArtifactRetention(t *testing.T) {
 	if len(apps) != 1 || apps[0].Deployment.Sequence != two.Sequence || apps[0].Release.Signature != second.Signature {
 		t.Fatalf("sync apps: %+v", apps)
 	}
+	if apps[0].Deployment.Status != DeployQueued {
+		t.Fatalf("initial sync status = %q", apps[0].Deployment.Status)
+	}
 	if _, err := s.dep.Ack(s.ctx, devWatch, Ack{AppID: app, Sequence: one.Sequence, Status: DeployDownloading}); err == nil {
 		t.Fatal("accepted stale ack")
 	}
@@ -70,6 +73,14 @@ func TestSyncRollbackAndArtifactRetention(t *testing.T) {
 			t.Fatalf("observation: %+v", got)
 		}
 	}
+	payload, err = syncer.Sync(s.ctx, devWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := payload["apps"].([]syncApp)[0].Deployment.Status; got != DeployHealthy {
+		t.Fatalf("sync status = %q, want healthy", got)
+	}
+	validateDeviceSyncSchema(t, payload)
 	rollback, err := s.dep.Rollback(s.ctx, devWatch, app, 1, "test")
 	if err != nil {
 		t.Fatal(err)

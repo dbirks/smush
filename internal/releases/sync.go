@@ -122,9 +122,10 @@ type syncAppConfig struct {
 }
 
 type syncDeployment struct {
-	Sequence          int64 `json:"sequence"`
-	DesiredGeneration int64 `json:"desiredGeneration"`
-	IsRollback        bool  `json:"isRollback"`
+	Sequence          int64  `json:"sequence"`
+	DesiredGeneration int64  `json:"desiredGeneration"`
+	IsRollback        bool   `json:"isRollback"`
+	Status            string `json:"status"`
 }
 
 // SyncObject kinds (device downloads them in this order: entry last is fine,
@@ -252,7 +253,7 @@ func checkSyncCaps(resp map[string]any) error {
 // is how a device learns it has nothing new.
 func (s *SyncHandler) syncApps(ctx context.Context, deviceID string) ([]syncApp, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT d.app_id, d.sequence, d.desired_generation, d.is_rollback, a.app_key, a.display_name, a.is_launcher
+		`SELECT d.app_id, d.sequence, d.desired_generation, d.is_rollback, d.status, a.app_key, a.display_name, a.is_launcher
 		   FROM deployments d JOIN apps a ON a.id = d.app_id
 		  WHERE d.device_id = ? AND a.status = 'active'
 		    AND d.sequence = (SELECT MAX(sequence) FROM deployments l
@@ -266,14 +267,14 @@ func (s *SyncHandler) syncApps(ctx context.Context, deviceID string) ([]syncApp,
 	out := []syncApp{}
 	for rows.Next() {
 		var (
-			appUUID, appKey, name string
-			seq, want             int64
-			rollback, launcher    int
+			appUUID, appKey, name, status string
+			seq, want                     int64
+			rollback, launcher            int
 		)
-		if err := rows.Scan(&appUUID, &seq, &want, &rollback, &appKey, &name, &launcher); err != nil {
+		if err := rows.Scan(&appUUID, &seq, &want, &rollback, &status, &appKey, &name, &launcher); err != nil {
 			return nil, httpx.Errorf(httpx.CodeInternal, "device sync: %v", err)
 		}
-		item, err := s.syncAppFor(ctx, deviceID, appEntry{uuid: appUUID, key: appKey, name: name}, seq, want, rollback != 0, launcher != 0)
+		item, err := s.syncAppFor(ctx, deviceID, appEntry{uuid: appUUID, key: appKey, name: name}, seq, want, status, rollback != 0, launcher != 0)
 		if err != nil {
 			// One unreadable generation must not withhold the rest of the device's
 			// catalogue; the device keeps running what it has (B-04).
@@ -288,7 +289,7 @@ func (s *SyncHandler) syncApps(ctx context.Context, deviceID string) ([]syncApp,
 	return out, nil
 }
 
-func (s *SyncHandler) syncAppFor(ctx context.Context, deviceID string, app appEntry, seq, want int64, rollback, launcher bool) (*syncApp, error) {
+func (s *SyncHandler) syncAppFor(ctx context.Context, deviceID string, app appEntry, seq, want int64, status string, rollback, launcher bool) (*syncApp, error) {
 	gen, err := s.gens.Get(ctx, app.uuid, want)
 	if err != nil {
 		return nil, err
@@ -302,7 +303,7 @@ func (s *SyncHandler) syncAppFor(ctx context.Context, deviceID string, app appEn
 		AppID:      app.key,
 		Name:       app.name,
 		IsLauncher: launcher,
-		Deployment: syncDeployment{Sequence: seq, DesiredGeneration: want, IsRollback: rollback},
+		Deployment: syncDeployment{Sequence: seq, DesiredGeneration: want, IsRollback: rollback, Status: status},
 		Release:    gen.Signed(),
 		Objects:    s.objectList(ctx, gen, &m),
 	}

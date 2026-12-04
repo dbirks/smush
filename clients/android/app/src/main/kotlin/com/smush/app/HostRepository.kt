@@ -40,6 +40,9 @@ internal interface HostApi {
 
 private class AckRequestException(cause: Exception) : Exception(cause.message, cause)
 
+/** The server closed this deployment sequence (409 STALE_REVISION or 404): terminal, re-deploy only. */
+private class AckTerminalException(cause: Exception) : Exception("deployment sequence closed on the server: ${cause.message}", cause)
+
 internal interface JsEngine : AutoCloseable {
     fun eval(source: String): CompletableFuture<Unit>
     fun start(): CompletableFuture<Unit>
@@ -616,17 +619,28 @@ class HostRepository internal constructor(
             val id = app.getValue("appUuid").jsonPrimitive.content
             val deployment = app.getValue("deployment").jsonObject
             val sequence = deployment.getValue("sequence").jsonPrimitive.long
+            val serverStatus = deployment["status"]?.jsonPrimitive?.content
             val releaseCache = cache(id, verifier)
             val isLauncher = app["isLauncher"]?.jsonPrimitive?.booleanOrNull ?: false
             val generation = deployment.getValue("desiredGeneration").jsonPrimitive.long
-            val progress = AckProgress(AppConfigCache.releaseDir(deps.filesDir(), id), deps.cacheIo)
+            val progress = AckProgress(AppConfigCache.releaseDir(deps.filesDir(), id), deps.cacheIo, deps.hostLog)
             fun ack(status: String, detail: String? = null) {
                 fun send() = try { authorized { token -> api.ack(token, buildJsonObject {
                     put("appUuid", id); put("sequence", sequence); put("status", status)
                     if (status == "healthy") put("observedGeneration", generation)
                     if (detail != null) put("detail", detail.take(512))
-                }) }.let { Unit } } catch (e: Exception) { throw AckRequestException(e) }
-                if (status in listOf("downloading", "activating", "healthy")) progress.send(sequence, status, ::send)
+                }) }.let { Unit } } catch (e: ApiException) {
+                    if (e.status == 404 || (e.status == 409 && e.code == "STALE_REVISION")) {
+                        progress.markTerminal(sequence, "${e.status} ${e.code}")
+                        throw AckTerminalException(e)
+                    }
+                    // A conflict can mean the server is ahead; continue with the next ack.
+                    if (e.status != 409 || e.code != "CONFLICT") throw AckRequestException(e)
+                    Unit
+                } catch (e: Exception) { throw AckRequestException(e) }
+                val order = listOf("downloading", "activating", "healthy")
+                if (status in order && order.indexOf(serverStatus) > order.indexOf(status)) return
+                if (status in order) progress.send(sequence, status, ::send)
                 else send()
             }
             fun publishActiveData() {
@@ -641,14 +655,28 @@ class HostRepository internal constructor(
                 cacheConfig(id, generation, app["config"], schema)
                 deps.syncBoundary("config")
             }
+            if (serverStatus == "failed" || serverStatus == "rolled_back") {
+                progress.markTerminal(sequence, "sync status $serverStatus")
+                continue
+            }
             val activeRelease = releaseCache.current()
             if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
                 if (activeRelease != null && generation(id) == generation) {
                     publishActiveData()
                     saveLauncherRole(id, isLauncher)
                     deps.syncBoundary("launcher")
-                    if (progress.rank(sequence) >= 0) ack("healthy")
+                    if (progress.journaled(sequence)) try { ack("healthy") }
+                    catch (e: AckTerminalException) {
+                        // The row closed after this install committed; nothing more to do for it.
+                    }
                 }
+                continue
+            }
+            if (progress.isTerminal(sequence)) {
+                // The server has closed this sequence (failed, rolled back, or superseded): nothing
+                // can be installed or acked for it, so stop without an error — a re-deploy opens a
+                // new sequence, which installs normally (AND-ACK-001).
+                runCatching { deps.hostLog("Skipping deployment $sequence of app $id: the server has closed it; a new deploy opens a new sequence") }
                 continue
             }
             try {
@@ -687,6 +715,7 @@ class HostRepository internal constructor(
                     start.get(deps.bootTimeoutMs, TimeUnit.MILLISECONDS)
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
+                    progress.sweep(sequence)
                 saveLauncherRole(id, isLauncher)
                 deps.syncBoundary("launcher")
                 // Publish generation-bound data only after the activation journal is durable.
@@ -697,6 +726,20 @@ class HostRepository internal constructor(
                 // A lost ack response is ambiguous; retry the recorded state on the next sync.
                 if (e is AckRequestException) {
                     errors.add(e)
+                    continue
+                }
+                // A journal I/O failure is a local retryable error, not a deployment failure: the
+                // same transition is retried on the next sync and is never reported to the server
+                // as a failed deployment (AND-ACK-003).
+                if (e is AckProgress.AckJournalException) {
+                    errors.add(e)
+                    continue
+                }
+                // The server closed this sequence (409 STALE_REVISION or 404); it is
+                // recorded as terminal in the journal. Stop installing it without an error; a newer
+                // sequence installs normally (AND-ACK-001).
+                if (e is AckTerminalException) {
+                    runCatching { deps.hostLog("Deployment $sequence of app $id is closed on the server (${e.cause?.message ?: e.message}); waiting for a new deploy") }
                     continue
                 }
                 // ready() can fail during cleanup after the journal has already committed.
@@ -711,7 +754,11 @@ class HostRepository internal constructor(
                 errors.add(e)
                 continue
             }
-            try { ack("healthy") } catch (e: Exception) { errors.add(e) }
+            try { ack("healthy") }
+            catch (e: AckTerminalException) {
+                // The row closed between ready() and this ack (e.g. superseded by a re-deploy);
+                // it is recorded as terminal and a newer sequence carries the install (AND-ACK-001).
+            } catch (e: Exception) { errors.add(e) }
           } catch (e: Exception) { errors.add(e) }
         }
         deps.outbox().flush(pairing(), ::generation, { id, operation ->

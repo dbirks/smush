@@ -252,6 +252,10 @@ export interface Deployment {
    * True when this sequence deliberately re-publishes an older generation (G-01)
    */
   isRollback: boolean;
+  /**
+   * Current server status of the offered deployment sequence.
+   */
+  status?: "queued" | "downloading" | "activating" | "healthy" | "failed" | "rolled_back" | "blocked";
 }
 
 /**
@@ -879,6 +883,19 @@ export const schemas = {
               "description": "Monotonic deployment sequence; ack this exact value (A-03)",
               "minimum": 1,
               "type": "integer"
+            },
+            "status": {
+              "description": "Current server status of the offered deployment sequence.",
+              "enum": [
+                "queued",
+                "downloading",
+                "activating",
+                "healthy",
+                "failed",
+                "rolled_back",
+                "blocked"
+              ],
+              "type": "string"
             }
           },
           "required": [
