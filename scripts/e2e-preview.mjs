@@ -99,6 +99,69 @@ page.on('console', (message) => {
 });
 page.on('pageerror', (error) => consoleErrors.push(consoleLine(`pageerror: ${error.message}`)));
 
+// ---- Console page tour: /api traffic tracking (e2e-console-tour) --------------------------
+// Each sidebar navigation asserts it caused no failed (>= 400) /api request and no console
+// error. A request is tagged with the navigation epoch active when it was dispatched, so only
+// the page being checked is judged; requests the browser aborts on navigation carry no HTTP
+// status and are ignored, matching the spec's "no failed /api request (status >= 400)" rule.
+// The single tolerated /api error anywhere is the pre-sign-in GET /auth/me 401 (documented in
+// e2e-preview.sh), excluded here so a fresh browser context never trips a page check.
+let navEpoch = 0;
+const reqEpoch = new Map();
+const pendingApi = new Map();
+const apiFailures = [];
+const AUTH_ME_URL = `${origin}/api/v1/auth/me`;
+const isApiUrl = (url) => typeof url === 'string' && url.startsWith(`${origin}/api/`);
+page.on('request', (req) => {
+  if (!isApiUrl(req.url())) return;
+  reqEpoch.set(req, navEpoch);
+  pendingApi.set(req, navEpoch);
+});
+page.on('response', (res) => {
+  if (!isApiUrl(res.url()) || res.status() < 400) return;
+  if (res.status() === 401 && res.url() === AUTH_ME_URL) return; // the documented pre-login 401
+  apiFailures.push({ status: res.status(), url: res.url(), epoch: reqEpoch.get(res.request()) ?? navEpoch });
+});
+page.on('requestfinished', (req) => { reqEpoch.delete(req); pendingApi.delete(req); });
+page.on('requestfailed', (req) => { reqEpoch.delete(req); pendingApi.delete(req); });
+
+/** Failed /api/ responses (status, scrubbed url) recorded for the active navigation epoch. */
+function navApiFailures() {
+  return apiFailures.filter((f) => f.epoch === navEpoch).map((f) => `${f.status} ${scrub(f.url)}`);
+}
+
+/** /api/ requests dispatched in the active epoch and still in flight. */
+function pendingNavApi() {
+  let n = 0;
+  for (const epoch of pendingApi.values()) if (epoch === navEpoch) n += 1;
+  return n;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Wait for the active epoch's /api/ traffic to drain and stay quiet for `settleMs`, never
+ * sooner than `minMs` after `startedAt`. Chained loaders (Permissions fires /apps, then
+ * /apps/<id>/permissions once those resolve) get a second burst; `settleMs` covers it. Bounded
+ * by E2E_TIMEOUT_MS so a hung request cannot hang the tour.
+ */
+async function waitForApiIdle(startedAt, { minMs = 800, settleMs = 500 } = {}) {
+  const hardStop = Date.now() + Math.min(timeout, 15_000);
+  let idleSince = null;
+  while (Date.now() < hardStop) {
+    const settled = Date.now() - startedAt >= minMs && pendingNavApi() === 0;
+    if (settled) {
+      if (idleSince === null) idleSince = Date.now();
+      if (Date.now() - idleSince >= settleMs) return;
+    } else {
+      idleSince = null;
+    }
+    await sleep(50);
+  }
+}
+
 /** Drain and return the most recent console errors (the array is cleared per session). */
 function drainConsoleErrors(limit = 5) {
   return consoleErrors.splice(0).slice(-limit);
@@ -199,6 +262,119 @@ async function shot(session) {
 }
 
 await check('console login (username admin)', () => login(), `${outDir}/login-FAIL.png`);
+
+// ---------------------------------------------------------------------------
+// Console page tour (e2e-console-tour): walk every sidebar page and assert, per page,
+//   (a) its <h1> is visible and matches the real title/route from web/src/router.tsx,
+//   (b) the clicked sidebar item is the one the app marks active (aria-current="page"),
+//   (c) the navigation caused no browser console error and no failed (>= 400) /api request
+//       (the only tolerated /api error being the documented pre-sign-in /auth/me 401),
+// and save a full-page screenshot console-<slug>.png. Titles/routes mirror web/src exactly:
+// the <h1> is the Header `title` prop and equals the sidebar label on every page here.
+// The tour runs after login (the app already fetched /auth/me), so no pre-login 401 is in
+// scope; Overview is the landing page, so its step reloads the console (network idle) rather
+// than re-clicking an already-highlighted link, keeping every step a genuine navigation.
+// ---------------------------------------------------------------------------
+const CONSOLE_PAGES = [
+  { label: 'Overview', path: '/', slug: 'overview' },
+  { label: 'Apps', path: '/apps', slug: 'apps' },
+  { label: 'Devices', path: '/devices', slug: 'devices' },
+  { label: 'Backends & jobs', path: '/jobs', slug: 'jobs' },
+  { label: 'Connections & providers', path: '/connections', slug: 'connections' },
+  { label: 'Secrets', path: '/secrets', slug: 'secrets' },
+  { label: 'Permissions', path: '/permissions', slug: 'permissions' },
+  { label: 'Logs & audit', path: '/logs', slug: 'logs' },
+  { label: 'SDK', path: '/sdk', slug: 'sdk' },
+  { label: 'Settings', path: '/settings', slug: 'settings' },
+];
+
+/** The single <h1> the current console page renders (every page has exactly one Header). */
+function consoleH1() {
+  return page.locator('main.main h1');
+}
+
+/** The sidebar link the app renders for a given navigation label. */
+function sidebarLink(label) {
+  return page.locator('aside.sidebar nav a', { hasText: label }).first();
+}
+
+/** The <h1> text each baseline route must show, to prove the baseline page mounted and settled. */
+const BASELINE_H1 = new Map([
+  ['/', 'Overview'],
+  ['/settings', 'Settings'],
+]);
+
+/**
+ * Start a clean attribution window: bump the epoch and discard prior failure/console records.
+ * In-flight maps are intentionally NOT cleared: requests dispatched during the baseline keep
+ * their (older) epoch tag, so a late baseline response can never be mis-attributed to the
+ * target step; only requests dispatched after this bump carry the target's epoch.
+ */
+function resetNavTracking() {
+  navEpoch += 1;
+  apiFailures.length = 0;
+  consoleErrors.length = 0;
+}
+
+/**
+ * Navigate to a console page by clicking its sidebar link. To guarantee the click is a real,
+ * observable navigation (not a no-op hash re-set when the link is already active), the SPA is
+ * first (re)loaded at a neutral baseline route that is NOT the target, so the target's link is
+ * inactive and clicking it always mounts a fresh page. The baseline is awaited (its own heading
+ * shown, network idle, then a short settle) BEFORE a clean attribution window opens, so only the
+ * target page's /api traffic and console errors are recorded for the step. Returns the h1 text.
+ */
+async function gotoConsolePage(p) {
+  // Neutral baseline: Overview ('/') for most pages, Settings for the Overview target itself.
+  const baseline = p.path === '/' ? '/settings' : '/';
+  await page.goto('about:blank'); // force a real document load of the baseline (not a hash no-op)
+  await page.goto(`${origin}/#${baseline}`, { waitUntil: 'networkidle', timeout });
+  await expect(page.locator('main.main h1'), 'baseline page mounted').toHaveText(BASELINE_H1.get(baseline), { timeout });
+  await sleep(600); // let the (non-polling) baseline finish dispatching its one-shot fetches
+  await page.waitForLoadState('networkidle', { timeout });
+
+  resetNavTracking(); // open the attribution window after the baseline has quiesced
+  const startedAt = Date.now();
+  await sidebarLink(p.label).click();
+
+  await expect(consoleH1(), 'console h1 visible').toBeVisible({ timeout });
+  await waitForApiIdle(startedAt);
+  await sleep(150); // let the freshly rendered page paint before the screenshot
+  return (await consoleH1().innerText()).trim();
+}
+
+for (const p of CONSOLE_PAGES) {
+  const label = `console page ${p.label}`;
+  const failShot = `${outDir}/console-${p.slug}-FAIL.png`;
+  let heading;
+  const navigated = await check(`${label}: navigates to its page`, async () => {
+    heading = await gotoConsolePage(p);
+    // (a) the h1 matches the page's navigation label (the app's real title for this route).
+    if (heading !== p.label) throw new Error(`h1 was ${JSON.stringify(heading)}, want ${JSON.stringify(p.label)}`);
+  }, failShot);
+  if (navigated.status !== PASS) continue;
+
+  await check(`${label}: h1 visible`, () => expect(consoleH1()).toBeVisible(), failShot);
+
+  // (b) the clicked sidebar item is the one the app marks active.
+  await check(`${label}: sidebar item is active`, async () => {
+    await expect(sidebarLink(p.label)).toHaveAttribute('aria-current', 'page');
+  }, failShot);
+
+  // (c) the navigation produced no console error and no failed /api request this epoch.
+  await check(`${label}: clean navigation (no console/HTTP errors)`, async () => {
+    const errs = drainConsoleErrors();
+    if (errs.length) throw new Error(`console error(s): ${errs.join(' | ')}`);
+    const fails = navApiFailures();
+    if (fails.length) throw new Error(`failed /api request(s): ${fails.join(', ')}`);
+  }, failShot);
+
+  await check(`${label}: screenshot`, async () => {
+    const file = `${outDir}/console-${p.slug}.png`;
+    await page.screenshot({ path: file, fullPage: true });
+    console.log(`  shot ${file}`);
+  }, failShot);
+}
 
 for (const session of sessions) {
   const label = `${session.app}/${session.profile}`;

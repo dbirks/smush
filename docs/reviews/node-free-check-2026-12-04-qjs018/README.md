@@ -28,3 +28,15 @@ found the previous item still highlighted, so that is fixed.
 
 **Not covered here.** A click-through of every console page. That earlier manual tour is being added to the driver
 (e2e-console-tour) and will be re-run.
+
+## Console page tour (added 2026-12-04, after 39d6255)
+
+`scripts/e2e-preview.mjs` now also visits all 10 console pages (Overview, Apps, Devices,
+Backends & jobs, Connections & providers, Secrets, Permissions, Logs & audit, SDK, Settings)
+by clicking the sidebar link from a neutral baseline, and fails on any page error, console error
+or failed same-origin request attributed to that navigation. Run in a clean worktree at 39d6255
+plus the driver change: `bash scripts/e2e-preview.sh` -> `e2e-preview.mjs: 84/84 checks passed`,
+`PASS server ... has no Node child process`. Screenshots `console-*.png` were read by the
+orchestrator: every page rendered its heading and empty/loaded state with no error banner;
+Settings showed the doctor checks (unstamped-build warning and no TLS/podman are expected in a
+loopback dev run). Screenshots stay in `.work-e2e-preview/` (gitignored; they contain temp paths).
