@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
 #if os(watchOS)
 import WatchKit
 #elseif os(iOS)
@@ -233,6 +236,43 @@ public actor CapabilityBroker {
         case "capabilities.describe", "capabilities.status":
             return handleCapabilities(request, context: context, grants: grants)
 
+        case "permissions.status":
+            guard request.args.count == 1, let capability = request.args["capability"]?.stringValue,
+                  capability.count <= 64,
+                  capability.range(of: "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$", options: .regularExpression) != nil else {
+                return invalidArg(request.requestId, "Missing or invalid capability")
+            }
+            let registryGrant = Self.registryMetadataById[capability]?.grant
+            let granted = grants.contains(capability) || (registryGrant.map { grants.contains($0) } ?? false)
+            return .success(requestId: request.requestId, result: .object([
+                "capability": .string(capability), "state": .string(granted ? "granted" : "denied")
+            ]))
+
+        case "notifications.permission":
+            guard grants.contains(request.method) || grants.contains("notifications") else {
+                return denied(request.requestId, grant: "notifications")
+            }
+            guard request.args.isEmpty else {
+                return invalidArg(request.requestId, "notifications.permission takes no arguments")
+            }
+            #if canImport(UserNotifications)
+            // UNUserNotificationCenter.current() traps outside an app bundle (SwiftPM xctest runners).
+            guard Bundle.main.bundleURL.pathExtension == "app" else {
+                return .success(requestId: request.requestId, result: .object(["status": .string("unavailable")]))
+            }
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            let status: String
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: status = "granted"
+            case .denied: status = "denied"
+            case .notDetermined: status = "prompt"
+            @unknown default: status = "unavailable"
+            }
+            return .success(requestId: request.requestId, result: .object(["status": .string(status)]))
+            #else
+            return .success(requestId: request.requestId, result: .object(["status": .string("unavailable")]))
+            #endif
+
         case "config.get":
             guard request.args.isEmpty else { return invalidArg(request.requestId, "config.get takes no arguments") }
             let cache = releaseCache ?? ReleaseCache(baseDirectory: baseDirectory.appendingPathComponent("releases"))
@@ -333,6 +373,7 @@ public actor CapabilityBroker {
         "log.debug", "log.info", "log.warn", "log.error",
         "device.info", "device.capabilities",
         "capabilities.describe", "capabilities.status",
+        "notifications.permission", "permissions.status",
         "config.get",
         "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
         "files.read", "files.write", "files.list", "files.remove",
