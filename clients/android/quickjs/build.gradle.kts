@@ -3,6 +3,7 @@ plugins { alias(libs.plugins.android.library) }
 android {
     namespace = "com.smush.quickjs"
     sourceSets.getByName("androidTest").assets.srcDir("../../../protocol/fixtures/bundles/sdk-counter")
+    sourceSets.getByName("androidTest").assets.srcDir("../../../fixtures/parity")
     compileSdk { version = release(37) { minorApiLevel = 1 } }
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"

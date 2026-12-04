@@ -1,0 +1,48 @@
+{
+  "protocol": 1,
+  "instanceId": "iparity",
+  "revision": 2,
+  "root": {
+    "id": "n0",
+    "type": "Screen",
+    "props": {
+      "title": "Counter"
+    },
+    "children": [
+      {
+        "id": "n0.0",
+        "type": "VStack",
+        "props": {
+          "spacing": 12,
+          "alignment": "center"
+        },
+        "children": [
+          {
+            "id": "n0.0.k:count",
+            "type": "Text",
+            "props": {
+              "text": "1",
+              "key": "count",
+              "testId": "count",
+              "style": {
+                "fontSize": "largeTitle"
+              }
+            },
+            "children": []
+          },
+          {
+            "id": "n0.0.k:increment",
+            "type": "Button",
+            "props": {
+              "label": "Increment",
+              "onPress": "h1",
+              "key": "increment",
+              "testId": "increment"
+            },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}
