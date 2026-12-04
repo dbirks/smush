@@ -1373,6 +1373,57 @@ public final class APIClient: @unchecked Sendable {
         idempotencyKey: String? = nil,
         body: Data? = nil
     ) async throws {
+        _ = try await performAuthenticatedDPoPRequest(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            baseURL: baseURL,
+            key: key,
+            accessToken: accessToken,
+            idempotencyKey: idempotencyKey,
+            body: body
+        )
+    }
+
+    func sendAuthenticatedDPoPRequestReturningJSON(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        baseURL: URL,
+        key: DeviceKey,
+        accessToken: String,
+        idempotencyKey: String? = nil,
+        body: Data? = nil
+    ) async throws -> JSONValue {
+        let data = try await performAuthenticatedDPoPRequest(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            baseURL: baseURL,
+            key: key,
+            accessToken: accessToken,
+            idempotencyKey: idempotencyKey,
+            body: body
+        )
+        let trimmed = data.drop { byte in
+            byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+        }
+        if trimmed.isEmpty {
+            return .null
+        }
+        return try JSONDecoder().decode(JSONValue.self, from: Data(trimmed))
+    }
+
+    private func performAuthenticatedDPoPRequest(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem],
+        baseURL: URL,
+        key: DeviceKey,
+        accessToken: String,
+        idempotencyKey: String?,
+        body: Data?
+    ) async throws -> Data {
         let url = try endpointURL(baseURL: baseURL, path: path, queryItems: queryItems)
         let (data, http) = try await executeWithDPoP(
             method: method,
@@ -1394,6 +1445,7 @@ public final class APIClient: @unchecked Sendable {
             return req
         }
         try validateHTTP(http, data: data)
+        return data
     }
 
     private func executeWithDPoP(

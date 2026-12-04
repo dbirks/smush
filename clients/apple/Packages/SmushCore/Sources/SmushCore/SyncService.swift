@@ -102,6 +102,16 @@ public actor SyncService {
         self.nowProvider = nowProvider
     }
 
+    nonisolated public func makeServerCapabilityClient() -> DPoPServerCapabilityClient? {
+        guard let deviceKey else { return nil }
+        return DPoPServerCapabilityClient(
+            apiClient: apiClient,
+            serverStore: serverStore,
+            tokenCoordinator: tokenCoordinator,
+            deviceKey: deviceKey
+        )
+    }
+
     public func syncAll(
         instanceProvider: @MainActor @Sendable (String) -> AppInstance,
         activeAppId: @MainActor @Sendable () -> String?,
@@ -175,6 +185,7 @@ public actor SyncService {
             await broker.setReleaseCache(releaseCache)
             await broker.setGrants(grantedSet, for: app.appId)
             await broker.setPairing(outboxPairing)
+            await broker.setServerClient(makeServerCapabilityClient())
 
             // Retry any previously unsent terminal/healthy acks before short-circuiting on cached sequence state.
             try await flushPendingAcks(
@@ -550,6 +561,7 @@ public actor SyncService {
             await broker.setReleaseCache(releaseCache)
             await broker.setGrants(grantedSet, for: cachedAppId)
             await broker.setPairing(outboxPairing)
+            await broker.setServerClient(makeServerCapabilityClient())
         }
 
         // Flush durable outbox entries after releases and grants are reconciled (J-02, NATIVE-007).

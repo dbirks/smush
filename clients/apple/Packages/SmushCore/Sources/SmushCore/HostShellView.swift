@@ -288,6 +288,7 @@ public final class SmushHostController: ObservableObject {
                    let deviceId = session.deviceId, !deviceId.isEmpty {
                     await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
                 }
+                await self.configureBrokerServerClient(isPaired: session.isPaired)
                 await self.restoreRemoteDebuggingPreference(for: session)
             }
             if let demo = options.demoName {
@@ -716,6 +717,7 @@ public final class SmushHostController: ObservableObject {
            let deviceId = session?.deviceId, !deviceId.isEmpty {
             await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
         }
+        await configureBrokerServerClient(isPaired: session?.isPaired == true)
 
         if case .running = targetInstance.state,
            targetInstance.currentAppId == appId,
@@ -874,6 +876,7 @@ public final class SmushHostController: ObservableObject {
                        let deviceId = session.deviceId, !deviceId.isEmpty {
                         await broker.setPairing(OutboxPairing(serverId: serverId, deviceId: deviceId))
                     }
+                    await self.configureBrokerServerClient(isPaired: session.isPaired)
                     self.pairedServerURL = baseURL.absoluteString
                     self.pairingStatus = "Paired as \(approved.deviceId)"
                     self.isPairing = false
@@ -1087,12 +1090,21 @@ public final class SmushHostController: ObservableObject {
 
         apiClient.clearPinnedServerSPKI()
         await broker.setPairing(nil)
+        await broker.setServerClient(nil)
         try? await broker.wipeAllStorage()
         try? await releaseCache.wipeAll()
         try? await serverStore.wipeCredentials()
         await refreshCachedApps()
         syncStatus = "Wiped all local app data and credentials"
         pairingStatus = "Enter your Smush server URL to pair."
+    }
+
+    private func configureBrokerServerClient(isPaired: Bool) async {
+        if isPaired, let client = syncService.makeServerCapabilityClient() {
+            await broker.setServerClient(client)
+        } else {
+            await broker.setServerClient(nil)
+        }
     }
 }
 

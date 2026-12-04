@@ -84,6 +84,7 @@ public actor CapabilityBroker {
     private var outboxInstance: Outbox?
     private var currentPairing: OutboxPairing?
     private var releaseCache: ReleaseCache?
+    private var serverClient: (any ServerCapabilityClient)?
     private let nowProvider: @Sendable () -> Date
 
     public init(
@@ -91,6 +92,7 @@ public actor CapabilityBroker {
         profile: TreeProfile = .watch,
         maxStorageBytes: Int? = nil,
         outbox: Outbox? = nil,
+        serverClient: (any ServerCapabilityClient)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         if let baseDirectory {
@@ -102,7 +104,12 @@ public actor CapabilityBroker {
         }
         self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
         self.outboxInstance = outbox
+        self.serverClient = serverClient
         self.nowProvider = nowProvider
+    }
+
+    public func setServerClient(_ client: (any ServerCapabilityClient)?) {
+        serverClient = client
     }
 
     public func setReleaseCache(_ cache: ReleaseCache) {
@@ -234,7 +241,7 @@ public actor CapabilityBroker {
             )
 
         case "capabilities.describe", "capabilities.status":
-            return handleCapabilities(request, context: context, grants: grants)
+            return await handleCapabilities(request, context: context, grants: grants)
 
         case "permissions.status":
             guard request.args.count == 1, let capability = request.args["capability"]?.stringValue,
@@ -313,6 +320,16 @@ public actor CapabilityBroker {
             }
             return await handleOutbox(request, context: context)
 
+        case "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
+             "connections.request", "connections.list",
+             "ai.chat", "backend.request":
+            if let requiredGrant = Self.registryGrants[request.method] ?? nil {
+                guard grants.contains(request.method) || grants.contains(requiredGrant) else {
+                    return denied(request.requestId, grant: requiredGrant)
+                }
+            }
+            return await handleServerCapability(request, context: context)
+
         default:
             // AC-27 refusal order: unregistered -> UNAVAILABLE; registered without required grant -> DENIED;
             // registered and permitted (or grant-free) but unimplemented on Apple -> UNAVAILABLE.
@@ -369,6 +386,12 @@ public actor CapabilityBroker {
         }
     }
 
+    private static let serverBackedMethods: Set<String> = [
+        "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
+        "connections.request", "connections.list",
+        "ai.chat", "backend.request"
+    ]
+
     private static let implementedMethods: Set<String> = [
         "log.debug", "log.info", "log.warn", "log.error",
         "device.info", "device.capabilities",
@@ -379,7 +402,10 @@ public actor CapabilityBroker {
         "files.read", "files.write", "files.list", "files.remove",
         "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
         "haptics.play",
-        "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
+        "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
+        "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
+        "connections.request", "connections.list",
+        "ai.chat", "backend.request"
     ]
 
     private static let registryMetadata: [CapabilityMetadata] = [
@@ -766,7 +792,7 @@ public actor CapabilityBroker {
         _ request: BridgeRequest,
         context: AppContext,
         grants: Set<String>
-    ) -> BridgeResponse {
+    ) async -> BridgeResponse {
         let allowedKeys: Set<String> = ["method"]
         guard Set(request.args.keys).isSubset(of: allowedKeys) else {
             return invalidArg(request.requestId, "Unexpected argument in \(request.method)")
@@ -821,6 +847,9 @@ public actor CapabilityBroker {
             } else if method == "outbox.enqueue" {
                 let resolvedServerId = context.serverId ?? currentPairing?.serverId
                 configured = !(resolvedServerId ?? "").isEmpty && resolvedServerId != "local-server"
+            } else if Self.serverBackedMethods.contains(method) {
+                let resolvedUuid = await resolveAppUuid(for: context)
+                configured = serverClient != nil && resolvedUuid != nil
             } else {
                 configured = true
             }
@@ -1215,6 +1244,78 @@ public actor CapabilityBroker {
             return false
         }
         return range == value.startIndex..<value.endIndex
+    }
+
+    private func handleServerCapability(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
+        guard let serverClient else {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(
+                    code: .UNAVAILABLE,
+                    message: "Server capability client is unavailable for \(request.method)",
+                    retryable: false
+                )
+            )
+        }
+
+        let argsValue = JSONValue.object(request.args)
+        do {
+            try DPoPServerCapabilityClient.validateArgs(method: request.method, args: argsValue)
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return invalidArg(request.requestId, error.localizedDescription)
+        }
+
+        guard let resolvedUuid = await resolveAppUuid(for: context) else {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(
+                    code: .UNAVAILABLE,
+                    message: "App server UUID is unavailable for \(request.method)",
+                    retryable: false
+                )
+            )
+        }
+
+        let idempotencyKey = DPoPServerCapabilityClient.resolvedIdempotencyKey(
+            method: request.method,
+            args: argsValue,
+            explicit: nil
+        )
+
+        do {
+            let result = try await serverClient.call(
+                method: request.method,
+                args: argsValue,
+                appId: context.appId,
+                appUuid: resolvedUuid,
+                idempotencyKey: idempotencyKey
+            )
+            return .success(requestId: request.requestId, result: result)
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return .failure(requestId: request.requestId, error: DPoPServerCapabilityClient.mapError(error))
+        }
+    }
+
+    private func resolveAppUuid(for context: AppContext) async -> String? {
+        let candidate: String?
+        if let ctxUuid = context.appUuid, !ctxUuid.isEmpty {
+            candidate = ctxUuid
+        } else if let releaseCache {
+            candidate = (try? await releaseCache.state(for: context.appId))?.appUuid
+        } else {
+            candidate = nil
+        }
+        guard let candidate,
+              !candidate.isEmpty,
+              !candidate.contains("\n"),
+              let parsed = UUID(uuidString: candidate) else {
+            return nil
+        }
+        return parsed.uuidString.lowercased()
     }
 
     private func resolveOutbox() throws -> Outbox {

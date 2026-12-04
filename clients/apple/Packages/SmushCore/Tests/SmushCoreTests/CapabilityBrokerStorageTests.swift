@@ -261,6 +261,11 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         let (broker, dir) = makeBroker()
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        let serverBackedOnApple: Set<String> = [
+            "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
+            "connections.request", "connections.list",
+            "ai.chat", "backend.request"
+        ]
         let implementedOnApple: Set<String> = [
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
@@ -271,7 +276,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play", "notifications.permission", "permissions.status",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
-        ]
+        ].union(serverBackedOnApple)
         let allGrants = Set(catalog.compactMap(\.grant))
         let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
         let fullyGranted = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: allGrants)
@@ -294,6 +299,16 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                 validArgs = ["path": "parity.txt"]
             } else if entry.id == "files.write" {
                 validArgs = ["path": "parity.txt", "data": "parity"]
+            } else if entry.id == "jobs.submit" {
+                validArgs = ["type": "parity.job", "input": .object(["k": "v"]), "idempotencyKey": "parity-key-1"]
+            } else if entry.id == "jobs.get" || entry.id == "jobs.cancel" {
+                validArgs = ["id": "3f2a1b6c-0d0e-4a5b-8c9d-000000000001"]
+            } else if entry.id == "connections.request" {
+                validArgs = ["alias": "weather", "method": "GET", "path": "/v1/forecast"]
+            } else if entry.id == "ai.chat" {
+                validArgs = ["messages": [.object(["role": "user", "content": "hi"])]]
+            } else if entry.id == "backend.request" {
+                validArgs = ["method": "GET", "path": "/v1/ping"]
             } else {
                 validArgs = [:]
             }
@@ -322,7 +337,11 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                         context: ownCtx
                     )
                     XCTAssertNotEqual(withGrant.error?.code, .DENIED, entry.id)
-                    if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status"
+                    if serverBackedOnApple.contains(entry.id) {
+                        // With no ServerCapabilityClient injected, server-backed methods fail with UNAVAILABLE.
+                        XCTAssertFalse(withGrant.ok, entry.id)
+                        XCTAssertEqual(withGrant.error?.code, .UNAVAILABLE, entry.id)
+                    } else if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status"
                         || entry.id == "files.list" || entry.id == "files.write" || entry.id == "files.remove"
                         || entry.id == "db.collections" {
                         XCTAssertTrue(withGrant.ok, entry.id)
