@@ -8,3 +8,16 @@ targets = ["watchos", "ios", "android", "preview"]
 # accepts (grant name or method id). `haptics.play` and `log.*` need no grant at
 # all (registry grant: null), so declaring them would fail grant validation.
 capabilities = ["storage.db", "voice.dictate", "outbox", "jobs.submit"]
+
+# The app's own backend implements the `research` job kind (J-01).
+# No `backend` capability above: the client never calls `backend.request` —
+# it only enqueues `jobs.submit` through the outbox, which the server runs
+# on this backend (registry: backend.request's grant is `backend`, outbox
+# enqueue's is `outbox`).
+[backend]
+kind = "wasm-js"
+entry = "backend/handler.ts"
+
+[[backend.jobs]]
+type = "research"
+safe_to_retry = true

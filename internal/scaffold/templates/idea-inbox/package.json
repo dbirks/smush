@@ -8,6 +8,7 @@
     "@smush/sdk": "workspace:*",
     "@smush/ui": "workspace:*",
     "@smush/react": "workspace:*",
+    "@smush/server": "workspace:*",
     "react": "19.3.1"
   },
   "devDependencies": {

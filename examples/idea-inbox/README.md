@@ -22,19 +22,25 @@ codes (`Not saved: QUOTA`) reported *before* any success haptic.
 registry), so declaring them would fail grant validation; the app still calls
 `haptics.play('success')`.
 
-**No `backend/` here:** the `research` job type is handled server-side by the
-`research` example — see `examples/research/README.md` for the
-`jobs.Runner.Register("research", …)` registration that is still pending, and
-for the fake-provider disclosure. The same job type is shared on purpose: the
-inbox only queues, it never claims the work finished.
+**The `research` job (J-01):** this app declares the kind in `smush.toml`
+(`[[backend.jobs]] type = "research"`, `safe_to_retry = true`) and implements it
+in its own wasm-js backend (`backend/handler.ts`, `jobs = defineJobs({…})`). The
+server runs the claimed job on this backend: the handler is deterministic — it
+writes `research/<ideaId>` to `ctx.db` as `{ ideaId, summary, words }` (summary =
+first 80 trimmed chars of the text, words = word count) and returns that same
+value, so a replayed submission (safe to retry) stores the same key with the same
+value. Bad input (`ideaId`/`text` missing or blank) throws a non-retryable error
+and stores nothing. The inbox only queues the work via the outbox; it never
+claims the work finished.
 
 ## Layout
 
 ```
-smush.toml             manifest (entry src/main.tsx, entry_kind react)
+smush.toml             manifest (entry src/main.tsx, entry_kind react; [backend] + [[backend.jobs]])
 src/main.tsx           entry component (status line, capture button, 5 rows)
+backend/handler.ts     wasm-js backend: the `research` job (J-01)
 fixtures/preview.json  dictation answers (incl. a cancelled one), sample rows
-tests/                 vitest suite: order of operations, cancel, error, list cap, double tap
+tests/                 vitest suite: order of operations, cancel, error, list cap, double tap, research job
 ```
 
 ## Build, validate, preview

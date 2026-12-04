@@ -10,6 +10,16 @@ export interface BackendContext { appId: string; deviceId: string; generation: n
 export type Handler = (req: BackendRequest, ctx: BackendContext) => Promise<BackendResponse>;
 export type RouteHandler = (req: BackendRequest, ctx: BackendContext, params: Record<string, string>) => Promise<BackendResponse>;
 
+/** The context a job handler receives: the backend context plus the job identity (J-01, ARCHITECTURE §12). */
+export type JobContext = BackendContext & { job: { id: string; type: string; attempt: number } };
+/** One declared job kind's handler: same sandbox and budgets as `handle` (J-01). */
+export type JobHandler<I = unknown, R = unknown> = (input: I, ctx: JobContext) => R | Promise<R>;
+
+/** Identity helper that pins the per-kind input/result types of a `jobs` export (J-01). */
+export function defineJobs<T extends Record<string, JobHandler>>(jobs: T): T {
+  return jobs;
+}
+
 /** A router: one entry per registered method/path pair, collected for the 405 `Allow` header. */
 export interface Router {
   /** Register a handler; `path` may contain `:param` segments. */

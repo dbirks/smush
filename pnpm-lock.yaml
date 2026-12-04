@@ -317,6 +317,9 @@ importers:
       '@smush/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
+      '@smush/server':
+        specifier: workspace:*
+        version: link:../../packages/server
       '@smush/ui':
         specifier: workspace:*
         version: link:../../packages/ui

@@ -111,7 +111,7 @@ func addParity(root *cobra.Command, app *App) {
 				draft["configSchema"] = p.ConfigSchema
 			}
 			if p.Manifest.Backend != nil {
-				draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
+				draft["backend"] = draftBackend(p.Manifest.Backend)
 			}
 			manifest, err := json.MarshalIndent(draft, "", "  ")
 			if err != nil {

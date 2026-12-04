@@ -105,8 +105,9 @@ func BundleBackend(ctx context.Context, p *Project, o Options) (*Result, error) 
 		return nil, problem(httpx.CodeInvalidArgument, "project has no backend entry", map[string]any{"file": "smush.toml", "field": "backend.entry"})
 	}
 	// %q, not \"./%s\": the entry is echoed into generated source and must not
-	// be able to break out of the string literal (M1-R-003).
-	stdin := fmt.Sprintf("import * as m from %q; globalThis.__smushBackend = {handle: m.handle ?? m.default};",
+	// be able to break out of the string literal (M1-R-003). `jobs` may be
+	// undefined: handle-only backends (J-01, ARCHITECTURE §12).
+	stdin := fmt.Sprintf("import * as m from %q; globalThis.__smushBackend = {handle: m.handle ?? m.default, jobs: m.jobs};",
 		"./"+p.Manifest.Backend.Entry)
 	return bundle(ctx, p, o, stdin, "__smush_backend_entry.ts")
 }

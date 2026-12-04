@@ -159,6 +159,22 @@ func reportBuild(app *App, b *build.Result) {
 	}
 }
 
+// draftBackend is the deploy draft's backend object. The job kinds declared in
+// smush.toml [[backend.jobs]] are carried into the signed manifest as
+// jobs: [{type, safeToRetry}] (J-01, ARCHITECTURE §12), so the server copies
+// them verbatim without re-reading the project.
+func draftBackend(b *build.TomlBackend) map[string]any {
+	obj := map[string]any{"kind": b.Kind, "image": b.Image}
+	if len(b.Jobs) > 0 {
+		jobs := make([]map[string]any, 0, len(b.Jobs))
+		for _, j := range b.Jobs {
+			jobs = append(jobs, map[string]any{"type": j.Type, "safeToRetry": j.SafeToRetry})
+		}
+		obj["jobs"] = jobs
+	}
+	return obj
+}
+
 func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle []byte, out any) error {
 	// M8-001: apply the credential URL policy before the multipart body is built or
 	// any file is read, so a cleartext remote never receives the bundle or the token.
@@ -182,7 +198,7 @@ func uploadGeneration(ctx context.Context, c *Client, p *build.Project, bundle [
 	}
 	var backend []byte
 	if p.Manifest.Backend != nil {
-		draft["backend"] = map[string]string{"kind": p.Manifest.Backend.Kind, "image": p.Manifest.Backend.Image}
+		draft["backend"] = draftBackend(p.Manifest.Backend)
 		if p.Manifest.Backend.Entry != "" {
 			// Release path too: the backend bundle is minified as well (§5.1).
 			result, err := build.BundleBackend(ctx, p, build.Options{Target: "preview", Minify: true})

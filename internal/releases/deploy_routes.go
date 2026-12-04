@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -266,9 +267,37 @@ type manifestDraft struct {
 	StorageSchemaVersion  int             `json:"storageSchemaVersion"`
 	ConfigSchema          json.RawMessage `json:"configSchema,omitempty"`
 	Backend               *struct {
-		Kind  string `json:"kind"`
-		Image string `json:"image,omitempty"`
+		Kind  string       `json:"kind"`
+		Image string       `json:"image,omitempty"`
+		Jobs  []BackendJob `json:"jobs,omitempty"`
 	} `json:"backend,omitempty"`
+}
+
+// draftBackendJobType is the J-01 job-kind pattern (protocol/schemas/manifest.v1.json
+// backend.jobs[].items.properties.type.pattern).
+var draftBackendJobType = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+
+// validateDraftBackendJobs enforces the J-01 declaration rules on the
+// client-supplied draft.backend.jobs: pattern, at most 32, no duplicates.
+func validateDraftBackendJobs(jobs []BackendJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	if len(jobs) > 32 {
+		return invalid("backend.jobs", "at most 32 job kinds may be declared in backend.jobs, got %d", len(jobs))
+	}
+	seen := make(map[string]int, len(jobs))
+	for i, j := range jobs {
+		field := fmt.Sprintf("backend.jobs[%d].type", i)
+		if !draftBackendJobType.MatchString(j.Type) {
+			return invalid(field, "backend.jobs[%d].type %q must match %s", i, j.Type, `^[a-z][a-z0-9_.-]{0,63}$`)
+		}
+		if first, dup := seen[j.Type]; dup {
+			return invalid(field, "backend.jobs[%d].type %q duplicates backend.jobs[%d].type", i, j.Type, first)
+		}
+		seen[j.Type] = i
+	}
+	return nil
 }
 
 // Multipart field names POST /apps/{id}/generations accepts.
@@ -404,6 +433,13 @@ func (h *deployHandler) handleGenerationUpload(w http.ResponseWriter, r *http.Re
 	if draft == nil {
 		return invalid(fieldDraft, "a manifestDraft part is required")
 	}
+	if draft.Backend != nil {
+		// The declaration arrives from the client, so re-check it before it is
+		// copied into the signed manifest (J-01, ARCHITECTURE §12).
+		if err := validateDraftBackendJobs(draft.Backend.Jobs); err != nil {
+			return err
+		}
+	}
 	if entryHash == "" {
 		return invalid(fieldBundle, "a bundle part is required")
 	}
@@ -441,7 +477,7 @@ func (h *deployHandler) handleGenerationUpload(w http.ResponseWriter, r *http.Re
 		if kind == "" {
 			kind = "wasm-js"
 		}
-		m.Backend = &Backend{Kind: kind, Object: backendHash, Image: draft.Backend.Image}
+		m.Backend = &Backend{Kind: kind, Object: backendHash, Image: draft.Backend.Image, Jobs: draft.Backend.Jobs}
 	}
 
 	// Validation and signing happen inside Store.Create; objects stored by a create

@@ -27,10 +27,18 @@ var smushTomlSchema []byte
 
 // TomlBackend is the [backend] table of smush.toml.
 type TomlBackend struct {
-	Kind       string `toml:"kind" json:"kind"`
-	Entry      string `toml:"entry" json:"entry,omitempty"`
-	Image      string `toml:"image" json:"image,omitempty"`
-	Connection string `toml:"connection" json:"connection,omitempty"`
+	Kind       string           `toml:"kind" json:"kind"`
+	Entry      string           `toml:"entry" json:"entry,omitempty"`
+	Image      string           `toml:"image" json:"image,omitempty"`
+	Connection string           `toml:"connection" json:"connection,omitempty"`
+	Jobs       []TomlBackendJob `toml:"jobs" json:"jobs,omitempty"`
+}
+
+// TomlBackendJob is one [[backend.jobs]] entry: a job kind the backend
+// implements (J-01, ARCHITECTURE §12).
+type TomlBackendJob struct {
+	Type        string `toml:"type" json:"type"`
+	SafeToRetry bool   `toml:"safe_to_retry" json:"safeToRetry,omitempty"`
 }
 
 // TomlStorage is the [storage] table of smush.toml.
@@ -137,6 +145,12 @@ func LoadProject(dir string) (*Project, error) {
 		return nil, invalidArgumentAt(field, line, "smush.toml: %v", err)
 	}
 
+	// Job-kind declarations (J-01) are checked before the schema pass, so the
+	// reported field is backend.jobs[i].type with the right index.
+	if err := validateBackendJobs(data, t.Backend); err != nil {
+		return nil, err
+	}
+
 	// Validate the raw decoded table against the JSON schema. This catches
 	// unknown keys (additionalProperties:false), missing required keys and bad
 	// value formats before anything else touches the manifest.
@@ -214,6 +228,62 @@ func LoadProject(dir string) (*Project, error) {
 		p.CollectionsJSON = json.RawMessage(b)
 	}
 	return p, nil
+}
+
+// maxBackendJobs bounds [[backend.jobs]] entries (J-01, ARCHITECTURE §12).
+const maxBackendJobs = 32
+
+// backendJobType is the J-01 job-kind pattern (protocol/schemas/smush-toml.v1.json).
+var backendJobType = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+
+func backendJobField(i int) string {
+	return fmt.Sprintf("backend.jobs[%d].type", i)
+}
+
+// validateBackendJobs checks the [[backend.jobs]] declarations (J-01,
+// ARCHITECTURE §12): a declared kind needs a backend.entry, types match
+// ^[a-z][a-z0-9_.-]{0,63}$, at most maxBackendJobs per app, no duplicates.
+func validateBackendJobs(data []byte, b *TomlBackend) error {
+	if b == nil || len(b.Jobs) == 0 {
+		return nil
+	}
+	if b.Entry == "" {
+		return invalidArgumentAt("backend.entry", backendJobsLine(data, 0),
+			"backend.jobs requires backend.entry: the backend bundle must export a handler for each declared job kind")
+	}
+	if len(b.Jobs) > maxBackendJobs {
+		return invalidArgumentAt("backend.jobs", backendJobsLine(data, maxBackendJobs),
+			"at most %d job kinds may be declared in [[backend.jobs]], got %d", maxBackendJobs, len(b.Jobs))
+	}
+	seen := make(map[string]int, len(b.Jobs))
+	for i, j := range b.Jobs {
+		if !backendJobType.MatchString(j.Type) {
+			return invalidArgumentAt(backendJobField(i), backendJobsLine(data, i),
+				"backend.jobs[%d].type %q must match %s", i, j.Type, `^[a-z][a-z0-9_.-]{0,63}$`)
+		}
+		if first, dup := seen[j.Type]; dup {
+			return invalidArgumentAt(backendJobField(i), backendJobsLine(data, i),
+				"backend.jobs[%d].type %q duplicates backend.jobs[%d].type", i, j.Type, first)
+		}
+		seen[j.Type] = i
+	}
+	return nil
+}
+
+// backendJobsLine returns the 1-based line of the i-th [[backend.jobs]] table,
+// or 0 when it cannot be found (inline `jobs = [...]` form, comments, ...).
+func backendJobsLine(data []byte, i int) int {
+	hdr := regexp.MustCompile(`^\s*\[\[\s*backend\.jobs\s*\]\]`)
+	found := 0
+	for n, ln := range strings.Split(string(data), "\n") {
+		if hdr.MatchString(ln) {
+			if found == i {
+				return n + 1
+			}
+			found++
+		}
+	}
+	return 0
 }
 
 // inside reports whether target is root itself or below it (both cleaned).
