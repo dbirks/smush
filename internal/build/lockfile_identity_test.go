@@ -368,7 +368,7 @@ func TestIdentitiesFromRealRepoLockfile(t *testing.T) {
 	lock := parsePnpmLock(data)
 	ids := lock.identities()
 	for _, want := range [][2]string{
-		{"react", "19.3.1"}, {"@types/node", "24.19.4"}, {"vitest", "5.1.2"},
+		{"react", "19.3.1"}, {"@types/node", "26.6.11"}, {"vitest", "5.1.2"},
 	} {
 		if !ids[want[0]][want[1]] {
 			t.Errorf("%s@%s should be pinned", want[0], want[1])
