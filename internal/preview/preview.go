@@ -199,11 +199,14 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) error {
 	} else {
 		err = s.db.QueryRowContext(r.Context(), `SELECT generation FROM generations WHERE app_id=? AND generation=?`, in.AppID, in.Generation).Scan(&gen)
 	}
-	if errors.Is(err, sql.ErrNoRows) || gen == 0 {
+	if errors.Is(err, sql.ErrNoRows) {
 		return httpx.Errorf(httpx.CodeNotFound, "generation not found")
 	}
 	if err != nil {
 		return err
+	}
+	if gen == 0 {
+		return httpx.Errorf(httpx.CodeNotFound, "generation not found")
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
