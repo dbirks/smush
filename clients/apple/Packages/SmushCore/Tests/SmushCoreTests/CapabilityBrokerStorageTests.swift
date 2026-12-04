@@ -264,9 +264,11 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         let implementedOnApple: Set<String> = [
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
+            "capabilities.describe", "capabilities.status",
             "config.get",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "files.read", "files.write", "files.list", "files.remove",
+            "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
         ]
@@ -278,6 +280,10 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             let validArgs: [String: JSONValue]
             if entry.id.hasPrefix("log.") {
                 validArgs = ["message": "parity"]
+            } else if entry.id == "capabilities.describe" {
+                validArgs = ["method": "device.info"]
+            } else if entry.id == "capabilities.status" {
+                validArgs = ["method": "db.query"]
             } else if entry.id == "haptics.play" {
                 validArgs = ["pattern": "success"]
             } else if entry.id == "storage.get" {
@@ -315,7 +321,8 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                     )
                     XCTAssertNotEqual(withGrant.error?.code, .DENIED, entry.id)
                     if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status"
-                        || entry.id == "files.list" || entry.id == "files.write" || entry.id == "files.remove" {
+                        || entry.id == "files.list" || entry.id == "files.write" || entry.id == "files.remove"
+                        || entry.id == "db.collections" {
                         XCTAssertTrue(withGrant.ok, entry.id)
                     }
                 } else {
@@ -377,5 +384,135 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         }
 
         try await broker.wipeAllStorage()
+    }
+
+    func testCapabilitiesStatusAndDescribeContract() async throws {
+        let (broker, dir) = makeBroker()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.caps", grantedCapabilities: [])
+        let dbGranted = CapabilityBroker.AppContext(appId: "dev.smush.caps", grantedCapabilities: ["storage.db"])
+        let voiceGranted = CapabilityBroker.AppContext(appId: "dev.smush.caps", grantedCapabilities: ["voice"])
+        let outboxUngrantedPairing = CapabilityBroker.AppContext(appId: "dev.smush.caps", grantedCapabilities: ["outbox"])
+        let outboxPaired = CapabilityBroker.AppContext(
+            appId: "dev.smush.caps",
+            grantedCapabilities: ["outbox"],
+            serverId: "srv-1"
+        )
+
+        // capabilities.status on db.query without storage.db grant -> supported, not_granted
+        let dbMissingGrant = await broker.handle(
+            BridgeRequest(requestId: "cs-1", method: "capabilities.status", args: ["method": "db.query"]),
+            context: ungranted
+        )
+        XCTAssertTrue(dbMissingGrant.ok)
+        XCTAssertEqual(dbMissingGrant.result?["supported"]?.boolValue, true)
+        XCTAssertEqual(dbMissingGrant.result?["configured"]?.boolValue, true)
+        XCTAssertEqual(dbMissingGrant.result?["granted"]?.boolValue, false)
+        XCTAssertEqual(dbMissingGrant.result?["online"]?.boolValue, true)
+        XCTAssertEqual(dbMissingGrant.result?["available"]?.boolValue, false)
+        XCTAssertEqual(dbMissingGrant.result?["reason"]?.stringValue, "not_granted")
+
+        // capabilities.status on db.query with storage.db grant -> available: true, no reason
+        let dbAvailable = await broker.handle(
+            BridgeRequest(requestId: "cs-2", method: "capabilities.status", args: ["method": "db.query"]),
+            context: dbGranted
+        )
+        XCTAssertTrue(dbAvailable.ok)
+        XCTAssertEqual(dbAvailable.result?["supported"]?.boolValue, true)
+        XCTAssertEqual(dbAvailable.result?["configured"]?.boolValue, true)
+        XCTAssertEqual(dbAvailable.result?["granted"]?.boolValue, true)
+        XCTAssertEqual(dbAvailable.result?["online"]?.boolValue, true)
+        XCTAssertEqual(dbAvailable.result?["available"]?.boolValue, true)
+        XCTAssertNil(dbAvailable.result?["reason"])
+
+        // capabilities.status on unsupported method -> supported: false, reason: "not_supported"
+        let voiceUngranted = await broker.handle(
+            BridgeRequest(requestId: "cs-3", method: "capabilities.status", args: ["method": "voice.dictate"]),
+            context: ungranted
+        )
+        XCTAssertTrue(voiceUngranted.ok)
+        XCTAssertEqual(voiceUngranted.result?["supported"]?.boolValue, false)
+        XCTAssertEqual(voiceUngranted.result?["configured"]?.boolValue, false)
+        XCTAssertEqual(voiceUngranted.result?["granted"]?.boolValue, false)
+        XCTAssertEqual(voiceUngranted.result?["available"]?.boolValue, false)
+        XCTAssertEqual(voiceUngranted.result?["reason"]?.stringValue, "not_supported")
+
+        let voiceWithGrant = await broker.handle(
+            BridgeRequest(requestId: "cs-4", method: "capabilities.status", args: ["method": "voice.dictate"]),
+            context: voiceGranted
+        )
+        XCTAssertTrue(voiceWithGrant.ok)
+        XCTAssertEqual(voiceWithGrant.result?["supported"]?.boolValue, false)
+        XCTAssertEqual(voiceWithGrant.result?["granted"]?.boolValue, true)
+        XCTAssertEqual(voiceWithGrant.result?["available"]?.boolValue, false)
+        XCTAssertEqual(voiceWithGrant.result?["reason"]?.stringValue, "not_supported")
+
+        // capabilities.status on outbox.enqueue reflects server pairing configuration
+        let outboxNoPairing = await broker.handle(
+            BridgeRequest(requestId: "cs-5", method: "capabilities.status", args: ["method": "outbox.enqueue"]),
+            context: outboxUngrantedPairing
+        )
+        XCTAssertTrue(outboxNoPairing.ok)
+        XCTAssertEqual(outboxNoPairing.result?["supported"]?.boolValue, true)
+        XCTAssertEqual(outboxNoPairing.result?["configured"]?.boolValue, false)
+        XCTAssertEqual(outboxNoPairing.result?["granted"]?.boolValue, true)
+        XCTAssertEqual(outboxNoPairing.result?["available"]?.boolValue, false)
+        XCTAssertEqual(outboxNoPairing.result?["reason"]?.stringValue, "not_configured")
+
+        let outboxReady = await broker.handle(
+            BridgeRequest(requestId: "cs-6", method: "capabilities.status", args: ["method": "outbox.enqueue"]),
+            context: outboxPaired
+        )
+        XCTAssertTrue(outboxReady.ok)
+        XCTAssertEqual(outboxReady.result?["available"]?.boolValue, true)
+        XCTAssertNil(outboxReady.result?["reason"])
+
+        // Unknown / invalid capabilities.status targets
+        let unknownStatus = await broker.handle(
+            BridgeRequest(requestId: "cs-7", method: "capabilities.status", args: ["method": "nope.missing"]),
+            context: ungranted
+        )
+        XCTAssertFalse(unknownStatus.ok)
+        XCTAssertEqual(unknownStatus.error?.code, .NOT_FOUND)
+
+        let badStatusArg = await broker.handle(
+            BridgeRequest(requestId: "cs-8", method: "capabilities.status", args: ["method": "db"]),
+            context: ungranted
+        )
+        XCTAssertFalse(badStatusArg.ok)
+        XCTAssertEqual(badStatusArg.error?.code, .INVALID_ARGUMENT)
+
+        // capabilities.describe for db namespace and single method
+        let describeDb = await broker.handle(
+            BridgeRequest(requestId: "cd-1", method: "capabilities.describe", args: ["method": "db"]),
+            context: ungranted
+        )
+        XCTAssertTrue(describeDb.ok)
+        let dbMethods = try XCTUnwrap(describeDb.result?["methods"]?.arrayValue)
+        XCTAssertEqual(dbMethods.count, 7)
+        XCTAssertEqual(Set(dbMethods.compactMap { $0["id"]?.stringValue }), [
+            "db.collections", "db.createCollection", "db.delete", "db.insert", "db.query", "db.transaction", "db.update"
+        ])
+        let queryMeta = try XCTUnwrap(dbMethods.first { $0["id"]?.stringValue == "db.query" })
+        XCTAssertEqual(queryMeta["grant"]?.stringValue, "storage.db")
+        XCTAssertEqual(queryMeta["timeoutMs"]?.intValue, 5000)
+        XCTAssertEqual(queryMeta["idempotent"]?.boolValue, true)
+
+        let describeAi = await broker.handle(
+            BridgeRequest(requestId: "cd-2", method: "capabilities.describe", args: ["method": "ai.chat"]),
+            context: ungranted
+        )
+        XCTAssertTrue(describeAi.ok)
+        let aiMethods = try XCTUnwrap(describeAi.result?["methods"]?.arrayValue)
+        XCTAssertEqual(aiMethods.count, 1)
+        XCTAssertEqual(aiMethods.first?["consent"]?.stringValue, "ai-provider")
+
+        let describeMissing = await broker.handle(
+            BridgeRequest(requestId: "cd-3", method: "capabilities.describe", args: ["method": "nope"]),
+            context: ungranted
+        )
+        XCTAssertFalse(describeMissing.ok)
+        XCTAssertEqual(describeMissing.error?.code, .NOT_FOUND)
     }
 }

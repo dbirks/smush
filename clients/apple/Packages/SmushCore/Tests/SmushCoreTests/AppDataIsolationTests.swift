@@ -664,6 +664,364 @@ final class AppDataIsolationTests: XCTestCase {
         XCTAssertEqual(bStillUntouched?.result?["data"]?.stringValue, Self.sentinelB)
     }
 
+    func testCollectionsAreSandboxedPerApp() async throws {
+        let base = makeRoot()
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        var broker = makeBroker(baseDirectory: base)
+        let grantsA: Set<String> = ["storage.db", "storage.files", "storage.local"]
+        let grantsB: Set<String> = ["storage.db", "storage.files", "storage.local"]
+
+        // 1. Missing storage.db grant returns DENIED (never UNAVAILABLE or INVALID_ARGUMENT), even
+        //    for hostile identifiers, and creates nothing on disk.
+        let ungrantedCalls: [(String, [String: JSONValue])] = [
+            ("db.collections", [:]),
+            ("db.createCollection", ["name": "Notes;drop", "fields": ["body": ["type": "string"]]]),
+            ("db.query", ["collection": "notes"]),
+            ("db.insert", ["collection": "notes", "record": ["body": "x"]]),
+            ("db.update", ["collection": "notes", "id": "1", "patch": ["body": "y"]]),
+            ("db.delete", ["collection": "notes", "id": "1"]),
+            ("db.transaction", ["ops": [["op": "delete", "collection": "notes", "id": "1"]]])
+        ]
+        for (index, call) in ungrantedCalls.enumerated() {
+            let denied = await broker?.handle(
+                BridgeRequest(requestId: "du-\(index)", method: call.0, args: call.1),
+                context: context(for: Self.appA, grants: ["storage.local", "storage.files"])
+            )
+            XCTAssertEqual(denied?.ok, false, "\(call.0) must fail without storage.db")
+            XCTAssertEqual(denied?.error?.code, .DENIED, "\(call.0) ungranted must be DENIED")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: appDirectory(base, Self.appA).path))
+
+        // 2. App A creates `notes` and inserts a sentinel.
+        let createA = await broker?.handle(
+            BridgeRequest(
+                requestId: "dc-a",
+                method: "db.createCollection",
+                args: [
+                    "name": "notes",
+                    "primaryKey": "id",
+                    "fields": [
+                        "id": ["type": "string", "required": true],
+                        "body": ["type": "string", "indexed": true, "required": true]
+                    ]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(createA?.ok, true)
+        XCTAssertEqual(createA?.result?["name"]?.stringValue, "notes")
+        XCTAssertEqual(createA?.result?["created"]?.boolValue, true)
+        XCTAssertEqual(createA?.result?["version"]?.intValue, 1)
+
+        let insertA = await broker?.handle(
+            BridgeRequest(
+                requestId: "di-a",
+                method: "db.insert",
+                args: [
+                    "collection": "notes",
+                    "record": ["id": "note-1", "body": .string(Self.sentinelA)]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(insertA?.ok, true)
+        XCTAssertEqual(insertA?.result?["id"]?.stringValue, "note-1")
+        XCTAssertEqual(insertA?.result?["created"]?.boolValue, true)
+
+        // 3. App B's db.query/db.collections for `notes` returns NOT_FOUND / empty and never leaks A's bytes.
+        let queryBEmpty = await broker?.handle(
+            BridgeRequest(requestId: "dq-b-miss", method: "db.query", args: ["collection": "notes"]),
+            context: context(for: Self.appB, grants: grantsB)
+        )
+        XCTAssertEqual(queryBEmpty?.ok, false)
+        XCTAssertEqual(queryBEmpty?.error?.code, .NOT_FOUND)
+
+        let colsBEmpty = await broker?.handle(
+            BridgeRequest(requestId: "dcols-b", method: "db.collections"),
+            context: context(for: Self.appB, grants: grantsB)
+        )
+        XCTAssertEqual(colsBEmpty?.ok, true)
+        XCTAssertEqual(colsBEmpty?.result?.arrayValue, [JSONValue]())
+
+        // 4. App A and App B may each own a collection named `notes` with different fields.
+        let createB = await broker?.handle(
+            BridgeRequest(
+                requestId: "dc-b",
+                method: "db.createCollection",
+                args: [
+                    "name": "notes",
+                    "primaryKey": "id",
+                    "fields": [
+                        "id": ["type": "string", "required": true],
+                        "title": ["type": "string", "required": true],
+                        "priority": ["type": "integer", "indexed": true]
+                    ]
+                ]
+            ),
+            context: context(for: Self.appB, grants: grantsB)
+        )
+        XCTAssertEqual(createB?.ok, true)
+        XCTAssertEqual(createB?.result?["created"]?.boolValue, true)
+
+        let insertB = await broker?.handle(
+            BridgeRequest(
+                requestId: "di-b",
+                method: "db.insert",
+                args: [
+                    "collection": "notes",
+                    "record": ["id": "note-1", "title": .string(Self.sentinelB), "priority": 7]
+                ]
+            ),
+            context: context(for: Self.appB, grants: grantsB)
+        )
+        XCTAssertEqual(insertB?.ok, true)
+
+        let queryA = await broker?.handle(
+            BridgeRequest(requestId: "dq-a", method: "db.query", args: ["collection": "notes"]),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(queryA?.ok, true)
+        let recordsA = try XCTUnwrap(queryA?.result?["records"]?.arrayValue)
+        XCTAssertEqual(recordsA.count, 1)
+        XCTAssertEqual(recordsA.first?["body"]?.stringValue, Self.sentinelA)
+        XCTAssertNil(recordsA.first?["title"])
+
+        let queryB = await broker?.handle(
+            BridgeRequest(requestId: "dq-b", method: "db.query", args: ["collection": "notes"]),
+            context: context(for: Self.appB, grants: grantsB)
+        )
+        XCTAssertEqual(queryB?.ok, true)
+        let recordsB = try XCTUnwrap(queryB?.result?["records"]?.arrayValue)
+        XCTAssertEqual(recordsB.count, 1)
+        XCTAssertEqual(recordsB.first?["title"]?.stringValue, Self.sentinelB)
+        XCTAssertEqual(recordsB.first?["priority"]?.intValue, 7)
+        XCTAssertNil(recordsB.first?["body"])
+
+        XCTAssertFalse(directoryContainsSentinel(appDirectory(base, Self.appA), Self.sentinelB))
+        XCTAssertFalse(directoryContainsSentinel(appDirectory(base, Self.appB), Self.sentinelA))
+
+        // 5. Escaping identifiers are INVALID_ARGUMENT and never create a file or stray entry.
+        let hostileIdentifiers = [
+            "Notes",
+            "notes;drop",
+            "notes--",
+            String(repeating: "a", count: 65),
+            "notes/inj",
+            "../\(Self.appB)",
+            ""
+        ]
+        for (idx, badIdent) in hostileIdentifiers.enumerated() {
+            let badCreate = await broker?.handle(
+                BridgeRequest(
+                    requestId: "bad-c-\(idx)",
+                    method: "db.createCollection",
+                    args: [
+                        "name": .string(badIdent),
+                        "fields": ["body": ["type": "string"]]
+                    ]
+                ),
+                context: context(for: Self.appA, grants: grantsA)
+            )
+            XCTAssertEqual(badCreate?.ok, false, "accepted collection \(badIdent.debugDescription)")
+            XCTAssertEqual(badCreate?.error?.code, .INVALID_ARGUMENT, badIdent.debugDescription)
+
+            let badQuery = await broker?.handle(
+                BridgeRequest(requestId: "bad-q-\(idx)", method: "db.query", args: ["collection": .string(badIdent)]),
+                context: context(for: Self.appA, grants: grantsA)
+            )
+            XCTAssertEqual(badQuery?.ok, false, "queried collection \(badIdent.debugDescription)")
+            XCTAssertEqual(badQuery?.error?.code, .INVALID_ARGUMENT, badIdent.debugDescription)
+        }
+        XCTAssertEqual(strayAppEntries(base), Set<String>())
+
+        // 6. Re-creating the identical collection returns created: false.
+        let recreateSame = await broker?.handle(
+            BridgeRequest(
+                requestId: "dc-a-same",
+                method: "db.createCollection",
+                args: [
+                    "name": "notes",
+                    "primaryKey": "id",
+                    "fields": [
+                        "body": ["type": "string", "indexed": true, "required": true],
+                        "id": ["type": "string", "required": true]
+                    ]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(recreateSame?.ok, true)
+        XCTAssertEqual(recreateSame?.result?["created"]?.boolValue, false)
+        XCTAssertEqual(recreateSame?.result?["version"]?.intValue, 1)
+
+        // 7. Re-creating it with different fields is CONFLICT and leaves rows untouched.
+        let recreateConflict = await broker?.handle(
+            BridgeRequest(
+                requestId: "dc-a-conflict",
+                method: "db.createCollection",
+                args: [
+                    "name": "notes",
+                    "primaryKey": "id",
+                    "fields": [
+                        "id": ["type": "string", "required": true],
+                        "body": ["type": "integer", "required": true]
+                    ]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(recreateConflict?.ok, false)
+        XCTAssertEqual(recreateConflict?.error?.code, .CONFLICT)
+
+        // 8. Broker re-created over the same baseDirectory reads rows back (AC-09 restart survival).
+        let usageBeforeRestart = try await usage(broker, appId: Self.appA)
+        broker = nil
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        broker = makeBroker(baseDirectory: base)
+
+        let revivedA = await broker?.handle(
+            BridgeRequest(requestId: "dq-a-revive", method: "db.query", args: ["collection": "notes"]),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(revivedA?.ok, true)
+        let revivedRecordsA = try XCTUnwrap(revivedA?.result?["records"]?.arrayValue)
+        XCTAssertEqual(revivedRecordsA.count, 1)
+        XCTAssertEqual(revivedRecordsA.first?["body"]?.stringValue, Self.sentinelA)
+        let usageAfterRestart = try await usage(broker, appId: Self.appA)
+        XCTAssertEqual(usageAfterRestart, usageBeforeRestart)
+
+        // 9. db.transaction whose second op conflicts commits nothing.
+        let txConflict = await broker?.handle(
+            BridgeRequest(
+                requestId: "dtx-conflict",
+                method: "db.transaction",
+                args: [
+                    "ops": [
+                        ["op": "insert", "collection": "notes", "record": ["id": "note-tx", "body": "should-rollback"]],
+                        ["op": "insert", "collection": "notes", "record": ["id": "note-1", "body": "duplicate"]]
+                    ]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(txConflict?.ok, false)
+        XCTAssertEqual(txConflict?.error?.code, .CONFLICT)
+
+        let afterTxRollback = await broker?.handle(
+            BridgeRequest(
+                requestId: "dq-a-after-tx",
+                method: "db.query",
+                args: [
+                    "collection": "notes",
+                    "where": [["field": "id", "op": "=", "value": "note-tx"]]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(afterTxRollback?.ok, true)
+        XCTAssertEqual(afterTxRollback?.result?["records"]?.arrayValue, [JSONValue]())
+
+        // 10. Shared budget refuses app A after app A's files filled it (QUOTA, previous rows intact).
+        let quotaBase = makeRoot()
+        defer { try? FileManager.default.removeItem(at: quotaBase) }
+        let quotaBroker = makeBroker(baseDirectory: quotaBase, maxBytes: 200)
+
+        let qCreate = await quotaBroker?.handle(
+            BridgeRequest(
+                requestId: "qc-1",
+                method: "db.createCollection",
+                args: [
+                    "name": "notes",
+                    "fields": ["body": ["type": "string", "required": true]]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(qCreate?.ok, true)
+
+        let qSeedRow = await quotaBroker?.handle(
+            BridgeRequest(
+                requestId: "qi-1",
+                method: "db.insert",
+                args: ["collection": "notes", "record": ["id": "k1", "body": "keep"]]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(qSeedRow?.ok, true)
+
+        let qFileFill = await quotaBroker?.handle(
+            BridgeRequest(
+                requestId: "qf-1",
+                method: "files.write",
+                args: ["path": "fill.bin", "data": .string(String(repeating: "f", count: 140))]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(qFileFill?.ok, true)
+
+        let qOverInsert = await quotaBroker?.handle(
+            BridgeRequest(
+                requestId: "qi-over",
+                method: "db.insert",
+                args: ["collection": "notes", "record": ["id": "k2", "body": .string(String(repeating: "z", count: 80))]]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(qOverInsert?.ok, false)
+        XCTAssertEqual(qOverInsert?.error?.code, .QUOTA)
+
+        let qRowsIntact = await quotaBroker?.handle(
+            BridgeRequest(requestId: "qq-intact", method: "db.query", args: ["collection": "notes"]),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(qRowsIntact?.ok, true)
+        let qRecords = try XCTUnwrap(qRowsIntact?.result?["records"]?.arrayValue)
+        XCTAssertEqual(qRecords.count, 1)
+        XCTAssertEqual(qRecords.first?["id"]?.stringValue, "k1")
+
+        // 11. SQLITE_FULL (page-count limit) reports QUOTA and keeps prior rows intact.
+        _ = try await broker?.armDiskFullForTesting(appId: Self.appA)
+        var diskFullError: SmushError?
+        for i in 1...8 {
+            let fullResp = await broker?.handle(
+                BridgeRequest(
+                    requestId: "df-\(i)",
+                    method: "db.insert",
+                    args: [
+                        "collection": "notes",
+                        "record": [
+                            "id": .string("full-\(i)"),
+                            "body": .string(String(repeating: "p", count: 16_384))
+                        ]
+                    ]
+                ),
+                context: context(for: Self.appA, grants: grantsA)
+            )
+            if fullResp?.ok == false {
+                diskFullError = fullResp?.error
+                break
+            }
+        }
+        try await broker?.restoreDiskFullForTesting(appId: Self.appA)
+        XCTAssertEqual(diskFullError?.code, .QUOTA)
+
+        let aAfterDiskFull = await broker?.handle(
+            BridgeRequest(
+                requestId: "dq-df-intact",
+                method: "db.query",
+                args: [
+                    "collection": "notes",
+                    "where": [["field": "id", "op": "=", "value": "note-1"]]
+                ]
+            ),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(aAfterDiskFull?.ok, true)
+        XCTAssertEqual(aAfterDiskFull?.result?["records"]?.arrayValue?.count, 1)
+    }
+
     func testPathEscapeAttemptsAreRefused() async throws {
         let base = makeRoot()
         let outside = base.appendingPathComponent("outside", isDirectory: true)

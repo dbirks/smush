@@ -230,6 +230,9 @@ public actor CapabilityBroker {
                 ])
             )
 
+        case "capabilities.describe", "capabilities.status":
+            return handleCapabilities(request, context: context, grants: grants)
+
         case "config.get":
             guard request.args.isEmpty else { return invalidArg(request.requestId, "config.get takes no arguments") }
             let cache = releaseCache ?? ReleaseCache(baseDirectory: baseDirectory.appendingPathComponent("releases"))
@@ -254,6 +257,12 @@ public actor CapabilityBroker {
                 return denied(request.requestId, grant: "storage.files")
             }
             return handleFiles(request, context: context)
+
+        case "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction":
+            guard grants.contains(request.method) || grants.contains("storage.db") else {
+                return denied(request.requestId, grant: "storage.db")
+            }
+            return handleDB(request, context: context)
 
         case "haptics.play":
             return await handleHaptics(request)
@@ -283,63 +292,120 @@ public actor CapabilityBroker {
         }
     }
 
+    struct CapabilityMetadata: Sendable, Equatable {
+        let id: String
+        let version: Int
+        let grant: String?
+        let targets: [String]
+        let location: String
+        let interaction: String
+        let offline: String
+        let timeoutMs: Int
+        let errors: [String]
+        let sensitive: Bool
+        let consent: String?
+        let idempotent: Bool
+        let description: String
+
+        var jsonValue: JSONValue {
+            var obj: [String: JSONValue] = [
+                "id": .string(id),
+                "version": .number(Double(version)),
+                "grant": grant.map(JSONValue.string) ?? .null,
+                "targets": .array(targets.map(JSONValue.string)),
+                "location": .string(location),
+                "interaction": .string(interaction),
+                "offline": .string(offline),
+                "timeoutMs": .number(Double(timeoutMs)),
+                "errors": .array(errors.map(JSONValue.string)),
+                "sensitive": .bool(sensitive),
+                "idempotent": .bool(idempotent),
+                "description": .string(description)
+            ]
+            if let consent {
+                obj["consent"] = .string(consent)
+            }
+            return .object(obj)
+        }
+    }
+
+    private static let implementedMethods: Set<String> = [
+        "log.debug", "log.info", "log.warn", "log.error",
+        "device.info", "device.capabilities",
+        "capabilities.describe", "capabilities.status",
+        "config.get",
+        "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
+        "files.read", "files.write", "files.list", "files.remove",
+        "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
+        "haptics.play",
+        "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
+    ]
+
+    private static let registryMetadata: [CapabilityMetadata] = [
+        CapabilityMetadata(id: "ai.chat", version: 1, grant: "ai.chat", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "INCOMPATIBLE", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: true, consent: "ai-provider", idempotent: false, description: "Send a bounded message list to a configured provider alias and return one assistant reply."),
+        CapabilityMetadata(id: "ai.models", version: 1, grant: "ai.chat", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "query", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "OFFLINE", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List configured provider aliases with the capability flags this app may rely on."),
+        CapabilityMetadata(id: "apps.listInstalled", version: 1, grant: "launcher", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List installed apps with id, display name, active generation and optional icon reference."),
+        CapabilityMetadata(id: "backend.request", version: 1, grant: "backend", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Send one request to this app's own backend route, optionally idempotent via a caller key."),
+        CapabilityMetadata(id: "capabilities.describe", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Return the safe registry subset for one method or one namespace; never leaks other apps' scope."),
+        CapabilityMetadata(id: "capabilities.status", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Report evaluated availability as separate supported/configured/granted/online/available flags."),
+        CapabilityMetadata(id: "config.get", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Read validated nonsecret configuration values for this app install, served from cache offline."),
+        CapabilityMetadata(id: "connections.list", version: 1, grant: "connections", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List safe connection aliases, allowed methods and path prefixes granted to this app."),
+        CapabilityMetadata(id: "connections.request", version: 1, grant: "connections", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: true, consent: nil, idempotent: false, description: "Issue one brokered HTTP request to a granted connection alias; credentials never reach the device."),
+        CapabilityMetadata(id: "db.collections", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Describe every collection this app declared, with fields, types, indexes and primary key."),
+        CapabilityMetadata(id: "db.createCollection", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Declare a new versioned collection with typed fields, optional indexes and a primary key."),
+        CapabilityMetadata(id: "db.delete", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Delete one record by primary key; deleting an absent record succeeds."),
+        CapabilityMetadata(id: "db.insert", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Insert one validated record into a collection and return its primary key."),
+        CapabilityMetadata(id: "db.query", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination."),
+        CapabilityMetadata(id: "db.transaction", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Apply a batch of insert/update/delete operations atomically in one SQLite transaction."),
+        CapabilityMetadata(id: "db.update", version: 1, grant: "storage.db", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Apply a partial patch to one record by primary key."),
+        CapabilityMetadata(id: "device.capabilities", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List the capability targets and protocol versions this host advertises for the running app."),
+        CapabilityMetadata(id: "device.info", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Report minimal non-identifying platform and device-class information for the active host."),
+        CapabilityMetadata(id: "files.list", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List entries under one app-relative directory, defaulting to the sandbox root."),
+        CapabilityMetadata(id: "files.read", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Read one app-relative file as UTF-8 text or base64."),
+        CapabilityMetadata(id: "files.remove", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Delete one app-relative file; removing an absent file succeeds."),
+        CapabilityMetadata(id: "files.write", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Write or replace one app-relative file atomically from UTF-8 text or base64 data."),
+        CapabilityMetadata(id: "haptics.play", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "UNAVAILABLE", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Play one bounded haptic pattern; preview hosts return a simulated acknowledgement."),
+        CapabilityMetadata(id: "jobs.cancel", version: 1, grant: "jobs.submit", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "UNAVAILABLE", "OFFLINE", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Request cancellation of a queued or running job owned by this app."),
+        CapabilityMetadata(id: "jobs.get", version: 1, grant: "jobs.submit", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "query", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "UNAVAILABLE", "OFFLINE", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Fetch one job's state, attempt count and result metadata by id."),
+        CapabilityMetadata(id: "jobs.list", version: 1, grant: "jobs.submit", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "query", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "OFFLINE", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List this app's jobs, optionally filtered by state, newest first with a cursor."),
+        CapabilityMetadata(id: "jobs.submit", version: 1, grant: "jobs.submit", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "queued", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Submit a job of a declared type with an idempotency key so retries never duplicate work."),
+        CapabilityMetadata(id: "log.debug", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Append a debug-level message and optional structured data to this app's log ring."),
+        CapabilityMetadata(id: "log.error", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Append an error-level message and optional structured data to this app's log ring."),
+        CapabilityMetadata(id: "log.info", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Append an info-level message and optional structured data to this app's log ring."),
+        CapabilityMetadata(id: "log.warn", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Append a warning-level message and optional structured data to this app's log ring."),
+        CapabilityMetadata(id: "navigation.openApp", version: 1, grant: "launcher", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "UNAVAILABLE", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Hand off to another installed app through the launcher (requires the launcher grant)."),
+        CapabilityMetadata(id: "navigation.pop", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Pop the top screen of this app's navigation stack."),
+        CapabilityMetadata(id: "navigation.push", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "UNAVAILABLE", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Push one declared screen of this app onto the navigation stack."),
+        CapabilityMetadata(id: "navigation.replace", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "UNAVAILABLE", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Replace the top screen of this app's navigation stack with another declared screen."),
+        CapabilityMetadata(id: "notifications.permission", version: 1, grant: "notifications", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "user-initiated", offline: "works", timeoutMs: 130000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "CANCELLED", "INTERNAL"], sensitive: true, consent: "os-notifications", idempotent: false, description: "Ask the operating system for notification permission and report the resulting state."),
+        CapabilityMetadata(id: "notifications.request", version: 1, grant: "notifications", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "QUOTA", "INTERNAL"], sensitive: true, consent: "os-notifications", idempotent: false, description: "Request one local notification now or at a future time after OS permission is granted."),
+        CapabilityMetadata(id: "outbox.cancel", version: 1, grant: "outbox", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Cancel an unsent outbox item; delivered items cannot be recalled."),
+        CapabilityMetadata(id: "outbox.enqueue", version: 1, grant: "outbox", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Persist an operation and payload in the local outbox before returning, replaying it online."),
+        CapabilityMetadata(id: "outbox.retry", version: 1, grant: "outbox", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "OFFLINE", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Retry one outbox item now without rewriting its captured payload."),
+        CapabilityMetadata(id: "outbox.status", version: 1, grant: "outbox", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Report outbox items, all or one, with attempts and next retry time."),
+        CapabilityMetadata(id: "permissions.request", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "user-initiated", offline: "works", timeoutMs: 130000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "UNAVAILABLE", "CANCELLED", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Prompt the user or operating system for one capability; requests for permissions itself are denied."),
+        CapabilityMetadata(id: "permissions.status", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Report the OS/user approval state for one capability without prompting."),
+        CapabilityMetadata(id: "storage.delete", version: 1, grant: "storage.local", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Remove one app-scoped key; deleting an absent key succeeds."),
+        CapabilityMetadata(id: "storage.get", version: 1, grant: "storage.local", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Read one app-scoped value by key, reporting absence rather than erroring."),
+        CapabilityMetadata(id: "storage.keys", version: 1, grant: "storage.local", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List app-scoped keys, optionally filtered by prefix, in ascending order with a cursor."),
+        CapabilityMetadata(id: "storage.set", version: 1, grant: "storage.local", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Store one JSON value under an app-scoped key, overwriting any previous value."),
+        CapabilityMetadata(id: "storage.transaction", version: 1, grant: "storage.local", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Apply a batch of set/delete operations atomically, all committing or none."),
+        CapabilityMetadata(id: "ui.alert", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "user-initiated", offline: "works", timeoutMs: 130000, errors: ["INVALID_ARGUMENT", "UNAVAILABLE", "CANCELLED", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Show a short app-local alert with up to three buttons and resolve with the chosen index."),
+        CapabilityMetadata(id: "ui.toast", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "UNAVAILABLE", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Show a brief non-blocking app-local toast describing an outcome."),
+        CapabilityMetadata(id: "voice.dictate", version: 1, grant: "voice", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "user-initiated", offline: "platform-dependent", timeoutMs: 130000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "CANCELLED", "QUOTA", "INTERNAL"], sensitive: true, consent: "os-microphone", idempotent: false, description: "Present the platform dictation UI and return the transcript, typed fallback, or a cancellation."),
+        CapabilityMetadata(id: "voice.record", version: 1, grant: "voice", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "user-initiated", offline: "platform-dependent", timeoutMs: 130000, errors: ["INVALID_ARGUMENT", "DENIED", "UNAVAILABLE", "CANCELLED", "QUOTA", "INTERNAL"], sensitive: true, consent: "os-microphone", idempotent: false, description: "Capture microphone audio to an app-owned opaque handle for later server transcription."),
+        CapabilityMetadata(id: "voice.transcribe", version: 1, grant: "voice", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "queued", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: true, consent: "ai-provider", idempotent: false, description: "Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.")
+    ]
+
+    private static let registryMetadataById: [String: CapabilityMetadata] = Dictionary(
+        uniqueKeysWithValues: registryMetadata.map { ($0.id, $0) }
+    )
+
     /// Canonical method id -> grant table mirroring `protocol/capabilities/catalog.json` (checked by
     /// `CapabilityBrokerStorageTests.testRegistryGrantParity`).
-    static let registryGrants: [String: String?] = [
-        "ai.chat": "ai.chat",
-        "ai.models": "ai.chat",
-        "apps.listInstalled": "launcher",
-        "backend.request": "backend",
-        "capabilities.describe": nil,
-        "capabilities.status": nil,
-        "config.get": nil,
-        "connections.list": "connections",
-        "connections.request": "connections",
-        "db.collections": "storage.db",
-        "db.createCollection": "storage.db",
-        "db.delete": "storage.db",
-        "db.insert": "storage.db",
-        "db.query": "storage.db",
-        "db.transaction": "storage.db",
-        "db.update": "storage.db",
-        "device.capabilities": nil,
-        "device.info": nil,
-        "files.list": "storage.files",
-        "files.read": "storage.files",
-        "files.remove": "storage.files",
-        "files.write": "storage.files",
-        "haptics.play": nil,
-        "jobs.cancel": "jobs.submit",
-        "jobs.get": "jobs.submit",
-        "jobs.list": "jobs.submit",
-        "jobs.submit": "jobs.submit",
-        "log.debug": nil,
-        "log.error": nil,
-        "log.info": nil,
-        "log.warn": nil,
-        "navigation.openApp": "launcher",
-        "navigation.pop": nil,
-        "navigation.push": nil,
-        "navigation.replace": nil,
-        "notifications.permission": "notifications",
-        "notifications.request": "notifications",
-        "outbox.cancel": "outbox",
-        "outbox.enqueue": "outbox",
-        "outbox.retry": "outbox",
-        "outbox.status": "outbox",
-        "permissions.request": nil,
-        "permissions.status": nil,
-        "storage.delete": "storage.local",
-        "storage.get": "storage.local",
-        "storage.keys": "storage.local",
-        "storage.set": "storage.local",
-        "storage.transaction": "storage.local",
-        "ui.alert": nil,
-        "ui.toast": nil,
-        "voice.dictate": "voice",
-        "voice.record": "voice",
-        "voice.transcribe": "voice"
-    ]
+    static let registryGrants: [String: String?] = Dictionary(
+        uniqueKeysWithValues: registryMetadata.map { ($0.id, $0.grant) }
+    )
 
     private func effectiveGrants(for context: AppContext) -> Set<String> {
         liveGrants[context.appId] ?? context.grantedCapabilities
@@ -655,6 +721,461 @@ public actor CapabilityBroker {
         }
     }
 
+    private func handleCapabilities(
+        _ request: BridgeRequest,
+        context: AppContext,
+        grants: Set<String>
+    ) -> BridgeResponse {
+        let allowedKeys: Set<String> = ["method"]
+        guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+            return invalidArg(request.requestId, "Unexpected argument in \(request.method)")
+        }
+        guard let method = request.args["method"]?.stringValue,
+              !method.isEmpty,
+              method.count <= 64 else {
+            return invalidArg(request.requestId, "Missing or invalid method argument")
+        }
+
+        switch request.method {
+        case "capabilities.describe":
+            guard matchesFullRegex(method, pattern: "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$") else {
+                return invalidArg(request.requestId, "Invalid method or namespace pattern: \(method)")
+            }
+            let matched: [CapabilityMetadata]
+            if method.contains(".") {
+                matched = Self.registryMetadataById[method].map { [$0] } ?? []
+            } else {
+                let prefix = "\(method)."
+                matched = Self.registryMetadata.filter { $0.id.hasPrefix(prefix) }
+            }
+            guard !matched.isEmpty else {
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(
+                        code: .NOT_FOUND,
+                        message: "Unknown capability method or namespace: \(method)"
+                    )
+                )
+            }
+            return .success(
+                requestId: request.requestId,
+                result: .object(["methods": .array(matched.map(\.jsonValue))])
+            )
+
+        case "capabilities.status":
+            guard matchesFullRegex(method, pattern: "^[a-z][a-zA-Z]*\\.[a-z][a-zA-Z]*$") else {
+                return invalidArg(request.requestId, "Invalid capability method id: \(method)")
+            }
+            guard let meta = Self.registryMetadataById[method] else {
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(code: .NOT_FOUND, message: "Unknown capability method: \(method)")
+                )
+            }
+            let supported = Self.implementedMethods.contains(method)
+            let granted = meta.grant.map { grants.contains(method) || grants.contains($0) } ?? true
+            let configured: Bool
+            if !supported {
+                configured = false
+            } else if method == "outbox.enqueue" {
+                let resolvedServerId = context.serverId ?? currentPairing?.serverId
+                configured = !(resolvedServerId ?? "").isEmpty && resolvedServerId != "local-server"
+            } else {
+                configured = true
+            }
+            let online = true
+            let offlineOk = meta.location == "device" || online
+            let available = supported && configured && granted && offlineOk
+
+            let reason: String?
+            if !supported {
+                reason = "not_supported"
+            } else if !granted {
+                reason = "not_granted"
+            } else if !configured {
+                reason = "not_configured"
+            } else if !offlineOk {
+                reason = "offline"
+            } else {
+                reason = nil
+            }
+
+            var result: [String: JSONValue] = [
+                "supported": .bool(supported),
+                "configured": .bool(configured),
+                "granted": .bool(granted),
+                "online": .bool(online),
+                "available": .bool(available)
+            ]
+            if let reason {
+                result["reason"] = .string(reason)
+            }
+            return .success(requestId: request.requestId, result: .object(result))
+
+        default:
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(code: .UNAVAILABLE, message: "Unknown capabilities method")
+            )
+        }
+    }
+
+    private func handleDB(_ request: BridgeRequest, context: AppContext) -> BridgeResponse {
+        guard isSafeAppId(context.appId) else {
+            return invalidArg(request.requestId, "Invalid appId for db")
+        }
+
+        do {
+            try rejectSymbolicStoragePath(appId: context.appId)
+            let db = try openDatabase(for: context.appId)
+            let collections = AppCollections(storageDB: db)
+
+            switch request.method {
+            case "db.collections":
+                guard request.args.isEmpty else {
+                    return invalidArg(request.requestId, "db.collections takes no arguments")
+                }
+                let items = try collections.collections()
+                let encoded: [JSONValue] = items.map { info in
+                    .object([
+                        "name": .string(info.name),
+                        "primaryKey": .string(info.primaryKey),
+                        "fields": .array(info.fields.map { field in
+                            .object([
+                                "name": .string(field.name),
+                                "type": .string(field.type.rawValue),
+                                "indexed": .bool(field.indexed),
+                                "required": .bool(field.required)
+                            ])
+                        }),
+                        "recordCount": .number(Double(info.recordCount))
+                    ])
+                }
+                return .success(requestId: request.requestId, result: .array(encoded))
+
+            case "db.createCollection":
+                let allowedKeys: Set<String> = ["name", "fields", "primaryKey"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.createCollection")
+                }
+                guard let name = request.args["name"]?.stringValue,
+                      let rawFields = request.args["fields"]?.objectValue else {
+                    return invalidArg(request.requestId, "name and fields object are required")
+                }
+                let primaryKey: String
+                if let rawPK = request.args["primaryKey"] {
+                    guard let pkStr = rawPK.stringValue else {
+                        return invalidArg(request.requestId, "primaryKey must be a string")
+                    }
+                    primaryKey = pkStr
+                } else {
+                    primaryKey = "id"
+                }
+                let fields = try parseCollectionFields(rawFields)
+                let res = try collections.createCollection(name: name, fields: fields, primaryKey: primaryKey)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "name": .string(res.name),
+                        "created": .bool(res.created),
+                        "version": .number(Double(res.version))
+                    ])
+                )
+
+            case "db.query":
+                let allowedKeys: Set<String> = ["collection", "where", "orderBy", "limit", "cursor"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.query")
+                }
+                guard let collection = request.args["collection"]?.stringValue else {
+                    return invalidArg(request.requestId, "collection is required")
+                }
+                let whereClauses = try parseWhereClauses(request.args["where"])
+                let orderBy = try parseOrderByClauses(request.args["orderBy"])
+                let limit: Int
+                if let rawLimit = request.args["limit"] {
+                    guard let intLimit = rawLimit.intValue,
+                          (1...AppCollections.maxQueryLimit).contains(intLimit) else {
+                        return invalidArg(
+                            request.requestId,
+                            "limit must be an integer in 1..\(AppCollections.maxQueryLimit)"
+                        )
+                    }
+                    limit = intLimit
+                } else {
+                    limit = AppCollections.maxQueryLimit
+                }
+                let offset = try parseQueryCursor(request.args["cursor"])
+                let res = try collections.query(
+                    collection: collection,
+                    whereClauses: whereClauses,
+                    orderBy: orderBy,
+                    limit: limit,
+                    offset: offset
+                )
+                var resultObj: [String: JSONValue] = [
+                    "records": .array(res.records.map { .object($0) }),
+                    "truncated": .bool(res.truncated)
+                ]
+                if let nextCursor = res.nextCursor {
+                    resultObj["nextCursor"] = .string(nextCursor)
+                }
+                return .success(requestId: request.requestId, result: .object(resultObj))
+
+            case "db.insert":
+                let allowedKeys: Set<String> = ["collection", "record"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.insert")
+                }
+                guard let collection = request.args["collection"]?.stringValue,
+                      let record = request.args["record"]?.objectValue else {
+                    return invalidArg(request.requestId, "collection and record object are required")
+                }
+                let res = try collections.insert(collection: collection, record: record)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(res.id),
+                        "created": .bool(res.created)
+                    ])
+                )
+
+            case "db.update":
+                let allowedKeys: Set<String> = ["collection", "id", "patch"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.update")
+                }
+                guard let collection = request.args["collection"]?.stringValue,
+                      let id = request.args["id"]?.stringValue,
+                      let patch = request.args["patch"]?.objectValue else {
+                    return invalidArg(request.requestId, "collection, id, and patch object are required")
+                }
+                let res = try collections.update(collection: collection, id: id, patch: patch)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(res.id),
+                        "updated": .bool(res.updated)
+                    ])
+                )
+
+            case "db.delete":
+                let allowedKeys: Set<String> = ["collection", "id"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.delete")
+                }
+                guard let collection = request.args["collection"]?.stringValue,
+                      let id = request.args["id"]?.stringValue else {
+                    return invalidArg(request.requestId, "collection and id are required")
+                }
+                let res = try collections.delete(collection: collection, id: id)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "id": .string(res.id),
+                        "deleted": .bool(res.deleted)
+                    ])
+                )
+
+            case "db.transaction":
+                let allowedKeys: Set<String> = ["ops"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in db.transaction")
+                }
+                let ops = try parseTransactionOps(request.args["ops"])
+                let count = try collections.applyTransaction(ops: ops)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "applied": .bool(true),
+                        "count": .number(Double(count))
+                    ])
+                )
+
+            default:
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(code: .UNAVAILABLE, message: "Unknown db method")
+                )
+            }
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(code: .INTERNAL, message: "DB error: \(error.localizedDescription)")
+            )
+        }
+    }
+
+    private func parseCollectionFields(_ rawFields: [String: JSONValue]) throws -> [AppCollections.FieldDefinition] {
+        guard (1...AppCollections.maxFields).contains(rawFields.count) else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "fields must have 1..\(AppCollections.maxFields) entries")
+        }
+        let allowedDefKeys: Set<String> = ["type", "indexed", "required"]
+        var result: [AppCollections.FieldDefinition] = []
+        result.reserveCapacity(rawFields.count)
+        for (name, rawDef) in rawFields {
+            guard let def = rawDef.objectValue,
+                  Set(def.keys).isSubset(of: allowedDefKeys),
+                  let typeStr = def["type"]?.stringValue,
+                  let fieldType = AppCollections.FieldType(rawValue: typeStr) else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid definition for field '\(name)'")
+            }
+            let indexed: Bool
+            if let rawIndexed = def["indexed"] {
+                guard let val = rawIndexed.boolValue else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "Field '\(name)' indexed must be boolean")
+                }
+                indexed = val
+            } else {
+                indexed = false
+            }
+            let required: Bool
+            if let rawRequired = def["required"] {
+                guard let val = rawRequired.boolValue else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "Field '\(name)' required must be boolean")
+                }
+                required = val
+            } else {
+                required = false
+            }
+            result.append(AppCollections.FieldDefinition(
+                name: name,
+                type: fieldType,
+                indexed: indexed,
+                required: required
+            ))
+        }
+        return result
+    }
+
+    private func parseWhereClauses(_ raw: JSONValue?) throws -> [AppCollections.WhereClause] {
+        guard let raw else { return [] }
+        guard let items = raw.arrayValue,
+              (1...AppCollections.maxWhereClauses).contains(items.count) else {
+            throw SmushError(
+                code: .INVALID_ARGUMENT,
+                message: "where must be an array of 1..\(AppCollections.maxWhereClauses) clauses"
+            )
+        }
+        let allowedKeys: Set<String> = ["field", "op", "value"]
+        var clauses: [AppCollections.WhereClause] = []
+        clauses.reserveCapacity(items.count)
+        for item in items {
+            guard let obj = item.objectValue,
+                  Set(obj.keys).isSubset(of: allowedKeys),
+                  let field = obj["field"]?.stringValue,
+                  let op = obj["op"]?.stringValue,
+                  let value = obj["value"] else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid where clause")
+            }
+            clauses.append(AppCollections.WhereClause(field: field, op: op, value: value))
+        }
+        return clauses
+    }
+
+    private func parseOrderByClauses(_ raw: JSONValue?) throws -> [AppCollections.OrderByClause] {
+        guard let raw else { return [] }
+        guard let items = raw.arrayValue,
+              (1...AppCollections.maxOrderByClauses).contains(items.count) else {
+            throw SmushError(
+                code: .INVALID_ARGUMENT,
+                message: "orderBy must be an array of 1..\(AppCollections.maxOrderByClauses) items"
+            )
+        }
+        let allowedKeys: Set<String> = ["field", "dir"]
+        var clauses: [AppCollections.OrderByClause] = []
+        clauses.reserveCapacity(items.count)
+        for item in items {
+            guard let obj = item.objectValue,
+                  Set(obj.keys).isSubset(of: allowedKeys),
+                  let field = obj["field"]?.stringValue else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid orderBy item")
+            }
+            let descending: Bool
+            if let rawDir = obj["dir"] {
+                guard let dir = rawDir.stringValue, dir == "asc" || dir == "desc" else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "orderBy dir must be 'asc' or 'desc'")
+                }
+                descending = (dir == "desc")
+            } else {
+                descending = false
+            }
+            clauses.append(AppCollections.OrderByClause(field: field, descending: descending))
+        }
+        return clauses
+    }
+
+    private func parseQueryCursor(_ raw: JSONValue?) throws -> Int {
+        guard let raw else { return 0 }
+        guard let cursor = raw.stringValue,
+              cursor.count <= 256,
+              !cursor.isEmpty,
+              cursor.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let offset = Int(cursor),
+              offset >= 0 else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid query cursor")
+        }
+        return offset
+    }
+
+    private func parseTransactionOps(_ raw: JSONValue?) throws -> [AppCollections.TransactionOp] {
+        guard let rawOps = raw?.arrayValue,
+              (1...AppCollections.maxTransactionOps).contains(rawOps.count) else {
+            throw SmushError(
+                code: .INVALID_ARGUMENT,
+                message: "ops must be an array of 1..\(AppCollections.maxTransactionOps) operations"
+            )
+        }
+        var ops: [AppCollections.TransactionOp] = []
+        ops.reserveCapacity(rawOps.count)
+        for item in rawOps {
+            guard let obj = item.objectValue,
+                  let opKind = obj["op"]?.stringValue,
+                  let collection = obj["collection"]?.stringValue else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid operation in db.transaction")
+            }
+            switch opKind {
+            case "insert":
+                let allowedKeys: Set<String> = ["op", "collection", "record"]
+                guard Set(obj.keys).isSubset(of: allowedKeys),
+                      let record = obj["record"]?.objectValue else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid insert operation in db.transaction")
+                }
+                ops.append(.insert(collection: collection, record: record))
+            case "update":
+                let allowedKeys: Set<String> = ["op", "collection", "id", "patch"]
+                guard Set(obj.keys).isSubset(of: allowedKeys),
+                      let id = obj["id"]?.stringValue,
+                      let patch = obj["patch"]?.objectValue else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid update operation in db.transaction")
+                }
+                ops.append(.update(collection: collection, id: id, patch: patch))
+            case "delete":
+                let allowedKeys: Set<String> = ["op", "collection", "id"]
+                guard Set(obj.keys).isSubset(of: allowedKeys),
+                      let id = obj["id"]?.stringValue else {
+                    throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid delete operation in db.transaction")
+                }
+                ops.append(.delete(collection: collection, id: id))
+            default:
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Unsupported db.transaction op: \(opKind)")
+            }
+        }
+        return ops
+    }
+
+    private func matchesFullRegex(_ value: String, pattern: String) -> Bool {
+        guard !value.contains("\n"), !value.contains("\r"), !value.contains("\0") else {
+            return false
+        }
+        guard let range = value.range(of: pattern, options: .regularExpression) else {
+            return false
+        }
+        return range == value.startIndex..<value.endIndex
+    }
+
     private func resolveOutbox() throws -> Outbox {
         if let existing = outboxInstance {
             return existing
@@ -812,6 +1333,22 @@ public actor CapabilityBroker {
                 requestId: request.requestId,
                 error: SmushError(code: .INTERNAL, message: "Outbox error: \(error.localizedDescription)")
             )
+        }
+    }
+
+    func armDiskFullForTesting(appId: String) throws -> Int {
+        guard isSafeAppId(appId) else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
+        }
+        let db = try openDatabase(for: appId)
+        let pageCount = try db.currentPageCountForTesting()
+        return try db.setMaxPageCountForTesting(pageCount)
+    }
+
+    func restoreDiskFullForTesting(appId: String) throws {
+        guard isSafeAppId(appId) else { return }
+        if let db = databases[appId] {
+            _ = try db.setMaxPageCountForTesting(nil)
         }
     }
 

@@ -66,7 +66,69 @@ final class AppStorageDB {
             size_bytes INTEGER NOT NULL,
             updated_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS smush_collections (
+            name TEXT PRIMARY KEY NOT NULL,
+            definition_hash TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            fields_json TEXT NOT NULL,
+            primary_key TEXT NOT NULL
+        );
         """)
+    }
+
+    var storageBudgetBytes: Int { maxStorageBytes }
+
+    func withSQLiteHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
+        return try body(db)
+    }
+
+    func totalUsedBytesIncludingExternal() throws -> Int {
+        try totalStoredBytes() + externalUsedBytes()
+    }
+
+    func inTransaction<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let result = try body(db)
+            try exec("COMMIT;")
+            return result
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    @discardableResult
+    func setMaxPageCountForTesting(_ pageCount: Int?) throws -> Int {
+        guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
+        let target = pageCount ?? 1_000_000_000
+        try exec("PRAGMA max_page_count = \(target);")
+        let sql = "PRAGMA max_page_count;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw sqliteError(db)
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw sqliteError(db)
+        }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    func currentPageCountForTesting() throws -> Int {
+        guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
+        let sql = "PRAGMA page_count;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw sqliteError(db)
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw sqliteError(db)
+        }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     func get(key: String) throws -> JSONValue? {
@@ -211,6 +273,10 @@ final class AppStorageDB {
     }
 
     func totalStoredBytes() throws -> Int {
+        try kvStoredBytes() + collectionsStoredBytes()
+    }
+
+    func kvStoredBytes() throws -> Int {
         guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
         let sql = "SELECT COALESCE(SUM(size_bytes), 0) FROM kv;"
         var stmt: OpaquePointer?
@@ -222,6 +288,64 @@ final class AppStorageDB {
             throw sqliteError(db)
         }
         return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    func collectionsStoredBytes() throws -> Int {
+        guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
+        let listSql = "SELECT name FROM smush_collections;"
+        var listStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, listSql, -1, &listStmt, nil) == SQLITE_OK, let listStmt else {
+            throw sqliteError(db)
+        }
+        var names: [String] = []
+        while true {
+            let step = sqlite3_step(listStmt)
+            if step == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(listStmt, 0) {
+                    names.append(String(cString: cStr))
+                }
+            } else if step == SQLITE_DONE {
+                break
+            } else {
+                let err = sqliteError(db, stepCode: step)
+                sqlite3_finalize(listStmt)
+                throw err
+            }
+        }
+        sqlite3_finalize(listStmt)
+
+        var total = 0
+        for name in names {
+            guard Self.isValidSQLIdentifier(name) else {
+                throw SmushError(code: .INTERNAL, message: "Invalid stored collection identifier: \(name)")
+            }
+            let sumSql = "SELECT COALESCE(SUM(_size_bytes), 0) FROM c_\(name);"
+            var sumStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sumSql, -1, &sumStmt, nil) == SQLITE_OK, let sumStmt else {
+                throw sqliteError(db)
+            }
+            let step = sqlite3_step(sumStmt)
+            if step == SQLITE_ROW {
+                total += Int(sqlite3_column_int64(sumStmt, 0))
+                sqlite3_finalize(sumStmt)
+            } else {
+                let err = sqliteError(db, stepCode: step)
+                sqlite3_finalize(sumStmt)
+                throw err
+            }
+        }
+        return total
+    }
+
+    static func isValidSQLIdentifier(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 64,
+              !name.contains("\n"), !name.contains("\r"), !name.contains("\0") else {
+            return false
+        }
+        guard let range = name.range(of: "^[a-z][A-Za-z0-9_]{0,63}$", options: .regularExpression) else {
+            return false
+        }
+        return range == name.startIndex..<name.endIndex
     }
 
     private func encodeValue(_ value: JSONValue) throws -> String {
@@ -268,8 +392,9 @@ final class AppStorageDB {
         sqlite3_bind_int64(stmt, 3, Int64(newBytes))
         sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
 
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw sqliteError(db)
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_DONE else {
+            throw sqliteError(db, stepCode: step)
         }
         return newBytes
     }
@@ -284,8 +409,9 @@ final class AppStorageDB {
         defer { sqlite3_finalize(stmt) }
 
         bindText(stmt, index: 1, value: key)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw sqliteError(db)
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_DONE else {
+            throw sqliteError(db, stepCode: step)
         }
         return sqlite3_changes(db) > 0
     }
@@ -306,30 +432,42 @@ final class AppStorageDB {
         return 0
     }
 
-    private func exec(_ sql: String) throws {
+    func exec(_ sql: String) throws {
         guard let db else { throw SmushError(code: .INTERNAL, message: "Database closed") }
         var errMsg: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
         if rc != SQLITE_OK {
             let msg = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
             sqlite3_free(errMsg)
+            let baseCode = rc & 0xFF
+            if baseCode == SQLITE_FULL || baseCode == SQLITE_IOERR {
+                throw SmushError(code: .QUOTA, message: "SQLite storage full or I/O error: \(msg)")
+            }
             throw SmushError(code: .INTERNAL, message: msg)
         }
     }
 
-    private func bindText(_ stmt: OpaquePointer, index: Int32, value: String) {
+    func bindText(_ stmt: OpaquePointer, index: Int32, value: String) {
         let utf8Count = Int32(value.utf8.count)
         _ = value.withCString { cStr in
             sqlite3_bind_text(stmt, index, cStr, utf8Count, sqliteTransient)
         }
     }
 
-    private func sqliteError(_ db: OpaquePointer) -> SmushError {
+    func sqliteError(_ db: OpaquePointer, stepCode: Int32? = nil, mapConstraintToConflict: Bool = false) -> SmushError {
+        let rc = stepCode ?? sqlite3_errcode(db)
+        let baseCode = rc & 0xFF
         let msg = String(cString: sqlite3_errmsg(db))
+        if baseCode == SQLITE_FULL || baseCode == SQLITE_IOERR {
+            return SmushError(code: .QUOTA, message: "SQLite storage full or I/O error: \(msg)")
+        }
+        if mapConstraintToConflict && baseCode == SQLITE_CONSTRAINT {
+            return SmushError(code: .CONFLICT, message: "SQLite constraint conflict: \(msg)")
+        }
         return SmushError(code: .INTERNAL, message: "SQLite error: \(msg)")
     }
 
-    private static func prefixUpperBound(_ prefix: String) -> String? {
+    static func prefixUpperBound(_ prefix: String) -> String? {
         var bytes = Array(prefix.utf8)
         guard let last = bytes.last, last < 0xFF else { return nil }
         bytes[bytes.count - 1] = last + 1
