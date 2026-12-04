@@ -79,6 +79,34 @@ function Login({ onLogin }: { onLogin: () => Promise<void> }) {
   );
 }
 
+// SidebarNav marks the item that owns the current route. Previews belong to an app, so /preview/<id>
+// highlights Apps; unknown routes highlight nothing. Exactly one item carries aria-current="page".
+export function activeNavPath(route: string): string | undefined {
+  const owned = route.startsWith('/preview/') ? '/apps' : route;
+  if (owned === '/') return '/';
+  return navigation
+    .map(([, path]) => path)
+    .find((path) => path !== '/' && (owned === path || owned.startsWith(`${path}/`)));
+}
+
+export function SidebarNav({ route }: { route: string }) {
+  const active = activeNavPath(route);
+  return (
+    <nav aria-label="Main navigation">
+      {navigation.map(([label, path]) => (
+        <a
+          key={path}
+          href={`#${path}`}
+          className={active === path ? 'active' : undefined}
+          aria-current={active === path ? 'page' : undefined}
+        >
+          {label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
 export function App() {
   const [session, setSession] = useState<Session | null>();
   const [error, setError] = useState<unknown>();
@@ -186,17 +214,7 @@ export function App() {
           <div className="brand">smush</div>
           <div className="tagline">keeping software soft</div>
         </div>
-        <nav aria-label="Main navigation">
-          {navigation.map(([label, path]) => {
-            const active =
-              path === '/' ? route === '/' : route === path || route.startsWith(`${path}/`);
-            return (
-              <a key={path} href={`#${path}`} className={active ? 'active' : undefined}>
-                {label}
-              </a>
-            );
-          })}
-        </nav>
+        <SidebarNav route={route} />
         <div className="sidebar-footer">
           <span>{session.username}</span>
           <Button onClick={() => void logout()}>Log out</Button>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
+import { Button } from '../components';
 import { buildPreviewUrl, createPreview, type DebugCommand, type PreviewController, type PreviewManifest, type PreviewProfile, type SimSettings } from '../../../packages/preview/src/embed';
 
 type Command = { id: string; command: string; args?: Record<string, unknown> };
@@ -79,8 +80,13 @@ export function Preview({ id }: { id: string }) {
     <section>
       <h1>Preview</h1>
       {error && <p role="alert">{error}</p>}
-      <label>Device <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select></label>{' '}
-      <button onClick={() => controller.current?.reset()}>Reset</button>
+      <div className="toolbar preview-controls">
+        <label>
+          <span>Device</span>
+          <select value={profile} onChange={e => setProfile(e.target.value as PreviewProfile)}><option value="watch">Watch</option><option value="iphone">iPhone</option><option value="android">Android</option></select>
+        </label>
+        <Button onClick={() => controller.current?.reset()}>Reset</Button>
+      </div>
       <div style={{ margin: '1rem 0', width: SIZES[profile].width, height: SIZES[profile].height, boxSizing: 'content-box', border: '12px solid #222', borderRadius: 28, overflow: 'hidden' }}>
         {origin && <iframe ref={frame} title="App preview" sandbox="allow-scripts" src={buildPreviewUrl(origin)} style={{ width: '100%', height: '100%', border: 0 }} />}
       </div>

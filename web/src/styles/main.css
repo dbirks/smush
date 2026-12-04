@@ -857,3 +857,29 @@ a:focus-visible {
     padding: 16px;
   }
 }
+
+/* SDK matrix: an accepted gap is a dash that shows its reason on hover/focus. */
+td.gap {
+  color: var(--text-2);
+}
+
+.gap-mark {
+  cursor: help;
+}
+
+.gap-legend {
+  margin-top: 12px;
+  font-size: 12px;
+}
+
+/* Preview device row: content-width select, secondary button, one row. */
+.toolbar.preview-controls > label {
+  min-width: 0;
+  flex-direction: row;
+  align-items: center;
+}
+
+.toolbar.preview-controls select {
+  width: auto;
+  max-width: 240px;
+}
