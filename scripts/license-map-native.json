@@ -211,7 +211,7 @@
       "spdx": "MIT",
       "name": "XcodeGen",
       "licenseText": "https://raw.githubusercontent.com/yonaskolb/XcodeGen/master/LICENSE.md",
-      "source": "release URL pinned in .github/workflows/apple-simulator.yml",
+      "source": "release URL pinned in .github/actions/apple-setup/action.yml",
       "versionPolicy": "parsed",
       "purpose": "build-time xcodeproj generator (ADR-0005); not redistributed"
     }

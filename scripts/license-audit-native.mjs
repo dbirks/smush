@@ -173,7 +173,7 @@ export function parseToolchains({ androidFiles = [], projectYml = '', wrapperPro
   const swift = (projectYml || '').match(/SWIFT_VERSION:\s*"?([\d.]+)"?/);
   add('swift-language-mode', swift ? swift[1] : '', 'clients/apple/project.yml');
   const xg = (workflowYml || '').match(/XcodeGen\/releases\/download\/([^/]+)\//);
-  add('xcodegen', xg ? xg[1] : '', '.github/workflows/apple-simulator.yml');
+  add('xcodegen', xg ? xg[1] : '', '.github/actions/apple-setup/action.yml');
   return dedupe(found);
 }
 
@@ -381,7 +381,8 @@ export function collectApple(repo, map) {
   }
   const toolchains = parseToolchains({
     projectYml: readIf(path.join(dir, 'project.yml')),
-    workflowYml: readIf(path.join(repo, '.github', 'workflows', 'apple-simulator.yml')),
+    workflowYml: readIf(path.join(repo, '.github', 'workflows', 'apple-simulator.yml'))
+      + '\n' + readIf(path.join(repo, '.github', 'actions', 'apple-setup', 'action.yml')),
   });
   return { entries: mergeEntries(entries), problems, toolchains };
 }

@@ -270,12 +270,18 @@ test('the engine emits its secondary Unicode-3.0 notice from scripts/notices', (
   const dir = engineTree('extranotice');
   fs.mkdirSync(path.join(dir, 'scripts/notices'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'scripts/notices/unicode-3.0.txt'), want);
+  // The self-built server engine (ADR-0033) also carries the binding, wasi-libc and
+  // compiler-rt notices; copy them so only the Unicode wiring is under test here.
+  for (const f of ['third_party/fastschema-qjs/LICENSE', 'third_party/qjs-wasm/LICENSE.wasi-libc', 'third_party/qjs-wasm/LICENSE.compiler-rt']) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.copyFileSync(path.join(repo, f), path.join(dir, f));
+  }
   const problems = [];
   const entry = collectEngine(dir, problems, false);
   assert.deepEqual(problems, []);
-  assert.equal(entry.extraNotices.length, 1);
-  assert.equal(entry.extraNotices[0].license, 'Unicode-3.0');
-  assert.equal(entry.extraNotices[0].text, want);
+  const uni = entry.extraNotices.filter((n) => n.license === 'Unicode-3.0');
+  assert.equal(uni.length, 1);
+  assert.equal(uni[0].text, want);
   const rep = { all: [entry], go: [], js: [], native: [], engine: entry, violations: [] };
   const md = markdown(rep);
   assert.match(md, /\| Unicode-3\.0 \|/);
@@ -380,7 +386,7 @@ test('audit against this repository is clean and covers the native surfaces', ()
   assert.equal(engine.length, 1);
   assert.equal(engine[0].license, 'MIT');
   assert.equal(engine[0].licenseVerified, true, 'engine MIT text must be verified in the fetched source');
-  assert.equal(engine[0].extraNotices.length, 1, 'engine must declare its Unicode-3.0 secondary notice');
+  assert.equal(engine[0].extraNotices.filter((n) => n.license === 'Unicode-3.0').length, 1, 'engine must declare its Unicode-3.0 secondary notice');
 
   // The shipped markdown and NOTICE must carry the native rows too.
   const md = fs.readFileSync(path.join(repo, 'docs/THIRD-PARTY.md'), 'utf8');

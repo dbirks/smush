@@ -358,7 +358,7 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 | Android NDK | 30.0.16248370 | NOASSERTION (recorded) | clients/android/quickjs/build.gradle.kts |
 | CMake | 4.1.2 | BSD-3-Clause (recorded) | clients/android/quickjs/build.gradle.kts |
 | Swift toolchain (SWIFT_VERSION) | 6.0 | Apache-2.0 WITH LLVM-exception (recorded) | clients/apple/project.yml |
-| XcodeGen | 2.49.0 | MIT (recorded) | .github/workflows/apple-simulator.yml |
+| XcodeGen | 2.49.0 | MIT (recorded) | .github/actions/apple-setup/action.yml |
 
 ## Embedded native/browser engine
 
