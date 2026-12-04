@@ -101,6 +101,63 @@ private final class BootResumeBox: @unchecked Sendable {
     }
 }
 
+protocol ReleaseCacheIO: Sendable {
+    func read(from url: URL) throws -> Data
+    func write(_ data: Data, to url: URL) throws
+    func moveItem(at srcURL: URL, to dstURL: URL) throws
+    func removeItem(at url: URL) throws
+    func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool) throws
+    func fileExists(atPath path: String) -> Bool
+    func contentsOfDirectory(atPath path: String) throws -> [String]
+    func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions
+    ) throws -> [URL]
+}
+
+private struct FileManagerReleaseCacheIO: ReleaseCacheIO {
+    func read(from url: URL) throws -> Data {
+        try Data(contentsOf: url)
+    }
+
+    func write(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
+    }
+
+    func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        try FileManager.default.moveItem(at: srcURL, to: dstURL)
+    }
+
+    func removeItem(at url: URL) throws {
+        try FileManager.default.removeItem(at: url)
+    }
+
+    func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: createIntermediates)
+    }
+
+    func fileExists(atPath path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path)
+    }
+
+    func contentsOfDirectory(atPath path: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: path)
+    }
+
+    func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions
+    ) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: mask
+        )
+    }
+}
+
 public actor ReleaseCache {
     public static let defaultBootTimeout: Duration = .seconds(2)
 
@@ -242,9 +299,14 @@ public actor ReleaseCache {
     }
 
     private let baseDirectory: URL
+    private let io: any ReleaseCacheIO
     private var cachedTrustedKeys: [String: Curve25519.Signing.PublicKey] = [:]
 
     public init(baseDirectory: URL? = nil) {
+        self.init(baseDirectory: baseDirectory, io: FileManagerReleaseCacheIO())
+    }
+
+    init(baseDirectory: URL? = nil, io: any ReleaseCacheIO) {
         if let baseDirectory {
             self.baseDirectory = baseDirectory
         } else {
@@ -252,6 +314,7 @@ public actor ReleaseCache {
                 ?? FileManager.default.temporaryDirectory
             self.baseDirectory = support.appendingPathComponent("Smush/releases", isDirectory: true)
         }
+        self.io = io
     }
 
     public static func releaseFingerprint(for signedRelease: SignedRelease) -> String {
@@ -279,7 +342,7 @@ public actor ReleaseCache {
               config.aliases.values.allSatisfy({ $0.count <= 256 }),
               config.values.values.allSatisfy({ (try? JSONEncoder().encode($0).count).map { $0 <= 262144 } ?? false }) else { return }
         let url = appDir.appendingPathComponent("generations/\(generation)/manifest.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? io.read(from: url),
               let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: data),
               let schema = manifest.configSchema,
               Self.configValue(.object(config.values), matches: schema) else { return }
@@ -322,7 +385,7 @@ public actor ReleaseCache {
 
     public func setGrants(_ capabilities: [String], for appId: String) throws {
         let appDir = try validatedAppDirectory(appId)
-        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
         try saveGrants(capabilities, in: appDir)
     }
 
@@ -333,17 +396,17 @@ public actor ReleaseCache {
 
     public func setGrantPolicy(_ policy: [JSONValue], appId: String, appUuid: String, deviceId: String, now: Date) throws {
         let appDir = try validatedAppDirectory(appId)
-        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
         let capabilities = SyncService.parseGrants(from: policy, appId: appId, appUuid: appUuid, deviceId: deviceId, now: now)
         let value = AppGrantsState(grantedCapabilities: capabilities, policy: policy, appUuid: appUuid, deviceId: deviceId)
-        try JSONEncoder().encode(value).write(to: appDir.appendingPathComponent("grants.json"), options: .atomic)
+        try io.write(JSONEncoder().encode(value), to: appDir.appendingPathComponent("grants.json"))
     }
 
     public func policyGrants(for appId: String, deviceId: String, now: Date) throws -> Set<String>? {
         let appDir = try validatedAppDirectory(appId)
         let url = appDir.appendingPathComponent("grants.json")
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let state = try JSONDecoder().decode(AppGrantsState.self, from: Data(contentsOf: url))
+        guard io.fileExists(atPath: url.path) else { return nil }
+        let state = try JSONDecoder().decode(AppGrantsState.self, from: io.read(from: url))
         guard let policy = state.policy else { return nil }
         guard state.deviceId == deviceId else { return [] }
         return Set(SyncService.parseGrants(from: policy, appId: appId, appUuid: state.appUuid ?? "", deviceId: deviceId, now: now))
@@ -352,7 +415,7 @@ public actor ReleaseCache {
     public func listQuarantinedGenerations(for appId: String) throws -> [String] {
         let appDir = try validatedAppDirectory(appId)
         let quarantineDir = appDir.appendingPathComponent("quarantine", isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(
+        guard let entries = try? io.contentsOfDirectory(
             at: quarantineDir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
@@ -364,7 +427,7 @@ public actor ReleaseCache {
 
     public func listCachedApps() -> [String] {
         let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(
+        guard let entries = try? io.contentsOfDirectory(
             at: appsRoot,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
@@ -385,7 +448,7 @@ public actor ReleaseCache {
                     .appendingPathComponent("generations", isDirectory: true)
                     .appendingPathComponent("\(gen)", isDirectory: true)
                     .appendingPathComponent("manifest.json")
-                guard let data = try? Data(contentsOf: manifestURL),
+                guard let data = try? io.read(from: manifestURL),
                       let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: data) else {
                     return nil
                 }
@@ -418,16 +481,16 @@ public actor ReleaseCache {
 
     public func wipeApp(appId: String) throws {
         let appDir = try validatedAppDirectory(appId)
-        if FileManager.default.fileExists(atPath: appDir.path) {
-            try FileManager.default.removeItem(at: appDir)
+        if io.fileExists(atPath: appDir.path) {
+            try io.removeItem(at: appDir)
         }
     }
 
     public func wipeAll() throws {
         cachedTrustedKeys.removeAll()
         let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
-        if FileManager.default.fileExists(atPath: appsRoot.path) {
-            try FileManager.default.removeItem(at: appsRoot)
+        if io.fileExists(atPath: appsRoot.path) {
+            try io.removeItem(at: appsRoot)
         }
     }
 
@@ -457,7 +520,7 @@ public actor ReleaseCache {
         )
 
         let appDir = try validatedAppDirectory(manifest.appId)
-        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
 
         var state = try loadState(in: appDir)
         let currentReleaseHash = Self.releaseFingerprint(for: signedRelease)
@@ -491,16 +554,25 @@ public actor ReleaseCache {
         let stageDir = appDir
             .appendingPathComponent("staging", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: stageDir, withIntermediateDirectories: true)
+
+        let backupDir = appDir
+            .appendingPathComponent("staging", isDirectory: true)
+            .appendingPathComponent("\(UUID().uuidString)-backup", isDirectory: true)
 
         defer {
-            try? FileManager.default.removeItem(at: stageDir)
+            if io.fileExists(atPath: stageDir.path) {
+                try? io.removeItem(at: stageDir)
+            }
+            if io.fileExists(atPath: backupDir.path) {
+                try? io.removeItem(at: backupDir)
+            }
         }
 
         let signedData = try JSONEncoder().encode(signedRelease)
-        try signedData.write(to: stageDir.appendingPathComponent("signed-release.json"), options: .atomic)
-        try Data(signedRelease.manifest.utf8).write(to: stageDir.appendingPathComponent("manifest.json"), options: .atomic)
-        try entryData.write(to: stageDir.appendingPathComponent("entry.js"), options: .atomic)
+        try io.write(signedData, to: stageDir.appendingPathComponent("signed-release.json"))
+        try io.write(Data(signedRelease.manifest.utf8), to: stageDir.appendingPathComponent("manifest.json"))
+        try io.write(entryData, to: stageDir.appendingPathComponent("entry.js"))
 
         let assetsRoot = stageDir.appendingPathComponent("assets", isDirectory: true)
         for asset in manifest.assets {
@@ -516,17 +588,28 @@ public actor ReleaseCache {
                 expectedBytes: asset.bytes
             )
             let dest = assetsRoot.appendingPathComponent(asset.path, isDirectory: false)
-            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try assetData.write(to: dest, options: .atomic)
+            try io.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try io.write(assetData, to: dest)
         }
 
         let generationsDir = appDir.appendingPathComponent("generations", isDirectory: true)
-        try FileManager.default.createDirectory(at: generationsDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: generationsDir, withIntermediateDirectories: true)
         let targetDir = generationsDir.appendingPathComponent("\(manifest.generation)", isDirectory: true)
-        if FileManager.default.fileExists(atPath: targetDir.path) {
-            try FileManager.default.removeItem(at: targetDir)
+        // Move any existing generation aside rather than deleting it upfront so a failed move
+        // into generations/<gen> restores the previous verified copy on disk.
+        var movedExistingToBackup = false
+        if io.fileExists(atPath: targetDir.path) {
+            try io.moveItem(at: targetDir, to: backupDir)
+            movedExistingToBackup = true
         }
-        try FileManager.default.moveItem(at: stageDir, to: targetDir)
+        do {
+            try io.moveItem(at: stageDir, to: targetDir)
+        } catch {
+            if movedExistingToBackup {
+                try? io.moveItem(at: backupDir, to: targetDir)
+            }
+            throw error
+        }
 
         if let current = state.currentGeneration,
            current != manifest.generation,
@@ -594,21 +677,29 @@ public actor ReleaseCache {
         // A quarantined journal contains no trustworthy generation pointers. Rebuild them only
         // after checking each signed envelope and every object against the pinned keys.
         let stateURL = appDir.appendingPathComponent("state.json")
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: appDir.path)) ?? []
-        if !FileManager.default.fileExists(atPath: stateURL.path),
+        let files = (try? io.contentsOfDirectory(atPath: appDir.path)) ?? []
+        if !io.fileExists(atPath: stateURL.path),
            files.contains(where: { $0.hasPrefix("state.json.corrupt-") }) {
             let keys = try resolveTrustedKeys(trustedKeys)
             let generationsDir = appDir.appendingPathComponent("generations", isDirectory: true)
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: generationsDir.path)) ?? []
+            let names = (try? io.contentsOfDirectory(atPath: generationsDir.path)) ?? []
             let generations = names.compactMap { name -> Int? in
                 guard let value = Int(name), value > 0, String(value) == name else { return nil }
                 return value
             }.sorted(by: >)
             for generation in generations {
-                guard let release = try? verifyAndLoadRelease(
-                    appDir: appDir, appId: appId, generation: generation, state: nil,
-                    trustedKeys: keys, expectedTarget: expectedTarget
-                ) else { continue }
+                let release: CachedRelease
+                do {
+                    release = try verifyAndLoadRelease(
+                        appDir: appDir, appId: appId, generation: generation, state: nil,
+                        trustedKeys: keys, expectedTarget: expectedTarget
+                    )
+                } catch {
+                    // Only skip generations that fail integrity/missing-file checks; rethrow
+                    // transient IO errors so we do not write an empty state.json over recovery.
+                    guard Self.shouldQuarantineGeneration(for: error) else { throw error }
+                    continue
+                }
                 if state.currentGeneration == nil {
                     state.currentGeneration = generation
                     state.highestSeenGeneration = generation
@@ -654,6 +745,7 @@ public actor ReleaseCache {
                 }
                 return BeginBootResult(candidate: release, initialFailure: firstFailure)
             } catch {
+                guard Self.shouldQuarantineGeneration(for: error) else { throw error }
                 let reason = "Integrity check failed: \(error.localizedDescription)"
                 if firstFailure == nil {
                     firstFailure = (gen, reason)
@@ -716,6 +808,7 @@ public actor ReleaseCache {
                 expectedTarget: expectedTarget
             )
         } catch {
+            guard Self.shouldQuarantineGeneration(for: error) else { throw error }
             let integrityReason = "Integrity check failed on fallback generation \(fallbackGen): \(error.localizedDescription)"
             try quarantineGeneration(appDir: appDir, generation: fallbackGen, reason: integrityReason, state: &state)
             return nil
@@ -731,14 +824,12 @@ public actor ReleaseCache {
         let appDir = try validatedAppDirectory(appId)
         var state = try loadState(in: appDir)
         guard let prev = state.previousGeneration else { return nil }
-        state.currentGeneration = prev
-        state.previousGeneration = nil
-        state.bootAttempt = nil
-        try saveState(state, in: appDir)
-
         let keys = try resolveTrustedKeys(trustedKeys)
+        let release: CachedRelease
         do {
-            return try verifyAndLoadRelease(
+            // Verify previousGeneration before switching currentGeneration and saving state.json
+            // so a missing/corrupt fallback or transient IO error never commits a broken pointer.
+            release = try verifyAndLoadRelease(
                 appDir: appDir,
                 appId: appId,
                 generation: prev,
@@ -747,10 +838,16 @@ public actor ReleaseCache {
                 expectedTarget: expectedTarget
             )
         } catch {
+            guard Self.shouldQuarantineGeneration(for: error) else { throw error }
             let integrityReason = "Integrity check failed on previous generation \(prev): \(error.localizedDescription)"
             try quarantineGeneration(appDir: appDir, generation: prev, reason: integrityReason, state: &state)
             return nil
         }
+        state.currentGeneration = prev
+        state.previousGeneration = nil
+        state.bootAttempt = nil
+        try saveState(state, in: appDir)
+        return release
     }
 
     public func bootWithWatchdog(
@@ -925,7 +1022,7 @@ public actor ReleaseCache {
         isLauncher: Bool? = nil
     ) throws {
         let appDir = try validatedAppDirectory(appId)
-        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
         var state = try loadState(in: appDir)
         if let appUuid, !appUuid.isEmpty {
             state.appUuid = appUuid
@@ -1006,6 +1103,7 @@ public actor ReleaseCache {
                 expectedTarget: expectedTarget
             )
         } catch {
+            guard Self.shouldQuarantineGeneration(for: error) else { throw error }
             let integrityReason = "Integrity check failed on fallback generation \(activeGen): \(error.localizedDescription)"
             try quarantineGeneration(appDir: appDir, generation: activeGen, reason: integrityReason, state: &state)
             return nil
@@ -1081,10 +1179,10 @@ public actor ReleaseCache {
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
 
-        let signedData = try Data(contentsOf: genDir.appendingPathComponent("signed-release.json"))
+        let signedData = try io.read(from: genDir.appendingPathComponent("signed-release.json"))
         let signedRelease = try JSONDecoder().decode(SignedRelease.self, from: signedData)
 
-        let diskManifestData = try Data(contentsOf: genDir.appendingPathComponent("manifest.json"))
+        let diskManifestData = try io.read(from: genDir.appendingPathComponent("manifest.json"))
         guard diskManifestData == Data(signedRelease.manifest.utf8) else {
             throw ReleaseVerificationError.invalidManifestJSON("Cached manifest.json does not match signed envelope")
         }
@@ -1111,7 +1209,7 @@ public actor ReleaseCache {
             )
         }
 
-        let entryData = try Data(contentsOf: genDir.appendingPathComponent("entry.js"))
+        let entryData = try io.read(from: genDir.appendingPathComponent("entry.js"))
         try ReleaseVerifier.verifyObject(
             data: entryData,
             expectedHash: manifest.entryObject,
@@ -1124,7 +1222,7 @@ public actor ReleaseCache {
                 throw ReleaseCacheError.invalidAssetPath(asset.path)
             }
             let assetURL = assetsRoot.appendingPathComponent(asset.path, isDirectory: false)
-            let assetData = try Data(contentsOf: assetURL)
+            let assetData = try io.read(from: assetURL)
             try ReleaseVerifier.verifyObject(
                 data: assetData,
                 expectedHash: asset.hash,
@@ -1151,7 +1249,7 @@ public actor ReleaseCache {
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
             .appendingPathComponent("signed-release.json")
-        guard let data = try? Data(contentsOf: signedURL),
+        guard let data = try? io.read(from: signedURL),
               let signed = try? JSONDecoder().decode(SignedRelease.self, from: data) else {
             return nil
         }
@@ -1168,11 +1266,11 @@ public actor ReleaseCache {
         let genDir = appDir
             .appendingPathComponent("generations", isDirectory: true)
             .appendingPathComponent("\(generation)", isDirectory: true)
-        if FileManager.default.fileExists(atPath: genDir.path) {
+        if io.fileExists(atPath: genDir.path) {
             let quarantineRoot = appDir.appendingPathComponent("quarantine", isDirectory: true)
-            try FileManager.default.createDirectory(at: quarantineRoot, withIntermediateDirectories: true)
+            try io.createDirectory(at: quarantineRoot, withIntermediateDirectories: true)
             let dest = quarantineRoot.appendingPathComponent("\(generation)-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.moveItem(at: genDir, to: dest)
+            try io.moveItem(at: genDir, to: dest)
         }
 
         state.failedGenerations[generation] = reason
@@ -1191,34 +1289,41 @@ public actor ReleaseCache {
 
     private func loadGrants(in appDir: URL) throws -> [String] {
         let url = appDir.appendingPathComponent("grants.json")
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        guard io.fileExists(atPath: url.path) else {
             return []
         }
-        let data = try Data(contentsOf: url)
+        let data = try io.read(from: url)
         return try JSONDecoder().decode(AppGrantsState.self, from: data).grantedCapabilities
     }
 
     private func saveGrants(_ capabilities: [String], in appDir: URL) throws {
         let url = appDir.appendingPathComponent("grants.json")
-        var state = (try? JSONDecoder().decode(AppGrantsState.self, from: Data(contentsOf: url)))
-            ?? AppGrantsState(grantedCapabilities: capabilities)
+        var state: AppGrantsState
+        if io.fileExists(atPath: url.path) {
+            // Propagate transient IO read errors rather than silently dropping policy metadata.
+            let existingData = try io.read(from: url)
+            state = (try? JSONDecoder().decode(AppGrantsState.self, from: existingData))
+                ?? AppGrantsState(grantedCapabilities: capabilities)
+        } else {
+            state = AppGrantsState(grantedCapabilities: capabilities)
+        }
         state.grantedCapabilities = capabilities
         let data = try JSONEncoder().encode(state)
-        try data.write(to: url, options: .atomic)
+        try io.write(data, to: url)
     }
 
     private func loadState(in appDir: URL) throws -> AppReleaseState {
         let url = appDir.appendingPathComponent("state.json")
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        guard io.fileExists(atPath: url.path) else {
             return AppReleaseState()
         }
-        let data = try Data(contentsOf: url)
+        let data = try io.read(from: url)
         do {
             return try JSONDecoder().decode(AppReleaseState.self, from: data)
         } catch is DecodingError {
             let suffix = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
             let quarantined = appDir.appendingPathComponent("state.json.corrupt-\(suffix)")
-            try FileManager.default.moveItem(at: url, to: quarantined)
+            try io.moveItem(at: url, to: quarantined)
             return AppReleaseState()
         }
     }
@@ -1226,7 +1331,29 @@ public actor ReleaseCache {
     private func saveState(_ state: AppReleaseState, in appDir: URL) throws {
         let url = appDir.appendingPathComponent("state.json")
         let data = try JSONEncoder().encode(state)
-        try data.write(to: url, options: .atomic)
+        try io.write(data, to: url)
+    }
+
+    private static func shouldQuarantineGeneration(for error: Error) -> Bool {
+        if error is DecodingError || error is ReleaseVerificationError || error is ReleaseCacheError {
+            return true
+        }
+        return isMissingFileError(error)
+    }
+
+    private static func isMissingFileError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError,
+           cocoa.code == .fileReadNoSuchFile || cocoa.code == .fileNoSuchFile {
+            return true
+        }
+        if let posix = error as? POSIXError, posix.code == .ENOENT {
+            return true
+        }
+        let nsError = error as NSError
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
     }
 
     private func validatedAppDirectory(_ appId: String) throws -> URL {
