@@ -242,7 +242,7 @@ final class AppDataIsolationTests: XCTestCase {
         XCTAssertEqual(revived["found"]?.boolValue, true)
         XCTAssertEqual(revived["value"]?.stringValue, Self.sentinelA)
         let revivedCounter = await fetch(broker, appId: Self.appA, key: "counter:one")
-        XCTAssertEqual(revivedCounter?.result?["value"]?.["n"]?.intValue, 42)
+        XCTAssertEqual(revivedCounter?.result?["value"]?["n"]?.intValue, 42)
         let revivedB = await fetch(broker, appId: Self.appB, key: "profile")
         XCTAssertEqual(revivedB?.result?["value"]?.stringValue, Self.sentinelB)
         let revivedKeys = await listKeys(broker, appId: Self.appA)
