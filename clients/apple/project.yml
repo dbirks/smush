@@ -30,6 +30,18 @@ targets:
         buildPhase: resources
       - path: ../../protocol/fixtures/bundles/counter/release.signed.json
         buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-a.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-a.signed.json
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-b.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-b.signed.json
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-crash.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-crash.signed.json
+        buildPhase: resources
     postCompileScripts:
       - name: Copy React counter fixture
         script: |
@@ -73,6 +85,18 @@ targets:
       - path: ../../protocol/fixtures/bundles/counter/bundle.js
         buildPhase: resources
       - path: ../../protocol/fixtures/bundles/counter/release.signed.json
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-a.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-a.signed.json
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-b.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-app-b.signed.json
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-crash.js
+        buildPhase: resources
+      - path: Fixtures/launcher/fixture-crash.signed.json
         buildPhase: resources
     postCompileScripts:
       - name: Copy A2UI fixture

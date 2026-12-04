@@ -1,0 +1,6 @@
+{
+  "manifest": "{\"appId\":\"dev.smush.test.crash\",\"appUuid\":\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"assets\":[],\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Crashing App\",\"entryBytes\":86,\"entryKind\":\"script\",\"entryObject\":\"sha256:a6177a077bdc3266630d0ad9b7c6f02d7bae837a7089f6c8462b826b1f4adad1\",\"generation\":1,\"parentGeneration\":null,\"requestedCapabilities\":[],\"runtimeRange\":\"\u003e=1.0.0 \u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"storageSchemaVersion\":0,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
+  "signature": "Ttx2CJZeuGblvZ2oOxcuQAYT3jHlH/UyRXGCy+8O4bzyHlXVyseSe1Rg2giIAQEaN+fGa6GIwvUSou/FFr7ACA==",
+  "keyId": "SOf2RF7Qf0uxhi0DAzDVzQ",
+  "alg": "Ed25519"
+}

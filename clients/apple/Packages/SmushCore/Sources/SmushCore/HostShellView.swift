@@ -7,9 +7,14 @@ public struct LaunchOptions: Sendable, Equatable {
     public let safeMode: Bool
     public let demoName: String?
 
-    public init(safeMode: Bool, demoName: String?) {
+    /// TEST-ONLY: logical names of signed fixture releases to install at launch (`-SmushFixtureApps a,b`).
+    /// Empty unless a UI test passes the flag; see `SmushHostController.seedFixtureAppsForTesting`.
+    public let fixtureApps: [String]
+
+    public init(safeMode: Bool, demoName: String?, fixtureApps: [String] = []) {
         self.safeMode = safeMode
         self.demoName = demoName
+        self.fixtureApps = fixtureApps
     }
 
     public static func fromEnvironment(
@@ -18,6 +23,7 @@ public struct LaunchOptions: Sendable, Equatable {
     ) -> LaunchOptions {
         var safeMode = defaults.bool(forKey: "SmushSafeMode")
         var demoName = defaults.string(forKey: "SmushDemo")
+        var fixtureApps = [String]()
 
         for idx in arguments.indices {
             let arg = arguments[idx]
@@ -26,9 +32,14 @@ public struct LaunchOptions: Sendable, Equatable {
                 safeMode = (val == "YES" || val == "TRUE" || val == "1")
             } else if arg == "-SmushDemo", idx + 1 < arguments.count {
                 demoName = arguments[idx + 1]
+            } else if arg == "-SmushFixtureApps", idx + 1 < arguments.count {
+                fixtureApps = arguments[idx + 1]
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
             }
         }
-        return LaunchOptions(safeMode: safeMode, demoName: demoName)
+        return LaunchOptions(safeMode: safeMode, demoName: demoName, fixtureApps: fixtureApps)
     }
 }
 
@@ -191,6 +202,15 @@ public final class SmushHostController: ObservableObject {
         let options = LaunchOptions.fromEnvironment()
         if options.safeMode {
             enterSafeMode()
+            return
+        }
+
+        if !options.fixtureApps.isEmpty {
+            // TEST-ONLY launcher navigation path (AC-08): install the fixture releases and stop there, so the
+            // native app list stays on screen as the launcher instead of auto-opening the first installed app.
+            Task {
+                await self.seedFixtureAppsForTesting(names: options.fixtureApps, bundle: bundle)
+            }
             return
         }
 
@@ -380,6 +400,70 @@ public final class SmushHostController: ObservableObject {
             }
         }
         return nil
+    }
+
+    /// Logical fixture names accepted by `seedFixtureAppsForTesting`, mapped onto the `fixture-<name>.js` /
+    /// `fixture-<name>.signed.json` pair copied into the app bundle (see clients/apple/Fixtures/launcher).
+    static func fixtureResourceName(_ logical: String) -> String? {
+        let name = logical.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        guard !name.isEmpty, name.count <= 32,
+              name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return name
+    }
+
+    /// TEST-ONLY (UI tests, AC-08 / P-12): installs the named signed fixture releases shipped in the app bundle
+    /// into the release cache, so the native launcher lists real installed apps. Envelopes are verified against
+    /// the same TEST ONLY trust key the counter demo uses before staging, and every step goes through the normal
+    /// `ReleaseCache` stage/boot path; nothing here runs without the `-SmushFixtureApps` launch flag.
+    public func seedFixtureAppsForTesting(names: [String], bundle: Bundle = .main) async {
+        let trustedKeys: [String: Curve25519.Signing.PublicKey]
+        do {
+            trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: [Self.demoTestOnlyTrustKey])
+        } catch {
+            syncStatus = "Fixture seeding failed: \(error.localizedDescription)"
+            return
+        }
+        let expectedTarget = profile == .watch ? "watchos" : "ios"
+        let subdirectories: [String?] = [nil, "Resources", "launcher", "Fixtures/launcher"]
+
+        for logical in names {
+            guard let fixture = Self.fixtureResourceName(logical) else {
+                syncStatus = "Fixture seeding failed: rejected name '\(logical)'"
+                return
+            }
+            guard
+                let signedData = Self.resourceData(
+                    name: "fixture-\(fixture).signed", ext: "json", subdirectories: subdirectories, in: bundle),
+                let entryData = Self.resourceData(
+                    name: "fixture-\(fixture)", ext: "js", subdirectories: subdirectories, in: bundle)
+            else {
+                syncStatus = "Fixture seeding failed: missing fixture '\(fixture)'"
+                return
+            }
+            do {
+                let signedRelease = try JSONDecoder().decode(SignedRelease.self, from: signedData)
+                let manifest = try ReleaseVerifier.verify(
+                    signedRelease: signedRelease,
+                    trustedKeys: trustedKeys,
+                    expectedTarget: expectedTarget
+                )
+                // Start from a clean slate so a previous run's failure journal cannot leak into this one.
+                try await releaseCache.wipeApp(appId: manifest.appId)
+                try await releaseCache.stageAndActivate(
+                    signedRelease: signedRelease,
+                    objects: [manifest.entryObject: entryData],
+                    trustedKeys: trustedKeys,
+                    expectedTarget: expectedTarget
+                )
+            } catch {
+                syncStatus = "Fixture seeding failed: \(error.localizedDescription)"
+                return
+            }
+        }
+        await refreshCachedApps()
     }
 
     public func launchDemo(name: String, from bundle: Bundle = .main) {

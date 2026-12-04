@@ -1,0 +1,6 @@
+{
+  "manifest": "{\"appId\":\"dev.smush.test.a\",\"appUuid\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"assets\":[],\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Test App A\",\"entryBytes\":1206,\"entryKind\":\"script\",\"entryObject\":\"sha256:d674b45cbee253d46e8b3de3b604466e36b91d92a78261bf3a9c1a8c88778f46\",\"generation\":1,\"parentGeneration\":null,\"requestedCapabilities\":[],\"runtimeRange\":\"\u003e=1.0.0 \u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"storageSchemaVersion\":0,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
+  "signature": "32GDikhx0Hp0bzcDKw0H7bnZHxmHms7onOtDGzz2UVCbvPeqf+zEhPevw44fwizHQYQM/6bY2GcHP7Bs4oqLAw==",
+  "keyId": "SOf2RF7Qf0uxhi0DAzDVzQ",
+  "alg": "Ed25519"
+}

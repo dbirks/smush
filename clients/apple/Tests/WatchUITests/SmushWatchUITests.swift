@@ -103,6 +103,102 @@ final class SmushWatchUITests: XCTestCase {
         attachScreenshot(named: "watch-safe-mode")
     }
 
+    // MARK: - Launcher navigation and crash recovery (AC-08, P-12)
+
+    /// Host seeded with two fixture releases (`clients/apple/Fixtures/launcher`): the native launcher lists both,
+    /// each app opens its own UI, and a running app keeps its state across navigation (mirrors Android's
+    /// `LauncherTwoAppsTest`).
+    @MainActor
+    func testTwoInstalledAppsLauncherNavigation() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SmushFixtureApps", "app-a,app-b"]
+        app.launch()
+
+        let rowA = app.staticTexts["Test App A"].firstMatch
+        let rowB = app.staticTexts["Test App B"].firstMatch
+        XCTAssertTrue(rowA.waitForExistence(timeout: 20), "Launcher should list the first installed app")
+        XCTAssertTrue(rowB.waitForExistence(timeout: 10), "Launcher should list the second installed app")
+        XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].exists, "Launcher surface should be on screen")
+        attachScreenshot(named: "watch-launcher-two-apps")
+
+        // Open app A and use its own UI.
+        XCTAssertTrue(scrollUntilVisible(rowA, in: app), "App A row should be reachable in the launcher")
+        rowA.tap()
+        let incrementA = app.buttons["increment"]
+        XCTAssertTrue(incrementA.waitForExistence(timeout: 20), "App A should render its own tree (testId increment)")
+        let countA = app.staticTexts["count-value"].firstMatch
+        XCTAssertTrue(countA.waitForExistence(timeout: 10), "App A should render its count")
+        XCTAssertTrue(waitForLabel("0", on: countA, timeout: 10), "App A starts at 0")
+        incrementA.tap()
+        XCTAssertTrue(waitForLabel("1", on: countA, timeout: 10), "App A counter should increment")
+        attachScreenshot(named: "watch-launcher-app-a-incremented")
+
+        // Back to the launcher, then into app B: a different app with its own state.
+        returnToLauncher(in: app)
+        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "App B row should be reachable in the launcher")
+        rowB.tap()
+        let incrementB = app.buttons["increment"]
+        XCTAssertTrue(incrementB.waitForExistence(timeout: 20), "App B should render its own tree (testId increment)")
+        let countB = app.staticTexts["count-value"].firstMatch
+        XCTAssertTrue(waitForLabel("0", on: countB, timeout: 10), "App B keeps its own counter, independent of app A")
+        attachScreenshot(named: "watch-launcher-app-b")
+
+        // Back to the launcher and reopen A: its instance survived, so the counter is still 1.
+        returnToLauncher(in: app)
+        XCTAssertTrue(scrollUntilVisible(rowA, in: app), "App A row should still be reachable in the launcher")
+        rowA.tap()
+        XCTAssertTrue(waitForLabel("1", on: app.staticTexts["count-value"].firstMatch, timeout: 15),
+                      "App A state should survive navigating away and back")
+        attachScreenshot(named: "watch-launcher-app-a-restored")
+    }
+
+    /// Fixture `crash` throws while starting, so booting it must fall back to the launcher with a recovery note
+    /// instead of a blank screen, and the other installed app must still open (mirrors Android's
+    /// `LauncherCrashRecoveryTest`).
+    @MainActor
+    func testCrashedAppRecoversToLauncher() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-SmushFixtureApps", "crash,app-b"]
+        app.launch()
+
+        let crashRow = app.staticTexts["Crashing App"].firstMatch
+        XCTAssertTrue(crashRow.waitForExistence(timeout: 20), "Launcher must still list the app that crashes at boot")
+        XCTAssertTrue(app.staticTexts["Test App B"].firstMatch.waitForExistence(timeout: 10),
+                      "Launcher must still list the healthy app")
+        XCTAssertTrue(scrollUntilVisible(crashRow, in: app), "Crashing app row should be reachable")
+        crashRow.tap()
+
+        let fallbackNote = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Fallback note:")
+        ).firstMatch
+        XCTAssertTrue(fallbackNote.waitForExistence(timeout: 20),
+                      "Launcher should show an error/recovery note for the crashed app, not a blank screen")
+        XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].exists, "Launcher should remain on screen")
+        XCTAssertFalse(app.buttons["increment"].exists, "The crashed app must not render a UI")
+        attachScreenshot(named: "watch-launcher-crash-recovered")
+
+        // The unrelated app still opens after another app's boot failed.
+        let rowB = app.staticTexts["Test App B"].firstMatch
+        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "App B row should be reachable after the crash")
+        rowB.tap()
+        XCTAssertTrue(app.buttons["increment"].waitForExistence(timeout: 20),
+                      "Another installed app must still boot after one app crashed")
+        attachScreenshot(named: "watch-launcher-after-crash-other-app")
+    }
+
+    @MainActor
+    private func returnToLauncher(in app: XCUIApplication) {
+        let menuButton = app.buttons.matching(identifier: "smush-trusted-menu-button").firstMatch
+        XCTAssertTrue(menuButton.waitForExistence(timeout: 10),
+                      "Trusted native menu button should persist while an app is open")
+        menuButton.tap()
+
+        let launcherHome = app.buttons["menu-launcher-home"]
+        XCTAssertTrue(launcherHome.waitForExistence(timeout: 5),
+                      "Trusted menu should offer Launcher Home while an app is open")
+        launcherHome.tap()
+    }
+
     @MainActor
     private func waitForLabel(_ expected: String, on element: XCUIElement, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
