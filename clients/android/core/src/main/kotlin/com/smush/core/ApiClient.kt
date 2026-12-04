@@ -157,7 +157,7 @@ class ApiClient internal constructor(private val base: String, private val key: 
             return first
         } catch (e: Exception) { first.close(); throw e }
     }
-    private fun request(
+    private fun executeJson(
         path: String,
         body: JsonElement? = null,
         token: String? = null,
@@ -166,7 +166,8 @@ class ApiClient internal constructor(private val base: String, private val key: 
         headers: Map<String, String> = emptyMap(),
         httpClient: OkHttpClient = client,
         activeCall: AtomicReference<Call?>? = null,
-    ): JsonObject {
+        strictJson: Boolean = false,
+    ): JsonElement? {
         val url = base.trimEnd('/') + "/api/v1" + path
         val upperMethod = method.uppercase()
         val builder = Request.Builder().url(url)
@@ -181,9 +182,15 @@ class ApiClient internal constructor(private val base: String, private val key: 
         headers.forEach { (k, v) -> builder.header(k, v) }
         execute(builder, upperMethod, url, token, proof, httpClient, activeCall).use { response ->
             val text = response.body.string()
-            val json = if (text.isBlank()) null else runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
+            val parsed = if (text.isBlank()) {
+                null
+            } else {
+                runCatching { Json.parseToJsonElement(text) }.getOrElse { failure ->
+                    if (response.isSuccessful && strictJson) throw failure else null
+                }
+            }
             if (!response.isSuccessful) {
-                val error = json?.get("error")?.jsonObject
+                val error = (parsed as? JsonObject)?.get("error")?.jsonObject
                 throw ApiException(
                     response.code,
                     error?.get("code")?.jsonPrimitive?.contentOrNull ?: "HTTP_${response.code}",
@@ -191,9 +198,32 @@ class ApiClient internal constructor(private val base: String, private val key: 
                     error?.get("message")?.jsonPrimitive?.contentOrNull ?: "Request failed (${response.code})"
                 )
             }
-            return json ?: JsonObject(emptyMap())
+            return parsed
         }
     }
+
+    private fun request(
+        path: String,
+        body: JsonElement? = null,
+        token: String? = null,
+        proof: Boolean = true,
+        method: String = if (body == null) "GET" else "POST",
+        headers: Map<String, String> = emptyMap(),
+        httpClient: OkHttpClient = client,
+        activeCall: AtomicReference<Call?>? = null,
+    ): JsonObject = executeJson(path, body, token, proof, method, headers, httpClient, activeCall) as? JsonObject
+        ?: JsonObject(emptyMap())
+
+    /** Send an authenticated DPoP API request and return the parsed JSON response element. */
+    @JvmOverloads
+    fun requestJson(
+        path: String,
+        body: JsonElement? = null,
+        token: String? = null,
+        method: String = if (body == null) "GET" else "POST",
+        headers: Map<String, String> = emptyMap(),
+    ): JsonElement = executeJson(path, body, token, proof = true, method = method, headers = headers, strictJson = true)
+        ?: JsonObject(emptyMap())
     fun enroll(label: String, nonce: String): JsonObject = request("/enrollments", buildJsonObject {
         put("publicJwk", Dpop.jwk(key.public as ECPublicKey)); put("label", label); put("platform", "android"); put("runtimeVersion", "0.1"); put("nonce", nonce)
     }, proof = false)

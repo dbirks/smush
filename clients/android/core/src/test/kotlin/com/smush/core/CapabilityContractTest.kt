@@ -89,11 +89,21 @@ class CapabilityContractTest {
         outbox: OutboxBridge? = null,
         files: AppFileStorage? = null,
         collections: AppCollectionStorage? = null,
-    ) = CapabilityBroker(storage, grants, { info() }, outbox = outbox, files = files, collections = collections)
+        serverClient: ServerCapabilityClient? = null,
+    ) = CapabilityBroker(
+        storage, grants, { info() }, outbox = outbox, files = files, collections = collections,
+        serverClient = serverClient, appUuid = if (serverClient != null) WIRED_APP_UUID else null,
+    )
+
+    /** Server-located methods are configured once a paired client exists; these tests never call it. */
+    private object UnusedServerClient : ServerCapabilityClient {
+        override suspend fun call(method: String, args: JsonObject, appId: String, appUuid: String, idempotencyKey: String?): JsonElement =
+            error("contract tests never reach the server")
+    }
 
     /** Every registry grant held and every host port wired. */
     private fun fullyWired(grants: Set<String> = ALL_GRANTS) =
-        broker(grants, outbox = outboxBridge(), files = UnusedFiles, collections = UnusedCollections())
+        broker(grants, outbox = outboxBridge(), files = UnusedFiles, collections = UnusedCollections(), serverClient = UnusedServerClient)
 
     private fun call(broker: CapabilityBroker, method: String, json: String): JsonElement =
         broker.call(method, Json.parseToJsonElement(json).jsonObject)
@@ -165,13 +175,17 @@ class CapabilityContractTest {
      * spelled out here so drift fails the build in either direction: a method that quietly stops
      * being implemented must stop being advertised as supported.
      */
+    private val WIRED_APP_UUID = "00000000-0000-4000-8000-000000000001"
+
     private val androidSupported = setOf(
+        "ai.chat", "backend.request",
         "capabilities.describe", "capabilities.status",
-        "config.get",
+        "config.get", "connections.list", "connections.request",
         "db.collections", "db.createCollection", "db.delete", "db.insert", "db.query", "db.transaction", "db.update",
         "device.capabilities", "device.info",
         "files.list", "files.read", "files.remove", "files.write",
         "haptics.play",
+        "jobs.cancel", "jobs.get", "jobs.list", "jobs.submit",
         "log.debug", "log.error", "log.info", "log.warn",
         "outbox.cancel", "outbox.enqueue", "outbox.retry", "outbox.status",
         "storage.delete", "storage.get", "storage.keys", "storage.set", "storage.transaction",

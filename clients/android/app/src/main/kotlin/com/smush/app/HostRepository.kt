@@ -83,6 +83,7 @@ internal data class HostDeps(
             Unit
         }
     },
+    val serverCapabilityClient: () -> ServerCapabilityClient? = { null },
 )
 
 /** One live grant row of a `device/sync` response, for one app (NATIVE-001). */
@@ -254,6 +255,7 @@ class HostRepository internal constructor(
                 },
                 outbox = { outbox(context) },
                 generations = generations,
+                serverCapabilityClient = { pairedServerCapabilityClient(context) },
             )
         }
 
@@ -282,6 +284,8 @@ class HostRepository internal constructor(
     }.getOrNull()
     fun outboxBridge(id: String) = OutboxBridge(deps.outbox(), id, ::pairing) { generation(id) ?: throw CapabilityException("UNAVAILABLE") }
         .also { installScopes.put(it, id) }
+
+    internal fun serverCapabilityClient(): ServerCapabilityClient? = deps.serverCapabilityClient()
 
     /** Cached `config.get` result for [id] (CFG-01): empty objects when no compatible config is cached. */
     fun cachedConfig(id: String): JsonObject {
@@ -569,7 +573,13 @@ class HostRepository internal constructor(
                         else health.message(message)
                     } catch (_: Exception) { /* Invalid guest messages never count as health. */ }
                 }
-                dispatcher = HostBridge(storage, { grants(id) }, outboxBridge(id), config = { cachedConfig(id) }) { response -> runCatching { engine.deliver(response) } }
+                dispatcher = HostBridge(
+                    storage,
+                    { grants(id) },
+                    outboxBridge(id),
+                    config = { cachedConfig(id) },
+                    serverClient = deps.serverCapabilityClient(),
+                ) { response -> runCatching { engine.deliver(response) } }
                 try {
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {
                         health.fail(); null

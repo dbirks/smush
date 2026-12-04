@@ -8,12 +8,14 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import android.view.HapticFeedbackConstants
+import com.smush.core.ApiServerCapabilityClient
 import com.smush.core.BridgeDispatcher
 import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
 import com.smush.core.DeviceConfig
 import com.smush.core.KeyValueStorage
 import com.smush.core.OutboxBridge
+import com.smush.core.ServerCapabilityClient
 import java.util.Locale
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -60,6 +62,7 @@ internal class HostBridge(
     sinks: BridgeSinks = BridgeSinks.forStorage(storage),
     config: () -> JsonElement = { InstallScopedConfig.forBridge(outbox, storage) },
     appId: String? = HostRepository.installScope(outbox),
+    serverClient: ServerCapabilityClient? = sinks.context?.let(::pairedServerCapabilityClient),
     deliver: (String) -> Unit,
 ) : AutoCloseable {
     /**
@@ -71,11 +74,32 @@ internal class HostBridge(
         recordGuestLog(appId, level, AndroidLogSink.lineOf(message, data))
     }
     private val dispatcher = BridgeDispatcher({
-        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, logWithRing, outbox, config, (storage as? AppStorage)?.files, (storage as? AppStorage)?.collections)
+        CapabilityBroker(
+            storage,
+            grants(),
+            sinks.deviceInfo,
+            sinks.haptic,
+            logWithRing,
+            outbox,
+            config,
+            (storage as? AppStorage)?.files,
+            (storage as? AppStorage)?.collections,
+            serverClient = serverClient,
+            appId = appId ?: "",
+        )
     }, deliver)
 
     fun post(message: String) = dispatcher.post(message)
     override fun close() = dispatcher.close()
+}
+
+internal fun pairedServerCapabilityClient(context: Context): ServerCapabilityClient? {
+    val store = CredentialDebugSessionStore(context)
+    if (store.load()?.isPaired != true) return null
+    return ApiServerCapabilityClient(
+        sessionStore = store,
+        deviceKeyProvider = { runCatching { DeviceKey.getOrCreate("smush.device").pair }.getOrNull() },
+    )
 }
 
 /**

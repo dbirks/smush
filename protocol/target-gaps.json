@@ -1,7 +1,4 @@
 {
-  "ai.chat": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
   "ai.models": {
     "watchos": "Admin-only route; no device API (native-ai-models)",
     "ios": "Admin-only route; no device API (native-ai-models)",
@@ -9,27 +6,6 @@
   },
   "apps.listInstalled": {
     "android": "Android host UI pending (native-android-methods)"
-  },
-  "backend.request": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "connections.list": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "connections.request": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "jobs.submit": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "jobs.get": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "jobs.list": {
-    "android": "Android server capability bridge pending (native-android-methods)"
-  },
-  "jobs.cancel": {
-    "android": "Android server capability bridge pending (native-android-methods)"
   },
   "navigation.push": {
     "android": "Android host UI pending (native-android-methods)",

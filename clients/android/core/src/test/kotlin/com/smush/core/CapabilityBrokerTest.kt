@@ -492,7 +492,7 @@ class CapabilityBrokerTest {
         assertTrue(ready.getValue("available").jsonPrimitive.boolean)
         assertNull(ready["reason"])
 
-        val unsupported = wired.call("capabilities.status", args("""{"method":"ai.chat"}""")).jsonObject
+        val unsupported = wired.call("capabilities.status", args("""{"method":"ai.models"}""")).jsonObject
         assertFalse(unsupported.getValue("supported").jsonPrimitive.boolean)
         assertFalse(unsupported.getValue("available").jsonPrimitive.boolean)
         assertEquals("not_supported", unsupported.getValue("reason").jsonPrimitive.content)

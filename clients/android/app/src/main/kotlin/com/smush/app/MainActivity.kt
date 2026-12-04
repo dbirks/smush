@@ -487,8 +487,15 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) { fail(e.message ?: "Invalid guest message") }
         } }
+        val serverClient = remember(appId) { repository.serverCapabilityClient() }
         dispatcher = remember(engine) {
-            HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId), appId = appId) { response ->
+            HostBridge(
+                storage,
+                { repository.grants(appId) },
+                repository.outboxBridge(appId),
+                appId = appId,
+                serverClient = serverClient,
+            ) { response ->
                 runCatching { engine.deliver(response) }
             }
         }

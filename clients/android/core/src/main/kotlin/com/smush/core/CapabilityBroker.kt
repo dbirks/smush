@@ -1,5 +1,11 @@
 package com.smush.core
 
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
 import kotlinx.serialization.json.*
 
 class CapabilityException(val code: String, message: String = code) : Exception(message)
@@ -68,6 +74,9 @@ class CapabilityBroker(
     private val config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
     private val files: AppFileStorage? = null,
     private val collections: AppCollectionStorage? = null,
+    private val serverClient: ServerCapabilityClient? = null,
+    private val appId: String = "",
+    private val appUuid: String? = null,
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -86,6 +95,7 @@ class CapabilityBroker(
             method.startsWith("files.") -> (files ?: throw CapabilityException("UNAVAILABLE", "files are unavailable")).call(method, args)
             method.startsWith("outbox.") -> (outbox ?: throw CapabilityException("UNAVAILABLE", "outbox is unavailable")).call(method, args)
             method.startsWith("db.") -> dbResult(method, args)
+            method in ServerCapabilityProtocol.METHODS -> serverResult(method, args)
             method == "capabilities.describe" -> capabilitiesDescribeResult(args)
             method == "capabilities.status" -> capabilitiesStatusResult(args)
             method.startsWith("log.") -> logResult(method, args)
@@ -165,6 +175,50 @@ class CapabilityBroker(
         }
     }
 
+    // ---- server capabilities ----
+
+    private fun resolveAppUuid(): String? {
+        val candidate = if (appUuid != null) appUuid else appId
+        return ServerCapabilityProtocol.normalizeUuid(candidate)
+    }
+
+    private fun serverResult(method: String, args: JsonObject): JsonElement {
+        val client = serverClient
+            ?: throw CapabilityException("UNAVAILABLE", "Server capability client is unavailable for $method")
+        ServerCapabilityProtocol.validateArgs(method, args)
+        val resolvedUuid = resolveAppUuid()
+            ?: throw CapabilityException("UNAVAILABLE", "App server UUID is unavailable for $method")
+        val idempotencyKey = ServerCapabilityProtocol.resolvedIdempotencyKey(method, args, explicit = null)
+        return try {
+            runSuspend {
+                client.call(method, args, appId, resolvedUuid, idempotencyKey)
+            }
+        } catch (t: Throwable) {
+            throw ServerCapabilityProtocol.mapError(t)
+        }
+    }
+
+    private fun <T> runSuspend(block: suspend () -> T): T {
+        val future = CompletableFuture<T>()
+        block.startCoroutine(object : Continuation<T> {
+            override val context: CoroutineContext get() = EmptyCoroutineContext
+            override fun resumeWith(result: Result<T>) {
+                result.fold(
+                    onSuccess = { future.complete(it) },
+                    onFailure = { future.completeExceptionally(it) },
+                )
+            }
+        })
+        return try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw CapabilityException("CANCELLED", "Request cancelled")
+        }
+    }
+
     private fun rejectUnexpected(args: JsonObject, allowed: Set<String>) {
         for (unknown in args.keys - allowed) {
             throw CapabilityException("INVALID_ARGUMENT", "unexpected argument '$unknown'")
@@ -193,6 +247,7 @@ class CapabilityBroker(
             method.startsWith("db.") -> collections != null
             method.startsWith("files.") -> files != null
             method.startsWith("outbox.") -> outbox != null
+            method in ServerCapabilityProtocol.METHODS -> serverClient != null && resolveAppUuid() != null
             else -> true
         }
         // Every method this host implements is device-local and offline: works; server-located
@@ -407,6 +462,10 @@ class CapabilityBroker(
             "files.read", "files.write", "files.list", "files.remove",
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play",
+            "ai.chat",
+            "backend.request",
+            "connections.list", "connections.request",
+            "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
         )
 
         /** `capabilities.status` method id (full id) and `capabilities.describe` filter shapes. */
