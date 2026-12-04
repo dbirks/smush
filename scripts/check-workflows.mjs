@@ -20,7 +20,12 @@
 //   9. no `${{ }}` expression is interpolated inside a `run:` body;
 //   10. a job-level `permissions:` block may not mention a scope the top-level block
 //       does not already list (job blocks may narrow, never widen);
-//   11. every job that declares `steps:` sets a positive `timeout-minutes`.
+//   11. every job that declares `steps:` sets a positive `timeout-minutes`;
+//   12. every `runs-on` names a pinned image label (no `*-latest`, no `ubuntu-slim`), and a
+//       `${{ matrix.* }}` runner is checked against the matrix values it can take;
+//   13. `run-name`, `concurrency`, `jobs.<id>.name`, `jobs.<id>.concurrency` and
+//       `jobs.<id>.runs-on` may only reference contexts GitHub allows in that position
+//       (see CONTEXT_AVAILABILITY below; `env.*` in a job name is a hard 422 at dispatch).
 //
 // The workflows themselves are read-only here: when one legitimately needs a write
 // permission, add it to the allowlist with a comment naming the reason instead of
@@ -73,6 +78,49 @@ export const DENIED_TRIGGERS = new Set(['pull_request_target', 'workflow_run', '
 
 /** Rule 9: GitHub expression start. Expressions belong in `with:`/`env:`/`if:`, not in `run:`. */
 const INTERPOLATION_RE = /\$\{\{/;
+
+/**
+ * Rule 12: accepted runner labels. An image label must name its OS/major version explicitly:
+ * `ubuntu-latest` moved from 24.04 to 26.04 during 2026-11 without a single line of this repo
+ * changing, and that swap alone moves `/tmp` onto a quota'd tmpfs, Podman 4.9.3 → 5.7.0 and
+ * host CMake 3.31.6 → 4.5.1 — see docs/research/runner-images-2026-12.md (R-1, R-7, R-11).
+ * `ubuntu-slim` is rejected for a different reason: it is an unprivileged container runner with
+ * a 1 vCPU / 5 GB shape and a hard 15-minute job ceiling, not a build image.
+ */
+export const PINNED_IMAGE_LABEL_RES = [
+  /^ubuntu-\d{2}\.\d{2}(-\d+)?(-(arm|arm64|x64|large|xlarge))*$/,
+  /^macos-\d{2}(-(arm64|intel|large|xlarge))*$/,
+  /^windows-(?:\d{4}|\d{2})(-(arm64|large|xlarge))*$/,
+  /^xcode-\d{2}(-(arm64|large|xlarge))*$/,
+];
+
+/**
+ * A self-hosted runner list (`[self-hosted, linux, x64]`) carries no GitHub image label to pin:
+ * the image is whatever the operator maintains, so the label rule does not apply to it.
+ */
+export const SELF_HOSTED_LABEL = 'self-hosted';
+
+/**
+ * Rule 13: which contexts GitHub resolves for each expression-bearing key. Transcribed from
+ * the "Context availability" table of the workflow-syntax/contexts reference:
+ * https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+ * (read 2026-12-05). The table is exhaustive for the keys below — a context that is not listed
+ * is not resolved there, and GitHub rejects the whole workflow run at parse/dispatch time with
+ * an "Unrecognized named-value" 422 rather than evaluating it to empty. That is exactly how
+ * `name: build ${{ env.VARIANT }}` broke `preview-engine-build.yml`: `env` is available in
+ * step-level keys, not in `jobs.<job_id>.name`.
+ */
+export const CONTEXT_AVAILABILITY_URL =
+  'https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability';
+
+export const CONTEXT_AVAILABILITY = new Map([
+  // key in this map -> contexts GitHub allows in that position (from the table above)
+  ['run-name', ['github', 'inputs', 'vars']],
+  ['concurrency', ['github', 'inputs', 'vars']],
+  ['jobs.<job_id>.concurrency', ['github', 'needs', 'strategy', 'matrix', 'inputs', 'vars']],
+  ['jobs.<job_id>.name', ['github', 'needs', 'strategy', 'matrix', 'vars', 'inputs']],
+  ['jobs.<job_id>.runs-on', ['github', 'needs', 'strategy', 'matrix', 'vars', 'inputs']],
+]);
 
 /** `run:` bodies matching any of these are treated as publish/push steps. */
 export const RUN_BLOCKLIST = [
@@ -492,6 +540,8 @@ export function checkWorkflow(text, name, meta = {}) {
 
   checkPermissions(doc.permissions ?? null, '-', name, emit);
   checkConcurrency(doc.concurrency, emit);
+  checkContextUse(doc.concurrency, 'concurrency', '-', 'concurrency', emit);
+  checkContextUse(doc['run-name'], 'run-name', '-', 'run-name', emit);
   checkTriggers(doc.on, emit);
 
   const jobs = doc.jobs;
@@ -509,6 +559,10 @@ export function checkWorkflow(text, name, meta = {}) {
       checkPermissionScope(job.permissions, doc.permissions, jobId, emit);
     }
     checkTimeout(job, jobId, emit);
+    checkRunsOn(job, jobId, emit);
+    checkContextUse(job.name, 'jobs.<job_id>.name', jobId, 'name', emit);
+    checkContextUse(job['runs-on'], 'jobs.<job_id>.runs-on', jobId, 'runs-on', emit);
+    checkContextUse(job.concurrency, 'jobs.<job_id>.concurrency', jobId, 'concurrency', emit);
     if (typeof job.uses === 'string') {
       checkUses(job.uses, (reason) => emit(jobId, 'job', `${reason} (job-level reusable workflow call)`));
     }
@@ -542,6 +596,211 @@ export function checkWorkflow(text, name, meta = {}) {
     }
   }
   return findings;
+}
+
+/** The rolling-label half of rule 12, applied to runner list items after the image label. */
+function rollingLabelProblem(label) {
+  if (!/(^|[.-])latest([.-]|$)/i.test(label)) return '';
+  return (
+    'is a rolling label, not a pinned image version (pin e.g. ubuntu-24.04 / macos-26 / ' +
+    `windows-2025; docs/research/runner-images-2026-12.md R-1): ${label}`
+  );
+}
+
+/**
+ * Rule 12 helper: the reason one runner label is unacceptable, or '' when it names a pinned
+ * GitHub-hosted image.
+ */
+function imageLabelProblem(label) {
+  const rolling = rollingLabelProblem(label);
+  if (rolling) return rolling;
+  if (/^ubuntu-slim([.-]|$)/i.test(label)) {
+    return `is not a general-purpose image (ubuntu-slim is an unprivileged container runner capped at 15 minutes): ${label}`;
+  }
+  for (const re of PINNED_IMAGE_LABEL_RES) {
+    if (re.test(label)) return '';
+  }
+  return (
+    'is not a pinned GitHub-hosted image label (expected ubuntu-<MAJOR.MINOR>, macos-<MAJOR>, ' +
+    `windows-<YYYY> or xcode-<MAJOR>, or a self-hosted runner): ${label}`
+  );
+}
+
+/** Whole-expression matrix reference: `${{ matrix.os }}` / `${{ matrix['os'] }}`. */
+const MATRIX_REF_RE = /^\$\{\{\s*matrix\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*'([A-Za-z_][\w-]*)'\s*\])\s*\}\}$/;
+/**
+ * Every value `matrix.<key>` can take in this job (declared list plus `include:` rows).
+ * `exclude:` rows are not subtracted: a rolling label that only disappears because of an
+ * `exclude:` still trips the rule, which keeps the check honest about what the file declares.
+ */
+function matrixValuesFor(job, key) {
+  const strategy = job.strategy;
+  const matrix =
+    strategy && typeof strategy === 'object' && !Array.isArray(strategy) ? strategy.matrix : null;
+  if (!matrix || typeof matrix !== 'object' || Array.isArray(matrix)) return [];
+  const out = [];
+  const declared = matrix[key];
+  if (Array.isArray(declared)) out.push(...declared);
+  else if (typeof declared === 'string' || typeof declared === 'number') out.push(declared);
+  const include = matrix.include;
+  if (Array.isArray(include)) {
+    for (const row of include) {
+      if (row && typeof row === 'object' && !Array.isArray(row) && row[key] !== undefined) out.push(row[key]);
+    }
+  }
+  return out.filter((v) => typeof v === 'string' || typeof v === 'number');
+}
+
+/**
+ * Rule 12: every `runs-on` is a pinned image label. Labels are checked wherever they appear,
+ * including the matrix values a `${{ matrix.* }}` runner can expand to, and a `runs-on:` list
+ * must open with either a pinned label or `self-hosted`.
+ */
+function checkRunsOn(job, jobLabel, emit) {
+  if (typeof job.uses === 'string') {
+    if (job['runs-on'] !== undefined) {
+      emit(jobLabel, 'runs-on', 'runs-on is not allowed on a job that calls a reusable workflow');
+    }
+    return;
+  }
+  const value = job['runs-on'];
+  if (value === undefined || value === null || value === '') {
+    emit(jobLabel, 'runs-on', 'job has no runs-on');
+    return;
+  }
+  const items = Array.isArray(value) ? value : [value];
+  if (items.length === 0) {
+    emit(jobLabel, 'runs-on', 'runs-on list is empty');
+    return;
+  }
+  const first = String(items[0] ?? '').trim();
+  if (first === SELF_HOSTED_LABEL || first.startsWith(`${SELF_HOSTED_LABEL},`) || first.startsWith(`${SELF_HOSTED_LABEL} `)) {
+    return; // operator-maintained image: the labels after it are free-form
+  }
+  items.forEach((raw, idx) => {
+    const where = items.length > 1 ? `runs-on[${idx + 1}]` : 'runs-on';
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      emit(jobLabel, where, `runs-on item is not a label string (${JSON.stringify(raw) ?? String(raw)})`);
+      return;
+    }
+    const label = raw.trim();
+    if (!label.includes('${{')) {
+      // Only the first item selects the image; later items are additional labels, so there we
+      // reject just the rolling `-latest` form (never a legitimate extra label like `x64`).
+      const problem = idx === 0 ? imageLabelProblem(label) : rollingLabelProblem(label);
+      if (problem) emit(jobLabel, where, `runs-on ${problem}`);
+      return;
+    }
+    const m = MATRIX_REF_RE.exec(label);
+    if (!m) {
+      // Anything else (`${{ vars.RUNNER }}`, `ubuntu-${{ matrix.v }}`) is decided outside this file.
+      emit(jobLabel, where, `runs-on must be a pinned label or a whole \${{ matrix.<key> }} reference (${label})`);
+      return;
+    }
+    const key = m[1] ?? m[2];
+    const values = matrixValuesFor(job, key);
+    if (values.length === 0) {
+      emit(jobLabel, where, `runs-on references matrix.${key}, which has no values in this job's strategy`);
+      return;
+    }
+    for (const candidate of values) {
+      const problem = imageLabelProblem(String(candidate));
+      if (problem) emit(jobLabel, where, `runs-on matrix.${key} value ${problem}`);
+    }
+  });
+}
+
+/** Collect every string inside a workflow value (scalars, lists, nested mappings). */
+function stringsIn(node, acc = []) {
+  if (typeof node === 'string') acc.push(node);
+  else if (Array.isArray(node)) for (const item of node) stringsIn(item, acc);
+  else if (node && typeof node === 'object') for (const child of Object.values(node)) stringsIn(child, acc);
+  return acc;
+}
+
+/** Context names a single `${{ … }}` expression body dereferences (`github.ref`, `matrix['os']`, …). */
+function contextsInExpression(body) {
+  const names = new Set();
+  let i = 0;
+  let member = false; // previous token was `.` / `[` / `]`, so the next identifier is a property, not a context
+  while (i < body.length) {
+    const ch = body[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < body.length) {
+        if (body[i] !== "'") {
+          i++;
+          continue;
+        }
+        if (body[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i++;
+        break;
+      }
+      member = false;
+      continue;
+    }
+    if (ch === '.' || ch === '[') {
+      member = true;
+      i++;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      member = true;
+      i++;
+      continue;
+    }
+    const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(body.slice(i));
+    if (!m) {
+      member = false;
+      i++;
+      continue;
+    }
+    let next = i + m[0].length;
+    while (next < body.length && /\s/.test(body[next])) next++;
+    const after = body[next];
+    if (!member && (after === '.' || after === '[')) names.add(m[0]);
+    member = false;
+    i = next;
+  }
+  return names;
+}
+
+/** Every context name referenced by `${{ … }}` expressions anywhere inside `value`. */
+export function contextsIn(value) {
+  const names = new Set();
+  for (const text of stringsIn(value)) {
+    for (const expr of text.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+      for (const name of contextsInExpression(expr[1])) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+/**
+ * Rule 13: `value` sits at workflow key `keyName`; reject any context GitHub does not resolve
+ * there. An unresolvable context is not a runtime surprise but a rejected run, so the message
+ * names the allowed set instead of just the offender.
+ */
+function checkContextUse(value, keyName, jobLabel, stepLabel, emit) {
+  if (value === undefined || value === null) return;
+  const allowed = CONTEXT_AVAILABILITY.get(keyName);
+  for (const context of contextsIn(value)) {
+    if (!allowed.includes(context)) {
+      emit(
+        jobLabel,
+        stepLabel,
+        `expression context "${context}" is not available in ${keyName} (GitHub allows: ` +
+          `${[...allowed].sort().join(', ')}; see ${CONTEXT_AVAILABILITY_URL})`,
+      );
+    }
+  }
 }
 
 /** Rule 6: every workflow bounds its own concurrency; the group must be per-ref. */
