@@ -470,7 +470,8 @@ final class HostUICapabilityTests: XCTestCase {
             profile: .watch,
             broker: broker,
             releaseCache: ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true)),
-            serverStore: ServerStore(fileURL: tempRoot.appendingPathComponent("session.json"))
+            serverStore: ServerStore(inMemoryOnly: true),
+            deviceKey: DeviceKey.ephemeralForTesting()
         )
         await broker.setHostUI(controller)
 
