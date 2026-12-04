@@ -662,4 +662,13 @@ activation flow. `sendAckBestEffort` itself awaits `deliverOrQueueAcks` (:1051-1
 at most one lock acquisition outstanding at a time; actor reentrancy permits multiple concurrent `syncAll` calls.
 The production host also gates its sync entry with `isSyncing` (`HostShellView.swift:1110-1121`) before calling
 `syncAll` (:1137). Tests call the internal methods directly and can create more waiters. Related: RR21-002,
-RR22-001, RR22-002.
+RR22-001, RR22-002, RR23-003. Cancelled waiters remain parked until admitted and still run; there is no fixed
+admission bound or guarantee that a stalled holder terminates. This is an accepted tradeoff, not a durability
+guarantee for waiting work.
+
+RR23-002 is also accepted: same-status refresh is latest-wins because the latest observation represents the
+device's current state and the server does not require intermediate observed generations. A missing generation
+retains the previous value for that same status. This can change validation or recorded observations compared
+with sending every input. The input contract is one activation flow per app, gated by `HostShellView`'s
+`isSyncing`; the public actor API itself does not enforce that contract, and cancellation does not prove a prior
+flow has finished.

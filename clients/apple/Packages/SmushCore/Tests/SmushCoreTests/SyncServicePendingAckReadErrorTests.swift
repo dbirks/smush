@@ -40,12 +40,15 @@ private final class PendingAckRecorder: @unchecked Sendable {
     private var values: [DeviceAckRequest] = []
     private var state: DeviceAckStatus = .queued
     private var failStatus: DeviceAckStatus?
+    private var stale = false
     private var enforceTransitions = false
     private var gate: DispatchSemaphore?
     private var entered = false
-    func reset() { lock.lock(); values = []; state = .queued; failStatus = nil; enforceTransitions = false; gate = nil; entered = false; lock.unlock() }
-    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil) {
-        lock.lock(); failStatus = fail; enforceTransitions = enforce; self.gate = gate; lock.unlock()
+    func reset() { lock.lock(); values = []; state = .queued; failStatus = nil; stale = false; enforceTransitions = false; gate = nil; entered = false; lock.unlock() }
+    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil, initialState: DeviceAckStatus? = nil, stale: Bool = false) {
+        lock.lock(); failStatus = fail; enforceTransitions = enforce; self.gate = gate; self.stale = stale
+        if let initialState { state = initialState }
+        lock.unlock()
     }
     func respond(_ value: DeviceAckRequest) -> Int {
         lock.lock()
@@ -54,6 +57,7 @@ private final class PendingAckRecorder: @unchecked Sendable {
         wait?.wait()
         lock.lock(); defer { lock.unlock() }
         values.append(value)
+        if stale { return 409 }
         if value.status == failStatus { return 503 }
         let allowed: [DeviceAckStatus: [DeviceAckStatus]] = [
             .queued: [.downloading, .blocked, .failed],
@@ -67,6 +71,7 @@ private final class PendingAckRecorder: @unchecked Sendable {
         return 200
     }
     func currentState() -> DeviceAckStatus { lock.lock(); defer { lock.unlock() }; return state }
+    func problemCode() -> String { lock.lock(); defer { lock.unlock() }; return stale ? "STALE_REVISION" : "CONFLICT" }
     func hasEntered() -> Bool { lock.lock(); defer { lock.unlock() }; return entered }
     func snapshot() -> [DeviceAckRequest] { lock.lock(); defer { lock.unlock() }; return values }
 }
@@ -92,7 +97,10 @@ private final class PendingAckURLProtocol: URLProtocol {
             let status = PendingAckRecorder.shared.respond(try JSONDecoder().decode(DeviceAckRequest.self, from: data))
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data("{}".utf8))
+            let body = status == 409
+                ? "{\"error\":{\"code\":\"\(PendingAckRecorder.shared.problemCode())\",\"message\":\"rejected\",\"retryable\":false}}"
+                : "{}"
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -114,6 +122,67 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
 
     private func ack(_ status: DeviceAckStatus, generation: Int? = nil) -> DeviceAckRequest {
         DeviceAckRequest(appUuid: appUuid, sequence: 1, status: status, observedGeneration: generation)
+    }
+
+    func testReplayConflictDropsOnlyEntryAndReachesHealthy() async throws {
+        for persisted in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let batch = [ack(.downloading), ack(.activating), ack(.healthy, generation: 1)]
+            if persisted { try await ReleaseCache(baseDirectory: root).setPendingAcks(batch, for: appId) }
+            let io = PendingAckFaultIO(); io.recover()
+            let (service, key) = try await makeService(root: root, io: io)
+            PendingAckRecorder.shared.reset()
+            PendingAckRecorder.shared.configure(enforce: true, initialState: .activating)
+            if persisted {
+                try await service.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: key)
+            } else {
+                try await service.deliverOrQueueAcks(batch, forAppId: appId, deviceKey: key)
+            }
+            XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading, .activating, .healthy])
+            XCTAssertEqual(PendingAckRecorder.shared.currentState(), .healthy)
+            let remaining = await service.pendingAcks(forAppId: appId)
+            XCTAssertTrue(remaining.isEmpty)
+        }
+    }
+
+    func testStaleRevisionDropsWholeSequence() async throws {
+        for persisted in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let batch = [ack(.downloading), ack(.activating), ack(.healthy, generation: 1)]
+            if persisted { try await ReleaseCache(baseDirectory: root).setPendingAcks(batch, for: appId) }
+            let io = PendingAckFaultIO(); io.recover()
+            let (service, key) = try await makeService(root: root, io: io)
+            PendingAckRecorder.shared.reset(); PendingAckRecorder.shared.configure(stale: true)
+            if persisted {
+                try await service.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: key)
+            } else {
+                try await service.deliverOrQueueAcks(batch, forAppId: appId, deviceKey: key)
+            }
+            XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading])
+            let remaining = await service.pendingAcks(forAppId: appId)
+            XCTAssertTrue(remaining.isEmpty)
+        }
+    }
+
+    func testTransientRollbackFailureQueuesTerminalAcks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io)
+        let batch = [ack(.failed), ack(.rolledBack, generation: 1)]
+        PendingAckRecorder.shared.reset(); PendingAckRecorder.shared.configure(fail: .failed, enforce: true, initialState: .activating)
+        // This batch follows the formerly retryOnFailure=false rollback path.
+        try await service.deliverOrQueueAcks(batch, forAppId: appId, deviceKey: key)
+        let queued = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(queued, batch)
+        PendingAckRecorder.shared.configure(enforce: true)
+        try await service.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed, .failed, .rolledBack])
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .rolledBack)
+        let remaining = await service.pendingAcks(forAppId: appId)
+        XCTAssertTrue(remaining.isEmpty)
     }
 
     func testLoopErasurePreservesValidPathsAndGeneration() async throws {

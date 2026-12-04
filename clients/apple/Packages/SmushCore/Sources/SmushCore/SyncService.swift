@@ -383,8 +383,7 @@ public actor SyncService {
                     try await deliverOrQueueAcks(
                         rollbackAcks,
                         forAppId: app.appId,
-                        deviceKey: deviceKey,
-                        retryOnFailure: isPermanentFailure
+                        deviceKey: deviceKey
                     )
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
@@ -420,8 +419,7 @@ public actor SyncService {
                     try await deliverOrQueueAcks(
                         [failedAck],
                         forAppId: app.appId,
-                        deviceKey: deviceKey,
-                        retryOnFailure: isPermanentFailure && !isAuthOrCancel
+                        deviceKey: deviceKey
                     )
                 }
                 outcomes.append(SyncAppOutcome(
@@ -696,7 +694,15 @@ public actor SyncService {
     private static func isStaleOrMissingAckError(_ error: Error) -> Bool {
         if let apiError = error as? APIClientError,
            case .httpError(let statusCode, let problem) = apiError {
-            return problem?.code == .STALE_REVISION || statusCode == 409 || statusCode == 404
+            return problem?.code == .STALE_REVISION || statusCode == 404
+        }
+        return false
+    }
+
+    private static func isConflictAckError(_ error: Error) -> Bool {
+        if let apiError = error as? APIClientError,
+           case .httpError(let statusCode, let problem) = apiError {
+            return statusCode == 409 && problem?.code == .CONFLICT
         }
         return false
     }
@@ -892,8 +898,7 @@ public actor SyncService {
     func deliverOrQueueAcks(
         _ acks: [DeviceAckRequest],
         forAppId appId: String,
-        deviceKey: DeviceKey,
-        retryOnFailure: Bool = true
+        deviceKey: DeviceKey
     ) async throws {
         await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
@@ -963,12 +968,12 @@ public actor SyncService {
                     remaining.removeAll { AckSequenceKey($0) == seqKey }
                     continue
                 }
-                // Intermediate acks are queued on transient failures even in best-effort mode, so
-                // the server can later be walked through every transition (RR18-002). A
-                // non-retryable rejection is dropped for every status: keeping it would block
-                // this app's queue forever.
-                if (retryOnFailure || bounded.status == .downloading || bounded.status == .activating)
-                    && !Self.isNonRetryableAckError(error) {
+                if Self.isConflictAckError(error) {
+                    Self.logger.warning("Dropping conflicting acknowledgement for \(appId, privacy: .private) sequence \(bounded.sequence) status \(bounded.status.rawValue, privacy: .private)")
+                    continue
+                }
+                // Queue every transient failure so later transitions can be delivered in order.
+                if !Self.isNonRetryableAckError(error) {
                     Self.enqueueAck(bounded, into: &remaining)
                     sendBlocked = true
                 }
@@ -1029,6 +1034,10 @@ public actor SyncService {
                 if Self.isStaleOrMissingAckError(error) {
                     droppedStaleSequences.insert(seqKey)
                     remaining.removeAll { AckSequenceKey($0) == seqKey }
+                    continue
+                }
+                if Self.isConflictAckError(error) {
+                    Self.logger.warning("Dropping conflicting acknowledgement for \(appId, privacy: .private) sequence \(bounded.sequence) status \(bounded.status.rawValue, privacy: .private)")
                     continue
                 }
                 if Self.isNonRetryableAckError(error) {

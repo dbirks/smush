@@ -976,7 +976,7 @@ final class AckDetailBoundsTests: XCTestCase {
             s.ackErrorOverride = { _ in (503, "UNAVAILABLE", "offline", true) }
         }
         try await service.flushPendingAcks(forAppId: state.appId, currentSequence: nil, deviceKey: key)
-        try await service.deliverOrQueueAcks([next], forAppId: state.appId, deviceKey: key, retryOnFailure: false)
+        try await service.deliverOrQueueAcks([next], forAppId: state.appId, deviceKey: key)
         // Only the older failed ack may be attempted while it remains blocked.
         XCTAssertEqual(state.withLock { $0.attemptedAcks }, [prior])
         // The rollback remains persisted behind the failure even in best-effort mode.
