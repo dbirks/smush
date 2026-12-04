@@ -170,8 +170,13 @@ final class RealServerReplayTests: XCTestCase {
 
     private func sendLost(_ box: Outbox, env: ReplayEnv, pairing: OutboxPairing) async throws -> OutboxFlushReport {
         try await box.flush(pairing: pairing, generation: { _ in 1 }, allowed: { _, _ in true }) { item in
-            try await OutboxReplayHTTP.send(item: item, appUuid: env.desc.appUuid, baseURL: env.baseURL,
-                accessToken: env.accessToken, deviceKey: env.deviceKey, apiClient: env.apiClient)
+            do {
+                try await OutboxReplayHTTP.send(item: item, appUuid: env.desc.appUuid, baseURL: env.baseURL,
+                    accessToken: env.accessToken, deviceKey: env.deviceKey, apiClient: env.apiClient)
+            } catch {
+                XCTFail("First request did not succeed before simulated response loss: \(error)")
+                throw error
+            }
             throw URLError(.networkConnectionLost)
         }
     }

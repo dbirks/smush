@@ -434,12 +434,9 @@ final class AckDetailBoundsTests: XCTestCase {
         }
 
         let report3 = await controller.performSync(bootTimeout: .seconds(5))
-        if case .rolledBack(let failedGen, let activeGen, _) = report3?.apps.first?.status {
-            XCTAssertEqual(failedGen, 2)
-            XCTAssertEqual(activeGen, 1)
-        } else {
-            XCTFail("Expected cached rollback report on retry sync, got \(String(describing: report3))")
-        }
+        // Flushing terminal observations closes this deployment; it is not installed again
+        // or reported as a new rollback on this sync.
+        XCTAssertEqual(report3?.apps.count, 0)
 
         let allAcks = state.withLock { $0.acks }
         XCTAssertEqual(allAcks.map(\.status), [.downloading, .activating, .failed, .rolledBack])
@@ -574,12 +571,8 @@ final class AckDetailBoundsTests: XCTestCase {
 
         let controller2 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
         let report3 = await controller2.performSync(bootTimeout: .seconds(5))
-        if case .rolledBack(let failedGen, let activeGen, _) = report3?.apps.first?.status {
-            XCTAssertEqual(failedGen, 2)
-            XCTAssertEqual(activeGen, 1)
-        } else {
-            XCTFail("Expected cached rollback report after restart, got \(String(describing: report3))")
-        }
+        // The persisted terminal observations close the deployment after restart too.
+        XCTAssertEqual(report3?.apps.count, 0)
         controller2.instance(for: state.appId).stop()
 
         let replayedAcks = state.withLock { $0.acks }
