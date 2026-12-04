@@ -251,11 +251,14 @@ jobs:
 
       - name: Run SmushWatchUITests on watchOS Simulator
         working-directory: clients/apple
+        # UI steps retry a failed test once: hosted simulators intermittently time out launching the app
+        # ("Timed out while launching application via Xcode"). Every attempt stays in the .xcresult bundle.
         run: |
           mkdir -p build
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushWatch -only-testing:SmushWatchUITests \
+            -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath build/SmushWatchUITests.xcresult \
             CODE_SIGNING_ALLOWED=NO
@@ -272,6 +275,7 @@ jobs:
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushPhone -only-testing:SmushPhoneUITests \
+            -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushPhoneUITests.xcresult \
             CODE_SIGNING_ALLOWED=NO
