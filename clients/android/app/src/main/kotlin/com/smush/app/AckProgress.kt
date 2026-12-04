@@ -42,13 +42,13 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     }
 
     fun backoffActive(sequence: Long, now: Long): Boolean {
-        val parts = runCatching { Files.readString(root.resolve("ack-backoff-$sequence")).split('\n').map { it.toLong() } }.getOrNull() ?: return false
+        val parts = runCatching { String(Files.readAllBytes(root.resolve("ack-backoff-$sequence")), Charsets.UTF_8).split('\n').map { it.toLong() } }.getOrNull() ?: return false
         return parts.size == 2 && now < parts[0] + parts[1]
     }
 
     fun recordConflict(sequence: Long, now: Long) {
         val file = root.resolve("ack-backoff-$sequence")
-        val old = runCatching { Files.readString(file).split('\n')[1].toLong() }.getOrDefault(0L)
+        val old = runCatching { String(Files.readAllBytes(file), Charsets.UTF_8).split('\n')[1].toLong() }.getOrDefault(0L)
         val delay = if (old <= 0) 1000L else (old * 2).coerceAtMost(3600000L)
         atomicWrite(file, "$now\n$delay", "conflict backoff for deployment $sequence")
         log("Deployment $sequence conflicted without usable current status; retrying after backoff")
