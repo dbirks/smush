@@ -93,3 +93,46 @@ Reviewed against commit `afee43c624b842cc2e4fc1c96cb27440f58af033`:
 ### Follow-up
 
 Rebuild and pin the WASM with engine patch 02, then run the async-after-`await` regression and verify the exported ABI. To prevent guest code from continuing after the catchable `JS_NULL` fallback, make the runtime OOM flag uncatchable in `OP_catch`, `js_async_function_resume`, and `promise_reaction_job`. A Go read after module closure cannot recover the flag.
+
+---
+
+## Re-review (`rereview-qjs-oom`)
+
+Re-reviewed against `HEAD` (`a4f9e6e`, commits `7735525`, `25a4527`, `a4f9e6e`) with rebuilt server engine `internal/backend/wasm/qjs-0.18.0.wasm` (`d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4`, `ABI OK: 127 manifest entries`) and new probe suite [rereview_oom_test.go](file:///home/david/dev/smush/internal/backend/wasm/rereview_oom_test.go).
+
+### Disposition of `QJS-SW-01`..`05`
+
+| ID | Status | Evidence & Notes |
+|---|---|---|
+| QJS-SW-01 | **closed** | Engine patch `02-await-abort-on-oom.patch` stops `js_std_loop`, `js_std_loop_once`, and `js_std_await` on `Smush_HasOutOfMemory(rt)`. `TestAsyncAfterAwaitOutOfMemory` (`oom_async_test.go`) and `TestRereviewSW01To05ClosedCases` (`invoke/async-oom-after-await`, `job/asyncOomAfterAwait`, `patch02/*` across global/`TypeModule`/`FlagAsync` + `JS_NULL` fallback) all fail in `0.02–0.34 s` with OOM rather than `CodeTimeout`. |
+| QJS-SW-02 | **closed** | `normalizeJsValue` (`third_party/fastschema-qjs/eval.go:68-77`) reads `oom := c.TakeOutOfMemory()` unconditionally, frees `value` and any pending exception, and returns `ErrOutOfMemory` regardless of exception state. Verified for detached microtasks (`detached-oom`, `sync-detached-oom`, `job/detachedOom`) and promise rejection handlers (`oom-rejection-handler`, `oom-detached-rejection-handler`). |
+| QJS-SW-03 | **partial** | Sync/async `try/catch` (`caught`, `/oom-jsnull-catch-return`, `patch02/*-jsnull`), `finally` (`/oom-finally`), and `toJSON()` (`/oom-tojson`) returning normally now fail with OOM via `normalizeJsValue`. However, `JS_NULL` (`quickjs-amalgam.c:19360-19364`) is still catchable in `OP_catch`, `js_async_function_resume`, and `promise_reaction_job`: a guest catching `null` continues executing JS, enabling AppDB mutation + flag wipe (**QJS-SW-10**) and `while (true) {}` misclassification as `CodeTimeout` (`Retryable: true`). |
+| QJS-SW-04 | **closed** | `third_party/fastschema-qjs/runtime.go:84-86,143` extracts `NewWASIModuleConfig()` with `WithRandSource(rand.Reader)` and uses it in `New`; `entropy_test.go:12-18` verifies `randSource` directly on `NewWASIModuleConfig()`, and `check-exports.go` confirms `import wasi_snapshot_preview1.random_get` in `qjs-0.18.0.wasm`. |
+| QJS-SW-05 | **closed** | `limits.go:75-98` removed substring matching for `"out of memory"` and classifies OOM solely via `errors.Is(err, qjs.ErrOutOfMemory)` (`classifyGuestError`, plus `asProblem` in `driver.go:509-511`). Verified in `TestRereviewSW01To05ClosedCases` (`forged-error`, `forged-internal-error`, `forged-reject`, `job/forgedOom`). |
+
+### Regression & Safety Checks
+
+- **Can a guest still hide OOM?**
+  - **Catch `null` and return / `finally` / promise `.catch()` / `JSON.stringify` (`toJSON()`):** Caught by `normalizeJsValue` (`ErrOutOfMemory` -> `CodeInternal`, `Retryable: false`) **unless** the `catch`/`finally` block either calls a Go host method that resets `TakeOutOfMemory()` (**QJS-SW-10**, observed returning `200 OK` + mutating AppDB) or loops until `WallTime` (observed returning `CodeTimeout`, `Retryable: true`).
+  - **`extractResponse` getters:** OOM in `headers` getter without `body` returns `200 OK` (**QJS-SW-11**).
+- **Is engine patch `02-await-abort-on-oom.patch` safe?**
+  - Returning `JS_EXCEPTION` from `js_std_await` without a pending exception (`rt->current_exception == JS_UNINITIALIZED`, e.g., after `js_async_function_resume` consumes `JS_NULL`) does **not** confuse Go's binding: `QJS_Eval` (`eval.c:304-308`) and `Value.Await()` (`value.go:527-529`) enter `normalizeJsValue`, which checks `oom := c.TakeOutOfMemory()` before `hasException` and frees `JS_EXCEPTION` (non-refcounted no-op). Confirmed across global, `TypeModule()`, and `FlagAsync()` in `patch02/*-jsnull`.
+  - Patch 02's `JS_FreeValue(ctx, obj)` matches `js_std_await`'s move-ownership contract (`JS_PROMISE_FULFILLED`/`JS_PROMISE_REJECTED`) with no leak or UAF inside `QJS_Eval`. However, `Value.Await()` itself violates that contract for direct Go callers (**QJS-SW-12**).
+- **Is OOM ever retryable in `InvokeJob`?**
+  - Direct OOMs (`ErrOutOfMemory` -> `asProblem`) produce `CodeInternal` (`Retryable: false`). However, if `JS_MakeError` OOMs (`JS_NULL` fallback) and the job handler catches `null` and spins until `WallTime`, `Driver.InvokeJob` returns `httpx.Errorf(httpx.CodeTimeout, ...)` which sets `Retryable: true` (`internal/httpx/httpx.go:50`) — observed in `TestRereviewOpenRegressionProbes` (`InvokeJob jsNullCatchLoop`).
+
+### New Findings (`QJS-SW-1x`)
+
+| ID | Severity | Location | Summary |
+|---|---|---|---|
+| QJS-SW-10 | **High** | `third_party/fastschema-qjs/{context.go:390,eval.go:21,37,49,value.go:354,526}`, `internal/backend/wasm/guest.go:130-133,259,342`, `engines/quickjs/src/quickjs-amalgam.c:19360-19364` | **Catchable `JS_NULL` OOM + `Context.Invoke` flag reset allows OOM bypass (`200 OK`) and `Retryable: true` timeouts.** When `catch (e)` catches `JS_NULL` and calls `await ctx.db.set(...)`, `g.jsonArg` -> `g.stringifyJSON` -> `g.ctx.Invoke` calls `c.TakeOutOfMemory()` before `QJS_Call`, **clearing** `rt->smush_out_of_memory`; `Driver.Invoke` then commits the AppDB write and returns `200 OK` (observed in `/oom-jsnull-catch-db`). If `catch (e)` instead spins until `WallTime`, `g.takeOOMSafe()` panics on the closed wazero module and `Invoke`/`InvokeJob` return `CodeTimeout` (`Retryable: true`). **Fix:** Make `rt->smush_out_of_memory` uncatchable in `OP_catch`/`js_async_function_resume`/`promise_reaction_job` (or latch a sticky OOM state in Go `Context`/`guest` instead of discarding it on nested `Invoke`/`Eval` calls). |
+| QJS-SW-11 | **Medium** | `internal/backend/wasm/{response.go:59-91,driver.go:466,guest.go:350}`, `third_party/fastschema-qjs/{value.go:221-271,285-290,598-603,handle.go:188-194}` | **`extractResponse` getters and `String()` bypass `TakeOutOfMemory()`, swallowing OOM as `200 OK` or panicking.** `v.GetPropertyStr` and `hv.GetOwnPropertyNames` never check `TakeOutOfMemory()` or `HasException()`: `/oom-headers-getter-nobody` (`response.go:74`, no `body`) returns `200 OK`; `/oom-status-getter` reports missing numeric status; `/oom-headers-getter` / `/oom-body-getter` leave a pending exception that `g.stringifyJSON` -> `Context.Invoke` strips of its OOM flag (`context.go:390`) and misreports as non-JSON-serializable. Separately, if `QJS_ToCString` OOMs in `Handle.String()`, it clears `TakeOutOfMemory()` inside `Context.Exception()` and panics (`handle.go:190`) — unrecovered in `driver.go:466` (`InvokeJob`) and `response.go:80` (`extractResponse`), and misclassified as `"json: quickjs out of memory"` in `guest.go:350`. |
+| QJS-SW-12 | **Medium** | `third_party/fastschema-qjs/value.go:521-530`, `internal/backend/wasm/guest.go:435-443` | **`qjs.Value.Await()` double-frees `obj` if caller frees `v`.** `js_std_await` frees `obj` on return, but `Value.Await()` passes `v.Raw()` without `v.Clone()` or clearing `v.handle.raw`. `guest.go:435` (`defer g.freeSafe(v)`) and any caller freeing the promise after `Await()` triggers a WASM double-free trap (`QJS_FreeValue: wasm error: out of bounds memory access`, observed in `await-double-free`). Normal `g.eval` calls avoid `v.Await()` only because `QJS_Eval` awaits promises in C first. |
+
+### Re-review Checks Run
+
+- `go run third_party/qjs-wasm/check-exports.go internal/backend/wasm/qjs-0.18.0.wasm third_party/qjs-wasm/exports-target.txt`: **PASS** — `ABI OK: 127 manifest entries; memory min=20 max=none stack=1048576`
+- `gofmt -l internal/backend/wasm/`: **PASS** (empty output)
+- `go vet ./internal/backend/wasm/`: **PASS**
+- `flock ~/.cache/pi-orch/smush/go.lock go test -race -count=1 ./internal/backend/wasm/`: **PASS**
+- `make test-engine`: **PASS** — `SUMMARY: 17 cases, 0 failed checks`
