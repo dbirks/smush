@@ -27,6 +27,10 @@ const (
 	KindConfig = "config"
 )
 
+// dataFormat tags the format of a data backup payload, recorded in the manifest and bound into the
+// encrypted envelope's identity.
+const dataFormat = "sqlite-vacuum-into"
+
 // Consistency values recorded in snapshots.consistency (G-03).
 const (
 	ConsistencyTransactional   = "transactional"
@@ -72,6 +76,10 @@ type Options struct {
 	Audit       *audit.Log
 	Now         func() time.Time
 
+	// ServerID is this instance's stable UUID (the servers table) bound into every encrypted
+	// backup's identity (M4-002). When empty the service resolves it from the servers table on
+	// first use, inserting the row if the table is fresh (store.EnsureServer).
+	ServerID string
 	// Keep is how many recent data snapshots per app survive Prune. Default 10; never below 1, so
 	// the sole recovery version is never deleted silently (G-03).
 	Keep int
@@ -91,6 +99,7 @@ type Service struct {
 	log  *audit.Log
 	now  func() time.Time
 
+	serverID  string
 	keep      int
 	maxObject int64
 	workDir   string
@@ -131,8 +140,22 @@ func New(o Options) (*Service, error) {
 	}
 	return &Service{
 		db: o.DB, objs: o.Objects, apps: o.Apps, keys: o.Keys, gens: o.Generations, log: o.Audit, now: now,
-		keep: keep, maxObject: maxObj, workDir: work,
+		serverID: strings.TrimSpace(o.ServerID), keep: keep, maxObject: maxObj, workDir: work,
 	}, nil
+}
+
+// instanceID returns this instance's stable id, the server half of a backup's source identity
+// (M4-002). When Options.ServerID is empty it is resolved from the servers table (inserting the
+// row on first run, as the api server does).
+func (s *Service) instanceID(ctx context.Context) (string, error) {
+	if s.serverID != "" {
+		return s.serverID, nil
+	}
+	id, err := store.EnsureServer(ctx, s.db, s.now())
+	if err != nil {
+		return "", fmt.Errorf("snapshots: resolve server id: %w", err)
+	}
+	return id, nil
 }
 
 // Keep returns the configured retention count.
@@ -140,7 +163,9 @@ func (s *Service) Keep() int { return s.keep }
 
 // CreateData takes a transactionally-consistent copy of the app's own data namespace with
 // VACUUM INTO (G-03: never a byte copy of a live WAL database), optionally encrypts it, stores it as
-// an object and records the snapshot row.
+// an object and records the snapshot row. When encrypt is true the envelope binds this server, the
+// app and the new snapshot id as AEAD associated data (M4-002), so it cannot be replayed onto
+// another server or another app's snapshot row.
 func (s *Service) CreateData(ctx context.Context, appID string, by string, encrypt bool) (*Snapshot, error) {
 	id, err := s.checkApp(ctx, appID)
 	if err != nil {
@@ -151,6 +176,10 @@ func (s *Service) CreateData(ctx context.Context, appID string, by string, encry
 	}
 	if encrypt && s.keys == nil {
 		return nil, errUnavailable("snapshots: encryption requested but no key source is configured")
+	}
+	srvID, err := s.instanceID(ctx)
+	if err != nil {
+		return nil, err
 	}
 	db, err := s.apps.Open(id)
 	if err != nil {
@@ -174,15 +203,28 @@ func (s *Service) CreateData(ctx context.Context, appID string, by string, encry
 	if err != nil {
 		return nil, err
 	}
+	// The copy's kv revision guards the pre-restore backup of a restore (M4-006): the apply
+	// aborts if the live namespace changed after this copy was taken.
+	revision, err := s.revisionOf(ctx, copyPath)
+	if err != nil {
+		return nil, err
+	}
+	// The snapshot id is minted before sealing: it is part of the envelope's identity.
+	snapID, err := newID()
+	if err != nil {
+		return nil, err
+	}
 
 	manifest := map[string]any{
 		"kind":        KindData,
 		"appUuid":     id,
-		"format":      "sqlite-vacuum-into",
+		"format":      dataFormat,
+		"serverId":    srvID,
 		"encrypted":   encrypt,
 		"plainHash":   objects.Hash(plain),
 		"plainSize":   len(plain),
 		"kvRows":      rows,
+		"kvRevision":  revision,
 		"sourcePath":  filepath.ToSlash(filepath.Join("apps", id, "data.db")),
 		"createdBy":   by,
 		"createdAt":   s.now().UTC().Format(time.RFC3339Nano),
@@ -190,7 +232,9 @@ func (s *Service) CreateData(ctx context.Context, appID string, by string, encry
 	}
 	stored := plain
 	if encrypt {
-		if stored, err = seal(ctx, s.keys, plain); err != nil {
+		ident := envIdentity{V: identityVersion, ServerID: srvID, AppID: id, BackupID: snapID,
+			Kind: KindData, Format: dataFormat}
+		if stored, err = seal(ctx, s.keys, plain, ident); err != nil {
 			return nil, err
 		}
 		manifest["keyId"] = mustKeyID(ctx, s.keys)
@@ -206,10 +250,6 @@ func (s *Service) CreateData(ctx context.Context, appID string, by string, encry
 		return nil, err
 	}
 	manifest["objectHash"] = hash
-	snapID, err := newID()
-	if err != nil {
-		return nil, err
-	}
 	snap := &Snapshot{
 		ID: snapID, AppID: id, Kind: KindData, ObjectHash: hash,
 		Consistency: ConsistencyTransactional, Manifest: manifest, CreatedBy: by, CreatedAt: s.now(),
@@ -218,7 +258,7 @@ func (s *Service) CreateData(ctx context.Context, appID string, by string, encry
 		return nil, err
 	}
 	s.auditEvent(ctx, "backup.create", snap.ID, audit.OK, map[string]any{
-		"appId": id, "kind": KindData, "encrypt": encrypt, "objects": hash,
+		"appId": id, "kind": KindData, "encrypt": encrypt, "plaintext": !encrypt, "objects": hash,
 	})
 	s.sweepScratch()
 	return snap, nil
@@ -377,6 +417,17 @@ func (s *Service) readPayload(path string) ([]byte, error) {
 	return b, nil
 }
 
+// revisionOf opens a scratch copy read-only and digests its kv content; the digest also proves
+// the copy is a readable SQLite database with the app-data schema.
+func (s *Service) revisionOf(ctx context.Context, path string) (string, error) {
+	db, err := appdata.OpenFile(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	return db.Revision(ctx)
+}
+
 // countKV opens the scratch copy read-only and counts its kv rows, which also proves the copy is a
 // readable SQLite database.
 func (s *Service) countKV(ctx context.Context, path string) (int64, error) {
@@ -397,7 +448,11 @@ func (s *Service) payloadFile(ctx context.Context, snap *Snapshot) (dir, path st
 	}
 	plain := raw
 	if snap.Encrypted() {
-		if plain, _, err = openEnvelope(ctx, s.keys, raw, s.maxObject); err != nil {
+		var ident envIdentity
+		if plain, _, ident, err = openEnvelope(ctx, s.keys, raw, s.maxObject); err != nil {
+			return "", "", err
+		}
+		if err := s.checkIdentity(ctx, snap, ident); err != nil {
 			return "", "", err
 		}
 	}
@@ -418,6 +473,35 @@ func (s *Service) payloadFile(ctx context.Context, snap *Snapshot) (dir, path st
 		return "", "", fmt.Errorf("snapshots: write payload: %w", err)
 	}
 	return dir, path, nil
+}
+
+// checkIdentity verifies the envelope's source identity against the snapshot row and this server
+// (M4-002), before a restore is planned or applied. A backup sealed on another server, or whose
+// row was re-pointed at another app, is refused with a clear error.
+func (s *Service) checkIdentity(ctx context.Context, snap *Snapshot, ident envIdentity) error {
+	srv, err := s.instanceID(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case ident.ServerID != srv:
+		return errIncompatible("snapshots: backup %s was created on server %s, not this server (%s); cross-server restore requires a separately authorized migration",
+			redactID(snap.ID), redactID(ident.ServerID), redactID(srv))
+	case ident.AppID != snap.AppID:
+		return errIncompatible("snapshots: backup %s belongs to app %s but its snapshot row names app %s; refusing to restore into the wrong app",
+			redactID(snap.ID), redactID(ident.AppID), redactID(snap.AppID))
+	case ident.BackupID != snap.ID:
+		return errIncompatible("snapshots: backup %s carries the identity of backup %s; the payload does not match its row",
+			redactID(snap.ID), redactID(ident.BackupID))
+	case ident.Kind != snap.Kind:
+		return errIncompatible("snapshots: backup %s payload has kind %q, its row has kind %q",
+			redactID(snap.ID), ident.Kind, snap.Kind)
+	}
+	if want := strAny(snap.Manifest["format"]); want != "" && ident.Format != want {
+		return errIncompatible("snapshots: backup %s payload has format %q, its row has format %q",
+			redactID(snap.ID), ident.Format, want)
+	}
+	return nil
 }
 
 // auditEvent appends an event. A failed audit write is reported on stderr rather than losing a

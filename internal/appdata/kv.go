@@ -2,10 +2,13 @@ package appdata
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"strings"
 	"time"
@@ -221,6 +224,57 @@ func (d *DB) listAfter(ctx context.Context, after string, limit int) ([]Entry, e
 // Apply writes puts and deletes deletes in ONE immediate transaction, so a reader never sees half a
 // restore. Existing rows in puts are replaced, including their updated_at.
 func (d *DB) Apply(ctx context.Context, puts []Entry, deletes []string) (int64, int64, error) {
+	return d.ApplyIfRevision(ctx, puts, deletes, "")
+}
+
+// Revision returns a deterministic digest of the whole kv table: SHA-256 over every row's key,
+// value and updated_at in key order, each length-prefixed. Two namespaces with identical content
+// produce identical revisions. A restore compares the live revision against the revision of its
+// pre-restore backup inside the apply transaction, so a write that lands between the backup and
+// the apply aborts the restore instead of being silently overwritten (G-03).
+func (d *DB) Revision(ctx context.Context) (string, error) {
+	if err := d.checkOpen(); err != nil {
+		return "", err
+	}
+	rows, err := d.sql.QueryContext(ctx, `SELECT key, value, updated_at FROM kv ORDER BY key ASC`)
+	if err != nil {
+		return "", dbErr("revision", err)
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var key, value, at string
+		if err := rows.Scan(&key, &value, &at); err != nil {
+			return "", fmt.Errorf("appdata: revision scan: %w", err)
+		}
+		writeRevPart(h, key)
+		writeRevPart(h, value)
+		writeRevPart(h, at)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("appdata: revision rows: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeRevPart feeds a length-prefixed field into the revision digest so adjacent fields can never
+// be re-parsed as one another ("ab"+"c" and "a"+"bc" digest differently).
+func writeRevPart(h hash.Hash, s string) {
+	var lb [4]byte
+	lb[0] = byte(len(s))
+	lb[1] = byte(len(s) >> 8)
+	lb[2] = byte(len(s) >> 16)
+	lb[3] = byte(len(s) >> 24)
+	h.Write(lb[:])
+	h.Write([]byte(s))
+}
+
+// ApplyIfRevision is Apply with a guard: inside the same IMMEDIATE transaction, before writing,
+// it recomputes the kv digest and aborts with a CONFLICT problem when it differs from wantRev.
+// A restore passes the revision of its pre-restore backup, so a write that lands between the
+// backup and the apply aborts the restore (nothing was written, nothing is lost) instead of
+// silently replacing that write. An empty wantRev skips the check.
+func (d *DB) ApplyIfRevision(ctx context.Context, puts []Entry, deletes []string, wantRev string) (int64, int64, error) {
 	if err := d.checkOpen(); err != nil {
 		return 0, 0, err
 	}
@@ -250,6 +304,17 @@ func (d *DB) Apply(ctx context.Context, puts []Entry, deletes []string) (int64, 
 	defer conn.Close()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return 0, 0, dbErr("apply begin", err)
+	}
+	if wantRev != "" {
+		got, err := revisionOnConn(ctx, conn)
+		if err != nil {
+			return 0, 0, err
+		}
+		if got != wantRev {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			return 0, 0, httpx.Errorf(httpx.CodeConflict,
+				"appdata: the app data changed after the pre-restore backup (revision mismatch); the restore was not applied and no data was lost, re-run the restore")
+		}
 	}
 	committed := false
 	defer func() {
@@ -294,6 +359,30 @@ func (d *DB) Apply(ctx context.Context, puts []Entry, deletes []string) (int64, 
 	committed = true
 	tighten(d.path)
 	return written, deleted, nil
+}
+
+// revisionOnConn computes the kv digest on a connection already inside a transaction, so the
+// check and the writes that follow it see the same locked state.
+func revisionOnConn(ctx context.Context, conn *sql.Conn) (string, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT key, value, updated_at FROM kv ORDER BY key ASC`)
+	if err != nil {
+		return "", dbErr("apply revision", err)
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var key, value, at string
+		if err := rows.Scan(&key, &value, &at); err != nil {
+			return "", fmt.Errorf("appdata: apply revision scan: %w", err)
+		}
+		writeRevPart(h, key)
+		writeRevPart(h, value)
+		writeRevPart(h, at)
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("appdata: apply revision rows: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Count returns the number of kv rows.

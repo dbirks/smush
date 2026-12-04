@@ -64,7 +64,9 @@ func (s *Service) PlanRestore(ctx context.Context, snapshotID string, keys []str
 
 // Restore applies the selected keys of a data snapshot. It refuses to run without confirm=true and,
 // before touching anything, creates a pre-restore snapshot of the live state (G-03, AC-09) so the
-// restore itself can be undone. Application happens in one transaction of the app's own database.
+// restore itself can be undone. Application happens in one transaction of the app's own database,
+// guarded by the kv revision of that pre-restore backup: a write that lands between the backup and
+// the apply aborts the restore with a conflict instead of replacing that write (M4-006).
 //
 // Restore never touches the audit log, key material, tokens, revocation state or jobs.
 func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string, confirm bool, by string) (*RestorePlan, error) {
@@ -116,16 +118,22 @@ func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string,
 		slices.SortFunc(puts, func(a, b appdata.Entry) int { return strings.Compare(a.Key, b.Key) })
 		slices.Sort(deletes)
 
-		// The pre-restore snapshot is taken BEFORE any write, under the same protection as the
-		// snapshot being restored, so an operator can roll the restore itself back.
-		pre, cerr := s.CreateData(ctx, snap.AppID, by, snap.Encrypted())
+		// The pre-restore snapshot is taken BEFORE any write. It is encrypted whenever a key source
+		// is configured (G-03: exports containing app data are encrypted by default), and its kv
+		// revision guards the apply below so a concurrent write cannot be lost (M4-006).
+		pre, cerr := s.CreateData(ctx, snap.AppID, by, s.keys != nil)
 		if cerr != nil {
 			return cerr
 		}
 		plan.PreRestoreBackup = pre.ID
-
-		written, deleted, aerr := live.Apply(ctx, puts, deletes)
+		wantRev := strAny(pre.Manifest["kvRevision"])
+		if wantRev == "" {
+			return errInternal("snapshots: pre-restore backup %s has no kv revision recorded", redactID(pre.ID))
+		}
+		written, deleted, aerr := live.ApplyIfRevision(ctx, puts, deletes, wantRev)
 		if aerr != nil {
+			// The pre-restore backup is kept either way: it is a valid recovery point even when the
+			// restore is aborted, and the failure is audited with its id.
 			s.auditEvent(ctx, "backup.restore", snap.ID, audit.Error, map[string]any{
 				"appId": snap.AppID, "preRestoreBackup": pre.ID, "failure": aerr.Error(),
 			})

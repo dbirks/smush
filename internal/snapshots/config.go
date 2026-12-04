@@ -65,9 +65,11 @@ func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*S
 		if err != nil {
 			return err
 		}
-		// Only live grants, and never their revocation or expiry columns.
+		// Only live grants, and never their revocation or expiry columns. The device scope is
+		// exported so a restore cannot widen a device-scoped grant to all devices.
 		grants, err := queryRows(ctx, tx,
-			`SELECT id, capability, decision, constraints, created_by, created_at
+			`SELECT id, capability, decision, constraints, COALESCE(device_id, '') AS device_id,
+				   created_by, created_at
 			   FROM grants WHERE app_id = ? AND revoked_at IS NULL ORDER BY capability, id`, id)
 		if err != nil {
 			return err

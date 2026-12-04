@@ -24,20 +24,39 @@ import (
 
 // env is the wiring a test needs: control DB, object store, app-data manager and a service.
 type env struct {
-	t     *testing.T
-	db    *sql.DB
-	objs  *objects.Store
-	apps  *appdata.Manager
-	keys  *StaticKeySource
-	clk   *testutil.Clock
-	svc   *Service
-	dir   string
-	gens  *releases.Store
-	mux   http.Handler
-	scope string
+	t        *testing.T
+	db       *sql.DB
+	objs     *objects.Store
+	apps     *appdata.Manager
+	keys     *StaticKeySource
+	clk      *testutil.Clock
+	svc      *Service
+	dir      string
+	gens     *releases.Store
+	mux      http.Handler
+	scope    string
+	serverID string
 }
 
 func newEnv(t *testing.T) *env {
+	return newEnvServer(t, mustServerID(t))
+}
+
+// mustServerID mints a distinct stable server id per test env (M4-002 cross-server tests).
+func mustServerID(t *testing.T) string {
+	t.Helper()
+	id, err := uuid.NewV7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.String()
+}
+
+// ctx is the tests' background context.
+func (e *env) ctx() context.Context { return context.Background() }
+
+// newEnvServer wires the env with an explicit stable server id bound into backup identities.
+func newEnvServer(t *testing.T, serverID string) *env {
 	t.Helper()
 	db := testutil.DB(t)
 	dir := t.TempDir()
@@ -58,12 +77,12 @@ func newEnv(t *testing.T) *env {
 	gens := releases.NewStore(db, nil, clk.Now)
 	svc, err := New(Options{
 		DB: db, Objects: objs, Apps: apps, Keys: keys, Generations: gens,
-		Audit: audit.New(db, clk.Now), Now: clk.Now,
+		Audit: audit.New(db, clk.Now), Now: clk.Now, ServerID: serverID,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, db: db, objs: objs, apps: apps, keys: keys, clk: clk, svc: svc, dir: dir, gens: gens}
+	e := &env{t: t, db: db, objs: objs, apps: apps, keys: keys, clk: clk, svc: svc, dir: dir, gens: gens, serverID: serverID}
 	e.mux = e.routesMux("admin")
 	return e
 }
@@ -207,10 +226,16 @@ func (e *env) grant(appID, capability, decision string, revoked bool) {
 
 // appConfig inserts an app_configs row (plaintext config values, never secrets).
 func (e *env) appConfig(appID, values string) {
+	e.appConfigV(appID, 1, values)
+}
+
+// appConfigV inserts an app_configs row with an explicit version (app_configs is unique per
+// (app_id, device_id, version)).
+func (e *env) appConfigV(appID string, version int, values string) {
 	e.t.Helper()
 	if _, err := e.db.Exec(`INSERT INTO app_configs (id, app_id, device_id, version, values_json, created_by, created_at)
-		VALUES (?, ?, NULL, 1, ?, 'tester', ?)`,
-		uuid.Must(uuid.NewV7()).String(), appID, values, e.clk.Now().UTC().Format(time.RFC3339)); err != nil {
+		VALUES (?, ?, NULL, ?, ?, 'tester', ?)`,
+		uuid.Must(uuid.NewV7()).String(), appID, version, values, e.clk.Now().UTC().Format(time.RFC3339)); err != nil {
 		e.t.Fatalf("insert app config: %v", err)
 	}
 }

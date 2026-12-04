@@ -4603,6 +4603,105 @@
         }
       }
     },
+    "/backups/{id}/restore-config": {
+      "post": {
+        "operationId": "restoreConfigBackup",
+        "summary": "Restore a configuration backup, or dry-run the plan (4 KiB body limit).",
+        "tags": [
+          "admin"
+        ],
+        "x-smush-package": "snapshots",
+        "x-smush-auth": "admin",
+        "x-smush-scope": "admin",
+        "security": [
+          {
+            "adminBearer": []
+          },
+          {
+            "adminSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Backup id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "dryRun": {
+                    "type": "boolean"
+                  },
+                  "confirm": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-smush-error-codes": [
+          "NOT_FOUND",
+          "CONFLICT",
+          "UNAVAILABLE",
+          "UNAUTHENTICATED",
+          "FORBIDDEN",
+          "INTERNAL",
+          "INVALID_ARGUMENT",
+          "QUOTA"
+        ],
+        "responses": {
+          "200": {
+            "description": "Config restore plan and receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigRestorePlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/QuotaExceeded"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "description": "dryRun lists the rows a restore would insert and the conflicts it would skip (live rows, revocations included, win); applying requires confirm and first writes a pre-restore config backup (M4-001, M4-009)."
+      }
+    },
     "/backups/{id}/pin": {
       "post": {
         "operationId": "pinBackup",
@@ -9741,6 +9840,52 @@
           }
         }
       },
+      "ConfigRestorePlan": {
+        "type": "object",
+        "required": [
+          "snapshotId",
+          "appId",
+          "wouldWrite",
+          "conflicts"
+        ],
+        "description": "Config restore dry-run result, and the receipt of an applied config restore (preRestoreBackup set).",
+        "properties": {
+          "snapshotId": {
+            "type": "string"
+          },
+          "appId": {
+            "type": "string"
+          },
+          "wouldWrite": {
+            "type": "integer"
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "table",
+                "id",
+                "reason"
+              ],
+              "properties": {
+                "table": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "preRestoreBackup": {
+            "type": "string"
+          }
+        }
+      },
       "PruneResponse": {
         "type": "object",
         "required": [
@@ -10052,110 +10197,6 @@
       "x-smush-auth": "admin",
       "x-smush-scope": "dev",
       "note": "Planned (API-01 route table): the long-poll GET half of the inspector command pair; today a device pulls commands with GET /device/debug/next and the admin reads one command with GET /debug/sessions/{id}/commands/{cmd}."
-    },
-    {
-      "method": "POST",
-      "path": "/backups/{id}/restore-config",
-      "x-smush-package": "snapshots",
-      "x-smush-auth": "admin",
-      "x-smush-scope": "admin",
-      "note": "Planned (M4-001): config-backup restore with dry-run; the full operation is kept in docs history and lands with the route.",
-      "operation": {
-        "operationId": "restoreConfigBackup",
-        "summary": "Restore a configuration backup, or dry-run the plan (4 KiB body limit).",
-        "tags": [
-          "admin"
-        ],
-        "x-smush-package": "snapshots",
-        "x-smush-auth": "admin",
-        "x-smush-scope": "admin",
-        "security": [
-          {
-            "adminBearer": []
-          },
-          {
-            "adminSession": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "Backup id.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "dryRun": {
-                    "type": "boolean"
-                  },
-                  "confirm": {
-                    "type": "boolean"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "x-smush-error-codes": [
-          "NOT_FOUND",
-          "CONFLICT",
-          "UNAVAILABLE",
-          "UNAUTHENTICATED",
-          "FORBIDDEN",
-          "INTERNAL",
-          "INVALID_ARGUMENT",
-          "QUOTA"
-        ],
-        "responses": {
-          "200": {
-            "description": "Config restore plan and receipt.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RestorePlan"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "429": {
-            "$ref": "#/components/responses/QuotaExceeded"
-          },
-          "500": {
-            "$ref": "#/components/responses/Internal"
-          },
-          "503": {
-            "$ref": "#/components/responses/Unavailable"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
     }
   ]
 }

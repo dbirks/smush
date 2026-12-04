@@ -20,6 +20,7 @@ func (s *Service) Routes() []httpx.Route {
 		{Method: http.MethodPost, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handleCreate},
 		{Method: http.MethodGet, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleList},
 		{Method: http.MethodPost, Pattern: "/backups/{id}/restore", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 1 << 20, Handler: s.handleRestore},
+		{Method: http.MethodPost, Pattern: "/backups/{id}/restore-config", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handleRestoreConfig},
 		{Method: http.MethodPost, Pattern: "/backups/{id}/pin", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handlePin},
 		{Method: http.MethodPost, Pattern: "/apps/{id}/backups/prune", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handlePrune},
 		{Method: http.MethodGet, Pattern: "/backups/{id}/config", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleConfig},
@@ -49,8 +50,13 @@ func appID(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 type createRequest struct {
-	Kind    string `json:"kind"`
-	Encrypt bool   `json:"encrypt,omitempty"`
+	Kind string `json:"kind"`
+	// Encrypt explicitly requests encryption for a data backup. Backups are encrypted by default
+	// (G-03); the opt-out is the explicit, audited Plaintext flag below.
+	Encrypt bool `json:"encrypt,omitempty"`
+	// Plaintext stores the data backup unencrypted: an explicit admin opt-out recorded in the
+	// audit log, never the default (G-03, M4-003).
+	Plaintext bool `json:"plaintext,omitempty"`
 }
 
 func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) error {
@@ -69,7 +75,8 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) error {
 	)
 	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
 	case "", KindData:
-		snap, err = s.CreateData(r.Context(), app, by, req.Encrypt)
+		// Encrypted by default; plaintext only via the explicit, audited opt-out (M4-003).
+		snap, err = s.CreateData(r.Context(), app, by, !req.Plaintext)
 	case KindConfig:
 		if req.Encrypt {
 			return errInvalid("snapshots: configuration exports are never encrypted; they contain no secret material")
@@ -98,7 +105,18 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Service) handleConfig(w http.ResponseWriter, r *http.Request) error {
 	id := strings.TrimSpace(r.PathValue("id"))
-	export, err := s.ConfigExport(r.Context(), id)
+	// Load the snapshot first and enforce the actor's app scope against its app before touching
+	// the payload (M4-001): a token restricted to app A must not read app B's export just because
+	// it learned B's snapshot id.
+	snap, err := s.Get(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.AllowsApp(snap.AppID) {
+		return errForbidden("this token may not touch app %s", redactID(snap.AppID))
+	}
+	export, err := s.ConfigExport(r.Context(), snap.ID)
 	if err != nil {
 		return err
 	}
@@ -141,6 +159,42 @@ func (s *Service) handleRestore(w http.ResponseWriter, r *http.Request) error {
 
 type pinRequest struct {
 	Pinned bool `json:"pinned"`
+}
+
+type configRestoreRequest struct {
+	DryRun  bool `json:"dryRun,omitempty"`
+	Confirm bool `json:"confirm,omitempty"`
+}
+
+// handleRestoreConfig serves POST /backups/{id}/restore-config (M4-009): dry-run or confirmed
+// restore of a configuration backup. App scope is enforced against the snapshot row, as for data
+// restore and pin.
+func (s *Service) handleRestoreConfig(w http.ResponseWriter, r *http.Request) error {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req configRestoreRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	snap, err := s.Get(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	actor := httpx.ActorFrom(r.Context())
+	if !actor.AllowsApp(snap.AppID) {
+		return errForbidden("this token may not touch app %s", redactID(snap.AppID))
+	}
+	if req.DryRun {
+		plan, err := s.PlanConfigRestore(r.Context(), snap.ID)
+		if err != nil {
+			return err
+		}
+		return httpx.WriteJSON(w, http.StatusOK, plan)
+	}
+	plan, err := s.RestoreConfig(r.Context(), snap.ID, req.Confirm, actorLabel(r))
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, plan)
 }
 
 func (s *Service) handlePin(w http.ResponseWriter, r *http.Request) error {
