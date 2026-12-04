@@ -47,8 +47,8 @@ public actor SyncService {
     private let outboxSender: OutboxReplaySender?
     private let nowProvider: @Sendable () -> Date
     private var pendingAcksByAppId: [String: [DeviceAckRequest]] = [:]
-    private var didLoadPendingAcks = false
-    private var pendingAckLoadTask: Task<[String: [DeviceAckRequest]], Never>?
+    private var loadedPendingAckAppIds: Set<String> = []
+    private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<[DeviceAckRequest], Error>)] = [:]
 
     static let maxAckDetailScalars = 512
     // Cap per-app pending acks to the newest 16 entries (8 failed+rolled_back pairs) to bound
@@ -517,7 +517,11 @@ public actor SyncService {
             }
         }
 
-        for pendingAppId in Array(pendingAcksByAppId.keys) where !syncedAppIds.contains(pendingAppId) {
+        let cachedAppIds = await releaseCache.listCachedApps()
+        let pendingCandidateIds = Set(pendingAcksByAppId.keys).union(
+            cachedAppIds.filter { !loadedPendingAckAppIds.contains($0) }
+        )
+        for pendingAppId in pendingCandidateIds.sorted() where !syncedAppIds.contains(pendingAppId) {
             await flushPendingAcks(forAppId: pendingAppId, currentSequence: nil, deviceKey: deviceKey)
         }
 
@@ -718,58 +722,113 @@ public actor SyncService {
         return result
     }
 
+    private func setInMemoryPendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) {
+        if acks.isEmpty {
+            pendingAcksByAppId.removeValue(forKey: appId)
+        } else {
+            pendingAcksByAppId[appId] = acks
+        }
+    }
+
+    private func mergeLoadedPendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) {
+        guard !loadedPendingAckAppIds.contains(appId) else { return }
+        let normalized = Self.normalizedPendingAcks(acks)
+        if !normalized.isEmpty {
+            if let existing = pendingAcksByAppId[appId], !existing.isEmpty {
+                var merged = normalized
+                for ack in existing {
+                    Self.enqueueAck(ack, into: &merged)
+                }
+                pendingAcksByAppId[appId] = merged
+            } else {
+                pendingAcksByAppId[appId] = normalized
+            }
+        }
+        loadedPendingAckAppIds.insert(appId)
+    }
+
+    private func readPendingAcksFromDisk(forAppId appId: String) async throws -> [DeviceAckRequest] {
+        let entry: (id: UUID, task: Task<[DeviceAckRequest], Error>)
+        if let existing = pendingAckLoadTasksByAppId[appId] {
+            entry = existing
+        } else {
+            let cache = self.releaseCache
+            let created = Task<[DeviceAckRequest], Error> {
+                try await cache.pendingAcks(for: appId)
+            }
+            entry = (UUID(), created)
+            pendingAckLoadTasksByAppId[appId] = entry
+        }
+        do {
+            let acks = try await entry.task.value
+            if pendingAckLoadTasksByAppId[appId]?.id == entry.id {
+                pendingAckLoadTasksByAppId.removeValue(forKey: appId)
+            }
+            return acks
+        } catch {
+            if pendingAckLoadTasksByAppId[appId]?.id == entry.id {
+                pendingAckLoadTasksByAppId.removeValue(forKey: appId)
+            }
+            throw error
+        }
+    }
+
     private func loadPendingAcksIfNeeded() async {
-        if didLoadPendingAcks {
+        let cachedAppIds = await releaseCache.listCachedApps()
+        for appId in cachedAppIds {
+            await loadPendingAcksIfNeeded(forAppId: appId)
+        }
+    }
+
+    private func loadPendingAcksIfNeeded(forAppId appId: String) async {
+        if loadedPendingAckAppIds.contains(appId) {
             return
         }
-        if let existingTask = pendingAckLoadTask {
-            _ = await existingTask.value
-            return
-        }
-        let cache = self.releaseCache
-        let task = Task<[String: [DeviceAckRequest]], Never> {
-            var loaded: [String: [DeviceAckRequest]] = [:]
-            for appId in await cache.listCachedApps() {
-                if let acks = try? await cache.pendingAcks(for: appId) {
-                    let normalized = Self.normalizedPendingAcks(acks)
-                    if !normalized.isEmpty {
-                        loaded[appId] = normalized
-                    }
-                }
-            }
-            return loaded
-        }
-        pendingAckLoadTask = task
-        let loaded = await task.value
-        pendingAckLoadTask = nil
-        if !didLoadPendingAcks {
-            for (appId, acks) in loaded {
-                if let existing = pendingAcksByAppId[appId], !existing.isEmpty {
-                    var merged = acks
-                    for ack in existing {
-                        Self.enqueueAck(ack, into: &merged)
-                    }
-                    pendingAcksByAppId[appId] = merged
-                } else {
-                    pendingAcksByAppId[appId] = acks
-                }
-            }
-            didLoadPendingAcks = true
+        do {
+            let acks = try await readPendingAcksFromDisk(forAppId: appId)
+            mergeLoadedPendingAcks(acks, forAppId: appId)
+        } catch {
+            // Non-decoding read error (e.g. EIO): leave appId unloaded so the next attempt retries.
         }
     }
 
     private func updatePendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) async {
         let normalized = Self.normalizedPendingAcks(acks)
-        if normalized.isEmpty {
-            pendingAcksByAppId.removeValue(forKey: appId)
-        } else {
-            pendingAcksByAppId[appId] = normalized
+        if loadedPendingAckAppIds.contains(appId) {
+            setInMemoryPendingAcks(normalized, forAppId: appId)
+            try? await releaseCache.setPendingAcks(normalized, for: appId)
+            return
         }
-        try? await releaseCache.setPendingAcks(normalized, for: appId)
+
+        // The on-disk queue has not been loaded yet (e.g. an earlier read failed with EIO).
+        // Merge with disk first so an unread persisted queue is never overwritten.
+        do {
+            let diskAcks = try await readPendingAcksFromDisk(forAppId: appId)
+            let finalQueue: [DeviceAckRequest]
+            if loadedPendingAckAppIds.contains(appId) {
+                var merged = pendingAcksByAppId[appId] ?? []
+                for ack in normalized {
+                    Self.enqueueAck(ack, into: &merged)
+                }
+                finalQueue = Self.normalizedPendingAcks(merged)
+            } else {
+                var merged = Self.normalizedPendingAcks(diskAcks)
+                for ack in normalized {
+                    Self.enqueueAck(ack, into: &merged)
+                }
+                finalQueue = merged
+                loadedPendingAckAppIds.insert(appId)
+            }
+            setInMemoryPendingAcks(finalQueue, forAppId: appId)
+            try? await releaseCache.setPendingAcks(finalQueue, forAppId: appId)
+        } catch {
+            // Disk is still unreadable; keep in-memory updates without overwriting disk.
+            setInMemoryPendingAcks(normalized, forAppId: appId)
+        }
     }
 
     func pendingAcks(forAppId appId: String) async -> [DeviceAckRequest] {
-        await loadPendingAcksIfNeeded()
+        await loadPendingAcksIfNeeded(forAppId: appId)
         return pendingAcksByAppId[appId] ?? []
     }
 
@@ -780,7 +839,7 @@ public actor SyncService {
         retryOnFailure: Bool = true
     ) async {
         guard !acks.isEmpty else { return }
-        await loadPendingAcksIfNeeded()
+        await loadPendingAcksIfNeeded(forAppId: appId)
         let previous = pendingAcksByAppId[appId] ?? []
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
@@ -821,7 +880,7 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async {
-        await loadPendingAcksIfNeeded()
+        await loadPendingAcksIfNeeded(forAppId: appId)
         guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
         var queue = previous
         if let currentSequence {

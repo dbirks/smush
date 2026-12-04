@@ -59,6 +59,16 @@ targets:
           - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/a2ui.js
+    postBuildScripts:
+      - name: Strip test-only launcher fixtures in Release
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${CONFIGURATION:-}" != "Debug" ]; then
+            res_dir="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+            if [ -d "$res_dir" ]; then
+              rm -f "$res_dir"/fixture-app-a.* "$res_dir"/fixture-app-b.* "$res_dir"/fixture-crash.*
+            fi
+          fi
     settings:
       base:
         INFOPLIST_FILE: Watch/Info.plist
@@ -66,11 +76,12 @@ targets:
         GENERATE_INFOPLIST_FILE: "NO"
         SKIP_INSTALL: "NO"
       configs:
-        # RR7-001: keep the signed launcher fixture resources (test-only seeding inputs) out of
-        # Release builds. EXCLUDED_SOURCE_FILE_NAMES also filters the Copy Resources phase
-        # (glob matches the file path), so Release bundles ship without the fixtures.
+        # RR7-001 / RR8-003: keep the signed launcher fixture resources (test-only seeding inputs)
+        # out of Release builds. EXCLUDED_SOURCE_FILE_NAMES filters where supported, and the
+        # postBuildScript above unconditionally deletes them from the built bundle when
+        # CONFIGURATION != Debug.
         Release:
-          EXCLUDED_SOURCE_FILE_NAMES: "fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
+          EXCLUDED_SOURCE_FILE_NAMES: "$(inherited) fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
     dependencies:
       - package: SmushCore
         product: SmushCore
@@ -113,16 +124,26 @@ targets:
           - $(SRCROOT)/../../protocol/fixtures/bundles/sdk-a2ui/bundle.js
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/a2ui.js
+    postBuildScripts:
+      - name: Strip test-only launcher fixtures in Release
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${CONFIGURATION:-}" != "Debug" ]; then
+            res_dir="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+            if [ -d "$res_dir" ]; then
+              rm -f "$res_dir"/fixture-app-a.* "$res_dir"/fixture-app-b.* "$res_dir"/fixture-crash.*
+            fi
+          fi
     settings:
       base:
         INFOPLIST_FILE: Phone/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: dev.smush.local.phone
         GENERATE_INFOPLIST_FILE: "NO"
       configs:
-        # RR7-001: keep the signed launcher fixture resources (test-only seeding inputs) out of
-        # Release builds; see the same setting on SmushWatch.
+        # RR7-001 / RR8-003: keep the signed launcher fixture resources (test-only seeding inputs)
+        # out of Release builds; see the same postBuildScript and setting on SmushWatch.
         Release:
-          EXCLUDED_SOURCE_FILE_NAMES: "fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
+          EXCLUDED_SOURCE_FILE_NAMES: "$(inherited) fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
     dependencies:
       - package: SmushCore
         product: SmushCore

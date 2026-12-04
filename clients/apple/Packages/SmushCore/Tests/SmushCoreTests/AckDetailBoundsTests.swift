@@ -72,6 +72,88 @@ private final class AckBoundsMockState: @unchecked Sendable {
         return try body(self)
     }
 }
+
+private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
+    private let lock = NSLock()
+    private var readErrorsBySuffix: [String: (error: Error, remaining: Int)] = [:]
+
+    static func eioError() -> NSError {
+        NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(POSIXErrorCode.EIO.rawValue),
+            userInfo: [NSLocalizedDescriptionKey: "Input/output error"]
+        )
+    }
+
+    func setReadError(_ error: Error?, forSuffix suffix: String, remainingFailures: Int = Int.max) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let error, remainingFailures > 0 {
+            readErrorsBySuffix[suffix] = (error, remainingFailures)
+        } else {
+            readErrorsBySuffix.removeValue(forKey: suffix)
+        }
+    }
+
+    func read(from url: URL) throws -> Data {
+        let errorToThrow: Error? = {
+            lock.lock()
+            defer { lock.unlock() }
+            for (suffix, entry) in readErrorsBySuffix where url.path.hasSuffix(suffix) {
+                if entry.remaining != Int.max {
+                    let next = entry.remaining - 1
+                    if next <= 0 {
+                        readErrorsBySuffix.removeValue(forKey: suffix)
+                    } else {
+                        readErrorsBySuffix[suffix] = (entry.error, next)
+                    }
+                }
+                return entry.error
+            }
+            return nil
+        }()
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        return try Data(contentsOf: url)
+    }
+
+    func write(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
+    }
+
+    func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        try FileManager.default.moveItem(at: srcURL, to: dstURL)
+    }
+
+    func removeItem(at url: URL) throws {
+        try FileManager.default.removeItem(at: url)
+    }
+
+    func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: createIntermediates)
+    }
+
+    func fileExists(atPath path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path)
+    }
+
+    func contentsOfDirectory(atPath path: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: path)
+    }
+
+    func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions
+    ) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: mask
+        )
+    }
+}
 #endif
 
 final class AckDetailBoundsTests: XCTestCase {
@@ -899,10 +981,148 @@ final class AckDetailBoundsTests: XCTestCase {
     }
 
     @MainActor
+    func testTransientReadErrorLeavesAppUnloadedAndRetriesOnNextLoad() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-eio-retry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let otherAppId = "dev.smush.ackbounds.other"
+        let otherAppUuid = "22222222-3333-4444-8555-666666666666"
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+
+        let releaseRoot = tempRoot.appendingPathComponent("releases", isDirectory: true)
+        let seedCache = ReleaseCache(baseDirectory: releaseRoot)
+        let ackA = DeviceAckRequest(
+            appUuid: state.appUuid,
+            sequence: 1,
+            status: .failed,
+            observedGeneration: 1,
+            detail: "persisted-a"
+        )
+        let ackB = DeviceAckRequest(
+            appUuid: otherAppUuid,
+            sequence: 1,
+            status: .failed,
+            observedGeneration: 1,
+            detail: "persisted-b"
+        )
+        try await seedCache.setPendingAcks([ackA], for: state.appId)
+        try await seedCache.setPendingAcks([ackB], for: otherAppId)
+
+        let faultIO = AckFaultIO()
+        faultIO.setReadError(AckFaultIO.eioError(), forSuffix: "apps/\(state.appId)/pending-acks.json")
+
+        let (syncService, _, _, _) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey,
+            releaseCacheIO: faultIO
+        )
+
+        let loadedB = await syncService.pendingAcks(forAppId: otherAppId)
+        XCTAssertEqual(loadedB, [ackB])
+
+        let loadedAWhileFaulted = await syncService.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(loadedAWhileFaulted, [])
+
+        faultIO.setReadError(nil, forSuffix: "apps/\(state.appId)/pending-acks.json")
+        let loadedAAfterRecovery = await syncService.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(loadedAAfterRecovery, [ackA])
+    }
+
+    @MainActor
+    func testUpdatePendingAcksDoesNotOverwriteUnreadOnDiskQueue() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-unread-merge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        state.withLock { s in
+            s.ackErrorOverride = { _ in
+                (503, "UNAVAILABLE", "server down", true)
+            }
+        }
+
+        let ack1 = DeviceAckRequest(
+            appUuid: state.appUuid,
+            sequence: 1,
+            status: .failed,
+            observedGeneration: 1,
+            detail: "on-disk-prior"
+        )
+        let ack2 = DeviceAckRequest(
+            appUuid: state.appUuid,
+            sequence: 2,
+            status: .failed,
+            observedGeneration: 2,
+            detail: "new-while-faulted"
+        )
+
+        // Sub-case A: read error persists across both initial load and updatePendingAcks;
+        // on-disk queue must stay intact and merge once reads recover.
+        let subRootA = tempRoot.appendingPathComponent("sub-a", isDirectory: true)
+        let cleanCacheA = ReleaseCache(baseDirectory: subRootA.appendingPathComponent("releases", isDirectory: true))
+        try await cleanCacheA.setPendingAcks([ack1], for: state.appId)
+
+        let faultIOA = AckFaultIO()
+        faultIOA.setReadError(AckFaultIO.eioError(), forSuffix: "apps/\(state.appId)/pending-acks.json")
+        let (syncA, _, deviceKeyA, _) = try await makeSyncService(
+            state: state,
+            tempRoot: subRootA,
+            trustKey: trustKey,
+            releaseCacheIO: faultIOA
+        )
+
+        await syncA.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyA)
+        let diskWhileFaulted = try await cleanCacheA.pendingAcks(for: state.appId)
+        XCTAssertEqual(diskWhileFaulted, [ack1])
+
+        faultIOA.setReadError(nil, forSuffix: "apps/\(state.appId)/pending-acks.json")
+        let mergedAfterRecovery = await syncA.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(mergedAfterRecovery, [ack1, ack2])
+
+        // Sub-case B: one-shot read error fails initial load, then clears before updatePendingAcks;
+        // updatePendingAcks must merge with the unread on-disk queue before writing.
+        let subRootB = tempRoot.appendingPathComponent("sub-b", isDirectory: true)
+        let cleanCacheB = ReleaseCache(baseDirectory: subRootB.appendingPathComponent("releases", isDirectory: true))
+        try await cleanCacheB.setPendingAcks([ack1], for: state.appId)
+
+        let faultIOB = AckFaultIO()
+        faultIOB.setReadError(
+            AckFaultIO.eioError(),
+            forSuffix: "apps/\(state.appId)/pending-acks.json",
+            remainingFailures: 1
+        )
+        let (syncB, _, deviceKeyB, _) = try await makeSyncService(
+            state: state,
+            tempRoot: subRootB,
+            trustKey: trustKey,
+            releaseCacheIO: faultIOB
+        )
+
+        await syncB.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyB)
+        let diskMerged = try await cleanCacheB.pendingAcks(for: state.appId)
+        XCTAssertEqual(diskMerged, [ack1, ack2])
+        let inMemoryMerged = await syncB.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(inMemoryMerged, [ack1, ack2])
+    }
+
+    @MainActor
     private func makeSyncService(
         state: AckBoundsMockState,
         tempRoot: URL,
-        trustKey: TrustKey
+        trustKey: TrustKey,
+        releaseCacheIO: (any ReleaseCacheIO)? = nil
     ) async throws -> (syncService: SyncService, releaseCache: ReleaseCache, deviceKey: DeviceKey, broker: CapabilityBroker) {
         installMockRouter(state: state)
 
@@ -921,7 +1141,9 @@ final class AckDetailBoundsTests: XCTestCase {
             )
         )
 
-        let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
+        let releaseBase = tempRoot.appendingPathComponent("releases", isDirectory: true)
+        let releaseCache = releaseCacheIO.map { ReleaseCache(baseDirectory: releaseBase, io: $0) }
+            ?? ReleaseCache(baseDirectory: releaseBase)
         let deviceKey = DeviceKey.ephemeralForTesting()
         let syncService = SyncService(
             apiClient: apiClient,

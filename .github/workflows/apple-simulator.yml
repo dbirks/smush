@@ -322,6 +322,52 @@ jobs:
             -resultBundlePath build/SmushPhoneUITests.xcresult \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Build Release apps and verify test-only fixtures and flags are excluded
+        working-directory: clients/apple
+        run: |
+          set -euo pipefail
+          rm -rf build/release
+          xcodebuild build \
+            -project Smush.xcodeproj \
+            -scheme SmushPhone \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/release \
+            CODE_SIGNING_ALLOWED=NO
+          xcodebuild build \
+            -project Smush.xcodeproj \
+            -scheme SmushWatch \
+            -configuration Release \
+            -destination 'generic/platform=watchOS Simulator' \
+            -derivedDataPath build/release \
+            CODE_SIGNING_ALLOWED=NO
+
+          for product in "Release-iphonesimulator/SmushPhone.app" "Release-watchsimulator/SmushWatch.app"; do
+            app_dir="build/release/Build/Products/$product"
+            if [ ! -d "$app_dir" ]; then
+              echo "Expected Release app bundle missing: $app_dir" >&2
+              exit 1
+            fi
+            fixtures="$(find "$app_dir" -name 'fixture-*' -print)"
+            if [ -n "$fixtures" ]; then
+              echo "Unexpected test-only fixture resources in $app_dir:" >&2
+              printf '%s\n' "$fixtures" >&2
+              exit 1
+            fi
+            app_name="$(basename "$app_dir" .app)"
+            bin_path="$app_dir/$app_name"
+            if [ ! -f "$bin_path" ]; then
+              echo "Expected Release app binary missing: $bin_path" >&2
+              exit 1
+            fi
+            for flag in -SmushFixtureApps -SmushOutboxProbe; do
+              if strings "$bin_path" | grep -Fq -- "$flag" || grep -aFq -- "$flag" "$bin_path"; then
+                echo "Unexpected debug-only flag $flag found in Release binary $bin_path" >&2
+                exit 1
+              fi
+            done
+          done
+
       # A test that passes on its retry exits 0 and can therefore go unnoticed while it decays.
       # The bundle keeps one "Repetition" node per attempt under the test's "Test Case" node; list
       # exactly the tests that failed at least once and only then passed (docs/research/xcresult-attempts.md §5a).
