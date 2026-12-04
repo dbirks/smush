@@ -47,6 +47,11 @@ jobs:
           node-version: "26"
           cache: pnpm
 
+      - name: Lint GitHub Actions workflows
+        # actionlint v1.7.12, downloaded and sha256-verified by the script itself: no new
+        # third-party action, no permission change (docs/research/actions-audit-2026-12.md #2).
+        run: bash scripts/actionlint.sh
+
       - name: Install JS dependencies (locked)
         run: pnpm install --frozen-lockfile
 

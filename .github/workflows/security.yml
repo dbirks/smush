@@ -90,6 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm audit --prod --audit-level high --json > pnpm-audit.json || true
+          # shellcheck disable=SC2016  # the JS below uses `${...}` template literals inside single quotes on purpose
           node -e '
             const r = JSON.parse(require("fs").readFileSync("pnpm-audit.json", "utf8"));
             const v = (r.metadata && r.metadata.vulnerabilities) || {};
