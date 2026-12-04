@@ -60,6 +60,10 @@ func bytesEqualFoldWS(a, b []byte) bool {
 }
 
 func TestConsoleServesBuiltInIndexAndAssetContentTypes(t *testing.T) {
+	if !HasDistAssets() {
+		// A fresh clone runs `go test` before `make web`; TestConsolePlaceholderWithoutDist covers that mode.
+		t.Skip("embedded dist not built (run `make web`)")
+	}
 	h := ConsoleHandler()
 	index := consoleIndex(t)
 
@@ -337,4 +341,28 @@ func TestConsoleServesBuiltInIndexAndAssetContentTypes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestConsolePlaceholderWithoutDist pins the fresh-clone mode: with no built dist/index.html every
+// GET/HEAD path answers the built-in placeholder page, uncached, and other methods are 404.
+func TestConsolePlaceholderWithoutDist(t *testing.T) {
+	if HasDistAssets() {
+		t.Skip("embedded dist is built; TestConsoleServesBuiltInIndexAndAssetContentTypes covers it")
+	}
+	h := ConsoleHandler()
+	for _, target := range []string{"/", "/apps", "/assets/missing.js", "/.keep"} {
+		rec := consoleDo(t, h, http.MethodGet, target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 placeholder", target, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", target, got)
+		}
+		if body := rec.Body.String(); body != placeholderConsoleHTML {
+			t.Fatalf("GET %s body is not the placeholder: %.200s", target, body)
+		}
+	}
+	if rec := consoleDo(t, h, http.MethodPost, "/"); rec.Code != http.StatusNotFound {
+		t.Fatalf("POST / status = %d, want 404", rec.Code)
+	}
 }
