@@ -37,14 +37,12 @@ step() {
   fi
 }
 
-# A fresh clone has no node_modules; the JS-backed gates below need them. Install from the lockfile
-# only when they are missing, so an existing checkout is left untouched.
+# Always install with frozen-lockfile semantics (RR13-006): a lockfile/manifest mismatch fails here exactly as in a
+# clean CI install, and stale node_modules are reconciled to the lockfile. With an up-to-date store this is a no-op;
+# on a fresh clone it downloads from the registry (pinned by the lockfile's integrity hashes). --prefer-offline reuses
+# the local store first.
 ensure_js_deps() {
-  if [ -f node_modules/.modules.yaml ]; then
-    echo "js deps: present"
-    return 0
-  fi
-  pnpm install --frozen-lockfile
+  pnpm install --frozen-lockfile --prefer-offline
 }
 
 check_gofmt() {
