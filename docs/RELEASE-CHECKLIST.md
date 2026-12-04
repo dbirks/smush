@@ -254,6 +254,7 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
 | Physical-device debug session (`AC-23`) | [§5](#5-physical-device-debug-session-and-screenshot-ac-23) |
 | Outbox power-loss durability, Android (`NATIVE-013`, `AC-11` power-loss half) | [§6](#6-android-outbox-power-loss-durability-native-013) |
 | Outbox power-loss durability, Apple (`NATIVE-013`, `AC-11` power-loss half) | [§7](#7-apple-outbox-power-loss-durability-native-013) |
+| QuickJS-NG engine bump / re-vendor, all three surfaces (`R-01`, ADR-0033; the advisory position on the `THREAT-MODEL` engine row) | [§8](#8-quickjs-ng-engine-bump-server-wasm-browser-preview-native) |
 | Power-loss evidence rows that `docs/STATUS.md` records as blocked for other reasons (`M3`, `M6`, `N-01`, `N-02`, `N-03`, `P-08`) | [§6](#6-android-outbox-power-loss-durability-native-013) / [§7](#7-apple-outbox-power-loss-durability-native-013) (both name these rows in their evidence step) |
 | Signed build + install on all three hosts (`P-01`) | [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011), [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012), [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) |
 | CI matrix on the release commit (`AC-19`, `T-01`; the `M0-005` run-ID pattern) | [CI gates](#ci-gates-three-required-workflows) |
@@ -969,3 +970,246 @@ power cut). Nothing below has been executed and no result is claimed.
    counts, and the verdict per attempt. Same acceptance rule as §6 step 9: if the owner
    declines to run it, record “NATIVE-013 power-loss durability: accepted owner gate, not executed” in `STATUS.md`
    and on the `NATIVE-013` row of `docs/THREAT-MODEL.md` instead of leaving it silently unexecuted.
+### 8. QuickJS-NG engine bump (server wasm, browser preview, native)
+
+ADR-0033 (`docs/DECISIONS.md:751`) decides **how** the two WebAssembly engines are produced: Smush builds
+both of them itself, in two manual `workflow_dispatch`-only workflows
+(`.github/workflows/qjs-wasm-build.yml`, `.github/workflows/preview-engine-build.yml`), and a human
+vendors the reviewed bytes in an ordinary commit. CI never dispatches them, never downloads their artifacts,
+never commits anything and gets no secret (`permissions: contents: read`, `persist-credentials: false`, both
+trigger blocks say only `workflow_dispatch` — `qjs-wasm-build.yml:2-3`, `preview-engine-build.yml:10-11`).
+So steps 1–5 are **manual**; CI's half is the R-01 enforcement in steps 6–7: the `engine-versions` and
+`third-party` steps of `scripts/verify.sh:137`/`:140` inside the `linux-core.yml` `verify` job,
+`TestEnginePin*` inside `test-go`, and the `license audit + SBOM` job of `.github/workflows/security.yml:114`.
+Bytes that move without their pin, or a pin that moves without its fixture, are CI-red — but a pin that was
+never vendored is invisible to CI, which is why this section exists. It is the operator half of
+`docs/ENGINE-VERSIONS.md:130` ("Bumping an engine") and follows `third_party/qjs-wasm/README.md:3-6`,
+`third_party/preview-engine/README.md:13-16` and `docs/research/quickjs-ng-post-0.18.md`; it does not
+replace them.
+
+All three surfaces move together, and native leads: `preview-engine-build.yml:66-68` greps
+`engines/quickjs/VERSION` for `tag=`/`sha256=` and **fails the build** unless they equal its own
+`QJS_TAG`/`QJS_ZIP_SHA256` env (`:31-32`), so the preview engine cannot be rebuilt ahead of the native pin.
+
+**Position as observed on 2026-12-04 (HEAD moved repeatedly while this was written; last checked `e57a503`): all
+three surfaces read **0.18.0**, so the version drift R-01 tracked for a year is closed.** The brief for this section
+said "in progress at HEAD" — true at `a0a542c` — and the engine was then re-adopted three times in one hour while the
+OOM-flag review iterated, so no artifact hash is quoted here on purpose. What to read instead, every time: the run
+named by `third_party/qjs-wasm/README.md:39` (server) and the tarball/manifest pair under
+`packages/preview/vendor/quickjs-emscripten/` (preview), plus `internal/backend/wasm/engine.go:32-36`,
+`fixtures/engine-versions.json` and `node scripts/check-engine-versions.mjs` — the last printed
+`check-engine-versions: 3/3 engine pins match fixtures/engine-versions.json` at rc 0, and `acceptedDrift` now reads
+"None". Both switches landed as reviewed commits (`afee43c` + `a4f9e6e` + `e57a503` server, `dd7d5f4` preview, with
+`docs/reviews/qjs-server-switch-review.md` and `docs/reviews/qjs-preview-switch-review.md`), and the preview tarball
+was byte-checked against its CI artifact here as well. What is **not** done is this checklist's own evidence: CI on a
+pin-current head, the parity/conformance re-check of step 7, and `docs/STATUS.md:162`, which still prints the
+superseded `0.18.0`/`0.12.1`/`0.10.1` triple — plus the `QJS-SW-*` OOM-path findings and their dispositions, which
+run 01..12 across `docs/reviews/qjs-server-switch-review.md` (its re-review added 10..12) while
+`docs/THREAT-MODEL.md:239` records only 01..03 as fixed. The run history behind that state, with what was checked
+here:
+
+| Surface | Run | What was verified here on 2026-12-04 |
+|---|---|---|
+| Server wasm | [`47412474178`](https://github.com/dbirks/smush/actions/runs/47412474178) (`main` @ `403cff2`, `build` success) | The reproducibility proof ADR-0033 records (`docs/DECISIONS.md:807-810`): double build byte-identical, engine sha256 `babead2a6e908781922b23c470d41d4989d73ea35e379bddc0686f04c96194e9` (1,075,514 B); that page is also the source of the **zip digest ≠ engine digest** rule (`62e96857…` for the zip, `babead2a…` for the wasm). Re-downloaded and re-hashed here: it now **fails** `third_party/qjs-wasm/exports-target.txt` (127 entries) because it predates the `Smush_TakeOutOfMemory` export (`06-export-oom-flag.patch` + `engine-patches/01-oom-flag.patch`, `de02347`). Not a vendorable artifact any more. |
+| Server wasm | [`47419801487`](https://github.com/dbirks/smush/actions/runs/47419801487) (`engine-build` @ `db9b322`, `build` success, all 5 steps green incl. `Verify final export ABI`) | First server run whose ABI satisfies the current 127-entry target (`de02347` is an ancestor of `db9b322`); superseded by the dispatch below. |
+| Server wasm | [`47422370594`](https://github.com/dbirks/smush/actions/runs/47422370594) → [`47427268762`](https://github.com/dbirks/smush/actions/runs/47427268762) → [`47430179380`](https://github.com/dbirks/smush/actions/runs/47430179380) (all `engine-build`, all `success`) | Adopted in sequence at `afee43c`, `a4f9e6e`, `e57a503` as the sticky-OOM flag review (QJS-SW-01..03, then 10..12) iterated; `third_party/qjs-wasm/README.md:39` names the current one (patches 02+03). Each adoption moved `internal/backend/wasm/engine.go:36`, the duplicate literal at `internal/backend/wasm/engine_pin_test.go:39`, `third_party/qjs-wasm/dist/` and the notices. 47422370594 and 47427268762 were re-downloaded and re-hashed here and `check-exports.go` re-run against the committed copy each time (`ABI OK: 127 manifest entries`). |
+| Browser preview | [`47417624230`](https://github.com/dbirks/smush/actions/runs/47417624230) (`main` @ `2acb369f`, 20:20:44Z, **17/17 steps green** — newest successful `preview-engine-build`) | First green run of that workflow, including `Rebuild and compare the packed variant` (`preview-engine-build.yml:172`) and `Verify and attest the packed artifact` (`:187`). Artifact `preview-engine-0.18.0-2acb369f…` (291,723 B zip) re-downloaded and re-hashed here: tarball sha256 `1204b0054005c2bfda76aee511b8c659b49421f34af5d647524ffa1beea2d41a`, inner `dist/emscripten-module.wasm` 572,415 B / `57079d16f3917aea40d5a5cbde54b6972f04691c38bff65fdbe960b121e81ac0`, version literal `0.18.0`, 67-symbol FFI hash `d55c2a49a2d924192d9821b59ecd163a74ec687b440bfc2074a6378aec0cf2be` — all four equal the committed vendor copy at `dd7d5f4`, whose review (`docs/reviews/qjs-preview-switch-review.md`) re-checked the same byte-identity and a rejected tamper. |
+
+Steps are marked **[manual]** or **[CI R-01]**; **[manual → CI R-01]** means you do it and a gate fails if
+you forget it.
+
+1. **[manual] Check for a new release and a new advisory before touching anything.** The method is
+   `docs/research/quickjs-ng-post-0.18.md` (advisory table at `:39`, the sweep at `:65`, re-check triggers at
+   `:219-231`). These commands were run here on 2026-12-04; the results follow them:
+
+   ```bash
+   gh api 'repos/quickjs-ng/quickjs/releases?per_page=5' \
+     --jq '.[] | "\(.tag_name) \(.published_at) prerelease=\(.prerelease)"'
+   gh api 'repos/quickjs-ng/quickjs/tags?per_page=5' --jq '.[].name'
+   gh api repos/quickjs-ng/quickjs/compare/v0.18.0...master --jq '"ahead=\(.ahead_by) behind=\(.behind_by)"'
+   gh api repos/quickjs-ng/quickjs/security-advisories \
+     --jq '.[] | [.ghsa_id, .severity, (.vulnerabilities[] | "\(.package.name) \(.vulnerable_version_range) -> \(.first_patched_version)")] | @tsv'
+   curl -sS -o /dev/null -w '%{http_code}\n' https://api.osv.dev/v1/vulns/GHSA-m53g-qx47-3h38
+   gh pr view 287 --repo justjake/quickjs-emscripten --json state,mergeable,headRefOid,updatedAt
+   gh api repos/DilankaAsiri/quickjs-emscripten/commits/quickjs-ng-v0.18.0 --jq .sha
+   curl -fsSL -o /tmp/quickjs-amalgam.zip \
+     https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip && sha256sum /tmp/quickjs-amalgam.zip
+   ```
+
+   Observed: newest release and newest tag are both `v0.18.0` (2026-11-01, not a prerelease); `master` is
+   **57 ahead / 0 behind**; exactly **10** advisories exist and none reaches 0.18.0; the critical
+   `GHSA-m53g-qx47-3h38` returns **404** from OSV — `pnpm audit`, osv-scanner and Dependabot cannot see any
+   of these, so this sweep, not a package audit, is the gate; PR #287 is `OPEN`/`MERGEABLE` at head
+   `0479295d1853367a226fc597dd644b41dcfc6dfd`, still that fork branch's head and still equal to
+   `preview-engine-build.yml:24`; the v0.18.0 amalgam ZIP hashes
+   `6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e` = `engines/quickjs/VERSION:4` =
+   `preview-engine-build.yml:32`. Repeat the comparison for **every** pin you carry, and note that unreleased
+   `master` commits are not a bump — §6 of the research doc argues for staying on the tag for provenance.
+
+2. **[manual] Bump the pins in the build recipe and the workflow env, one surface at a time.**
+
+   - Native first: edit `engines/quickjs/VERSION` (`tag=`, `url=`, `sha256=`), then fetch with
+     `bash scripts/fetch-quickjs.sh` and regenerate the committed trust anchor exactly as
+     `scripts/fetch-quickjs.sh:9-11` instructs
+     (`manifest engines/quickjs/src > engines/quickjs/files.sha256`) — the script deliberately never rewrites
+     that file itself (RR14-002, `docs/THREAT-MODEL.md:191`).
+   - Server: the four literals at the top of `third_party/qjs-wasm/build.sh` (`wrapper=`, `engine=`,
+     `wasi_sha=`, `binaryen_sha=` at `:13-16`) **plus the two download URLs below them** (`:18`, `:20` —
+     `wasi-sdk-29/…29.0-x86_64-linux.tar.gz`, `version_133/…`): a toolchain bump that moves a URL without its
+     `*_sha` fails loudly, which is the point. Engine-side patches go in `third_party/qjs-wasm/engine-patches/`
+     (applied at `:37-40`), wrapper patches in the numbered files at that package root (applied at `:29-33`);
+     keep `third_party/qjs-wasm/exports-target.txt` honest about the new export set and bump the
+     version-tagged artifact name `qjs-wasm-0.18.0` (`qjs-wasm-build.yml:34`). The vendored Go binding under
+     `third_party/fastschema-qjs/` (patched per its `PATCHES/` dir, `replace` at `go.mod:33`) is a separate
+     pin: a binding bump changes those sources, the audit input at `scripts/license-audit.mjs:72` and
+     `docs/THIRD-PARTY.md`.
+   - Preview: `UPSTREAM_REPO`/`UPSTREAM_BRANCH`/`UPSTREAM_COMMIT`/`UPSTREAM_PR`
+     (`preview-engine-build.yml:22-25`), `EMSDK_IMAGE`/`EMSDK_TAG`/`EMSDK_DIGEST` (`:27-29`),
+     `QJS_TAG`/`QJS_ZIP_SHA256` (`:31-32`), `VARIANT`/`VARIANT_DIR`/`PNPM_VERSION` (`:34-36`), the expected
+     version literal handed to the R-01 reader at `:193`, the uploaded artifact name at `:200`, and — only if
+     the loader surface changed — the fingerprint gate in `third_party/preview-engine/inspect.mjs:20`
+     (67 symbols, hash `d55c2a49…`). A moved fork branch head fails the job on purpose
+     (`preview-engine-build.yml:81`); do not relax that check.
+   - Re-read the five numbered wrapper patches and `third_party/qjs-wasm/README.md:46-54` either way: that
+     note is written against the pre-`Smush_TakeOutOfMemory` artifact.
+
+3. **[manual] Dispatch both workflows and let them double-build.** They build the checked-out commit, so
+   dispatch a ref that carries step 2. Push the recipe to a side branch first — nothing runs on it, because
+   every push trigger in this repo is filtered to `branches: [main]` (`android.yml:4`,
+   `apple-simulator.yml:5-6`, `linux-core.yml:11`, `oci-integration.yml:4`, `security.yml:7-8`) and both
+   engine workflows are dispatch-only. Opening a PR from that branch *would* start `linux-core.yml` (its
+   `pull_request` trigger at `:12`), so do not open one yet:
+
+   ```bash
+   git push origin HEAD:refs/heads/engine-build   # that branch triggers no CI (verified 2026-12-04)
+   gh workflow list --repo dbirks/smush | grep -i 'quickjs\|preview-engine'   # both active
+   gh api -X POST repos/dbirks/smush/actions/workflows/qjs-wasm-build.yml/dispatches -f ref=engine-build
+   gh api -X POST repos/dbirks/smush/actions/workflows/preview-engine-build.yml/dispatches -f ref=engine-build
+   gh run list --repo dbirks/smush --workflow=qjs-wasm-build.yml --limit 5
+   gh run list --repo dbirks/smush --workflow=preview-engine-build.yml --limit 5
+   gh run view <run-id> --repo dbirks/smush --json name,headSha,status,conclusion,jobs
+   ```
+
+   `cancel-in-progress: true` retires an in-flight server build (`qjs-wasm-build.yml:8-10`); the preview
+   workflow sets it `false` on purpose, because a finished link is evidence, not noise
+   (`preview-engine-build.yml:18`). Each job must build twice and `cmp` the bytes
+   (`qjs-wasm-build.yml:24-29`, `preview-engine-build.yml:172-186`) — a failure at a double-build or
+   attestation step is a finding, not a flake. Budget 45 and 60 minutes (`qjs-wasm-build.yml:15`,
+   `preview-engine-build.yml:42`); the server build wants several GB of scratch
+   (`third_party/qjs-wasm/README.md:9-11`).
+
+4. **[manual] Download the artifacts and verify them yourself — the green checkmark is not your evidence.**
+   They expire (90 days server, `qjs-wasm-build.yml:40`; 30 days preview, `preview-engine-build.yml:204`):
+
+   ```bash
+   gh api repos/dbirks/smush/actions/runs/<run-id>/artifacts --jq '.artifacts[] | "\(.id) \(.name)"'
+   gh api repos/dbirks/smush/actions/artifacts/<artifact-id>/zip > /tmp/engine-artifact.zip
+   mkdir -p /tmp/engine-artifact
+   python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+     /tmp/engine-artifact.zip /tmp/engine-artifact
+   cd /tmp/engine-artifact && sha256sum *         # server: qjs.wasm must equal its own SHA256SUMS
+   cat build-manifest.txt                         # two commits, two toolchain hashes, tool versions
+   go run third_party/qjs-wasm/check-exports.go /tmp/engine-artifact/qjs.wasm \
+     third_party/qjs-wasm/exports-target.txt      # must print "ABI OK: N manifest entries"
+   ```
+
+   - **sha256** — the `qjs.wasm` line of the artifact's `SHA256SUMS` and your own hash must agree, and that
+     is the hash that goes into `enginePinnedSHA256`. The zip digest is a container digest, never the engine
+     digest (ADR-0033 makes exactly that distinction for `62e96857…` vs `babead2a…`).
+   - **ABI** — `third_party/qjs-wasm/check-exports.go` is dependency-free Go.
+     `third_party/qjs-wasm/README.md:25-31` documents shipped baseline (`exports.txt`, passed with
+     `--shipped`) versus target (`exports-target.txt`: 20 pages, 1 MiB stack-first region, `random_get`
+     imported, `Smush_TakeOutOfMemory` at `:94`). Do the `--shipped` validation once whenever you touch the
+     wrapper patches.
+   - **version literal** — for the server, the readers are `engineVersionFromBytes`
+     (`internal/backend/wasm/engine.go:120`) and the live probe behind `TestEnginePinVersion`
+     (`internal/backend/wasm/engine_pin_test.go:66`); for the preview the workflow already printed
+     `wasm_engine_version=` into `PREVIEW-BUILD.json` via `third_party/preview-engine/inspect.mjs`, which
+     uses the same R-01 reader (`scripts/check-engine-versions.mjs:150`). Read it out of the artifact
+     independently, and remember the preview variant's package **version** is not its engine version: the
+     0.18.0 engine above ships in a tarball still labelled `0.32.0`.
+   - **manifest** — `build-manifest.txt` / `PREVIEW-BUILD.json` are committed next to the bytes. If the
+     toolchain lines moved without step 2 saying so, stop.
+
+5. **[manual] Vendor the bytes — ADR-0033 calls this commit load-bearing.** Bytes plus metadata, one
+   reviewable commit per concern:
+
+   - Server: `qjs-<version>.wasm`, `SHA256SUMS` and `build-manifest.txt` under `third_party/qjs-wasm/dist/`,
+     **and** the byte-identical embedded copy at `internal/backend/wasm/qjs-<version>.wasm` (the
+     `//go:embed` at `internal/backend/wasm/engine.go:88` names that path; `engineModuleBytes` returns it at
+     `:101`). `third_party/qjs-wasm/.gitignore:1-4` un-ignores `dist/` file by file, so its second line must
+     carry the new filename or the artifact silently stays out of the commit. `afee43c` is the shape to copy,
+     including the vendored binding and its `go.mod` `replace`.
+   - Preview: the reviewed tarball plus `SHA256SUMS` and `PREVIEW-BUILD.json` under
+     `packages/preview/vendor/quickjs-emscripten/`; `packages/preview/package.json` points at
+     `file:./vendor/quickjs-emscripten/<tarball>` (as `:21` now does) and keeps
+     `quickjs-emscripten-core` at the matching release (`:22`); `pnpm install` from the repo root; then
+     prove the lockfile binds the file — the resolved entry and its `integrity:` line in `pnpm-lock.yaml`
+     name the tarball you hashed (`:768-769`, importer `:399-400` at HEAD),
+     `pnpm install --frozen-lockfile` passes, and a one-byte tamper of a copy makes a frozen install fail.
+     `third_party/preview-engine/README.md:14` settles the filename question: vendor the tarball under the
+     artifact name its own `SHA256SUMS` lists (upstream's name, whose `0.32.0` label is the *package*
+     version, not the engine version), and record that choice in the commit message and in
+     `docs/ENGINE-VERSIONS.md`. Review the run first, per `third_party/preview-engine/README.md:13`.
+   - Licensing is part of vendoring, not a later cleanup: engine, binding, wasi-libc and compiler-rt each
+     need a verbatim notice file and an audit input entry (`scripts/license-audit.mjs:72-74`, rows
+     `docs/THIRD-PARTY.md:371-373`), plus the preview package's MIT and the Unicode-3.0 notice
+     (`third_party/preview-engine/README.md:9`, `docs/THREAT-MODEL.md:55`).
+
+6. **[manual → CI R-01] Re-pin every consumer of the version, in the same commit.** `enginePinnedVersion` and
+   `enginePinnedSHA256` in `internal/backend/wasm/engine.go:32-36`, and the duplicate literal inside
+   `TestEnginePinSHA256` (`internal/backend/wasm/engine_pin_test.go:39`) — the test hard-codes the hash
+   precisely so a one-sided edit fails, as its own comment at `:95-96` says; `TestEnginePinMatchesFixture`
+   (`:97`) then compares that pin against `fixtures/engine-versions.json`, whose
+   `native`/`preview`/`wasm`/`acceptedDrift` keys (`scripts/check-engine-versions.mjs:25`) all move,
+   including the drift **text**. Then `docs/ENGINE-VERSIONS.md`: the table rows, the sample
+   `check-engine-versions` output, "What differs…" and the parity gaps (`:95-128`); never delete
+   `acceptedDrift` (`:143`) — if the three converge, say so in it. Also the prose pins in
+   `third_party/qjs-wasm/README.md:15-20`, `third_party/preview-engine/README.md`, the ADR-0033 evidence
+   block, and a fresh run of the survey `docs/research/quickjs-ng-post-0.18.md` if the trigger was a new tag.
+
+7. **[CI R-01] Run the gates on the vendoring commit; each one is the same check CI runs.**
+
+   ```bash
+   make test-engine                                       # C shim, ASan+UBSan (Makefile:88-90)
+   node --test scripts/check-engine-versions.test.mjs
+   node scripts/check-engine-versions.mjs
+   go test -count=1 ./internal/backend/wasm/    # engine_pin_test.go:38, :66, :97
+   node scripts/license-audit.mjs --require-engine-source   # .github/workflows/security.yml:134
+   node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md
+   node scripts/license-audit.mjs --notice --write          # scripts/verify.sh:127
+   make license-audit                                       # Makefile:128-129
+   pnpm install --frozen-lockfile && pnpm --filter @smush/preview test
+   make verify                                              # scripts/verify.sh:131-153
+   ```
+
+   `make verify` must pass including `engine-versions` (`scripts/verify.sh:137`), `engine-source` (`:138`),
+   `quickjs-cache-test` (`:139`) and `third-party` (`:140`) — a stale `docs/THIRD-PARTY.md`/`NOTICE` fails
+   there, not in step 8. If the engine changes anything the shared fixture records, re-record the counter
+   parity fixture and the Apple copy exactly as `docs/TEST-MATRIX.md:165` prescribes
+   (`SMUSH_UPDATE_PARITY=1 go test -count=1 -run TestCounterParity ./internal/releases/`; the gate is
+   `internal/releases/parity_test.go:69`, the copy check is `TestAppleCounterParityFixtureCopy` at `:74`),
+   and re-run the conformance cases that name engine semantics (`fixtures/conformance/cases.json`,
+   `docs/CONFORMANCE.md`). Then get the three required workflows green on that commit
+   ([CI gates](#ci-gates-three-required-workflows)); Android and Apple are path-filtered, so dispatch them
+   explicitly as that section says. The preview workflow's own double-build evidence exists only in its
+   dispatch run — no PR CI reproduces it.
+
+8. **[manual] Record what you observed.** `docs/STATUS.md`: the `R-01` row (`docs/STATUS.md:162`), the
+   `P-03`/`AC-07`/`AC-20` rows that restate the drift and the advisory exposure, plus the new run IDs,
+   hashes and which surfaces moved. `docs/THIRD-PARTY.md`/`NOTICE` only through the generators in step 7.
+   Never claim an engine result you did not run; emulator, simulator and container evidence is exactly what
+   its label says.
+
+9. **[manual → CI R-01] Update the `docs/THREAT-MODEL.md` engine row and the position it states.** Rewrite
+   the *QuickJS-NG engine pins and their advisories* row (`docs/THREAT-MODEL.md:19`) with the new versions,
+   per-surface artifact provenance (run ID + sha256), the pin/reader gates that now cover it, and whatever
+   advisory exposure is left on any surface still behind. That row is what the `R-01`/`AC-20` rows cite,
+   and it is not the only line that goes stale: the summary note at `docs/THREAT-MODEL.md:239` now says both
+   WASM surfaces run self-built 0.18.0 and disposes of QJS-SW-01..03 as fixed, while `docs/STATUS.md:162` still
+   reports the superseded `0.18.0`/`0.12.1`/`0.10.1` triple and the re-review's QJS-SW-10..12 dispositions live
+   only in `docs/reviews/`. Re-read all of them by hand on every bump and rewrite whatever still describes the
+   old position. If the bump closes the exposure everywhere, say so there **and** in
+   `acceptedDrift`; if any surface stays behind, keep the row loud — none of the ten GHSAs is in OSV or
+   carries a CVE, so no gate of ours flags this class of advisory
+   (`docs/research/quickjs-ng-post-0.18.md:59-66`).
