@@ -72,8 +72,11 @@ setup steps); they were not executed on this Linux host. Refresh this file whene
 Three workflows are required for a release commit (AC-19, T-01, P-08). All three are read-only, all actions are
 pinned to full commit SHAs with the human-readable tag in a trailing comment, and every workflow declares
 `permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
-signs and never publishes**: Apple jobs build and test with `CODE_SIGNING_ALLOWED=NO` on simulators only
-(ADR-0011), and no workflow pushes packages, container images or release assets — the only uploads are
+signs with an identity and never publishes**: Apple jobs build and test unsigned
+(`CODE_SIGNING_ALLOWED=NO`) on simulators only, with one exception — the three host-app simulator **test** steps are
+ad-hoc signed (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
+cannot run on a device) so the test host gets keychain access (ADR-0011 as amended by ADR-0025), and no workflow
+pushes packages, container images or release assets — the only uploads are
 `actions/upload-artifact` of test results and screenshots, SBOM/audit JSON and cross-compiled binaries for
 local installation.
 
@@ -81,7 +84,7 @@ local installation.
 |---|---|---|
 | `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
 | `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, `CODE_SIGNING_ALLOWED=NO`) | `apple-simulator-results` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the three host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025) | `apple-simulator-results` |
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
 (`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
@@ -177,10 +180,14 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
 ### 1. Apple Code Signing & Archive (Hosted macOS or Owner Mac — `P-09`, ADR-0011)
 No signing team, certificates, or provisioning profiles exist in this environment. Never commit `.p12`,
 `.mobileprovision`, or API keys to git.
-Per `docs/DECISIONS.md` **ADR-0011**, CI never signs: hosted macOS runs build/test with `CODE_SIGNING_ALLOWED=NO` on
-simulators only, device signing happens on the owner's own Mac, and no certificate, profile or App Store Connect key
-is ever stored in the repo or in Actions secrets. Simulator results are recorded separately and never presented as
-device evidence.
+Per `docs/DECISIONS.md` **ADR-0011** as amended by **ADR-0025**, CI never signs with an identity: hosted macOS runs
+build with `CODE_SIGNING_ALLOWED=NO` on simulators only, and the only signature CI produces anywhere is the ad-hoc
+("Sign to Run Locally") signature on the three host-app simulator *test* steps
+(`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`), which exists so the
+test host can reach the keychain (unsigned builds fail `SecItemAdd` with -34018), uses no certificate, no team and no
+secret, and cannot run on a device. Device signing happens on the owner's own Mac, and no certificate, profile or App
+Store Connect key is ever stored in the repo or in Actions secrets. Simulator results are recorded separately and never
+presented as device evidence.
 
 1. Record the exact release SHA you are signing: `git rev-parse HEAD`. Everything you paste into `docs/STATUS.md`
    must name this SHA.

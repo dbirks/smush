@@ -65,7 +65,7 @@ secret should only be attached to origins trusted not to reflect it. Consequence
 a typed-adapter mechanism (response schema allowlist per connection) is added.
 
 ## ADR-0011 Apple signing path: owner-run personal or team signing outside CI; CI never signs
-Status: accepted. Context: P-09/M0 require a decided signing path; the repo is public and CI must hold no signing secrets.
+Status: accepted. Amended by ADR-0025 (CI ad-hoc signs simulator test builds — no identity, no secrets). Context: P-09/M0 require a decided signing path; the repo is public and CI must hold no signing secrets.
 Decision: GitHub Actions builds and tests the watchOS and iOS targets with `CODE_SIGNING_ALLOWED=NO` on hosted macOS simulators only.
 Device builds are signed by the owner on their own Mac (Xcode automatic signing with their Apple Developer team, bundle ids from
 `clients/apple/project.yml` or local overrides) following docs/RELEASE-CHECKLIST.md §1. No certificates, profiles or App Store Connect
@@ -410,3 +410,45 @@ Code/tests: `scripts/testserver/{main.go,main_test.go}`, `.github/workflows/andr
 Status: accepted. Supersedes ADR-0021. Config restore uses permanent grant-id tombstones kept in the control database, outside configuration and data exports. Revocation writes the grant update and tombstone in one transaction. Restore consults this evidence in both the plan and apply transaction; when tracking was absent at snapshot creation or its marker is missing, it skips the grant and requires a fresh grant. The pre-existing expiry and live-row checks remain in force. Configuration snapshots older than the configured maximum age (30 days by default) are refused unless the operator explicitly sets `allowOld`. Operators should inspect skipped grant reasons before devices sync.
 
 The marker is the server-side migration timestamp; neither it nor tombstones are restored from an export. This cannot prove safety after a control database rollback or loss of evidence combined with misleading snapshot metadata. Config exports remain unauthenticated, and restoring them onto a rebuilt server requires re-granting when evidence is unavailable.
+
+## ADR-0025 CI ad-hoc signs simulator test builds (no identity, no secrets)
+Status: accepted (2026-12-04). Amends ADR-0011 ("CI never signs"); the ban on identities, secrets and publishing stands.
+Context: simulator builds made with `CODE_SIGNING_ALLOWED=NO` have no entitlements at all, and the simulator's
+`securityd` authorises keychain access from the `application-identifier` / `keychain-access-groups` entitlements
+embedded in a *signed* binary. So `DeviceKey.loadOrCreate` got OSStatus **-34018 (errSecMissingEntitlement)** from
+`SecItemAdd` on the hosted simulators, the launcher showed the "Identity Key Error" banner, and the UI tests could not
+seed fixture apps — the A-01 device identity key was simply untestable on iOS/watchOS simulators
+(`docs/research/sim-keychain.md`).
+Decision: ad-hoc sign the simulator *test* invocations only. The three host-app test steps in
+`.github/workflows/apple-simulator.yml` — iOS `SmushCoreTests` hosted in `SmushPhone` (`:238`), `SmushWatchUITests`
+(`:310`), `SmushPhoneUITests` (`:330`) — pass
+`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`. Identity `-` is the
+"Sign to Run Locally" pseudo-identity: no certificate, no private key, no provisioning profile, no Apple account, no
+team, no Actions secret (`DEVELOPMENT_TEAM=""` just suppresses team lookup). Everything else stays unsigned: the watchOS
+`SmushCore` SwiftPM package test step keeps `CODE_SIGNING_ALLOWED=NO` because a package test has no host app and its
+SwiftPM resource bundle cannot be ad-hoc signed (CI run 47269650407, `e5550f4`); the Release compile check keeps
+`CODE_SIGNING_ALLOWED=NO` (`:343`, `:350`) since it never runs the app; and `clients/apple/project.yml:11-14` keeps the
+`NO`/empty-identity base settings, so local `make test-apple` and owner Xcode builds are unchanged — the override is
+CLI-only and lives in the workflow. The alternative considered and rejected was a DEBUG-only in-memory keychain fallback
+behind a launch argument: it would have skipped the real A-01 path, made the recorded `storageKind` untrue, lost the key
+across XCUITest relaunches, and left an escape hatch in shipping code for the key that anchors DPoP
+(`docs/research/sim-keychain.md` §3).
+Consequences: the keychain-backed identity path is now genuinely exercised on both simulator platforms, and A-01/AC-01
+simulator evidence means what it says. An ad-hoc signature carries no identity, so these artifacts still cannot install
+or run on a device — ADR-0011's real protection (no signing secrets in CI, device evidence stays owner-run) is
+untouched, and P-18 publishing is unchanged; `scripts/check-workflows.mjs` still allows only `secrets.GITHUB_TOKEN`, so
+no new secret path is needed. Costs: `docs/RELEASE-CHECKLIST.md` could no longer say CI tests with
+`CODE_SIGNING_ALLOWED=NO` flatly (amended at §CI gates and §1); reverting the test steps to unsigned would silently
+re-break the keychain rather than fail loudly, so the flag pair is documented in `docs/TEST-MATRIX.md`; and because
+keychain items are scoped to the signing identity, a local Mac that previously ran unsigned builds needs one
+`xcrun simctl uninstall <device> dev.smush.local.{phone,watch}` before the ad-hoc-signed app can read its key (CI
+runners are ephemeral, so it never applies there).
+Evidence: commits `b5fefc1` (ad-hoc-sign the simulator test invocations, Release compile check stays unsigned, plus
+`docs/research/sim-keychain.md`), `e410a0e` (per-test time allowances on the same steps), `e5550f4` (watchOS SwiftPM step
+back to unsigned), `30ec203` (watch core retries). Code: `.github/workflows/apple-simulator.yml:238,310,330` vs
+`:267,343,350`, `clients/apple/project.yml:11-14`, `docs/TEST-MATRIX.md:52,54` (host-app test commands; the `:53`
+watchOS package row still lists the pre-`e5550f4` ad-hoc flags and is stale), `docs/research/sim-keychain.md`
+(Apple errSecMissingEntitlement / `seccodesignatureflags.adhoc`, Xcode 8.1 release notes,
+independent CI A/B reproductions). CI state at record time: the newest green `apple-simulator.yml` run is still
+`47238288700` (`8e86e31`) and runs at or after `b5fefc1` were in progress — this ADR is a configuration decision, **not**
+a green-CI or device claim (see `docs/STATUS.md`).
