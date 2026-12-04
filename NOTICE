@@ -8,8 +8,9 @@ Third-party components and their licenses are listed in docs/THIRD-PARTY.md.
 # BEGIN generated section (node scripts/license-audit.mjs --notice --write; do not edit)
 
 Third-party components bundled or linked by Smush. SPDX identifiers only; copyright
-holders, full license texts and the complete transitive closures are in
-docs/THIRD-PARTY.md (generated from this same audit).
+holders and the complete transitive closures are in docs/THIRD-PARTY.md (generated
+from this same audit). The only full license text reproduced below is a secondary
+license that must travel with data shipped inside a component (see EXTRA_NOTICES).
 
 Go modules directly required by the server binary (indirect and transitive requires are in docs/THIRD-PARTY.md):
   - github.com/BurntSushi/toml v1.6.0 — MIT
@@ -72,5 +73,56 @@ Apple system libraries and frameworks (platform-provided, linked dynamically, ne
 
 Embedded JavaScript engine:
   - quickjs-ng 0.18.0 — MIT
+
+Secondary license of quickjs-ng (SPDX Unicode-3.0): UNICODE LICENSE V3 / COPYRIGHT AND PERMISSION NOTICE
+  Applies to: Unicode Character Database data compiled into the engine (the generated libunicode tables).
+  Source: https://www.unicode.org/license.txt (verbatim copy in scripts/notices/unicode-3.0.txt).
+  Required because that data is redistributed inside the engine binary;
+  the engine is otherwise MIT — the requirement is the notice travelling with
+  the data, not a change of the engine license.
+
+  Full license text, reproduced verbatim from scripts/notices/unicode-3.0.txt:
+
+---- BEGIN Unicode-3.0 LICENSE TEXT ----
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+----- END Unicode-3.0 LICENSE TEXT -----
 
 # END generated section

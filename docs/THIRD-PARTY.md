@@ -359,8 +359,12 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 
 ## Embedded native/browser engine
 
+A row starting with `↳` is a secondary license of the component above it, listed
+because redistributing the built engine also redistributes that data.
+
 | Component | Version | License | Purpose |
 | --- | --- | --- | --- |
 | quickjs-ng | 0.18.0 | MIT | embedded JS engine, https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip (sha256-pinned, sources fetched not committed; license verified in fetched source at engines/quickjs/src/quickjs-amalgam.c:9 (MIT)) |
+| ↳ quickjs-ng: Unicode Character Database data compiled into the engine (the generated libunicode tables) | data | Unicode-3.0 | secondary license of the embedded engine; text stored verbatim in scripts/notices/unicode-3.0.txt, reproduced in full in NOTICE (upstream: https://www.unicode.org/license.txt) |
 
 Audit summary: 286 components (48 Go, 197 npm, 40 native/toolchain, 1 embedded engine), 30 recorded-only, 0 violations.

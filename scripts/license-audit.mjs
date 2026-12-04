@@ -21,7 +21,10 @@
 //   Engine  the *fetched* QuickJS-NG tree (engines/quickjs/src after scripts/fetch-quickjs.sh)
 //           must carry its MIT text; the `license=` field in engines/quickjs/VERSION is only
 //           cross-checked, never trusted. --require-engine-source turns "not fetched" into a
-//           failure (CI jobs that fetch the sources should set it).
+//           failure (CI jobs that fetch the sources should set it). Secondary licenses of
+//           shipped components (EXTRA_NOTICES, e.g. the Unicode-3.0 text for the UCD data in
+//           the engine's generated Unicode tables) are read from scripts/notices/ and emitted
+//           as an extra row in docs/THIRD-PARTY.md plus a full-text block in NOTICE.
 //
 // Entries we do not redistribute (test-only, Gradle plugins, build toolchains, OS-provided
 // frameworks) are recorded with their real license and a `recorded` verdict; the allow-list
@@ -55,6 +58,45 @@ const sbomPath = valueOf('--sbom');
 
 export const NOTICE_BEGIN = '# BEGIN generated section (node scripts/license-audit.mjs --notice --write; do not edit)';
 export const NOTICE_END = '# END generated section';
+
+// Secondary license texts that travel with a shipped component alongside its primary SPDX
+// license. QuickJS-NG is MIT, but its generated Unicode tables (libunicode-table.h in the
+// amalgamation, emitted by unicode_gen.c from UCD data downloaded by unicode_download.sh)
+// are Unicode Character Database data under the Unicode License v3 (SPDX Unicode-3.0),
+// which requires the copyright/permission notice to accompany every copy of the data.
+// Upstream annotates exactly that in the table header (quickjs-ng/quickjs#1531); the
+// pinned amalgamation carries it verbatim at engines/quickjs/src/quickjs-amalgam.c:2550.
+// The text lives in scripts/notices/ so the audit emits upstream's wording verbatim rather
+// than a hard-coded copy; a missing file is an audit finding (see loadExtraNotices).
+export const EXTRA_NOTICES = [
+  {
+    component: 'quickjs-ng',
+    license: 'Unicode-3.0',
+    title: 'UNICODE LICENSE V3 / COPYRIGHT AND PERMISSION NOTICE',
+    applies: 'Unicode Character Database data compiled into the engine (the generated libunicode tables)',
+    file: 'scripts/notices/unicode-3.0.txt',
+    source: 'https://www.unicode.org/license.txt',
+  },
+];
+
+/**
+ * Extra-notice rows for one component, with the license text loaded from the repo. The
+ * caller's `problems` array gets a finding for every declared notice whose text file is
+ * missing, so the audit gate fails instead of silently dropping a required notice.
+ */
+export function loadExtraNotices(repoDir, component, problems = []) {
+  const out = [];
+  for (const n of EXTRA_NOTICES) {
+    if (n.component !== component) continue;
+    const file = path.join(repoDir, n.file);
+    if (!fs.existsSync(file)) {
+      problems.push(`${n.file} is missing: the ${n.license} notice for ${component} cannot be emitted`);
+      continue;
+    }
+    out.push({ ...n, text: fs.readFileSync(file, 'utf8') });
+  }
+  return out;
+}
 
 function run(cmd, cmdArgs, optional = false) {
   try {
@@ -251,6 +293,7 @@ export function collectEngine(repoDir, engineProblems, requireSrc = requireEngin
     description: `embedded JS engine, ${kv.url || ''} (sha256-pinned, sources fetched not committed; `
       + `license ${src.verified ? `verified in fetched source at ${src.evidence[0]}` : 'NOT verified against fetched source'})`,
     purl: `pkg:github/quickjs-ng/quickjs${kv.tag ? `@${kv.tag}` : ''}`,
+    extraNotices: loadExtraNotices(repoDir, kv.name || 'quickjs-ng', engineProblems),
   };
 }
 
@@ -293,7 +336,7 @@ const esc = (s) => String(s).replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
 const purpose = (e) => esc(e.description || e.purpose || (e.manager === 'go' && e.indirect ? 'indirect Go require' : ''));
 const lic = (r) => `${r.license}${r.verdict === 'allowed' && r.reason ? ' (note)' : ''}${r.verdict === 'recorded' ? ' (recorded)' : ''}`;
 
-function markdown(rep) {
+export function markdown(rep) {
   const lines = [];
   lines.push('# Third-party notices and license audit');
   lines.push('');
@@ -389,12 +432,23 @@ function markdown(rep) {
     { head: 'Declared in', cell: (r) => r.declaredIn.join('<br>') || '—' },
   ]);
   if (rep.engine) {
-    table('Embedded native/browser engine', [rep.engine], [
+    const engineRows = [rep.engine];
+    for (const n of rep.engine.extraNotices || []) {
+      engineRows.push({
+        name: `↳ ${n.component}: ${n.applies}`,
+        version: 'data',
+        license: n.license,
+        description: `secondary license of the embedded engine; text stored verbatim in ${n.file}, reproduced in full in NOTICE (upstream: ${n.source})`,
+      });
+    }
+    table('Embedded native/browser engine', engineRows, [
       { head: 'Component', cell: (r) => r.name },
       { head: 'Version', cell: (r) => r.version },
       { head: 'License', cell: lic },
       { head: 'Purpose', cell: (r) => purpose(r) },
-    ]);
+    ],
+    ['A row starting with `↳` is a secondary license of the component above it, listed',
+     'because redistributing the built engine also redistributes that data.']);
   }
   const recorded = rep.all.filter((e) => e.verdict === 'recorded');
   lines.push(`Audit summary: ${rep.all.length} components (${rep.go.length} Go, ${rep.js.length} npm, `
@@ -423,8 +477,9 @@ export function renderNotice(rep) {
     NOTICE_BEGIN,
     '',
     'Third-party components bundled or linked by Smush. SPDX identifiers only; copyright',
-    'holders, full license texts and the complete transitive closures are in',
-    'docs/THIRD-PARTY.md (generated from this same audit).',
+    'holders and the complete transitive closures are in docs/THIRD-PARTY.md (generated',
+    'from this same audit). The only full license text reproduced below is a secondary',
+    'license that must travel with data shipped inside a component (see EXTRA_NOTICES).',
     '',
   ];
   for (const [title, rows] of groups) {
@@ -434,6 +489,24 @@ export function renderNotice(rep) {
       lines.push(`  - ${e.name} ${e.versionRaw || e.version} — ${e.license}${e.source ? ` <${e.source}>` : ''}`);
     }
     lines.push('');
+  }
+  for (const e of rep.all.filter((c) => (c.extraNotices || []).length)) {
+    for (const n of e.extraNotices) {
+      lines.push(`Secondary license of ${e.name} (SPDX ${n.license}): ${n.title}`);
+      lines.push(`  Applies to: ${n.applies}.`);
+      lines.push(`  Source: ${n.source} (verbatim copy in ${n.file}).`);
+      lines.push('  Required because that data is redistributed inside the engine binary;');
+      lines.push('  the engine is otherwise MIT — the requirement is the notice travelling with');
+      lines.push('  the data, not a change of the engine license.');
+      lines.push('');
+      lines.push(`  Full license text, reproduced verbatim from ${n.file}:`);
+      lines.push('');
+      lines.push(`---- BEGIN ${n.license} LICENSE TEXT ----`);
+      const body = n.text.replace(/\s+$/, '');
+      lines.push(body);
+      lines.push(`----- END ${n.license} LICENSE TEXT -----`);
+      lines.push('');
+    }
   }
   lines.push(NOTICE_END);
   return `${lines.join('\n')}\n`;

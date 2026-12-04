@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Tests for the license audit (M0-004): go.mod `// indirect` classification, the native
 // (Android/Apple) coordinate pipeline, engine license-text verification against the fetched
-// QuickJS-NG tree, and NOTICE splicing. Run: node --test scripts/test-license-audit.mjs
+// QuickJS-NG tree, the engine's secondary Unicode-3.0 notice (P-02 / M0-004), and NOTICE
+// splicing. Run: node --test scripts/test-license-audit.mjs
 // Fixtures are synthetic and written to temp dirs; the one integration test shells out to the
 // real audit against this repository.
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ import { classifyEntry, detectLicenseText, parseGoModRequires } from './license-
 import {
   collectAndroid, parseGradleBuild, parseLibsVersionsToml, parsePackageSwift, parseToolchains, verifyEngineLicense,
 } from './license-audit-native.mjs';
-import { NOTICE_BEGIN, NOTICE_END, collectEngine, renderNotice, spliceNotice } from './license-audit.mjs';
+import { NOTICE_BEGIN, NOTICE_END, collectEngine, markdown, renderNotice, spliceNotice } from './license-audit.mjs';
 
 const MIT = `/*
  * FakeEngine
@@ -222,6 +223,50 @@ test('engine license comes from the fetched source, not the VERSION field', () =
   assert.ok(hard.some((p) => /--require-engine-source/.test(p)));
 });
 
+test('the engine emits its secondary Unicode-3.0 notice from scripts/notices', () => {
+  // Full-text data file: byte-identical to upstream, and to the blurb the pinned
+  // amalgamation embeds above the generated Unicode tables.
+  const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  const want = fs.readFileSync(path.join(repo, 'scripts/notices/unicode-3.0.txt'), 'utf8');
+  assert.match(want, /^UNICODE LICENSE V3\n\nCOPYRIGHT AND PERMISSION NOTICE\n/);
+  assert.match(want, /Copyright © 1991-\d{4} Unicode, Inc\./);
+  const amalgam = path.join(repo, 'engines/quickjs/src/quickjs-amalgam.c');
+  if (fs.existsSync(amalgam)) {
+    const src = fs.readFileSync(amalgam, 'utf8');
+    const m = src.match(/\/\*\n(UNICODE LICENSE V3[\s\S]*?)\n\*\//);
+    assert.ok(m, 'the fetched engine must embed the Unicode license blurb next to its UCD tables');
+    assert.equal(m[1], want.replace(/\s+$/, ''), 'scripts/notices/unicode-3.0.txt must match the text upstream ships');
+  }
+
+  // Wired into the engine entry and emitted by both renderers.
+  const dir = engineTree('extranotice');
+  fs.mkdirSync(path.join(dir, 'scripts/notices'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'scripts/notices/unicode-3.0.txt'), want);
+  const problems = [];
+  const entry = collectEngine(dir, problems, false);
+  assert.deepEqual(problems, []);
+  assert.equal(entry.extraNotices.length, 1);
+  assert.equal(entry.extraNotices[0].license, 'Unicode-3.0');
+  assert.equal(entry.extraNotices[0].text, want);
+  const rep = { all: [entry], go: [], js: [], native: [], engine: entry, violations: [] };
+  const md = markdown(rep);
+  assert.match(md, /\| Unicode-3\.0 \|/);
+  assert.match(md, /scripts\/notices\/unicode-3\.0\.txt/);
+  const block = renderNotice(rep);
+  assert.ok(block.indexOf('Unicode-3.0') < block.indexOf('UNICODE LICENSE V3'), 'row before the full text');
+  assert.ok(block.indexOf('UNICODE LICENSE V3') < block.indexOf(NOTICE_END), 'full text inside the generated section');
+  assert.equal(block.includes(`${want.trimEnd()}
+`), true, 'the NOTICE block must contain the license text verbatim');
+
+  // A missing data file is an audit finding, not a silently dropped notice.
+  const bare = tmp('extranotice-missing');
+  fs.mkdirSync(path.join(bare, 'engines/quickjs'), { recursive: true });
+  fs.writeFileSync(path.join(bare, 'engines/quickjs/VERSION'), 'name=quickjs-ng\ntag=v1\nlicense=MIT\n');
+  const missing = [];
+  collectEngine(bare, missing, false);
+  assert.ok(missing.some((p) => /unicode-3\.0\.txt is missing/.test(p)));
+});
+
 test('Android coordinates must be mapped, at the mapped version, with the mapped scope', () => {
   const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
   const mapPath = path.join(repo, 'scripts', 'license-map-native.json');
@@ -307,6 +352,7 @@ test('audit against this repository is clean and covers the native surfaces', ()
   assert.equal(engine.length, 1);
   assert.equal(engine[0].license, 'MIT');
   assert.equal(engine[0].licenseVerified, true, 'engine MIT text must be verified in the fetched source');
+  assert.equal(engine[0].extraNotices.length, 1, 'engine must declare its Unicode-3.0 secondary notice');
 
   // The shipped markdown and NOTICE must carry the native rows too.
   const md = fs.readFileSync(path.join(repo, 'docs/THIRD-PARTY.md'), 'utf8');
@@ -317,4 +363,7 @@ test('audit against this repository is clean and covers the native surfaces', ()
   const notice = fs.readFileSync(path.join(repo, 'NOTICE'), 'utf8');
   assert.match(notice, /com\.squareup\.okhttp3:okhttp/);
   assert.match(notice, /quickjs-ng/);
+  assert.match(md, /Unicode-3\.0/);
+  assert.match(notice, /Unicode-3\.0/);
+  assert.match(notice, /UNICODE LICENSE V3/);
 });
