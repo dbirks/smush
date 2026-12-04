@@ -114,8 +114,8 @@ smush sdk describe <method> --target watchos --json     # declared contract + ve
 ```
 
 Per-device `runtimeVersion` and feature set come from the control API
-(`GET /api/v1/devices`, or `listDevices()` on `@smush/client`) — there is no
-`smush devices` subcommand yet.
+(`GET /api/v1/devices`, or `listDevices()` on `@smush/client`) or from the CLI
+(`smush devices list`, `smush devices capabilities ID`).
 
 ```ts
 import { device, capabilities } from "@smush/sdk";

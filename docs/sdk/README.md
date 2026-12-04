@@ -15,7 +15,7 @@ what exists in the code and schemas.
 | [errors-and-cancellation.md](errors-and-cancellation.md) | Every `error.v1.json` code, DENIED vs UNAVAILABLE, timeouts, cancellation on teardown, QUOTA limits, stale event revisions. |
 | [offline.md](offline.md) | Offline behavior and outbox semantics (J-02): what works offline, which grants work offline, local-only storage. |
 | [environments.md](environments.md) | The three environments — device JS, sandbox backend (`@smush/server`), trusted admin (`@smush/client`) — and what each can import and reach. |
-| [devices.md](devices.md) | Support matrix (watchOS / iOS / Android) per capability namespace, derived from the registry `platforms`/`targets` fields. |
+| [devices.md](devices.md) | Support matrix (watchOS / iOS / Android) per capability namespace, derived from the registry `targets` fields. |
 | [dependencies.md](dependencies.md) | Which npm packages may go into app bundles (pure JS, no Node built-ins, no DOM), how the build rejects them, lockfile requirement. |
 | [examples.md](examples.md) | Complete small Hello and Counter apps (`smush.toml` + source) using only implemented APIs. |
 | [migration.md](migration.md) | Protocol v1 baseline and the policy for future breaking changes. |
@@ -64,7 +64,8 @@ smush sdk describe voice.dictate --target watchos --json
 
 Filters: `--target watchos|ios|android|preview`. Add `--json` to any command
 for machine-readable output. Per-method detail includes `grant`, `targets`,
-`location` (device/sandbox/server), `interaction`, `offline`
+`location` (`device` or `server`; every v1 method is one of the two),
+`interaction`, `offline`
 (`works`/`queued`/`unavailable`/`platform-dependent`), `timeoutMs`, the
 declared `errors` codes, and the description.
 

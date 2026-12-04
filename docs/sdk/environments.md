@@ -11,7 +11,7 @@ backend code, `@smush/client` in an app bundle. None of those work.
 | --- | --- | --- | --- |
 | Where it runs | QuickJS-NG guest VM inside the native host, or the QuickJS-NG WASM worker in browser preview | QuickJS-NG sandbox on the server, per request | Your Node process: `smush` CLI, scripts, CI |
 | npm package | `@smush/sdk` + `@smush/ui` (+ `@smush/react`) | `@smush/server` | `@smush/client` |
-| Entry shape | IIFE assigning `globalThis.__smushApp` | exported `Handler` / `Router` from `smush.toml [[backend.http]]` | plain Node program |
+| Entry shape | IIFE assigning `globalThis.__smushApp` | exported `handle` / `default` (`Handler`) from `smush.toml` `backend.entry` | plain Node program |
 | Globals provided | `__smushHost.post/now`, `setTimeout/clearTimeout`, `console.*`, `__smushGuest` | `globalThis.smush` (`{ db, log }`) — see `context()` | all of Node |
 | Network from your code | **No** — no `fetch`, no sockets | **No** — no `fetch`, no sockets; use a brokered connection | Yes, you are the caller |
 | DOM | **No** | **No** | **No** (jsdom is not available to app bundles) |
@@ -82,16 +82,18 @@ export default routes.handle;
   sandbox-installed `globalThis.smush`; calling it outside a Smush sandbox throws
   deliberately.
 - Your entry is `backend.entry` in `smush.toml` with `backend.kind = "wasm-js"`;
-  the build wraps it as `globalThis.__smushBackend = { handle: m.handle ?? m.default }`
-  (`internal/build/bundle.go`), so export `handle` (or `default`) and let your
-  `router()` decide the path. Requests are JSON with a bounded body (BE-01).
+  the build wraps it as `globalThis.__smushBackend = { handle: m.handle ?? m.default, jobs: m.jobs }`
+  (`internal/build/bundle.go`), so export `handle` (or `default`), optionally
+  `jobs` via `defineJobs`, and let your `router()` decide the path. Requests are
+  JSON with a bounded body (BE-01).
 - One invocation per request in a **fresh** guest — no state across requests, no
   background work. Budgets (BE-02, `backend.DefaultLimits`): 32 MiB WASM heap, 5 s
   wall clock, 1 MiB request and response, 4 concurrent invocations. Response
   headers are filtered to `content-type`, `cache-control` and `x-*`.
-- The public HTTP route that reaches a backend is not wired yet
-  (`internal/api/wire.go` carries `TODO(backend)`), so device `backend.request`
-  against a real server is (planned); preview serves it from fixtures.
+- The public HTTP route that reaches a backend is wired: `backend.Routes` is
+  mounted by `internal/api/wire.go` and served under
+  `/api/v1/apps/{id}/backend/{path…}`, so device `backend.request` goes to the
+  real sandbox on a running server; preview serves it from fixtures.
 - Outbound calls from the backend go to a **brokered connection** (admin-created
   alias + secret). Your code passes a path and body; the server attaches the
   credential. You never see it.

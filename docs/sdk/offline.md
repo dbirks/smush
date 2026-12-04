@@ -32,9 +32,10 @@ Practical rules:
 
 `outbox.*` is the durable client queue the host uses for queued operations, and
 you can use it directly for your own intents. Implemented natively
-(`clients/apple/…/Outbox.swift`, `clients/android/…/Outbox.kt`) and faked in
-`@smush/testing`; it has **no preview provider**, so `outbox.*` answers
-`UNAVAILABLE` in browser preview.
+(`clients/apple/…/Outbox.swift`, `clients/android/…/Outbox.kt`), faked in
+`@smush/testing`, and simulated in browser preview by the in-memory provider in
+`packages/preview/src/providers/outbox.ts` — the registry lists `preview` as a
+target for every `outbox.*` method.
 
 ### Enqueue is durable before it returns
 
@@ -61,7 +62,7 @@ Guarantees and limits enforced by the hosts:
 | --- | --- |
 | Idempotent replay of `enqueue` | Same `idempotencyKey` + same pairing/generation/operation/payload/target returns the existing row. Same key, any field different → `CONFLICT`. |
 | Payload validation | Bad `operation`/`idempotencyKey` shape or oversized payload → `INVALID_ARGUMENT`. Over row/byte budget → `QUOTA` (retryable). |
-| Capacity | Registry documents `maxItems: 512`, `maxPayloadBytes: 262144` per entry; the Apple host enforces 512 rows / 5 MiB total per app (`maxTotalBytesPerApp`) with 7-day retention of terminal rows (`terminalRetentionMs`), while the Android host currently allows 1000 rows / 5 MiB. Code against the registry's 512. Overflow is `QUOTA`, not silent eviction. |
+| Capacity | Registry documents `maxItems: 512`, `maxPayloadBytes: 262144` per entry; both native hosts enforce 512 rows / 5 MiB total per app (`maxTotalBytesPerApp` / `MAX_TOTAL_BYTES_PER_APP`) with 7-day retention of terminal rows (`terminalRetentionMs` / `TERMINAL_RETENTION_MS`). Code against the registry's 512. Overflow is `QUOTA`, not silent eviction. |
 | Pinned destination | Each row stores the server and device it belongs to. Replay never sends a queued item under a different pairing or to another server; mismatched rows are skipped with `lastError: "belongs to another server"`. |
 | Revoked grant blocks replay | Before sending, the flush asks the grant gate. A revoked/missing grant fails the row with `lastError: "DENIED"` — the item is **not** silently kept retrying. |
 | App update mismatch | Rows carry the target generation. If the installed generation no longer matches, the row goes to the conflict state (`lastError: "generation mismatch"`) and surfaces as a conflict for the user to resolve; the queued payload is never rewritten by an update (J-02). |

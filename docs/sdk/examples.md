@@ -20,8 +20,9 @@ my-app/
 ```
 
 Create one with `smush init <directory>`; build and ship it with
-`smush deploy [path] --device ID` (or `--all`). There is no separate
-`smush build` subcommand: deploy is the build path.
+`smush deploy [path] --device ID` (or `--all`). `smush build --project DIR --json`
+builds without deploying (flags: `--minify`, `--target`); `smush deploy` is the
+shipping build path and always minifies.
 
 ## Hello
 

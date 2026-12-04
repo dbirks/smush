@@ -4,8 +4,8 @@ Every capability call fails through one shape, defined in
 `protocol/schemas/error.v1.json`:
 
 ```json
-{ "code": "TIMEOUT", "message": "voice.dictate: timed out after 30000ms",
-  "retryable": true, "details": { "timeoutMs": 30000 } }
+{ "code": "TIMEOUT", "message": "voice.dictate: timed out after 130000ms",
+  "retryable": true, "details": { "timeoutMs": 130000 } }
 ```
 
 - `code` — one of the fourteen codes below. `message` — human text, ≤ 2048
@@ -34,11 +34,11 @@ delivered twice. `@smush/sdk`'s `invoke()` fills `methodVersion` and
 | --- | --- | --- |
 | `UNAVAILABLE` | The method cannot be served in this environment right now. | Target platform or preview host has no provider: e.g. `connections.request` in preview with no fixtures, `voice.dictate` on a platform with no dictation, `ai.chat` with no provider alias configured. The capability exists; nobody is there to answer. |
 | `DENIED` | The capability exists and could run, but this app identity is not allowed. | Grant missing/revoked (per-call grant checks, R-04), user answered a permission prompt "Don't allow", preview permission sim set to deny. Not retryable until the grant changes in `smush.toml` **and** the user approves. |
-| `OFFLINE` | The operation needs the server and the device has no usable connection. | Server-located methods (`backend.call`, `ai.chat`, `jobs.list` …) while offline (retryable). Methods with registry `offline: "queued"` (`storage.set`, `db.put`, `jobs.submit`, `outbox.enqueue`) return success — the write is queued, not failed. See [offline.md](offline.md). |
+| `OFFLINE` | The operation needs the server and the device has no usable connection. | Server-located methods (`backend.request`, `ai.chat`, `jobs.list` …) while offline (retryable). Methods with registry `offline: "queued"` (`jobs.submit`, `voice.transcribe`) return success — the intent is queued, not failed. Device-local methods like `storage.set` and `outbox.enqueue` declare `offline: "works"`: they never see `OFFLINE` at all. See [offline.md](offline.md). |
 | `QUOTA` | A documented budget is exhausted. | See [Quotas](#quotas). Almost always retryable — back off. |
 | `TIMEOUT` | No response arrived within the deadline. | Bridge calls time out at the registry's per-method `timeoutMs` (default `DEFAULT_CALL_TIMEOUT_MS` = 30 000 ms). Retryable, but the side effect may already have happened — retry idempotently (methods mark themselves `idempotent` in the registry). |
 | `INVALID_ARGUMENT` | The call was rejected before dispatch or by the host's schema check. | `@smush/sdk` validates args against the registry input schema **locally**, so most bad calls fail here without touching the host; also a malformed method name or `timeoutMs < 0` in a raw runtime `call()`. Not retryable — fix the code. |
-| `CONFLICT` | The request contradicts current server state. | Declared by mutating methods (`db.*` put/delete with expected revision, `files.*`, `jobs.*`, `backend.call`, outbox): a record changed under you, or a queued payload's app version no longer matches (J-02). Re-read, then re-apply. |
+| `CONFLICT` | The request contradicts current server state. | Declared by the methods whose registry `errors` list includes `CONFLICT` (`db.insert`, `db.update`, `db.createCollection`, `db.transaction`, `storage.transaction`, `files.write`, `jobs.submit`, `jobs.cancel`, `backend.request`, `navigation.pop`, `outbox.enqueue`/`retry`/`cancel`): an id collides, a collection already exists, an operation is not allowed in the row's current state, or a queued payload's app generation no longer matches (J-02). Re-read, then re-apply. (v1 has no expected-revision parameter on `db.*`.) |
 | `STALE_REVISION` | A response/ack about state that has already been superseded. | Deployment acks carry a device sequence number; an ack for an older sequence is stored verbatim but answered `STALE_REVISION` instead of moving live state (A-03 replay protection). Apps normally see this only via device sync/admin flows; the UI layer drops stale events silently — see [Stale event revisions](#stale-event-revisions). |
 | `INCOMPATIBLE` | The method is not part of the negotiated protocol/registry, or versions are incompatible. | `@smush/sdk` fails **closed** before posting anything: `capability("nope.now")` throws `SmushError("INCOMPATIBLE", "unknown capability … not in the generated registry")` (SDK-03). Also returned when a device/host rejects protocol v1 or a `methodVersion` it does not speak. |
 | `INTERNAL` | Unexpected host failure, or an error with an unknown code. | Provider crash, storage fault. Retryable only if flagged so; otherwise report it and move on. |
