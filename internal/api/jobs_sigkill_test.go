@@ -94,7 +94,7 @@ func TestJobsSurviveSIGKILL(t *testing.T) {
 				t.Fatalf("first attempt = %d", job.Attempt)
 			}
 			cur.kill(t)
-			cur = sigkillStartServe(parent, bin, home, logDir, tc.kind)
+			cur = sigkillStartServeOwned(t, parent, bin, home, logDir, tc.kind)
 			call = sigkillClient(t, cur.base, token)
 			fin := sigkillSettle(t, call, appID, job.ID)
 			if fin.State != tc.state || fin.Attempt != tc.attempt {
@@ -268,6 +268,14 @@ func sigkillBuildSmush(t *testing.T) string {
 // sigkillStartServe starts `smush serve` on fresh loopback ports against an existing home.
 func sigkillStartServe(t *testing.T, bin, home, logDir, tag string) *sigkillServe {
 	t.Helper()
+	return sigkillStartServeOwned(t, t, bin, home, logDir, tag)
+}
+
+// sigkillStartServeOwned reports failures on t but registers the process cleanup on owner, so a
+// subtest can restart the shared server without calling FailNow on its parent (which panics and
+// hides the child log).
+func sigkillStartServeOwned(t, owner *testing.T, bin, home, logDir, tag string) *sigkillServe {
+	t.Helper()
 	logPath := filepath.Join(logDir, tag+".log")
 	f, err := os.Create(logPath)
 	if err != nil {
@@ -289,7 +297,7 @@ func sigkillStartServe(t *testing.T, bin, home, logDir, tag string) *sigkillServ
 	}
 	p := &sigkillServe{cmd: cmd, base: "http://" + listen, logPath: logPath, logFile: f, done: make(chan error, 1)}
 	go func() { p.done <- cmd.Wait() }()
-	t.Cleanup(p.cleanup)
+	owner.Cleanup(p.cleanup)
 	sigkillWaitHealthy(t, p)
 	return p
 }
