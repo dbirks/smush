@@ -75,13 +75,9 @@
     "android": "Needs on-device consent UX (native-consent-ux)"
   },
   "voice.record": {
-    "watchos": "Needs on-device consent UX (native-consent-ux)",
-    "ios": "Needs on-device consent UX (native-consent-ux)",
     "android": "Needs on-device consent UX (native-consent-ux)"
   },
   "voice.transcribe": {
-    "watchos": "Needs on-device consent UX (native-consent-ux)",
-    "ios": "Needs on-device consent UX (native-consent-ux)",
     "android": "Needs on-device consent UX (native-consent-ux)"
   }
 }

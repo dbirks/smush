@@ -264,10 +264,10 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         let serverBackedOnApple: Set<String> = [
             "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
             "connections.request", "connections.list",
-            "ai.chat", "backend.request"
+            "ai.chat", "backend.request", "voice.transcribe"
         ]
         let hostUIBackedOnApple: Set<String> = [
-            "ui.toast", "ui.alert", "voice.dictate",
+            "ui.toast", "ui.alert", "voice.dictate", "voice.record",
             "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
             "apps.listInstalled"
         ]

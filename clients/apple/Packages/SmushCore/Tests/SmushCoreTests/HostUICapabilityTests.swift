@@ -33,6 +33,8 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     var openAppCalls: [OpenAppCall] = []
     var listInstalledCallCount: Int = 0
 
+    var recordingBytes: Int? = 4
+    var cancelRecording = false
     var nextDictationResult: (cancelled: Bool, text: String?) = (false, "hello")
     var dictationCalls: [(String, String?, Int)] = []
     var nextAlertResult: Int? = 0
@@ -47,6 +49,13 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     func showAlert(appId: String, title: String, message: String?, buttons: [String]) async -> Int? {
         alertCalls.append(AlertCall(appId: appId, title: title, message: message, buttons: buttons))
         return nextAlertResult
+    }
+
+    func record(appId: String, maxSeconds: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
+        guard let recordingBytes else { return (true, nil, 0) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? Data(repeating: 42, count: recordingBytes).write(to: url)
+        return (cancelRecording, url, 1234)
     }
 
     func dictate(appId: String, prompt: String?, maxSeconds: Int) async -> (cancelled: Bool, text: String?) {
@@ -82,12 +91,73 @@ private final class FakeCapabilityHostUI: CapabilityHostUI {
     }
 }
 
+private actor FakeVoiceServer: ServerCapabilityClient {
+    var lastAudio: Data?
+    var lastProvider: String?
+    var lastUUID: String?
+
+    func call(method: String, args: JSONValue, appId: String, appUuid: String, idempotencyKey: String?) async throws -> JSONValue {
+        throw SmushError(code: .UNAVAILABLE, message: "unused")
+    }
+
+    func transcribe(audio: Data, provider: String, appUuid: String) async throws -> JSONValue {
+        lastAudio = audio
+        lastProvider = provider
+        lastUUID = appUuid
+        return .object(["text": .string("hello"), "language": .string("en"), "durationMs": .number(1234)])
+    }
+}
+
 final class HostUICapabilityTests: XCTestCase {
     private func makeBroker(hostUI: (any CapabilityHostUI)? = nil) -> (CapabilityBroker, URL) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("smush-hostui-tests-\(UUID().uuidString)", isDirectory: true)
         let broker = CapabilityBroker(baseDirectory: dir, hostUI: hostUI)
         return (broker, dir)
+    }
+
+    @MainActor
+    func testRecordAndTranscribe() async throws {
+        let host = FakeCapabilityHostUI()
+        let server = FakeVoiceServer()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let broker = CapabilityBroker(baseDirectory: dir, serverClient: server, hostUI: host)
+        let uuid = "0a1b2c3d-0e0f-4111-8111-0d1e2f304152"
+        let context = CapabilityBroker.AppContext(appId: "dev.smush.voice", grantedCapabilities: ["voice"], appUuid: uuid)
+        let request = BridgeRequest(requestId: "record", method: "voice.record")
+        let recorded = await broker.handle(request, context: context)
+        let handle = try XCTUnwrap(recorded.result?["handle"]?.stringValue)
+        XCTAssertNotNil(handle.range(of: "^[A-Za-z0-9_-]{16}$", options: .regularExpression))
+        XCTAssertEqual(recorded.result?["bytes"]?.intValue, 4)
+        XCTAssertEqual(recorded.result?["durationMs"]?.intValue, 1234)
+        let transcribe = BridgeRequest(requestId: "transcribe", method: "voice.transcribe", args: ["handle": .string(handle), "provider": "speech"])
+        let result = await broker.handle(transcribe, context: context)
+        XCTAssertEqual(result.result?["text"]?.stringValue, "hello")
+        XCTAssertEqual(result.result?["language"]?.stringValue, "en")
+        XCTAssertEqual(result.result?["durationMs"]?.intValue, 1234)
+        let audio = await server.lastAudio
+        let provider = await server.lastProvider
+        let appUUID = await server.lastUUID
+        XCTAssertEqual(audio, Data(repeating: 42, count: 4))
+        XCTAssertEqual(provider, "speech")
+        XCTAssertEqual(appUUID, uuid)
+        let other = CapabilityBroker.AppContext(appId: "dev.smush.other", grantedCapabilities: ["voice"], appUuid: uuid)
+        let missing = await broker.handle(transcribe, context: other)
+        XCTAssertEqual(missing.error?.code, .NOT_FOUND)
+        let unknown = await broker.handle(BridgeRequest(requestId: "unknown", method: "voice.transcribe", args: ["handle": "unknown_handle"]), context: context)
+        XCTAssertEqual(unknown.error?.code, .NOT_FOUND)
+        host.recordingBytes = nil
+        let denied = await broker.handle(request, context: context)
+        XCTAssertEqual(denied.error?.code, .DENIED)
+        host.recordingBytes = 4
+        host.cancelRecording = true
+        let cancelled = await broker.handle(request, context: context)
+        XCTAssertEqual(cancelled.result?["cancelled"]?.boolValue, true)
+        host.cancelRecording = false
+        host.recordingBytes = 10_485_761
+        let quota = await broker.handle(request, context: context)
+        XCTAssertEqual(quota.error?.code, .QUOTA)
     }
 
     @MainActor

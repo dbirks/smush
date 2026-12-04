@@ -337,6 +337,12 @@ public actor CapabilityBroker {
             }
             return await handleServerCapability(request, context: context)
 
+        case "voice.record", "voice.transcribe":
+            guard grants.contains(request.method) || grants.contains("voice") else {
+                return denied(request.requestId, grant: "voice")
+            }
+            return await handleVoice(request, context: context)
+
         case "ui.toast", "ui.alert", "voice.dictate",
              "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
              "apps.listInstalled":
@@ -406,11 +412,11 @@ public actor CapabilityBroker {
     private static let serverBackedMethods: Set<String> = [
         "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
         "connections.request", "connections.list",
-        "ai.chat", "backend.request"
+        "ai.chat", "backend.request", "voice.transcribe"
     ]
 
     private static let hostUIBackedMethods: Set<String> = [
-        "ui.toast", "ui.alert", "voice.dictate",
+        "ui.toast", "ui.alert", "voice.dictate", "voice.record",
         "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
         "apps.listInstalled"
     ]
@@ -428,8 +434,8 @@ public actor CapabilityBroker {
         "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
         "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
         "connections.request", "connections.list",
-        "ai.chat", "backend.request",
-        "ui.toast", "ui.alert", "voice.dictate",
+        "ai.chat", "backend.request", "voice.transcribe",
+        "ui.toast", "ui.alert", "voice.dictate", "voice.record",
         "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
         "apps.listInstalled"
     ]
@@ -1277,6 +1283,67 @@ public actor CapabilityBroker {
     private static let allowedToastKinds: Set<String> = ["info", "success", "warning", "failure"]
     private static let navigationScreenPattern = "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$"
     private static let appIdPattern = "^[a-z0-9]+(\\.[a-z0-9-]+)+$"
+
+    private func handleVoice(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
+        if request.method == "voice.record", hostUI == nil {
+            return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Host UI unavailable"))
+        }
+        if request.method == "voice.transcribe", serverClient == nil {
+            return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Server client unavailable"))
+        }
+        guard isSafeAppId(context.appId) else { return invalidArg(request.requestId, "Invalid appId") }
+        let directory = appDirectory(for: context.appId).appendingPathComponent("voice", isDirectory: true)
+        do {
+            try rejectSymbolicStoragePath(appId: context.appId)
+            try AppFileSandbox.rejectSymbolicPathComponents([directory.path])
+            if request.method == "voice.record" {
+                guard Set(request.args.keys).isSubset(of: ["maxSeconds"]) else { return invalidArg(request.requestId, "Unexpected argument") }
+                let seconds: Int
+                if let raw = request.args["maxSeconds"] {
+                    guard let value = raw.intValue, (1...120).contains(value) else { return invalidArg(request.requestId, "Invalid duration") }
+                    seconds = value
+                } else { seconds = 120 }
+                guard let hostUI else { return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Host UI unavailable")) }
+                let recorded = await hostUI.record(appId: context.appId, maxSeconds: seconds)
+                guard let source = recorded.fileURL else {
+                    return .failure(requestId: request.requestId, error: SmushError(code: .DENIED, message: "Microphone permission denied"))
+                }
+                defer { try? FileManager.default.removeItem(at: source) }
+                if recorded.cancelled { return .success(requestId: request.requestId, result: .object(["cancelled": .bool(true)])) }
+                let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
+                let bytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                guard bytes <= 10_485_760 else { return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Recording exceeds size limit")) }
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try rejectSymbolicStoragePath(appId: context.appId)
+                try AppFileSandbox.rejectSymbolicPathComponents([directory.path])
+                let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+                var generator = SystemRandomNumberGenerator()
+                let handle = String((0..<16).map { _ in alphabet.randomElement(using: &generator)! })
+                let destination = directory.appendingPathComponent(handle + ".m4a")
+                try FileManager.default.moveItem(at: source, to: destination)
+                return .success(requestId: request.requestId, result: .object(["cancelled": .bool(false), "handle": .string(handle), "durationMs": .number(Double(max(0, min(120_000, recorded.durationMs)))), "bytes": .number(Double(bytes))]))
+            }
+            guard Set(request.args.keys).isSubset(of: ["handle", "provider"]), let handle = request.args["handle"]?.stringValue,
+                  matchesFullRegex(handle, pattern: "^[A-Za-z0-9_-]{8,64}$") else { return invalidArg(request.requestId, "Invalid recording handle") }
+            let provider: String
+            if let raw = request.args["provider"] {
+                guard let value = raw.stringValue, matchesFullRegex(value, pattern: "^[a-z][a-z0-9-]{0,63}$") else { return invalidArg(request.requestId, "Invalid provider") }
+                provider = value
+            } else { provider = "default" }
+            let file = directory.appendingPathComponent(handle + ".m4a")
+            try AppFileSandbox.rejectSymbolicPathComponents([file.path])
+            guard FileManager.default.fileExists(atPath: file.path) else { return .failure(requestId: request.requestId, error: SmushError(code: .NOT_FOUND, message: "Recording not found")) }
+            guard let serverClient, let uuid = await resolveAppUuid(for: context) else { return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Server client or app UUID unavailable")) }
+            let audio = try Data(contentsOf: file)
+            guard audio.count <= 10_485_760 else { return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Recording exceeds size limit")) }
+            let result = try await serverClient.transcribe(audio: audio, provider: provider, appUuid: uuid)
+            return .success(requestId: request.requestId, result: result)
+        } catch let error as SmushError {
+            return .failure(requestId: request.requestId, error: error)
+        } catch {
+            return .failure(requestId: request.requestId, error: DPoPServerCapabilityClient.mapError(error))
+        }
+    }
 
     private func handleHostUICapability(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
         guard let hostUI else {

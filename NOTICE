@@ -59,6 +59,7 @@ Android (Gradle/Maven) dependencies shipped in the app:
 Apple system libraries and frameworks (platform-provided, linked dynamically, never redistributed):
   - framework:AppIntents os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:AppKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:AVFoundation os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:Combine os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:CoreGraphics os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:CryptoKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>

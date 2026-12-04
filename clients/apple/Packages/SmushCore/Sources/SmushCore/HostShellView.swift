@@ -2,6 +2,9 @@ import Combine
 import CryptoKit
 import Foundation
 import SwiftUI
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 
 public struct LaunchOptions: Sendable, Equatable {
     public let safeMode: Bool
@@ -121,6 +124,12 @@ private final class AlertResumeBox: @unchecked Sendable {
     }
 }
 
+public struct HostRecordingState: Identifiable {
+    public let id = UUID()
+    public let appId: String
+    public let maxSeconds: Int
+}
+
 public struct HostDictationState: Identifiable {
     public let id = UUID()
     public let appId: String
@@ -193,6 +202,7 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
     @Published public private(set) var remoteDebuggingEnabled: Bool = false
     @Published public private(set) var activeToast: HostToastState?
     @Published public private(set) var pendingAlert: HostAlertState?
+    @Published public private(set) var pendingRecording: HostRecordingState?
     @Published public private(set) var pendingDictation: HostDictationState?
     @Published public private(set) var activeNavigationRoute: NavigationRoute?
 
@@ -219,6 +229,12 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
     private var toastDismissTask: Task<Void, Never>?
     private var pendingAlertBox: AlertResumeBox?
     private var pendingDictationBox: DictationResumeBox?
+    #if canImport(AVFoundation)
+    private var audioRecorder: AVAudioRecorder?
+    #endif
+    private var recordingContinuation: CheckedContinuation<(cancelled: Bool, fileURL: URL?, durationMs: Int), Never>?
+    private var recordingURL: URL?
+    private var recordingTimeoutTask: Task<Void, Never>?
     private var dictationTimeoutTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
@@ -1273,6 +1289,59 @@ public final class SmushHostController: ObservableObject, CapabilityHostUI {
         box?.resolve(validIndex)
     }
 
+    public func record(appId: String, maxSeconds: Int) async -> (cancelled: Bool, fileURL: URL?, durationMs: Int) {
+        #if canImport(AVFoundation) && (os(iOS) || os(watchOS))
+        let permitted = await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { granted in continuation.resume(returning: granted) }
+        }
+        guard permitted else { return (true, nil, 0) }
+        resolvePendingRecording(cancelled: true)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.record, mode: .default)
+            try session.setActive(true)
+            let recorder = try AVAudioRecorder(url: url, settings: [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 22050,
+                AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+            ])
+            guard recorder.record() else { return (true, nil, 0) }
+            audioRecorder = recorder
+            recordingURL = url
+            let state = HostRecordingState(appId: appId, maxSeconds: maxSeconds)
+            pendingRecording = state
+            recordingTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(maxSeconds))
+                guard !Task.isCancelled, self?.pendingRecording?.id == state.id else { return }
+                self?.resolvePendingRecording(cancelled: false)
+            }
+            return await withCheckedContinuation { recordingContinuation = $0 }
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return (true, nil, 0)
+        }
+        #else
+        return (true, nil, 0)
+        #endif
+    }
+
+    public func resolvePendingRecording(cancelled: Bool) {
+        guard let continuation = recordingContinuation, let url = recordingURL else { return }
+        recordingTimeoutTask?.cancel()
+        recordingTimeoutTask = nil
+        #if canImport(AVFoundation)
+        let duration = Int((audioRecorder?.currentTime ?? 0) * 1000)
+        audioRecorder?.stop()
+        audioRecorder = nil
+        #else
+        let duration = 0
+        #endif
+        recordingContinuation = nil
+        recordingURL = nil
+        pendingRecording = nil
+        continuation.resume(returning: (cancelled, url, duration))
+    }
+
     public func dictate(appId: String, prompt: String?, maxSeconds: Int) async -> (cancelled: Bool, text: String?) {
         resolvePendingDictation(text: nil)
         let box = DictationResumeBox()
@@ -1498,6 +1567,18 @@ public struct TrustedHostRootView: View {
                 .padding()
                 .onAppear { dictationText = "" }
             }
+        }
+        .sheet(item: Binding(
+            get: { controller.pendingRecording },
+            set: { if $0 == nil { controller.resolvePendingRecording(cancelled: true) } }
+        )) { recording in
+            VStack {
+                Text("Recording audio (up to \(recording.maxSeconds) seconds)")
+                Button("Stop") { controller.resolvePendingRecording(cancelled: false) }
+                    .accessibilityIdentifier("voice-record-stop")
+                Button("Cancel") { controller.resolvePendingRecording(cancelled: true) }
+                    .accessibilityIdentifier("voice-record-cancel")
+            }.padding()
         }
         .sheet(item: $controller.activeSheet) { sheet in
             NavigationStack {
