@@ -269,6 +269,14 @@ class AppDataIsolationInstrumentedTest {
             }
             assertTrue("expected multiple bulk records before 100 MiB quota, got $insertedCount then $bulkFailure", insertedCount >= 20)
             assertEquals("bulk insert #${insertedCount + 1} failed with $bulkFailure", "QUOTA", (bulkFailure as? CapabilityException)?.code)
+            // A 4 MB record no longer fits, but up to ~4 MB of budget may remain. Top up with single-field
+            // records the size of the probes below, so what is left is smaller than any of them.
+            var topUpFailure: Throwable? = null
+            for (i in 1..32) {
+                val res = runCatching { a.collections.insert("bulk", Json.parseToJsonElement("""{"id":"t-$i","f1":"$chunk"}""").jsonObject) }
+                if (res.isFailure) { topUpFailure = res.exceptionOrNull(); break }
+            }
+            assertEquals("top-up insert failed with $topUpFailure", "QUOTA", (topUpFailure as? CapabilityException)?.code)
             assertEquals("QUOTA", (runCatching { a.set("kv-over", chunk) }.exceptionOrNull() as? CapabilityException)?.code)
             assertEquals("QUOTA", (runCatching { a.files.call("files.write", Json.parseToJsonElement("""{"path":"over.txt","data":"$chunk"}""").jsonObject) }.exceptionOrNull() as? CapabilityException)?.code)
             // Reads and deletes still work when budget is exhausted (R4), and delete frees room.
