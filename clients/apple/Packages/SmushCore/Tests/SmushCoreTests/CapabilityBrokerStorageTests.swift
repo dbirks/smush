@@ -266,7 +266,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "connections.request", "connections.list",
             "ai.chat", "backend.request"
         ]
-        let implementedOnApple: Set<String> = [
+        let implementedOnApple: Set<String> = Set([
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
             "capabilities.describe", "capabilities.status",
@@ -276,7 +276,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play", "notifications.permission", "permissions.status",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
-        ].union(serverBackedOnApple)
+        ]).union(serverBackedOnApple)
         let allGrants = Set(catalog.compactMap(\.grant))
         let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
         let fullyGranted = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: allGrants)
