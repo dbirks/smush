@@ -56,6 +56,7 @@ public actor SyncService {
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<[DeviceAckRequest], Error>)] = [:]
 
     static let maxAckDetailScalars = 512
+    private static let maxPendingAckSequences = 64
 
     private struct AckDedupeKey: Hashable {
         let sequence: Int
@@ -727,6 +728,12 @@ public actor SyncService {
         for ack in acks {
             enqueueAck(ack, into: &result)
         }
+        let sequences = Set(result.map(\.sequence)).sorted()
+        if sequences.count > maxPendingAckSequences {
+            let dropped = Set(sequences.prefix(sequences.count - maxPendingAckSequences))
+            result.removeAll { dropped.contains($0.sequence) }
+            logger.warning("Dropped \(dropped.count) superseded acknowledgement sequences from queue")
+        }
         return result
     }
 
@@ -747,12 +754,15 @@ public actor SyncService {
                 for ack in existing {
                     Self.enqueueAck(ack, into: &merged)
                 }
-                pendingAcksByAppId[appId] = merged
+                setInMemoryPendingAcks(Self.normalizedPendingAcks(merged), forAppId: appId)
             } else {
                 pendingAcksByAppId[appId] = normalized
             }
         }
         loadedPendingAckAppIds.insert(appId)
+        if (pendingAcksByAppId[appId] ?? []) != acks {
+            dirtyPendingAckAppIds.insert(appId)
+        }
     }
 
     private func readPendingAcksFromDisk(forAppId appId: String) async throws -> [DeviceAckRequest] {
@@ -825,7 +835,7 @@ public actor SyncService {
                 for ack in normalized {
                     Self.enqueueAck(ack, into: &merged)
                 }
-                finalQueue = merged
+                finalQueue = Self.normalizedPendingAcks(merged)
                 loadedPendingAckAppIds.insert(appId)
             }
             setInMemoryPendingAcks(finalQueue, forAppId: appId)
@@ -878,17 +888,35 @@ public actor SyncService {
     ) async throws {
         await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
-        await loadPendingAcksIfNeeded(forAppId: appId)
+        let wasDirty = dirtyPendingAckAppIds.contains(appId)
+        var previous = pendingAcksByAppId[appId] ?? []
+        var staged = previous
+        for ack in acks { Self.enqueueAck(ack, into: &staged) }
+        if !acks.isEmpty {
+            setInMemoryPendingAcks(Self.normalizedPendingAcks(staged), forAppId: appId)
+            dirtyPendingAckAppIds.insert(appId)
+        }
         // Retry a previously failed write first (no-op while the disk queue is unread).
-        try await persistPendingAcks(forAppId: appId)
-        guard !acks.isEmpty else { return }
+        if wasDirty { try await persistPendingAcks(forAppId: appId) }
+        if !loadedPendingAckAppIds.contains(appId) {
+            do {
+                let disk = try await readPendingAcksFromDisk(forAppId: appId)
+                previous = Self.normalizedPendingAcks(disk + previous)
+                mergeLoadedPendingAcks(disk, forAppId: appId)
+            } catch {
+                Self.logger.error("Pending acknowledgement queue read failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)")
+            }
+        }
+        if acks.isEmpty {
+            try await persistPendingAcks(forAppId: appId)
+            return
+        }
         if !loadedPendingAckAppIds.contains(appId) {
             var deferred = pendingAcksByAppId[appId] ?? []
             for ack in acks { Self.enqueueAck(ack, into: &deferred) }
             try await updatePendingAcks(deferred, forAppId: appId)
             return
         }
-        let previous = pendingAcksByAppId[appId] ?? []
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
         var droppedStaleSequences: Set<AckSequenceKey> = []
@@ -923,7 +951,7 @@ public actor SyncService {
             }
         }
 
-        if remaining != previous {
+        if remaining != (pendingAcksByAppId[appId] ?? []) || dirtyPendingAckAppIds.contains(appId) {
             try await updatePendingAcks(remaining, forAppId: appId)
         }
     }

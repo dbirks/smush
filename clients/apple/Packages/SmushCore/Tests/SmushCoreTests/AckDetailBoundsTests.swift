@@ -126,6 +126,12 @@ private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
         pendingAckWriteFailures = 1
     }
 
+    func clearPendingAckWriteFailures() {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingAckWriteFailures = 0
+    }
+
     func write(_ data: Data, to url: URL) throws {
         let shouldFail: Bool = {
             lock.lock()
@@ -965,6 +971,66 @@ final class AckDetailBoundsTests: XCTestCase {
         try await service.flushPendingAcks(forAppId: state.appId, currentSequence: nil, deviceKey: key)
         // Recovery must deliver the valid failed-to-rolled-back transition in order.
         XCTAssertEqual(state.withLock { $0.acks.filter { $0.sequence == 2 }.map(\.status) }, [.failed, .rolledBack])
+    }
+
+    @MainActor
+    func testWriteFailuresPreserveTransitionsUntilRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-ack-write-recovery-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+                                publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        state.withLock { $0.ackErrorOverride = { _ in (503, "UNAVAILABLE", "server down", true) } }
+        let io = AckFaultIO()
+        io.failNextPendingAckWrite()
+        let (service, _, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey, releaseCacheIO: io)
+        let transitions: [DeviceAckRequest] = [
+            DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .downloading, observedGeneration: 1),
+            DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .activating, observedGeneration: 1),
+            DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .healthy, observedGeneration: 1)
+        ]
+        for ack in transitions.prefix(2) {
+            do {
+                try await service.deliverOrQueueAcks([ack], forAppId: state.appId, deviceKey: key)
+                XCTFail("Expected pending ack write failure")
+            } catch {
+                XCTAssertEqual((error as NSError).code, Int(POSIXErrorCode.EIO.rawValue))
+            }
+            io.failNextPendingAckWrite()
+        }
+        // Clear the outstanding injected failure before the healthy observation.
+        io.clearPendingAckWriteFailures()
+        state.withLock { $0.ackErrorOverride = nil }
+        try await service.deliverOrQueueAcks([transitions[2]], forAppId: state.appId, deviceKey: key)
+        try await service.flushPendingAcks(forAppId: state.appId, currentSequence: 1, deviceKey: key)
+        XCTAssertEqual(state.withLock { $0.acks }, transitions)
+        XCTAssertEqual(state.withLock { $0.deploymentStatuses[1] }, .healthy)
+    }
+
+    @MainActor
+    func testQueueRetainsNewestCompleteSequenceChains() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-ack-sequences-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+                                publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        state.withLock { $0.ackErrorOverride = { _ in (503, "UNAVAILABLE", "server down", true) } }
+        let (service, cache, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey)
+        var expected: [DeviceAckRequest] = []
+        for sequence in 1...70 {
+            let chain = [DeviceAckStatus.downloading, .activating, .healthy].map {
+                DeviceAckRequest(appUuid: state.appUuid, sequence: sequence, status: $0, observedGeneration: sequence)
+            }
+            try await service.deliverOrQueueAcks(chain, forAppId: state.appId, deviceKey: key)
+            if sequence >= 7 { expected.append(contentsOf: chain) }
+        }
+        let pending = await service.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(pending, expected)
+        let persisted = try await cache.pendingAcks(for: state.appId)
+        XCTAssertEqual(persisted, expected)
+        state.withLock { $0.ackErrorOverride = nil }
+        try await service.flushPendingAcks(forAppId: state.appId, currentSequence: 70, deviceKey: key)
+        XCTAssertEqual(state.withLock { $0.acks }, expected)
     }
 
     @MainActor
