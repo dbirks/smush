@@ -173,6 +173,28 @@ final class AppCollectionsTests: XCTestCase {
         XCTAssertEqual(prefixRecords.first?["dueAt"]?.stringValue, "2026-12-10T10:00:00Z")
         XCTAssertEqual(prefixRecords.first?["meta"]?["nested"]?["k"]?.intValue, 1)
 
+        let nulUpdate = await broker.handle(
+            BridgeRequest(requestId: "nul-update", method: "db.update", args: [
+                "collection": "tasks", "id": "t-1", "patch": ["dueAt": "before\0after"]
+            ]),
+            context: ctx
+        )
+        XCTAssertTrue(nulUpdate.ok)
+        let nulQuery = await broker.handle(
+            BridgeRequest(requestId: "nul-query", method: "db.query", args: [
+                "collection": "tasks", "where": [["field": "id", "op": "=", "value": "t-1"]]
+            ]),
+            context: ctx
+        )
+        XCTAssertEqual(nulQuery.result?["records"]?.arrayValue?.first?["dueAt"]?.stringValue, "before\0after")
+        let restoreDate = await broker.handle(
+            BridgeRequest(requestId: "restore-date", method: "db.update", args: [
+                "collection": "tasks", "id": "t-1", "patch": ["dueAt": "2026-12-10T10:00:00Z"]
+            ]),
+            context: ctx
+        )
+        XCTAssertTrue(restoreDate.ok)
+
         // Boolean '=' and 'in' + multi-key orderBy + cursor pagination
         let page1 = await broker.handle(
             BridgeRequest(

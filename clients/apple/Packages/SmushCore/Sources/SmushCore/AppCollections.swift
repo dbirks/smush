@@ -571,7 +571,7 @@ struct AppCollections {
         storageDB.bindText(stmt, index: 1, value: id)
         let step = sqlite3_step(stmt)
         guard step == SQLITE_DONE else {
-            throw SmushError(code: .INTERNAL, message: "SQLite error: \(String(cString: sqlite3_errmsg(db)))")
+            throw storageDB.sqliteError(db, stepCode: step)
         }
         return DeleteResult(id: id, deleted: sqlite3_changes(db) > 0)
     }
@@ -602,7 +602,7 @@ struct AppCollections {
                 guard AppStorageDB.isValidSQLIdentifier(name), AppStorageDB.isValidSQLIdentifier(primaryKey) else {
                     throw SmushError(code: .INTERNAL, message: "Corrupt collection identifier in metadata")
                 }
-                let fields = try JSONDecoder().decode([FieldDefinition].self, from: Data(fieldsJSON.utf8))
+                let fields = try decodeFields(fieldsJSON)
                 schemas.append(CollectionSchema(name: name, primaryKey: primaryKey, version: version, fields: fields))
             } else if step == SQLITE_DONE {
                 break
@@ -652,8 +652,18 @@ struct AppCollections {
         guard AppStorageDB.isValidSQLIdentifier(meta.primaryKey) else {
             throw SmushError(code: .INTERNAL, message: "Corrupt primaryKey in collection metadata")
         }
-        let fields = try JSONDecoder().decode([FieldDefinition].self, from: Data(meta.fieldsJSON.utf8))
+        let fields = try decodeFields(meta.fieldsJSON)
         return CollectionSchema(name: name, primaryKey: meta.primaryKey, version: meta.version, fields: fields)
+    }
+
+    private func decodeFields(_ json: String) throws -> [FieldDefinition] {
+        let fields = try JSONDecoder().decode([FieldDefinition].self, from: Data(json.utf8))
+        var names = Set<String>()
+        guard (1...Self.maxFields).contains(fields.count),
+              fields.allSatisfy({ AppStorageDB.isValidSQLIdentifier($0.name) && names.insert($0.name).inserted }) else {
+            throw SmushError(code: .INTERNAL, message: "Corrupt collection fields in metadata")
+        }
+        return fields
     }
 
     private func countCollections(db: OpaquePointer) throws -> Int {
@@ -747,7 +757,8 @@ struct AppCollections {
             switch field.type {
             case .string, .datetime:
                 if let cStr = sqlite3_column_text(stmt, colIdx) {
-                    record[field.name] = .string(String(cString: cStr))
+                    let length = Int(sqlite3_column_bytes(stmt, colIdx))
+                    record[field.name] = .string(String(decoding: UnsafeBufferPointer(start: cStr, count: length), as: UTF8.self))
                 }
             case .integer:
                 record[field.name] = .number(Double(sqlite3_column_int64(stmt, colIdx)))
