@@ -25,9 +25,9 @@ const json = (data: unknown) =>
     headers: { 'Content-Type': 'application/json' },
   });
 
-async function renderCatalog(ids: string[]) {
+async function renderCatalog(ids: string[], Page: typeof Sdk = Sdk) {
   vi.stubGlobal('fetch', vi.fn(async () => json(ids.map(cap))));
-  render(<Sdk />);
+  render(<Page />);
   await screen.findByRole('table');
   const rows = screen.getAllByRole('row').slice(1); // drop the header row
   return (id: string) => {
@@ -96,15 +96,17 @@ describe('SDK platform matrix gaps', () => {
   });
 
   it('does not let a preview-only gap dim a native target', async () => {
-    const entry = Object.entries(gaps).find(
-      ([, by]) => by.preview && MATRIX.every((t) => !by[t]),
-    );
-    expect(entry, 'expected a preview-only gap').toBeTruthy();
-    const [id] = entry as [string, GapMap[string]];
-    const rowFor = await renderCatalog([id]);
-    const cells = rowFor(id);
+    // Use a fixed gap file: the real one may have no preview-only entry (preview can be complete).
+    vi.resetModules();
+    vi.doMock('../../../protocol/target-gaps.json?raw', () => ({
+      default: JSON.stringify({ 'fake.previewOnly': { preview: 'Preview provider not implemented (test)' } }),
+    }));
+    const { Sdk: PageWithFixture } = await import('./Sdk');
+    const rowFor = await renderCatalog(['fake.previewOnly'], PageWithFixture);
+    const cells = rowFor('fake.previewOnly');
     for (const index of [3, 4, 5]) {
       expect((cells[index] as HTMLElement).textContent).toBe('✓');
     }
+    vi.doUnmock('../../../protocol/target-gaps.json?raw');
   });
 });
