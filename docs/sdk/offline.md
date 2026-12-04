@@ -13,8 +13,8 @@ in the generated [capabilities.md](capabilities.md). Apps do not guess.
 | Mode | Meaning | Methods |
 | --- | --- | --- |
 | `works` | Runs entirely on the device; connectivity is irrelevant. | `device.*`, `capabilities.*`, `config.get`, `storage.*`, `db.*`, `files.*`, `log.*`, `haptics.play`, `navigation.*`, `notifications.*`, `permissions.*`, `apps.listInstalled`, `connections.list`, `ui.alert`, `ui.toast`, `outbox.*` |
-| `queued` | Needs the server, but the host persists the intent locally and returns a local-queue state instead of failing. | `jobs.submit`, `voice.transcribe` |
-| `unavailable` | Needs the server now; fails `OFFLINE` (retryable) while disconnected. | `ai.chat`, `ai.models`, `backend.request`, `connections.request`, `jobs.get`, `jobs.list`, `jobs.cancel` |
+| `queued` | Needs the server, but the host persists the intent locally and returns a local-queue state instead of failing. | `jobs.submit` |
+| `unavailable` | Needs the server now; fails `OFFLINE` (retryable) while disconnected. | `ai.chat`, `ai.models`, `backend.request`, `connections.request`, `jobs.get`, `jobs.list`, `jobs.cancel`, `voice.transcribe` |
 | `platform-dependent` | Depends on the OS and the device. Native dictation may work offline on one watch and not on another. | `voice.dictate`, `voice.record` |
 
 Practical rules:
@@ -134,7 +134,8 @@ of user data inside an outbox payload: terminal rows are pruned after retention.
   The preview provider registry fails **every** `location: "server"` method with
   `OFFLINE` while offline is simulated — including the `queued` ones, because
   preview has no server to queue against (`packages/preview/src/providers/index.ts`).
-  Queueing and replay are native-host behavior: cover them with
+  `voice.transcribe` is `unavailable` (RR12-007): it is never queued, offline it
+  fails `OFFLINE` on every host. Queueing and replay are native-host behavior: cover them with
   `@smush/testing`'s `outboxFakes()` / `jobsFakes()` and the host conformance
   fixtures, and say so in test names.
 - `@smush/testing` fakes accept a deterministic clock and expose the same budgets

@@ -185,7 +185,7 @@
       ],
       "location": "server",
       "interaction": "mutation",
-      "offline": "queued",
+      "offline": "unavailable",
       "timeoutMs": 30000,
       "input": {
         "type": "object",
@@ -239,7 +239,7 @@
         "maxAudioBytes": 10485760,
         "maxTextChars": 262144
       },
-      "description": "Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.",
+      "description": "Transcribe a recorded handle on the server via a configured STT adapter; requires a live server connection (unavailable offline).",
       "examples": [
         {
           "args": {

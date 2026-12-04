@@ -8775,7 +8775,7 @@
     },
     {
       "consent": "ai-provider",
-      "description": "Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.",
+      "description": "Transcribe a recorded handle on the server via a configured STT adapter; requires a live server connection (unavailable offline).",
       "errors": [
         "INVALID_ARGUMENT",
         "NOT_FOUND",
@@ -8821,7 +8821,7 @@
       },
       "location": "server",
       "namespace": "voice",
-      "offline": "queued",
+      "offline": "unavailable",
       "output": {
         "additionalProperties": false,
         "properties": {

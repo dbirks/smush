@@ -832,12 +832,12 @@
     "version": 1
   },
   {
-    "description": "Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.",
+    "description": "Transcribe a recorded handle on the server via a configured STT adapter; requires a live server connection (unavailable offline).",
     "grant": "voice",
     "id": "voice.transcribe",
     "interaction": "mutation",
     "location": "server",
-    "offline": "queued",
+    "offline": "unavailable",
     "sensitive": true,
     "targets": [
       "watchos",

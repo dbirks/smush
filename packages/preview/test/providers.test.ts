@@ -248,6 +248,12 @@ describe("capability providers", () => {
       ok: false,
       error: { code: "OFFLINE" },
     });
+    // voice.transcribe is offline: "unavailable" (RR12-007): nothing is queued,
+    // preview answers OFFLINE like any other server-located method.
+    expect(host.invokeProvider("voice.transcribe", { handle: "rec_preview_01" })).toMatchObject({
+      ok: false,
+      error: { code: "OFFLINE" },
+    });
     expect(host.invokeProvider("device.info", {}).ok).toBe(true);
 
     // Denied permissions sim

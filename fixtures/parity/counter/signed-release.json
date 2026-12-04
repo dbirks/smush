@@ -1,6 +1,6 @@
 {
-  "manifest": "{\"appId\":\"dev.smush.example.counter\",\"appUuid\":\"0a1b2c3d-0e0f-4114-8114-0d1e2f304152\",\"assets\":[],\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Counter\",\"entryBytes\":236508,\"entryKind\":\"script\",\"entryObject\":\"sha256:393f0f0009134d2c4584fcb8ca178890023d66ff579a00fe044bcbf81f80c115\",\"generation\":1,\"parentGeneration\":null,\"requestedCapabilities\":[\"storage.local\"],\"runtimeRange\":\"\u003e=1.0.0 \u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"storageSchemaVersion\":0,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
-  "signature": "7Vkek7/D4NoDnEwWKdSd5LnoS2IEJLGZeFQd0Hnm09u0ffuTRB7+riPe3sHul6bkdYDY6DfqlM5GKJZs1ESbCg==",
+  "manifest": "{\"appId\":\"dev.smush.example.counter\",\"appUuid\":\"0a1b2c3d-0e0f-4114-8114-0d1e2f304152\",\"assets\":[],\"createdAt\":\"2026-12-03T00:00:00Z\",\"displayName\":\"Counter\",\"entryBytes\":236546,\"entryKind\":\"script\",\"entryObject\":\"sha256:8d8ee96badaefa87e633df4cbd585ffa4d1565af0ea552688b00347c4397c154\",\"generation\":1,\"parentGeneration\":null,\"requestedCapabilities\":[\"storage.local\"],\"runtimeRange\":\"\u003e=1.0.0 \u003c2.0.0\",\"schemaVersion\":1,\"sdkVersion\":\"1.0.0\",\"storageSchemaVersion\":0,\"targets\":[\"android\",\"ios\",\"preview\",\"watchos\"],\"uiProtocolVersion\":1}",
+  "signature": "hWlerE1xWNqz9Hj7gWqfHGQkk0C7/ORKruajkxg2p5wThDUQj9zE3nPpMzvLEjQMEPVhEMsL5QCDc+S2DwbKAw==",
   "keyId": "ZbYGc9btiEvwHCwiLYKtoA",
   "alg": "Ed25519"
 }

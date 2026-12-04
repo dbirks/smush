@@ -46,7 +46,9 @@ export const voiceMethods: MethodMetadata[] = [
     version: 1,
     grant: "voice",
     location: "server",
-    offline: "queued",
+    // Registry offline: "unavailable" (RR12-007): nothing is queued; the dispatcher
+    // answers OFFLINE for server methods while the offline sim is on.
+    offline: "unavailable",
     handler(_args, ctx) {
       if (typeof ctx.sim.dictationText === "string") {
         return ok({ text: ctx.sim.dictationText, language: "en", durationMs: 1200 });

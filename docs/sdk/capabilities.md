@@ -6094,7 +6094,7 @@ Example:
 ]
 ```
 
-### `voice.transcribe` — Transcribe a recorded handle on the server via a configured STT adapter, queueing while offline.
+### `voice.transcribe` — Transcribe a recorded handle on the server via a configured STT adapter; requires a live server connection (unavailable offline).
 
 | Field | Value |
 |---|---|
@@ -6104,7 +6104,7 @@ Example:
 | targets | `watchos`, `ios`, `android`, `preview` |
 | location | server |
 | interaction | mutation |
-| offline | queued |
+| offline | unavailable |
 | timeoutMs | `30000` |
 | sensitive | `true` |
 | idempotent | `false` |
