@@ -236,6 +236,18 @@ chronological `trustRotations` in the device-sync v1 schema. Grant `appId` is
 `apps.id` (the UUID), and rotation `statement` is a string containing the exact
 canonical UTF-8 bytes signed by the previous key.
 
+**Signing-key retention (M6-001).** Both `trustRoot` and `trustRotations` are
+capped at 32 entries by the schema, and the server enforces that bound before
+emitting a response: the trust root is the retained window of the signing chain —
+the active key plus the 31 most recently retired keys — and `trustRotations` is
+the at-most-31 statements linking that window, each signed by a still-retained
+key. Older `signing_keys` rows are never deleted while signed generations
+reference them; the window simply slides forward. A device whose pinned key has
+fallen out of the window (it enrolled long enough ago that every key it pins was
+superseded) can no longer verify new releases and must re-enroll. Sync fails with
+a typed `INTERNAL` error rather than emit an over-cap response (caps: `trustRoot`
+32, `trustRotations` 32, `apps` 2000, `grants` 512).
+
 Per-install config (CFG-01, AC-28): each `apps[]` entry carries `config` =
 `{version, values, aliases}` — exactly the `config.get` result, computed by
 `appconfig.Effective(app, device, manifest.configSchema)` — and omits it when the release
@@ -253,6 +265,15 @@ Replay targets are `POST /api/v1/providers/{alias}/chat?app=<apps.id>` and
 `apps.id` UUID. Device calls (always, including outbox replays) require an `Idempotency-Key` header (optional for admin callers) and must return the
 stored response for the same key and body within 24 hours without calling the
 upstream again. Reusing a key with a different body during that period returns `409 CONFLICT`.
+
+The receipt is **crash-safe**: the `(key, body)` reservation is written in its
+own transaction as `in_progress` *before* the upstream call is dispatched, and is
+settled to `done` (with the stored response) only after the handler returns. A
+replay of a key stuck in `in_progress` — the process died between reservation
+and settle, or the previous attempt is still running — returns `409 CONFLICT`
+"previous attempt outcome unknown" (non-retryable), because the server cannot
+know whether the upstream side effect already happened; the client must not
+blindly re-execute.
 
 ## 12. App job kinds (J-01, AC-11)
 

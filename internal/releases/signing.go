@@ -23,6 +23,26 @@ import (
 // authorised by the old key, never by trust-on-first-use).
 const RotationType = "smush.key-rotation"
 
+// maxTrustChain is the device-sync.v1.json cap on both trustRoot and
+// trustRotations, and the bounded retention policy for the signing chain
+// (M6-001):
+//
+//   - The wire response carries at most maxTrustChain keys: the active key
+//     plus the maxTrustChain-1 most recently retired keys, and the rotation
+//     statements linking that window (maxTrustChain-1 of them). Older rows
+//     stay in the database while signed generations still reference them.
+//   - A device whose pinned key has fallen out of the retained window (it
+//     enrolled so long ago that every key it pins was superseded) can no
+//     longer verify new releases and must re-enroll (A-03: rotation is
+//     authorised by old-key-signed trust metadata "or explicit
+//     re-enrollment"). The server cannot detect that per device (it stores
+//     no pinned key); checkSyncCaps is the backstop that fails sync loudly
+//     instead of ever emitting an over-cap response.
+//
+// Key files of retired keys are kept on disk: a retired key that signed a
+// retained release may still be needed to verify it.
+const maxTrustChain = 32
+
 // KeyFileSuffix is the file extension of a signing key under the keys dir.
 const KeyFileSuffix = ".ed25519"
 
@@ -118,25 +138,66 @@ func (s *Signer) ActiveKeyID(ctx context.Context) (string, error) {
 	return h.id, nil
 }
 
-// TrustRoot returns every key a device may pin: the active key plus retired
-// ones, so cached releases stay verifiable across rotation.
-func (s *Signer) TrustRoot(ctx context.Context) ([]TrustKey, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT key_id, public_key, status FROM signing_keys ORDER BY created_at, key_id`)
+// chainFromActive returns the signing chain as key IDs, newest first: the
+// active key followed by its rotation predecessors down to the root.
+func (s *Signer) chainFromActive(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key_id, rotated_from, status FROM signing_keys`)
 	if err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
 	}
 	defer rows.Close()
-	var out []TrustKey
+	previous := make(map[string]string)
+	active := ""
 	for rows.Next() {
-		var k TrustKey
-		if err := rows.Scan(&k.KeyID, &k.PublicKey, &k.Status); err != nil {
+		var id, status string
+		var from sql.NullString
+		if err := rows.Scan(&id, &from, &status); err != nil {
 			return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
 		}
-		out = append(out, k)
+		previous[id] = from.String
+		if status == "active" {
+			if active != "" {
+				return nil, httpx.Errorf(httpx.CodeInternal, "multiple active signing keys")
+			}
+			active = id
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for active != "" {
+		if seen[active] {
+			return nil, httpx.Errorf(httpx.CodeInternal, "broken signing key chain")
+		}
+		seen[active] = true
+		out = append(out, active)
+		active = previous[active]
+	}
+	return out, nil
+}
+
+// TrustRoot returns the keys a device may pin (A-03, M6-001): the retained
+// window of the signing chain — the active key plus the maxTrustChain-1 most
+// recently retired keys, in chronological order. A device whose pinned key has
+// fallen out of the window must re-enroll.
+func (s *Signer) TrustRoot(ctx context.Context) ([]TrustKey, error) {
+	ids, err := s.chainFromActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) > maxTrustChain {
+		ids = ids[:maxTrustChain]
+	}
+	out := make([]TrustKey, 0, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		var k TrustKey
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT key_id, public_key, status FROM signing_keys WHERE key_id = ?`, ids[i]).Scan(&k.KeyID, &k.PublicKey, &k.Status); err != nil {
+			return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+		}
+		out = append(out, k)
 	}
 	return out, nil
 }
@@ -179,52 +240,34 @@ func (r *RotationStatement) UnmarshalJSON(data []byte) error {
 
 // RotationStatements returns the committed rotation chain in chronological order.
 // Orphaned files from interrupted transactions are ignored.
+// RotationStatements returns the old-key-signed statements (A-03) that let a
+// device rotate its pin to the active key: the contiguous chain from the
+// active key down to the oldest key of the retained trust window, in
+// chronological order (M6-001: at most maxTrustChain-1 of them, each signed
+// by a still-retained key).
 func (s *Signer) RotationStatements(ctx context.Context) ([]RotationStatement, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key_id, rotated_from, status FROM signing_keys`)
+	ids, err := s.chainFromActive(ctx)
 	if err != nil {
-		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
+		return nil, err
 	}
-	defer rows.Close()
-	previous := make(map[string]string)
-	active := ""
-	for rows.Next() {
-		var id, status string
-		var from sql.NullString
-		if err := rows.Scan(&id, &from, &status); err != nil {
-			return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
-		}
-		previous[id] = from.String
-		if status == "active" {
-			if active != "" {
-				return nil, httpx.Errorf(httpx.CodeInternal, "multiple active signing keys")
-			}
-			active = id
-		}
+	w := len(ids)
+	if w > maxTrustChain {
+		w = maxTrustChain
 	}
-	if err := rows.Err(); err != nil {
-		return nil, httpx.Errorf(httpx.CodeInternal, "signing keys: %v", err)
-	}
-	var chain []RotationStatement
-	seen := make(map[string]bool)
-	for active != "" {
-		from, ok := previous[active]
-		if !ok || seen[active] {
-			return nil, httpx.Errorf(httpx.CodeInternal, "broken signing key chain")
-		}
-		seen[active] = true
-		if from == "" {
-			break
-		}
-		data, err := os.ReadFile(filepath.Join(s.keysDir, "rotations", active+".json"))
+	// Emit statements for the newest w-1 keys: each links a retained key to
+	// its predecessor, which is itself retained, so a pinned device can walk
+	// the chain to the active key.
+	chain := make([]RotationStatement, 0, w-1)
+	for i := 0; i+1 < w; i++ {
+		data, err := os.ReadFile(filepath.Join(s.keysDir, "rotations", ids[i]+".json"))
 		if err != nil {
-			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: %v", active, err)
+			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: %v", ids[i], err)
 		}
 		var statement RotationStatement
 		if err := json.Unmarshal(data, &statement); err != nil || len(statement.Statement) == 0 || statement.Signature == "" {
-			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: corrupt", active)
+			return nil, httpx.Errorf(httpx.CodeInternal, "rotation statement %s: corrupt", ids[i])
 		}
 		chain = append(chain, statement)
-		active = from
 	}
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
@@ -319,6 +362,11 @@ func (s *Signer) create(ctx context.Context, old *keyHandle) (keyHandle, Rotatio
 	return keyHandle{id: keyID, pub: pub, priv: priv}, statement, nil
 }
 
+// pruneRetired retires the oldest root keys until the chain fits the wire cap
+// (M6-001). It runs inside the activation transaction, so a crash cannot leave
+// an over-cap committed state. It returns the rotation-statement files the
+// caller removes after the commit: the statement that linked a pruned root to
+// its successor is no longer verifiable once the signing key is gone.
 // writeDurableFile syncs the file and its directory before the database commit.
 func writeDurableFile(dir, name string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {

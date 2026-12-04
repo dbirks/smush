@@ -58,7 +58,10 @@ func TestRunnerSuccessAndRetryThenSuccess(t *testing.T) {
 	insertApp(t, q.db, "app-a")
 	q.SetRand(func() float64 { return 0.01 }) // keep the retry delay tiny but real
 
-	ok := mustSubmit(t, q, "app-a", "dev-1", "t.ok", "k-ok", `{"n":1}`)
+	ok := mustSubmit(t, q, "app-a", "dev-1", "t.ok", "k-ok", `{"n":1}`, func(r *SubmitRequest) {
+		// Declared safe to retry, so the ambiguous first failure may requeue.
+		r.SafeToRetry = true
+	})
 	var attempts int
 	r := newRunner(q, "w1", 2*time.Second)
 	r.Register("t.ok", func(ctx context.Context, j *Job) (json.RawMessage, error) {
@@ -96,13 +99,16 @@ func TestRunnerSuccessAndRetryThenSuccess(t *testing.T) {
 	}
 }
 
-func TestRunnerTimeoutIsRetryable(t *testing.T) {
+// TestRunnerTimeoutSettlesUnknownOutcome covers M5-002: a timeout is an
+// ambiguous outcome (the effect may have committed), so for a kind that is not
+// safe to retry the attempt is settled as unknown_outcome, not requeued.
+func TestRunnerTimeoutSettlesUnknownOutcome(t *testing.T) {
 	q := newLiveQueue(t)
 	insertApp(t, q.db, "app-a")
 	q.SetRand(func() float64 { return 0.01 })
 	job := mustSubmit(t, q, "app-a", "", "t.slow", "k", `{}`, func(r *SubmitRequest) {
 		r.TimeoutMs = 60
-		r.MaxAttempts = 1
+		r.MaxAttempts = 3
 	})
 	r := newRunner(q, "w1", 2*time.Second)
 	r.Register("t.slow", func(ctx context.Context, _ *Job) (json.RawMessage, error) {
@@ -111,15 +117,62 @@ func TestRunnerTimeoutIsRetryable(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	go r.Run(ctx)
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
 
-	waitFor(t, 5*time.Second, func() bool { return get(t, q, "app-a", job.ID).State == StateFailed })
+	waitFor(t, 5*time.Second, func() bool { return get(t, q, "app-a", job.ID).State == StateUnknownOutcome })
 	got := get(t, q, "app-a", job.ID)
 	if got.Error == nil || got.Error.Code != httpx.CodeTimeout || !got.Error.Retryable {
 		t.Fatalf("timeout error = %+v", got.Error)
 	}
-	if got.Attempt != 1 {
-		t.Fatalf("attempt=%d", got.Attempt)
+	if got.Attempt != 1 || got.FinishedAt == nil {
+		t.Fatalf("settled job = %+v", got)
+	}
+	// unknown_outcome is terminal: no further attempt may start.
+	time.Sleep(300 * time.Millisecond)
+	if again := get(t, q, "app-a", job.ID); again.Attempt != 1 || again.State != StateUnknownOutcome {
+		t.Fatalf("job moved after settlement: %+v", again)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner did not stop")
+	}
+}
+
+// TestRunnerTimeoutRetriesSafeKinds is the other half of M5-002: when the job
+// is safe to retry, a timed-out attempt is requeued and the job can succeed.
+func TestRunnerTimeoutRetriesSafeKinds(t *testing.T) {
+	q := newLiveQueue(t)
+	insertApp(t, q.db, "app-a")
+	q.SetRand(func() float64 { return 0.01 }) // keep the retry delay tiny but real
+	job := mustSubmit(t, q, "app-a", "", "t.slow", "k", `{}`, func(r *SubmitRequest) {
+		r.TimeoutMs = 60
+		r.MaxAttempts = 3
+		r.SafeToRetry = true
+	})
+	var attempts int
+	r := newRunner(q, "w1", 2*time.Second)
+	r.Register("t.slow", func(ctx context.Context, j *Job) (json.RawMessage, error) {
+		attempts++
+		if attempts == 1 {
+			<-ctx.Done() // first attempt hangs past its timeout
+			return nil, ctx.Err()
+		}
+		return json.RawMessage(`{"did":"work"}`), nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go r.Run(ctx)
+
+	waitFor(t, 8*time.Second, func() bool { return get(t, q, "app-a", job.ID).State == StateSucceeded })
+	got := get(t, q, "app-a", job.ID)
+	if attempts != 2 || got.Attempt != 2 || string(got.Result) != `{"did":"work"}` {
+		t.Fatalf("safe-kind timeout job = attempts %d %+v", attempts, got)
 	}
 }
 

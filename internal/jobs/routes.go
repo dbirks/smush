@@ -84,16 +84,32 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 		if actor.Kind == httpx.ActorDevice {
 			deviceID = actor.ID
 		}
+		req := SubmitRequest{
+			AppID:          appID,
+			DeviceID:       deviceID,
+			Type:           body.Type,
+			IdempotencyKey: body.IdempotencyKey,
+			Payload:        body.Payload,
+			MaxAttempts:    body.MaxAttempts,
+			TimeoutMs:      body.TimeoutMs,
+		}
 		existing, found, err := q.lookupIdempotent(r.Context(), appID, deviceID, body.IdempotencyKey)
 		if err != nil {
 			return err
 		}
 		if found {
-			hash, _, err := hashPayload(body.Payload)
+			// The resubmit is compared against the stored job's own
+			// server-resolved fields: the backend may have rotated since the
+			// original submit, and an idempotent resubmit must still return the
+			// stored job, not conflict on a generation the client never named.
+			probe := req
+			probe.Generation = existing.Generation
+			probe.SafeToRetry = existing.SafeToRetry
+			opHash, err := q.OperationHashFor(probe)
 			if err != nil {
 				return err
 			}
-			if err := q.samePayloadOrConflict(r.Context(), existing, hash); err != nil {
+			if err := q.sameOperationOrConflict(r.Context(), existing, opHash); err != nil {
 				return err
 			}
 			return httpx.WriteJSON(w, http.StatusOK, viewJob(existing))
@@ -114,18 +130,10 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 			if !declared {
 				return httpx.Errorf(httpx.CodeInvalidArgument, "job type %q is not declared in smush.toml [[backend.jobs]]", body.Type)
 			}
+			req.Generation = generation
+			req.SafeToRetry = safe
 		}
-		job, created, err := q.Submit(r.Context(), SubmitRequest{
-			AppID:          appID,
-			Generation:     generation,
-			SafeToRetry:    safe,
-			DeviceID:       deviceID,
-			Type:           body.Type,
-			IdempotencyKey: body.IdempotencyKey,
-			Payload:        body.Payload,
-			MaxAttempts:    body.MaxAttempts,
-			TimeoutMs:      body.TimeoutMs,
-		})
+		job, created, err := q.Submit(r.Context(), req)
 		if err != nil {
 			return err
 		}

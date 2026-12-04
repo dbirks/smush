@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -198,7 +199,48 @@ func (s *SyncHandler) Sync(ctx context.Context, deviceID string) (map[string]any
 			return nil, err
 		}
 	}
+	if err := checkSyncCaps(resp); err != nil {
+		return nil, err
+	}
 	return resp, nil
+}
+
+// syncWireCaps are the device-sync.v1.json array caps enforced before a
+// response is emitted (M6-001): an over-cap server state must fail loudly
+// with a typed error, never an invalid wire response.
+var syncWireCaps = []struct {
+	field string
+	limit int
+}{
+	{"trustRoot", 32},
+	{"trustRotations", 32},
+	{"apps", 2000},
+	{"grants", 512},
+}
+
+// checkSyncCaps validates the assembled payload against the wire schema's
+// array caps. It must run after every extender has contributed.
+func checkSyncCaps(resp map[string]any) error {
+	for _, c := range syncWireCaps {
+		v, ok := resp[c.field]
+		if !ok || v == nil {
+			continue
+		}
+		rv := reflect.ValueOf(v)
+		var n int
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			n = rv.Len()
+		default:
+			return httpx.Errorf(httpx.CodeInternal, "device sync %s is not an array", c.field)
+		}
+		if n > c.limit {
+			return httpx.Errorf(httpx.CodeInternal,
+				"device sync %s holds %d entries, exceeding the %d-entry wire limit; operator action required",
+				c.field, n, c.limit)
+		}
+	}
+	return nil
 }
 
 // syncApps returns the live deployment of every active app this device holds.

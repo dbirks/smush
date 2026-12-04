@@ -453,7 +453,10 @@ func TestFailRetryBackoffAndTerminalFailure(t *testing.T) {
 	insertApp(t, q.db, "app-a")
 	q.SetRand(func() float64 { return 1 }) // full window, no jitter, for determinism
 
-	job := mustSubmit(t, q, "app-a", "", "t.flaky", "k", `{}`, func(r *SubmitRequest) { r.MaxAttempts = 3 })
+	job := mustSubmit(t, q, "app-a", "", "t.flaky", "k", `{}`, func(r *SubmitRequest) {
+		r.MaxAttempts = 3
+		r.SafeToRetry = true // declared safe at submit time: retryable failures requeue
+	})
 	lease := time.Minute
 
 	claimed, _ := q.Claim(context.Background(), "w", 1, lease)
@@ -490,16 +493,162 @@ func TestFailRetryBackoffAndTerminalFailure(t *testing.T) {
 	if again, _ := q.Claim(context.Background(), "w", 1, lease); len(again) != 1 || again[0].Attempt != 3 {
 		t.Fatalf("third attempt = %+v", again)
 	}
-	// Last attempt: retryable no longer helps, the job fails.
+	// Last attempt: the ambiguous outcome can no longer be scheduled, so the
+	// job is terminalised as unknown_outcome, not failed (M5-002).
 	if err := q.Fail(context.Background(), "w", job.ID, httpx.Errorf(httpx.CodeUnavailable, "busy")); err != nil {
 		t.Fatal(err)
 	}
 	got = get(t, q, "app-a", job.ID)
-	if got.State != StateFailed || got.FinishedAt == nil {
+	if got.State != StateUnknownOutcome || got.FinishedAt == nil {
 		t.Fatalf("final state = %s", got.State)
 	}
 	if got.Error == nil || got.Error.Code != httpx.CodeUnavailable || !got.Error.Retryable {
 		t.Fatalf("stored error = %+v", got.Error)
+	}
+}
+
+// TestFailAmbiguousSettlesUnknownOutcome covers M5-002: a timeout or an
+// ambiguous transport error may already have performed the effect, so without
+// a safe-to-retry declaration the attempt is terminalised as unknown_outcome
+// instead of requeued.
+func TestFailAmbiguousSettlesUnknownOutcome(t *testing.T) {
+	run := func(t *testing.T, submit func(r *SubmitRequest), kind string, registerSafe bool, p *httpx.Problem) *Job {
+		t.Helper()
+		q, _ := newQueue(t)
+		insertApp(t, q.db, "app-a")
+		if registerSafe {
+			q.RegisterKind(kind, KindPolicy{SafeToRetry: false})
+		}
+		job := mustSubmit(t, q, "app-a", "", kind, "k", `{}`, func(r *SubmitRequest) {
+			r.MaxAttempts = 3
+			submit(r)
+		})
+		if _, err := q.Claim(context.Background(), "w", 1, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Fail(context.Background(), "w", job.ID, p); err != nil {
+			t.Fatal(err)
+		}
+		return get(t, q, "app-a", job.ID)
+	}
+
+	t.Run("timeout on explicitly unsafe kind", func(t *testing.T) {
+		got := run(t, func(r *SubmitRequest) {}, "t.pay", true, httpx.Errorf(httpx.CodeTimeout, "upstream timed out"))
+		if got.State != StateUnknownOutcome || got.Attempt != 1 || got.FinishedAt == nil {
+			t.Fatalf("state = %s attempt = %d, want unknown_outcome/1", got.State, got.Attempt)
+		}
+		if got.Error == nil || got.Error.Code != httpx.CodeTimeout {
+			t.Fatalf("stored error = %+v", got.Error)
+		}
+	})
+
+	t.Run("transport error on unregistered kind", func(t *testing.T) {
+		got := run(t, func(r *SubmitRequest) {}, "t.transfer", false, httpx.Errorf(httpx.CodeUnavailable, "connection reset"))
+		if got.State != StateUnknownOutcome || got.Error == nil || got.Error.Code != httpx.CodeUnavailable {
+			t.Fatalf("state = %s error = %+v, want unknown_outcome with the transport error", got.State, got.Error)
+		}
+	})
+
+	t.Run("non-retryable failure still fails", func(t *testing.T) {
+		got := run(t, func(r *SubmitRequest) {}, "t.pay", false, &httpx.Problem{Code: httpx.CodeInvalidArgument, Message: "bad input"})
+		if got.State != StateFailed {
+			t.Fatalf("state = %s, want failed", got.State)
+		}
+	})
+}
+
+// TestSubmitOperationHashCoversAllFields covers M5-003: the idempotency key
+// is bound to every operation-defining submit field, including resolved
+// defaults. Reusing a key with any differing field is a CONFLICT.
+func TestSubmitOperationHashCoversAllFields(t *testing.T) {
+	q, _ := newQueue(t)
+	insertApp(t, q.db, "app-a")
+	base := func() SubmitRequest {
+		return SubmitRequest{
+			AppID: "app-a", DeviceID: "dev-1", Type: "research.run", IdempotencyKey: "k-op",
+			Payload: json.RawMessage(`{"a":1,"b":[1,2]}`),
+		}
+	}
+	first, created, err := q.Submit(context.Background(), base())
+	if err != nil || !created {
+		t.Fatalf("first submit created=%v err=%v", created, err)
+	}
+
+	// Resolved defaults: explicit values equal to the defaults are the same operation.
+	same, created, err := q.Submit(context.Background(), func() SubmitRequest {
+		r := base()
+		r.MaxAttempts = DefaultMaxAttempts
+		r.TimeoutMs = DefaultTimeoutMs
+		return r
+	}())
+	if err != nil || created || same.ID != first.ID {
+		t.Fatalf("resolved defaults: created=%v err=%v", created, err)
+	}
+	// Whitespace-different but equivalent payload is the same operation.
+	if _, created, err := q.Submit(context.Background(), func() SubmitRequest {
+		r := base()
+		r.Payload = json.RawMessage(`{  "a"  : 1 , "b" : [ 1 , 2 ]  }`)
+		return r
+	}()); err != nil || created {
+		t.Fatalf("equivalent payload: created=%v err=%v", created, err)
+	}
+
+	schedule := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	cases := map[string]func(*SubmitRequest){
+		"type":        func(r *SubmitRequest) { r.Type = "research.other" },
+		"generation":  func(r *SubmitRequest) { r.Generation = 7 },
+		"safeToRetry": func(r *SubmitRequest) { r.SafeToRetry = true },
+		"maxAttempts": func(r *SubmitRequest) { r.MaxAttempts = 4 },
+		"timeoutMs":   func(r *SubmitRequest) { r.TimeoutMs = 1234 },
+		"scheduledAt": func(r *SubmitRequest) { r.ScheduledAt = &schedule },
+		"payload":     func(r *SubmitRequest) { r.Payload = json.RawMessage(`{"a":2}`) },
+	}
+	for field, mutate := range cases {
+		r := base()
+		mutate(&r)
+		if _, _, err := q.Submit(context.Background(), r); codeOf(err) != httpx.CodeConflict {
+			t.Errorf("differing %s: err = %v, want CONFLICT", field, err)
+		}
+	}
+	// The stored job is untouched by the conflicts.
+	if got := get(t, q, "app-a", first.ID); got.State != StateQueued {
+		t.Fatalf("original job = %+v", got)
+	}
+}
+
+// TestSubmitConcurrentDuplicate covers the M5-003 race: identical concurrent
+// submits for one key create exactly one job.
+func TestSubmitConcurrentDuplicate(t *testing.T) {
+	q, _ := newQueue(t)
+	insertApp(t, q.db, "app-a")
+	const n = 8
+	var wg sync.WaitGroup
+	created := make(chan bool, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, c, err := q.Submit(context.Background(), SubmitRequest{
+				AppID: "app-a", DeviceID: "dev-1", Type: "research.run", IdempotencyKey: "k-race",
+				Payload: json.RawMessage(`{"a":1}`),
+			})
+			if err != nil {
+				t.Errorf("submit: %v", err)
+				return
+			}
+			created <- c
+		}()
+	}
+	wg.Wait()
+	close(created)
+	got := 0
+	for c := range created {
+		if c {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("created=%d, want exactly 1", got)
 	}
 }
 

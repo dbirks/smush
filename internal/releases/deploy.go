@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/google/uuid"
 )
 
 // Deployment statuses (B-04). The server owns 'queued'; every other value is
@@ -349,9 +351,6 @@ func (d *Deployer) Ack(ctx context.Context, deviceID string, a Ack) (*Deployment
 	if err := validateAck(&a); err != nil {
 		return nil, err
 	}
-	if a.Sequence < 1 {
-		return nil, invalid("sequence", "sequence must be 1 or greater")
-	}
 	app, err := lookupApp(ctx, d.db, a.AppID)
 	if err != nil {
 		return nil, err
@@ -432,14 +431,44 @@ func (d *Deployer) Ack(ctx context.Context, deviceID string, a Ack) (*Deployment
 }
 
 // validateAck checks the parts of device-ack.v1.json the handler enforces in Go.
+// maxSafeInt is the JSON-safe integer ceiling (2^53-1) used by the numeric
+// bounds of device-ack.v1.json.
+const maxSafeInt = int64(9007199254740991)
+
+// maxDetailLen is the device-ack.v1.json maxLength for detail.
+const maxDetailLen = 512
+
+// validateAck checks the request against every bound of
+// protocol/schemas/device-ack.v1.json (M6-002); the additional healthy and
+// rollback rules are enforced by Ack and checkTransition.
 func validateAck(a *Ack) error {
 	if strings.TrimSpace(a.AppID) == "" {
 		return invalid("appUuid", "appUuid is required")
+	}
+	if _, err := uuid.Parse(a.AppID); err != nil {
+		return invalid("appUuid", "appUuid must be a UUID exactly as reported by /device/sync")
+	}
+	if a.Sequence < 1 {
+		return invalid("sequence", "sequence must be 1 or greater")
+	}
+	if a.Sequence > maxSafeInt {
+		return invalid("sequence", "sequence exceeds the wire bound %d", maxSafeInt)
 	}
 	switch a.Status {
 	case DeployDownloading, DeployBlocked, DeployActivating, DeployHealthy, DeployFailed, DeployRolledBack:
 	default:
 		return invalid("status", "unknown ack status %q", redactShort(a.Status))
+	}
+	if a.ObservedGeneration != nil {
+		if *a.ObservedGeneration < 1 {
+			return invalid("observedGeneration", "observedGeneration must be 1 or greater")
+		}
+		if *a.ObservedGeneration > maxSafeInt {
+			return invalid("observedGeneration", "observedGeneration exceeds the wire bound %d", maxSafeInt)
+		}
+	}
+	if utf8.RuneCountInString(a.Detail) > maxDetailLen {
+		return invalid("detail", "detail exceeds %d characters", maxDetailLen)
 	}
 	if a.Status == DeployRolledBack && strings.TrimSpace(a.Detail) == "" {
 		// G-02: a device that fell back locally must say why, always — even when the

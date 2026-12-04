@@ -2,8 +2,10 @@
 // lease-based claiming, heartbeats, cooperative cancellation, bounded retries with
 // jittered backoff and ambiguous-outcome handling. Delivery is at-least-once, not
 // exactly-once: an attempt whose lease expired is terminalised as unknown_outcome and is
-// replayed only for kinds registered with KindPolicy{SafeToRetry: true}, because its
-// external side effects may already have happened.
+// replayed only for jobs safe to retry, because its external side effects may already
+// have happened. A handler failure that is retryable (timeouts, transport errors) is
+// ambiguous in the same way: Fail requeues it only for safe-to-retry jobs and settles
+// every other ambiguous outcome as unknown_outcome (M5-002).
 package jobs
 
 import (
@@ -256,9 +258,81 @@ func hashPayload(p json.RawMessage) (hash string, compact []byte, err error) {
 	return hex.EncodeToString(sum[:]), compact, nil
 }
 
+// canonicalOp is the canonical encoding of every operation-defining submit
+// field (M5-003). Field order is fixed by the struct declaration and the
+// payload is the compacted JSON, so whitespace differences never conflict.
+// App and device are part of the lookup key and need not appear here.
+type canonicalOp struct {
+	Type        string          `json:"type"`
+	Generation  int64           `json:"generation"`
+	SafeToRetry bool            `json:"safeToRetry"`
+	MaxAttempts int             `json:"maxAttempts"`
+	TimeoutMs   int             `json:"timeoutMs"`
+	ScheduledAt string          `json:"scheduledAt,omitempty"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+// resolveLimits validates the submit limits and fills in the defaults.
+func resolveLimits(maxAttempts, timeoutMs int) (int, int, error) {
+	switch {
+	case maxAttempts == 0:
+		maxAttempts = DefaultMaxAttempts
+	case maxAttempts < 0 || maxAttempts > MaxMaxAttempts:
+		return 0, 0, httpx.Errorf(httpx.CodeInvalidArgument, "maxAttempts must be 1..%d", MaxMaxAttempts)
+	}
+	switch {
+	case timeoutMs == 0:
+		timeoutMs = DefaultTimeoutMs
+	case timeoutMs < 0 || timeoutMs > MaxTimeoutMs:
+		return 0, 0, httpx.Errorf(httpx.CodeInvalidArgument, "timeoutMs must be 1..%d", MaxTimeoutMs)
+	}
+	return maxAttempts, timeoutMs, nil
+}
+
+// operationHash returns the sha256 of the canonical encoding of every
+// operation-defining submit field, including resolved defaults (M5-003),
+// together with the compacted payload that is stored on the job row. The
+// payload_hash column holds this hash, not just the payload's.
+func operationHash(r SubmitRequest) (string, []byte, error) {
+	if len(r.Payload) > MaxPayloadBytes {
+		return "", nil, httpx.Errorf(httpx.CodeQuota, "payload exceeds %d bytes", MaxPayloadBytes)
+	}
+	_, compact, err := hashPayload(r.Payload)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(compact) > MaxPayloadBytes {
+		return "", nil, httpx.Errorf(httpx.CodeQuota, "payload exceeds %d bytes", MaxPayloadBytes)
+	}
+	maxAttempts, timeoutMs, err := resolveLimits(r.MaxAttempts, r.TimeoutMs)
+	if err != nil {
+		return "", nil, err
+	}
+	op := canonicalOp{Type: r.Type, Generation: r.Generation, SafeToRetry: r.SafeToRetry,
+		MaxAttempts: maxAttempts, TimeoutMs: timeoutMs, Payload: compact}
+	if r.ScheduledAt != nil {
+		op.ScheduledAt = fmtTime(r.ScheduledAt.UTC())
+	}
+	b, err := json.Marshal(op)
+	if err != nil {
+		return "", nil, httpx.Errorf(httpx.CodeInvalidArgument, "canonical operation: %v", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), compact, nil
+}
+
+// OperationHashFor returns the canonical operation hash of r (M5-003). The
+// route layer uses it to answer idempotent resubmits before resolving the
+// app's deployed backend.
+func (q *Queue) OperationHashFor(r SubmitRequest) (string, error) {
+	h, _, err := operationHash(r)
+	return h, err
+}
+
 // Submit enqueues a job, idempotently per (app_id, device_id, idempotency_key).
-// Same key with the same payload hash returns the existing job (created=false);
-// same key with a different payload is a CONFLICT.
+// A duplicate submit is accepted only when every operation-defining field
+// matches (type, generation, safeToRetry, resolved maxAttempts and timeoutMs,
+// resolved schedule, compacted payload); any difference is a CONFLICT (M5-003).
 func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error) {
 	if r.AppID == "" {
 		return nil, false, httpx.Errorf(httpx.CodeInvalidArgument, "appId is required")
@@ -270,29 +344,13 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 	if r.IdempotencyKey == "" {
 		return nil, false, httpx.Errorf(httpx.CodeInvalidArgument, "idempotencyKey is required")
 	}
-	if len(r.Payload) > MaxPayloadBytes {
-		return nil, false, httpx.Errorf(httpx.CodeQuota, "payload exceeds %d bytes", MaxPayloadBytes)
-	}
-	hash, compact, err := hashPayload(r.Payload)
+	opHash, compact, err := operationHash(r)
 	if err != nil {
 		return nil, false, err
 	}
-	if len(compact) > MaxPayloadBytes {
-		return nil, false, httpx.Errorf(httpx.CodeQuota, "payload exceeds %d bytes", MaxPayloadBytes)
-	}
-	maxAttempts := r.MaxAttempts
-	switch {
-	case maxAttempts == 0:
-		maxAttempts = DefaultMaxAttempts
-	case maxAttempts < 0 || maxAttempts > MaxMaxAttempts:
-		return nil, false, httpx.Errorf(httpx.CodeInvalidArgument, "maxAttempts must be 1..%d", MaxMaxAttempts)
-	}
-	timeoutMs := r.TimeoutMs
-	switch {
-	case timeoutMs == 0:
-		timeoutMs = DefaultTimeoutMs
-	case timeoutMs < 0 || timeoutMs > MaxTimeoutMs:
-		return nil, false, httpx.Errorf(httpx.CodeInvalidArgument, "timeoutMs must be 1..%d", MaxTimeoutMs)
+	maxAttempts, timeoutMs, err := resolveLimits(r.MaxAttempts, r.TimeoutMs)
+	if err != nil {
+		return nil, false, err
 	}
 
 	now := q.now().UTC()
@@ -303,7 +361,7 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 	if existing, ok, err := q.lookupIdempotent(ctx, r.AppID, r.DeviceID, r.IdempotencyKey); err != nil {
 		return nil, false, err
 	} else if ok {
-		return existing, false, q.samePayloadOrConflict(ctx, existing, hash)
+		return existing, false, q.sameOperationOrConflict(ctx, existing, opHash)
 	}
 
 	id := newID()
@@ -315,7 +373,7 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 		`INSERT INTO jobs (id, app_id, device_id, generation, type, idempotency_key, payload_hash, payload_json,
 			state, attempt, max_attempts, timeout_ms, scheduled_at, created_at, updated_at, safe_to_retry)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-		id, r.AppID, r.DeviceID, gen, r.Type, r.IdempotencyKey, hash, string(compact),
+		id, r.AppID, r.DeviceID, gen, r.Type, r.IdempotencyKey, opHash, string(compact),
 		string(StateQueued), maxAttempts, timeoutMs, fmtTime(scheduled), fmtTime(now), fmtTime(now), r.SafeToRetry)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -326,7 +384,7 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 			if !ok {
 				return nil, false, httpx.Errorf(httpx.CodeInternal, "job insert conflict")
 			}
-			return existing, false, q.samePayloadOrConflict(ctx, existing, hash)
+			return existing, false, q.sameOperationOrConflict(ctx, existing, opHash)
 		}
 		if isForeignKeyViolation(err) {
 			return nil, false, httpx.Errorf(httpx.CodeNotFound, "unknown app %q", r.AppID)
@@ -350,7 +408,9 @@ func isForeignKeyViolation(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "foreign key")
 }
 
-func (q *Queue) samePayloadOrConflict(ctx context.Context, j *Job, hash string) error {
+// sameOperationOrConflict verifies that a resubmitted key carries the same
+// canonical operation; any differing operation-defining field is a CONFLICT.
+func (q *Queue) sameOperationOrConflict(ctx context.Context, j *Job, hash string) error {
 	var got string
 	err := q.db.QueryRowContext(ctx, `SELECT payload_hash FROM jobs WHERE id = ?`, j.ID).Scan(&got)
 	if err != nil {
@@ -358,7 +418,7 @@ func (q *Queue) samePayloadOrConflict(ctx context.Context, j *Job, hash string) 
 	}
 	if got != hash {
 		return httpx.Errorf(httpx.CodeConflict,
-			"idempotency key %q already used with a different payload", j.IdempotencyKey)
+			"idempotency key %q already used with a different operation (type, generation, safeToRetry, limits, schedule or payload)", j.IdempotencyKey)
 	}
 	return nil
 }
@@ -463,9 +523,13 @@ func (q *Queue) Complete(ctx context.Context, owner, id string, result json.RawM
 		string(StateSucceeded), now, now, res, obj, id)
 }
 
-// Fail records a handler failure. Retryable problems with attempts left go back to
-// queued with a jittered exponential delay; otherwise the job becomes failed.
-// A job whose cancellation was requested is cancelled rather than retried.
+// Fail records a handler failure. A retryable failure is ambiguous: the
+// handler's effect may already have happened, so a fresh attempt is scheduled
+// only when the job is safe to retry (its row's safe_to_retry flag or a kind
+// registered with KindPolicy{SafeToRetry: true}) and attempts remain; every
+// other ambiguous outcome is terminalised as unknown_outcome and waits for
+// reconciliation (M5-002). Non-retryable failures are definite and fail the
+// job. A job whose cancellation was requested is cancelled rather than retried.
 func (q *Queue) Fail(ctx context.Context, owner, id string, p *httpx.Problem) error {
 	if p == nil {
 		p = httpx.Errorf(httpx.CodeInternal, "job failed")
@@ -479,17 +543,38 @@ func (q *Queue) Fail(ctx context.Context, owner, id string, p *httpx.Problem) er
 	if j.State == StateCancelRequested {
 		return q.MarkCancelled(ctx, owner, id)
 	}
-	if p.Retryable && j.Attempt < j.MaxAttempts {
+	if p.Retryable && j.Attempt < j.MaxAttempts && q.safeToRetry(j) {
 		delay := q.backoff(j.Attempt)
 		return q.transition(ctx, owner, id, []State{StateRunning},
 			`UPDATE jobs SET state = ?, scheduled_at = ?, updated_at = ?, error_json = ?,
 				lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`,
 			string(StateQueued), fmtTime(now.Add(delay)), fmtTime(now), string(errJSON), id)
 	}
+	if p.Retryable {
+		// Ambiguous outcome with no safe-to-retry flag: the effect may have
+		// committed, so the job is terminalised like an expired lease.
+		return q.transition(ctx, owner, id, []State{StateRunning},
+			`UPDATE jobs SET state = ?, finished_at = ?, updated_at = ?, error_json = ?,
+				lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`,
+			string(StateUnknownOutcome), fmtTime(now), fmtTime(now), string(errJSON), id)
+	}
 	return q.transition(ctx, owner, id, []State{StateRunning, StateCancelRequested},
 		`UPDATE jobs SET state = ?, finished_at = ?, updated_at = ?, error_json = ?,
 			lease_owner = NULL, lease_expires_at = NULL WHERE id = ?`,
 		string(StateFailed), fmtTime(now), fmtTime(now), string(errJSON), id)
+}
+
+// safeToRetry reports whether a fresh attempt of j may be scheduled after an
+// ambiguous failure: the per-job flag declared at submit time, or the
+// registered kind policy for its type.
+func (q *Queue) safeToRetry(j *Job) bool {
+	if j.SafeToRetry {
+		return true
+	}
+	if p, ok := q.Policy(j.Type); ok {
+		return p.SafeToRetry
+	}
+	return false
 }
 
 // MarkCancelled finishes a leased job as cancelled.
