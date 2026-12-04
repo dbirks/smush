@@ -1,0 +1,34 @@
+{
+  "outboxItem": {
+    "id": "fake-item",
+    "appId": "com.example.replay",
+    "serverId": "fake-server",
+    "accountId": "fake-account",
+    "targetGeneration": 1,
+    "operation": "connections.request",
+    "payload": "{\"alias\":\"echo-svc\",\"method\":\"POST\",\"path\":\"/api/echo\",\"body\":{\"text\":\"hello\"}}",
+    "idempotencyKey": "fake-connections-key",
+    "target": null,
+    "createdAt": 1000,
+    "attempts": 0,
+    "nextAttemptAt": 0,
+    "status": "pending",
+    "lastError": null
+  },
+  "appUuid": "11111111-2222-4333-8444-555555555555",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/apps/{{appUuid}}/connections/echo-svc/request",
+    "query": {},
+    "headers": {
+      "Idempotency-Key": "fake-connections-key"
+    },
+    "body": {
+      "method": "POST",
+      "path": "/api/echo",
+      "body": {
+        "text": "hello"
+      }
+    }
+  }
+}

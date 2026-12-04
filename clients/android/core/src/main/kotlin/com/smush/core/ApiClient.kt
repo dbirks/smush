@@ -205,7 +205,15 @@ class ApiClient internal constructor(private val base: String, private val key: 
                     put("payload", jobInput)
                     put("idempotencyKey", item.idempotencyKey)
                 }
-                request("/apps/$app/jobs", body, accessToken)
+                // The jobs route reads the key from the body; the header is sent too so every outbox
+                // replay carries Idempotency-Key, as on Apple (protocol/fixtures/outbox-replay).
+                request(
+                    "/apps/$app/jobs",
+                    body = body,
+                    token = accessToken,
+                    method = "POST",
+                    headers = mapOf("Idempotency-Key" to item.idempotencyKey),
+                )
             }
             "connections.request" -> {
                 val alias = segment(stringField(payload, "alias") ?: throw IllegalArgumentException("alias required"))

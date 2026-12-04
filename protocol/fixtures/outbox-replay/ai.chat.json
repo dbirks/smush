@@ -1,0 +1,37 @@
+{
+  "outboxItem": {
+    "id": "fake-item",
+    "appId": "com.example.replay",
+    "serverId": "fake-server",
+    "accountId": "fake-account",
+    "targetGeneration": 1,
+    "operation": "ai.chat",
+    "payload": "{\"provider\":\"fake-provider\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
+    "idempotencyKey": "fake-ai-key",
+    "target": null,
+    "createdAt": 1000,
+    "attempts": 0,
+    "nextAttemptAt": 0,
+    "status": "pending",
+    "lastError": null
+  },
+  "appUuid": "11111111-2222-4333-8444-555555555555",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/providers/fake-provider/chat",
+    "query": {
+      "app": "{{appUuid}}"
+    },
+    "headers": {
+      "Idempotency-Key": "fake-ai-key"
+    },
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ]
+    }
+  }
+}
