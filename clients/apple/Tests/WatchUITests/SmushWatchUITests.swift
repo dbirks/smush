@@ -235,9 +235,20 @@ final class SmushWatchUITests: XCTestCase {
         if element.waitForExistence(timeout: 2) && element.isHittable {
             return true
         }
-        // Launcher app rows sit at the top of the list, so scroll toward the top first, then down. (The old
-        // order swiped to the bottom first and, after a crash left the list scrolled down, never got back:
-        // CI 47275861052 ended on Pair Server / Sync Now / Safe Mode with the app rows above the edge.)
+        // Small Digital Crown steps first: a swipe is a flick with inertia and can carry a row past the screen
+        // between two checks (CI 47279236267: after the crash the tall Status card pushed App B below the fold and
+        // swipes never stopped on it). Step toward one end, then sweep back to the other, checking after each
+        // step, so the direction convention of `rotateDigitalCrown` does not matter.
+        for delta in [-0.25, 0.25] {
+            for _ in 0..<24 {
+                XCUIDevice.shared.rotateDigitalCrown(delta: CGFloat(delta))
+                Thread.sleep(forTimeInterval: 0.3)
+                if element.exists && element.isHittable {
+                    return true
+                }
+            }
+        }
+        // Fallback: whole-screen swipes toward the top, then toward the bottom.
         for _ in 0..<(maxSwipes * 2) {
             app.swipeDown()
             if element.exists && element.isHittable {
@@ -250,6 +261,10 @@ final class SmushWatchUITests: XCTestCase {
                 return true
             }
         }
+        let tree = XCTAttachment(string: app.debugDescription)
+        tree.name = "unreachable-element-tree"
+        tree.lifetime = .keepAlways
+        add(tree)
         return element.waitForExistence(timeout: 2)
     }
 
