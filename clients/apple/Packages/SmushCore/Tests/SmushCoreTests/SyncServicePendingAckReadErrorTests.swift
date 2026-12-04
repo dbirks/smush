@@ -157,7 +157,7 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading, .activating, .activating])
     }
 
-    func testWaiterOverflowIsDeliveredInOrder() async throws {
+    func testConcurrentAckWaitersDeliverInArrivalOrder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let io = PendingAckFaultIO(); io.recover()
@@ -169,14 +169,36 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         let first = Task { try await service.deliverOrQueueAcks([firstAck], forAppId: testAppId, deviceKey: key) }
         defer { gate.signal() }
         while !PendingAckRecorder.shared.hasEntered() { try await Task.sleep(nanoseconds: 10_000_000) }
-        let waiters = (0..<256).map { _ in Task { try await service.deliverOrQueueAcks([], forAppId: testAppId, deviceKey: key) } }
-        while await service.ackWaiterCount(forAppId: appId) < 256 { try await Task.sleep(nanoseconds: 10_000_000) }
-        try await service.deliverOrQueueAcks([ack(.downloading), ack(.blocked), ack(.failed)], forAppId: appId, deviceKey: key)
+        var waiters: [Task<Void, Error>] = []
+        for sequence in 1...257 {
+            let next = DeviceAckRequest(appUuid: appUuid, sequence: sequence, status: .downloading, observedGeneration: sequence)
+            waiters.append(Task { try await service.deliverOrQueueAcks([next], forAppId: testAppId, deviceKey: key) })
+            for _ in 0..<500 {
+                if await service.ackWaiterCount(forAppId: appId) >= sequence { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let count = await service.ackWaiterCount(forAppId: appId)
+            XCTAssertEqual(count, sequence)
+            guard count == sequence else { return }
+        }
         gate.signal()
         try await first.value
         for waiter in waiters { try await waiter.value }
-        try await service.flushPendingAcks(forAppId: appId, currentSequence: nil, deviceKey: key)
-        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.queued, .downloading, .blocked, .failed])
+        let delivered = PendingAckRecorder.shared.snapshot()
+        XCTAssertEqual(delivered.first?.status, .queued)
+        XCTAssertEqual(delivered.dropFirst().map(\.sequence), Array(1...257))
+    }
+
+    func testLoopErasureKeepsGenerationFromMatchingStatus() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ReleaseCache(baseDirectory: root)
+        try await cache.setPendingAcks([ack(.downloading, generation: 7), ack(.blocked, generation: 9), ack(.downloading)], for: appId)
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, _) = try await makeService(root: root, io: io)
+        let normalized = await service.pendingAcks(forAppId: appId)
+        XCTAssertEqual(normalized.map(\.status), [.downloading])
+        XCTAssertEqual(normalized.first?.observedGeneration, 7)
     }
 
     func testUnreadQueueDefersNewAckEvenWhenNetworkWouldSucceed() async throws {

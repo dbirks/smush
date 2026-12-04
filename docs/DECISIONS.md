@@ -646,3 +646,20 @@ corrective migration 010 is not worth its risk for unreachable data. Evidence: `
 (`internal/store/migration_009_test.go`) runs an actual 008-to-009 migration over negative, zero, boundary and
 positive values and asserts the committed truncating behaviour, so a future change cannot alter it silently.
 Revisit if the server ever accepts client-supplied attempt timestamps. Related: RR14-001/M3-002, rereview-15, rereview-16.
+
+## ADR-0031 Serialize Apple acknowledgements without a waiter cap
+
+Status: accepted (2026-12-04). Context: RR21-002 showed that rejecting a waiter can lose a required
+acknowledgement; RR22-001 showed that a separate overflow inbox can overtake earlier waiters and return before
+persistence. Decision: the per-app acknowledgement lock admits waiters in FIFO order without a cap. A cancelled
+waiter may still deliver its acknowledgements: these are real observations, and preserving them is acceptable.
+The number of waiters is bounded by the number of in-flight sync and activation flows, not by a fixed numeric
+limit; a stalled flow can retain waiters. This does not promise durable delivery before a waiter acquires the lock.
+Evidence: all production callers are in `clients/apple/Packages/SmushCore/Sources/SmushCore/SyncService.swift`:
+`syncAll` (:106) processes apps serially (:156), awaits `flushPendingAcks` (:182, :528), and awaits
+`sendAckBestEffort` (:252, :307) and `deliverOrQueueAcks` (:383, :420, :452, :479, :497, :512) in its
+activation flow. `sendAckBestEffort` itself awaits `deliverOrQueueAcks` (:1051-1053). Each flow therefore has
+at most one lock acquisition outstanding at a time; actor reentrancy permits multiple concurrent `syncAll` calls.
+The production host also gates its sync entry with `isSyncing` (`HostShellView.swift:1110-1121`) before calling
+`syncAll` (:1137). Tests call the internal methods directly and can create more waiters. Related: RR21-002,
+RR22-001, RR22-002.

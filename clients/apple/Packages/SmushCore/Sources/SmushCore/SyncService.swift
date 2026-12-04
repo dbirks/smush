@@ -53,13 +53,11 @@ public actor SyncService {
     private var dirtyPendingAckAppIds: Set<String> = []
     private var busyAckAppIds: Set<String> = []
     private var ackWaitersByAppId: [String: [CheckedContinuation<Void, Never>]] = [:]
-    private var overflowAcksByAppId: [String: [DeviceAckRequest]] = [:]
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<(acks: [DeviceAckRequest], discarded: Bool), Error>)] = [:]
 
     static let maxAckDetailScalars = 512
     private static let maxPendingAckSequences = 64
     private static let maxPendingAckEntries = 64 * 8
-    private static let maxAckWaiters = 256
 
     private struct AckSequenceKey: Hashable {
         let appUuid: String
@@ -707,8 +705,7 @@ public actor SyncService {
         let bounded = boundedAck(ack)
         let key = AckSequenceKey(bounded)
         if let existingIndex = queue.firstIndex(where: { AckSequenceKey($0) == key && $0.status == bounded.status }) {
-            let generation = bounded.observedGeneration ?? queue[existingIndex...].reversed()
-                .first(where: { AckSequenceKey($0) == key && $0.observedGeneration != nil })?.observedGeneration
+            let generation = bounded.observedGeneration ?? queue[existingIndex].observedGeneration
             queue = queue.enumerated().filter { item in
                 item.offset <= existingIndex || AckSequenceKey(item.element) != key
             }.map { $0.element }
@@ -873,25 +870,14 @@ public actor SyncService {
         ackWaitersByAppId[appId]?.count ?? 0
     }
 
-    private func acquireAckQueue(forAppId appId: String) async -> Bool {
-        if busyAckAppIds.insert(appId).inserted { return true }
-        guard (ackWaitersByAppId[appId]?.count ?? 0) < Self.maxAckWaiters else {
-            return false
-        }
+    private func acquireAckQueue(forAppId appId: String) async {
+        if busyAckAppIds.insert(appId).inserted { return }
         await withCheckedContinuation { continuation in
             ackWaitersByAppId[appId, default: []].append(continuation)
         }
-        return true
-    }
-
-    private func mergeOverflowAcks(forAppId appId: String) {
-        guard let overflow = overflowAcksByAppId.removeValue(forKey: appId), !overflow.isEmpty else { return }
-        setInMemoryPendingAcks(Self.normalizedPendingAcks((pendingAcksByAppId[appId] ?? []) + overflow), forAppId: appId)
-        dirtyPendingAckAppIds.insert(appId)
     }
 
     private func releaseAckQueue(forAppId appId: String) {
-        mergeOverflowAcks(forAppId: appId)
         if var waiters = ackWaitersByAppId[appId], !waiters.isEmpty {
             let next = waiters.removeFirst()
             ackWaitersByAppId[appId] = waiters.isEmpty ? nil : waiters
@@ -909,12 +895,8 @@ public actor SyncService {
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
     ) async throws {
-        guard await acquireAckQueue(forAppId: appId) else {
-            overflowAcksByAppId[appId] = Self.normalizedPendingAcks((overflowAcksByAppId[appId] ?? []) + acks)
-            return
-        }
+        await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
-        mergeOverflowAcks(forAppId: appId)
         let wasDirty = dirtyPendingAckAppIds.contains(appId)
         var previous = pendingAcksByAppId[appId] ?? []
         var staged = previous
@@ -1009,9 +991,8 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async throws {
-        guard await acquireAckQueue(forAppId: appId) else { return }
+        await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
-        mergeOverflowAcks(forAppId: appId)
         await loadPendingAcksIfNeeded(forAppId: appId)
         guard loadedPendingAckAppIds.contains(appId) else { return }
         do {
