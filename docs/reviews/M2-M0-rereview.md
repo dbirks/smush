@@ -61,7 +61,7 @@ Review of committed `HEAD` `7339bf13750df66295470b7000e36ee6b4617fe6` (`7339bf1`
 - `CGO_ENABLED=1 go test -v -race ./internal/build/... ./internal/sdkkit/...`
   - `ok  	github.com/dbirks/smush/internal/build	13.622s`
   - `ok  	github.com/dbirks/smush/internal/sdkkit	2.223s`
-- `pnpm install --frozen-lockfile --offline --store-dir=/home/david/.local/share/pnpm/store` (to populate workspace deps in the export) -> `Done in 1.5s using pnpm v12.23.0` (`Packages: +203`)
+- `pnpm install --frozen-lockfile --offline --store-dir=<home>/.local/share/pnpm/store` (to populate workspace deps in the export) -> `Done in 1.5s using pnpm v12.23.0` (`Packages: +203`)
 - `bash scripts/test-standalone-scaffold.sh` ->
   - `PASS 1.sdk-pack` .. `PASS 5.pnpm-install-and-verify-lockfile` (`Verified 5 @smush/* lockfile entries resolve via file:`, `Verified 6 @smush/* lockfile entries resolve via file:`)
   - `PASS 6.smush-build` (`"warnings":[]` on both `app` and `app-react`, with default frozen-install verification active)

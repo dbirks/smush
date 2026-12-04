@@ -1,16 +1,19 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
@@ -80,7 +83,7 @@ func VerifyFrozenInstallWithOptions(ctx context.Context, projectDir string, o Fr
 
 	if _, err := InstallDeps(ctx, copied, DepsOptions{
 		Locked: true, AllowNetwork: o.AllowNetwork, PnpmPath: pnpm, Timeout: o.Timeout,
-		StoreDir: projectStoreDir(projectDir),
+		StoreDir: hostStoreDir(ctx, pnpm),
 	}); err != nil {
 		return err
 	}
@@ -186,44 +189,117 @@ func checkNodeModulesLayout(projectDir string) error {
 	return nil
 }
 
-var storeDirLine = regexp.MustCompile(`(?m)^\s*"?storeDir"?\s*:\s*"?([^"\r\n]+?)"?\s*,?\s*$`)
 var storeVersionSuffix = regexp.MustCompile(`[\\/]v[0-9]+$`)
 
-// projectStoreDir returns the pnpm store the project's own install used, as recorded in
-// node_modules/.modules.yaml, without pnpm's layout-version suffix (pnpm appends it again), or "" when
-// the file or key is absent (pnpm then chooses its default store).
-func projectStoreDir(projectDir string) string {
-	b, err := os.ReadFile(filepath.Join(projectDir, "node_modules", ".modules.yaml"))
+// hostStoreDirEnv overrides the pnpm content store used by frozen-install
+// verification. It is read from the *server* process environment and is never
+// taken from the project (M2-002).
+const hostStoreDirEnv = "SMUSH_BUILD_STORE_DIR"
+
+// pnpmStorePathTimeout bounds `<pnpm> store path`.
+const pnpmStorePathTimeout = 30 * time.Second
+
+// pnpmStorePathRunner runs `<pnpm> store path` with the server's real environment
+// in workDir; it is an unexported variable so tests can inject a fake (M2-002).
+var pnpmStorePathRunner = execPnpmStorePath
+
+// execPnpmStorePath is the default pnpmStorePathRunner.
+func execPnpmStorePath(ctx context.Context, pnpm, workDir string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, pnpmStorePathTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, pnpm, "store", "path")
+	// workDir is a fresh empty directory: neither the project's .npmrc nor its
+	// pnpm-workspace.yaml may influence which store the host reports.
+	cmd.Dir = workDir
+	// The store is the host user's, so the server's real environment (HOME,
+	// PNPM_HOME, XDG_*) is what pnpm must see here — deliberately NOT the minimal
+	// temp-HOME environment InstallDeps installs with.
+	cmd.Env = os.Environ()
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &limitWriter{buf: &out}
+	cmd.Stderr = &limitWriter{buf: &errBuf}
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(errBuf.String()))
+	}
+	return out.String(), nil
+}
+
+type storeDirMemo struct {
+	once sync.Once
+	dir  string
+}
+
+var storeDirCache sync.Map // pnpm path -> *storeDirMemo
+
+// clearStoreDirCache drops the memoized host store paths (tests).
+func clearStoreDirCache() {
+	storeDirCache.Range(func(k, _ any) bool { storeDirCache.Delete(k); return true })
+}
+
+// hostStoreDir returns the pnpm content store of the *host user* (the server
+// process), without pnpm's layout-version suffix (pnpm appends it again), or ""
+// when it cannot be determined — in that case the verification install passes no
+// --store-dir and fails with pnpm's normal offline error rather than guessing.
+//
+// The project is never consulted: an earlier version read storeDir from the
+// project's node_modules/.modules.yaml, which let a malicious project point the
+// server's offline install at any directory it controls (M2-002).
+//
+// Resolution order:
+//  1. SMUSH_BUILD_STORE_DIR (server environment, absolute path) — an explicit
+//     host override wins.
+//  2. `<pnpm> store path` run in an empty temp directory with the server's real
+//     environment, memoized per pnpm path (failures are not cached).
+func hostStoreDir(ctx context.Context, pnpm string) string {
+	if dir := os.Getenv(hostStoreDirEnv); dir != "" && filepath.IsAbs(dir) {
+		return filepath.Clean(dir)
+	}
+	cached, _ := storeDirCache.LoadOrStore(pnpm, &storeDirMemo{})
+	memo := cached.(*storeDirMemo)
+	memo.once.Do(func() {
+		dir, err := queryPnpmStorePath(ctx, pnpm)
+		if err != nil || dir == "" {
+			// Do not cache failures: a later build may have a working store.
+			storeDirCache.Delete(pnpm)
+			return
+		}
+		memo.dir = dir
+	})
+	return memo.dir
+}
+
+// queryPnpmStorePath asks pnpm for the host store and strips its layout-version
+// suffix, using a fresh empty working directory.
+func queryPnpmStorePath(ctx context.Context, pnpm string) (string, error) {
+	if pnpm == "" {
+		pnpm = "pnpm"
+	}
+	work, err := os.MkdirTemp("", "smush-store-path")
 	if err != nil {
-		return ""
+		return "", err
 	}
-	m := storeDirLine.FindSubmatch(b)
-	if m == nil {
-		return ""
-	}
-	dir := strings.TrimSpace(string(m[1]))
-	if !filepath.IsAbs(dir) {
-		return ""
-	}
-	dir = filepath.Clean(dir)
-	project, err := filepath.EvalSymlinks(filepath.Clean(projectDir))
+	defer os.RemoveAll(work)
+	// The copy used for the install lives elsewhere; an empty directory means the
+	// command sees no project .npmrc / pnpm-workspace.yaml.
+	out, err := pnpmStorePathRunner(ctx, pnpm, work)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return ""
-	}
-	// Check both spellings: a symlink must not hide a path inside the project, the only tree the
-	// project itself controls (its node_modules included). A node_modules component outside the
-	// project is a host location and is allowed: pnpm/action-setup keeps its store in
-	// ~/setup-pnpm/node_modules/.bin/store, so rejecting it broke every CI build.
-	for _, candidate := range []string{dir, real} {
-		if inside(project, candidate) || inside(filepath.Clean(projectDir), candidate) {
-			return ""
+	dir := ""
+	for _, line := range strings.Split(out, "\n") {
+		if s := strings.TrimSpace(strings.TrimSuffix(line, "\r")); s != "" {
+			dir = s
+			break
 		}
 	}
-	return storeVersionSuffix.ReplaceAllString(real, "")
+	if dir == "" || !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("pnpm store path returned %q", strings.TrimSpace(out))
+	}
+	dir = filepath.Clean(dir)
+	if dir == string(filepath.Separator) {
+		return "", fmt.Errorf("pnpm store path returned the filesystem root")
+	}
+	return storeVersionSuffix.ReplaceAllString(dir, ""), nil
 }
 
 // copyProjectForVerification copies the parts of the project an install needs

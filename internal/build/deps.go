@@ -26,10 +26,10 @@ type DepsOptions struct {
 	AllowNetwork bool // registry access requires separate approval (--offline when false)
 	PnpmPath     string
 	Timeout      time.Duration
-	// StoreDir, when set, is passed as --store-dir: the frozen-install verification uses the store the
-	// project's own install recorded, because pnpm otherwise picks a store per filesystem (and from rc
-	// files under HOME, which this install replaces), so an offline install in a temp copy could look
-	// in a different, empty store.
+	// StoreDir, when set, is passed as --store-dir: the frozen-install verification names the HOST
+	// user's store explicitly (see hostStoreDir), because pnpm otherwise picks a store per filesystem
+	// (and from rc files under HOME, which this install replaces), so an offline install in a temp copy
+	// could look in a different, empty store. The value never comes from the project (M2-002).
 	StoreDir string
 }
 

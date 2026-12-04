@@ -137,6 +137,8 @@ NODE
 # fall back to a different store when the project and the default store live on
 # different filesystems, and the build would fail offline.
 PNPM_ARGS=(--config.registry=https://registry.npmjs.org/ --config.store-dir="$XDG_DATA_HOME/pnpm/store")
+# smush build trusts only a host-chosen store (M2-002), so name the same store for it explicitly.
+export SMUSH_BUILD_STORE_DIR="$XDG_DATA_HOME/pnpm/store"
 
 install_project_deps() {
   local dir="$1" mode="$2"

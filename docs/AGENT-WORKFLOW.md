@@ -266,7 +266,7 @@ From the project directory:
 
 ```console
 $ cd "$PROJ" && pnpm install --ignore-workspace
-[WARN] The store at /home/david/.local/share/pnpm/store/v11 is not used because packages cannot be hard linked from it into this project. Using the store at /tmp/.pnpm-store/v11 instead. Set storeDir to choose the store.
+[WARN] The store at <home>/.local/share/pnpm/store/v11 is not used because packages cannot be hard linked from it into this project. Using the store at /tmp/.pnpm-store/v11 instead. Set storeDir to choose the store.
 Packages are hard linked from the content-addressable store to the virtual store.
   Content-addressable store is at: /tmp/.pnpm-store/v11
   Virtual store is at:             node_modules/.pnpm
@@ -305,10 +305,13 @@ On a fresh scaffold without a lockfile it fails first (exit `1`):
 `ERR_PNPM_NO_LOCKFILE … Headless installation requires a pnpm-lock.yaml file`.
 Run `pnpm install --ignore-workspace` once, then use `--locked` for everything
 after — but pin one store for both invocations when the project sits on a
-different filesystem than pnpm's default store (`--config.store-dir=DIR`;
-`smush deps install` passes the store the project recorded, which is exactly
-that directory): pnpm silently picks a store per filesystem and the frozen
-install then fails with `ERR_PNPM_NO_OFFLINE_TARBALL`. This walkthrough does not
+different filesystem than pnpm's default store (`--config.store-dir=DIR`), and
+tell the server about it with `SMUSH_BUILD_STORE_DIR=DIR` in the environment of
+`smush serve` / `smush build`: the frozen-install check uses only a host-chosen
+store (that variable, else `pnpm store path` from the server's own environment)
+and never the store a project's `node_modules/.modules.yaml` names (M2-002).
+pnpm silently picks a store per filesystem, and with a mismatch the frozen
+install fails with `ERR_PNPM_NO_OFFLINE_TARBALL`. This walkthrough does not
 use `--locked`. `smush init` injects the workspace's exact `vitest` into any
 starter whose test script runs vitest, so `pnpm test` works in a standalone
 scaffold; `typescript` is **not** injected, so `pnpm typecheck` fails there with
