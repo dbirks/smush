@@ -17,7 +17,7 @@ import (
 // redeemed while now < expires_at (Poll/redeem check it), and denied/expired/
 // redeemed are terminal. So retention past the expiry has no effect on the
 // protocol — it only keeps the pairing history readable in the admin console
-// (`smush enroll list --state ...`) and debuggable for the day it happened,
+// (the enrollments list on the console Devices page) and debuggable for the day it happened,
 // which is also the window in which a user comes back reporting "my pairing
 // failed this morning". Beyond that the device itself lives on in the devices
 // table and the decision in the audit log. 24 h is the shortest retention that
