@@ -37,6 +37,16 @@ step() {
   fi
 }
 
+# A fresh clone has no node_modules; the JS-backed gates below need them. Install from the lockfile
+# only when they are missing, so an existing checkout is left untouched.
+ensure_js_deps() {
+  if [ -f node_modules/.modules.yaml ]; then
+    echo "js deps: present"
+    return 0
+  fi
+  pnpm install --frozen-lockfile
+}
+
 check_gofmt() {
   local unformatted
   unformatted=$(gofmt -l cmd internal)
@@ -123,8 +133,10 @@ third_party_fresh() { # docs/THIRD-PARTY.md must match the dependency tree (same
 step fmt           check_gofmt
 step test-redaction bash scripts/test-verify-redaction.sh
 step python-lock   bash scripts/check-python-lock.sh
+step js-deps       ensure_js_deps
 step workflows     bash -c 'node --test scripts/check-workflows.test.mjs && node scripts/check-workflows.mjs --quiet'
 step engine-versions bash -c 'node --test scripts/check-engine-versions.test.mjs && node scripts/check-engine-versions.mjs'
+step engine-source bash scripts/fetch-quickjs.sh  # sha256-pinned, skips when present; third-party verifies the license in it
 step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts
