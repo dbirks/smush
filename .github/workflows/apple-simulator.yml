@@ -19,6 +19,8 @@ permissions:
 jobs:
   apple-simulators:
     runs-on: macos-26
+    # Hosted runners default to a 6 h job limit; a wedged simulator must not hold one that long (healthy runs are ~15 min).
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -291,6 +293,8 @@ jobs:
         # ("Timed out while launching application via Xcode"). Every attempt stays in the .xcresult bundle.
         run: |
           mkdir -p build
+          # Never let a stale bundle from an earlier attempt feed the flaky-test report below.
+          rm -rf build/SmushWatchUITests.xcresult
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushWatch -only-testing:SmushWatchUITests \
@@ -303,6 +307,8 @@ jobs:
         working-directory: clients/apple
         run: |
           mkdir -p build
+          # Never let a stale bundle from an earlier attempt feed the flaky-test report below.
+          rm -rf build/SmushPhoneUITests.xcresult
           # Free runner resources and pre-boot the iPhone simulator: a cold boot inside xcodebuild
           # times out launching the app on hosted runners.
           xcrun simctl shutdown "${WATCH_SIM_UDID}" || true
@@ -315,6 +321,99 @@ jobs:
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushPhoneUITests.xcresult \
             CODE_SIGNING_ALLOWED=NO
+
+      # A test that passes on its retry exits 0 and can therefore go unnoticed while it decays.
+      # The bundle keeps one "Repetition" node per attempt under the test's "Test Case" node; list
+      # exactly the tests that failed at least once and only then passed (docs/research/xcresult-attempts.md §5a).
+      - name: Report retried (flaky) UI tests
+        if: always()
+        # Reporting only: this step must never fail the job, whatever the bundle or the tooling does.
+        working-directory: clients/apple
+        run: |
+          set +e
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "jq is not on this runner; using the python3 fallback (docs/research/xcresult-attempts.md §5b)"
+            python3 - <<'PY'
+          import json, os, subprocess
+          RUN = {"Repetition", "Test Case Run"}
+          def attempts(node):
+              kids = node.get("children") or []
+              out = [c for c in kids if c.get("nodeType") in RUN]
+              out += [r for c in kids if c.get("nodeType") not in RUN for r in attempts(c)]
+              return out
+          def cases(node):
+              if node.get("nodeType") == "Test Case":
+                  yield node
+              for c in node.get("children") or []:
+                  yield from cases(c)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          for bundle in ("build/SmushWatchUITests.xcresult", "build/SmushPhoneUITests.xcresult"):
+              if not os.path.isdir(bundle):
+                  continue
+              name = os.path.basename(bundle)[: -len(".xcresult")]
+              raw = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "tests",
+                                    "--path", bundle], capture_output=True, text=True)
+              if raw.returncode != 0:
+                  print("::warning::%s: xcresulttool could not read the bundle" % name)
+                  continue
+              try:
+                  data = json.loads(raw.stdout)
+              except Exception:
+                  print("::warning::%s: xcresulttool output was not JSON" % name)
+                  continue
+              flaky = []
+              final_failed = 0
+              for top in data.get("testNodes") or []:
+                  for t in cases(top):
+                      r = attempts(t)
+                      f = [a for a in r if a.get("result") == "Failed"]
+                      last = r[-1].get("result") if r else t.get("result")
+                      if f and last == "Passed":
+                          flaky.append("%s (%d attempts, %d failed)" % (t.get("nodeIdentifier") or t.get("name"), len(r), len(f)))
+                      if last == "Failed":
+                          final_failed += 1
+              print("%s: %d test(s) failed for good" % (name, final_failed))
+              if flaky:
+                  if summary_path:
+                      with open(summary_path, "a", encoding="utf-8") as fh:
+                          fh.write("### Flaky UI tests: %s\n" % name)
+                          for line in flaky:
+                              fh.write("- %s\n" % line)
+                  for line in flaky:
+                      print("::warning title=Flaky UI test (passed only after retry)::%s :: %s" % (name, line))
+          PY
+          else
+          FLAKY_JQ='def runs: [.. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run")];
+          [ .. | objects | select(.nodeType? == "Test Case")
+            | . as $t | ($t | runs) as $r
+            | select(($r | length) > 0)
+            | select([$r[] | select(.result? == "Failed")] | length > 0)
+            | select(($r[-1].result? // "u") == "Passed")
+            | "\(.nodeIdentifier // .name) (\($r | length) attempts, \([$r[] | select(.result? == "Failed")] | length) failed)" ]
+          | .[]'
+          for bundle in build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+            [ -d "$bundle" ] || continue
+            name="$(basename "$bundle" .xcresult)"
+            json="$(xcrun xcresulttool get test-results tests --path "$bundle")" \
+              || { echo "::warning::$name: xcresulttool could not read the bundle"; continue; }
+            final_failed="$(printf '%s' "$json" | jq -r '
+              def runs: [.. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run")];
+              [ .. | objects | select(.nodeType? == "Test Case")
+                | . as $t | ($t | runs) as $r
+                | select((if ($r | length) > 0 then ($r[-1].result? // "u") else (.result? // "u") end) == "Failed") ]
+              | length' 2>/dev/null || echo '?')"
+            flaky="$(printf '%s' "$json" | jq -r "$FLAKY_JQ" 2>/dev/null || true)"
+            echo "$name: $final_failed test(s) failed for good"
+            if [ -n "$flaky" ]; then
+              { echo "### Flaky UI tests: $name"
+                printf '%s\n' "$flaky" | sed 's/^/- /'
+              } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              printf '%s\n' "$flaky" \
+                | sed "s/^/::warning title=Flaky UI test (passed only after retry)::$name :: /"
+            fi
+          done
+          fi
+          exit 0
 
       - name: Export simulator screenshots from xcresult bundles
         if: always()
