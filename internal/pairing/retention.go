@@ -54,8 +54,10 @@ func Purge(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("pairing: purge enrollments: %w", err)
 	}
-	cutoffBucket := attemptBucket(now.UTC()) - rateBucketCount
-	if _, err := db.ExecContext(ctx, `DELETE FROM pairing_attempts WHERE bucket <= ?`, cutoffBucket); err != nil {
+	// Keep the overlapping boundary bucket (bucket >= oldestBucket) so Purge
+	// matches allowEnrollment and never expires attempts early (RR15-002).
+	oldestBucket := attemptBucket(now.UTC()) - rateBucketCount
+	if _, err := db.ExecContext(ctx, `DELETE FROM pairing_attempts WHERE bucket < ?`, oldestBucket); err != nil {
 		return 0, fmt.Errorf("pairing: purge attempts: %w", err)
 	}
 	return n, nil

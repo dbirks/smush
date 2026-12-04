@@ -61,7 +61,10 @@ const (
 	// rateWindow is the sliding window for the enrollment attempt limits.
 	rateWindow = 10 * time.Minute
 	// rateBucketSize is the granularity of persisted global attempt buckets
-	// (RR14-001), bounding live rows to rateBucketCount regardless of rate.
+	// (RR14-001). Because the boundary bucket curBucket-rateBucketCount overlaps
+	// the start of rateWindow, queries include it (bucket >= curBucket-rateBucketCount)
+	// so attempts never expire early and may count up to one bucket longer
+	// (RR15-002), bounding live rows to rateBucketCount + 1.
 	rateBucketSize  = time.Minute
 	rateBucketCount = int64(rateWindow / rateBucketSize)
 
@@ -136,6 +139,11 @@ func New(db *sql.DB, deviceService *devices.Service, trust TrustSource, now func
 }
 
 // attemptBucket returns the fixed 1-minute UTC bucket key for t.
+//
+// RR15-003 (accepted): committed migration 009 uses SQLite integer division
+// (truncating toward zero), so only pre-1970 (negative Unix) attempted_at
+// values bucket differently from attemptBucket. The server never writes
+// pre-1970 timestamps (time.Now and injected clocks are >= 1970).
 func attemptBucket(t time.Time) int64 {
 	sec := int64(rateBucketSize / time.Second)
 	u := t.UTC().Unix()
@@ -152,14 +160,17 @@ func attemptBucket(t time.Time) int64 {
 // either limit is exhausted.
 func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time) error {
 	curBucket := attemptBucket(now)
-	cutoffBucket := curBucket - rateBucketCount
+	// Include the overlapping boundary bucket (curBucket - rateBucketCount) so
+	// attempts never expire early; an attempt can count up to one extra bucket
+	// (~rateBucketSize) longer (RR15-002).
+	oldestBucket := curBucket - rateBucketCount
 
 	// Fast read before taking a write lock or mutating the per-IP limiter: an
 	// over-limit flood is rejected with zero DB writes and zero bucket growth.
 	var count int64
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket > ?`,
-		cutoffBucket).Scan(&count); err != nil {
+		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket >= ?`,
+		oldestBucket).Scan(&count); err != nil {
 		return fmt.Errorf("pairing: count enrollment attempts: %w", err)
 	}
 	if count >= int64(s.globalLimit) {
@@ -187,8 +198,8 @@ func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time)
 	// Re-check inside BEGIN IMMEDIATE so concurrent Service instances on the
 	// same DB cannot race past globalLimit.
 	if err := conn.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket > ?`,
-		cutoffBucket).Scan(&count); err != nil {
+		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket >= ?`,
+		oldestBucket).Scan(&count); err != nil {
 		return fmt.Errorf("pairing: count enrollment attempts: %w", err)
 	}
 	if count >= int64(s.globalLimit) {
@@ -196,7 +207,7 @@ func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time)
 	}
 
 	if _, err := conn.ExecContext(ctx,
-		`DELETE FROM pairing_attempts WHERE bucket <= ?`, cutoffBucket); err != nil {
+		`DELETE FROM pairing_attempts WHERE bucket < ?`, oldestBucket); err != nil {
 		return fmt.Errorf("pairing: prune expired attempt buckets: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx,

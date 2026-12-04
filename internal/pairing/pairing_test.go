@@ -244,8 +244,9 @@ func TestEnrollmentGlobalRateLimit(t *testing.T) {
 	// Rejected attempts are counted too: still over the limit.
 	_, err = svc.CreateEnrollment(ctx, req, ip(91))
 	requireCode(t, err, httpx.CodeQuota)
-	// The window slides: after rateWindow the counter is empty again.
-	clk.Advance(rateWindow + time.Second)
+	// The window slides: after rateWindow + rateBucketSize the conservative
+	// bucket has fully exited the window.
+	clk.Advance(rateWindow + rateBucketSize)
 	if _, err := svc.CreateEnrollment(ctx, req, ip(92)); err != nil {
 		t.Fatalf("after window: %v", err)
 	}
@@ -314,7 +315,7 @@ func TestGlobalEnrollmentLimitAcrossRestart(t *testing.T) {
 	svc.globalLimit = 4
 	_, err = svc.CreateEnrollment(ctx, req, "new-client")
 	requireCode(t, err, httpx.CodeQuota)
-	clk.Advance(rateWindow + time.Second)
+	clk.Advance(rateWindow + rateBucketSize)
 	if _, err := svc.CreateEnrollment(ctx, req, "new-client"); err != nil {
 		t.Fatalf("after window: %v", err)
 	}
@@ -328,12 +329,12 @@ func TestGlobalEnrollmentLimitAcrossRestart(t *testing.T) {
 }
 
 // TestGlobalEnrollmentFloodBounded verifies RR14-001 / M3-002:
-// (a) a 10,000-request over-limit flood keeps counter rows bounded by rateBucketCount
+// (a) a 10,000-request over-limit flood keeps counter rows bounded by rateBucketCount+1
 //
 //	and rejects every request after the 50-attempt limit without writing;
 //
 // (b) restarting (new Service on the same DB) preserves the persisted bucket count;
-// (c) once the window passes, old buckets are purged and enrollment is allowed again.
+// (c) once the conservative window passes, old buckets are purged and enrollment is allowed again.
 func TestGlobalEnrollmentFloodBounded(t *testing.T) {
 	db := testutil.DB(t)
 	clk := testutil.NewClock()
@@ -377,8 +378,8 @@ func TestGlobalEnrollmentFloodBounded(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&rows, &total); err != nil {
 		t.Fatal(err)
 	}
-	if rows > rateBucketCount {
-		t.Fatalf("pairing_attempts row count = %d, want <= %d", rows, rateBucketCount)
+	if rows > rateBucketCount+1 {
+		t.Fatalf("pairing_attempts row count = %d, want <= %d", rows, rateBucketCount+1)
 	}
 	if total != MaxGlobalEnrollmentsPerWindow {
 		t.Fatalf("pairing_attempts sum = %d after flood, want %d (no writes once over limit)", total, MaxGlobalEnrollmentsPerWindow)
@@ -389,8 +390,8 @@ func TestGlobalEnrollmentFloodBounded(t *testing.T) {
 	_, err = svc.CreateEnrollment(ctx, req, "203.0.113.1")
 	requireCode(t, err, httpx.CodeQuota)
 
-	// (c) After the window passes, old buckets are purged and enrollment works again.
-	clk.Advance(rateWindow)
+	// (c) After the conservative window passes, old buckets are purged and enrollment works again.
+	clk.Advance(rateWindow + rateBucketSize)
 	if _, err := Purge(ctx, db, clk.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -494,8 +495,8 @@ func runConcurrentEnrollments(t *testing.T, db *sql.DB, clients, limit int, fn f
 	if err := db.QueryRow(`SELECT count(*), COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&rows, &total); err != nil {
 		t.Fatal(err)
 	}
-	if rows > rateBucketCount {
-		t.Fatalf("pairing_attempts rows = %d, want <= %d", rows, rateBucketCount)
+	if rows > rateBucketCount+1 {
+		t.Fatalf("pairing_attempts rows = %d, want <= %d", rows, rateBucketCount+1)
 	}
 	if total != int64(limit) {
 		t.Fatalf("pairing_attempts sum = %d, want %d", total, limit)
@@ -553,8 +554,8 @@ func TestSlidingLimiter(t *testing.T) {
 		l.Allow("e", t1)
 		l.Allow("f", t1)
 		l.Allow("g", t1) // at the cap with live entries: oldest evicted
-		if len(l.hits) > 3 {
-			t.Fatalf("map not bounded: %d keys", len(l.hits))
+		if l.KeyCount() > 3 {
+			t.Fatalf("map not bounded: %d keys", l.KeyCount())
 		}
 		// The limit is still enforced for a tracked key.
 		if !l.Allow("g", t1) {
@@ -564,6 +565,155 @@ func TestSlidingLimiter(t *testing.T) {
 			t.Fatal("g should be at the limit")
 		}
 	})
+
+	t.Run("rejected flood bounded per key", func(t *testing.T) {
+		l := newSlidingLimiter(MaxEnrollmentsPerIP, rateWindow, 8)
+		t0 := clk.Now()
+		for i := 0; i < MaxEnrollmentsPerIP; i++ {
+			if !l.Allow("flood-ip", t0) {
+				t.Fatalf("seed hit %d should pass", i)
+			}
+		}
+		for i := 0; i < 100000; i++ {
+			if l.Allow("flood-ip", t0) {
+				t.Fatalf("rejected flood hit %d unexpectedly passed", i)
+			}
+		}
+		if got := l.EntryCount("flood-ip"); got > MaxEnrollmentsPerIP {
+			t.Fatalf("stored hits = %d, want <= %d", got, MaxEnrollmentsPerIP)
+		}
+		// Allowed again once the window slides past the last hit.
+		if !l.Allow("flood-ip", t0.Add(rateWindow+time.Second)) {
+			t.Fatal("IP should be allowed again after window")
+		}
+	})
+}
+
+// TestPerIPFloodBounded verifies RR15-001 end-to-end on Service.CreateEnrollment:
+// 100,000 rejected hits from one IP keep its per-IP slice bounded to
+// MaxEnrollmentsPerIP, do not touch the global bucket table, and allow the IP
+// again once the window passes.
+func TestPerIPFloodBounded(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+	ctx := context.Background()
+
+	const floodIP = "198.51.100.7"
+	for i := 0; i < MaxEnrollmentsPerIP; i++ {
+		if _, err := svc.CreateEnrollment(ctx, req, floodIP); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 100000; i++ {
+		_, err := svc.CreateEnrollment(ctx, req, floodIP)
+		requireCode(t, err, httpx.CodeQuota)
+	}
+	if got := svc.perIPLimit.EntryCount(floodIP); got > MaxEnrollmentsPerIP {
+		t.Fatalf("per-IP stored entries = %d, want <= %d", got, MaxEnrollmentsPerIP)
+	}
+	var total int64
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != MaxEnrollmentsPerIP {
+		t.Fatalf("global pairing_attempts sum = %d, want %d (per-IP rejections must not exhaust global limit)", total, MaxEnrollmentsPerIP)
+	}
+	// Another IP still succeeds because global count stayed at 5.
+	if _, err := svc.CreateEnrollment(ctx, req, "198.51.100.8"); err != nil {
+		t.Fatalf("other IP blocked: %v", err)
+	}
+	// Flooded IP is allowed again once the window elapses.
+	clk.Advance(rateWindow + time.Second)
+	if _, err := svc.CreateEnrollment(ctx, req, floodIP); err != nil {
+		t.Fatalf("flooded IP after window: %v", err)
+	}
+}
+
+// TestGlobalEnrollmentConservativeBoundary verifies RR15-002: the boundary bucket
+// overlapping the 10-minute window is included so attempts never expire early
+// (50 attempts at 12:00:59 reject 50 attempts at 12:10:00, across restarts and
+// Purge, until 12:11:00).
+func TestGlobalEnrollmentConservativeBoundary(t *testing.T) {
+	db := testutil.DB(t)
+	start := time.Date(2026, 1, 2, 12, 0, 59, 0, time.UTC)
+	clk := &testutil.Clock{T: start}
+	svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+	ctx := context.Background()
+
+	// 50 attempts at 12:00:59 (denying each so the pending cap is never hit).
+	for i := 0; i < MaxGlobalEnrollmentsPerWindow; i++ {
+		res, err := svc.CreateEnrollment(ctx, req, fmt.Sprintf("10.70.0.%d", i))
+		if err != nil {
+			t.Fatalf("batch 1 attempt %d: %v", i, err)
+		}
+		if _, err := svc.Deny(ctx, res.EnrollmentID, "admin"); err != nil {
+			t.Fatalf("deny %d: %v", i, err)
+		}
+	}
+
+	// At 12:10:00 (9m01s later), the 12:00 bucket overlaps the 10m window, so
+	// a second batch of 50 attempts is rejected, even across a restart.
+	clk.T = time.Date(2026, 1, 2, 12, 10, 0, 0, time.UTC)
+	svc = New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	for i := 0; i < MaxGlobalEnrollmentsPerWindow; i++ {
+		_, err := svc.CreateEnrollment(ctx, req, fmt.Sprintf("10.71.0.%d", i))
+		requireCode(t, err, httpx.CodeQuota)
+	}
+
+	// At 12:10:59, Purge still retains the overlapping 12:00 bucket and
+	// enrollment remains rejected.
+	clk.T = time.Date(2026, 1, 2, 12, 10, 59, 0, time.UTC)
+	if _, err := Purge(ctx, db, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CreateEnrollment(ctx, req, "10.72.0.1")
+	requireCode(t, err, httpx.CodeQuota)
+
+	// At 12:11:00, the 12:00 bucket no longer overlaps the 10m window: Purge
+	// removes it and new enrollment succeeds.
+	clk.T = time.Date(2026, 1, 2, 12, 11, 0, 0, time.UTC)
+	if _, err := Purge(ctx, db, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pairing_attempts`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("pairing_attempts rows after 12:11:00 purge = %d, err=%v, want 0", rows, err)
+	}
+	if _, err := svc.CreateEnrollment(ctx, req, "10.72.0.2"); err != nil {
+		t.Fatalf("after boundary bucket cleared: %v", err)
+	}
+}
+
+func TestAttemptBucket(t *testing.T) {
+	cases := []struct {
+		t    time.Time
+		want int64
+	}{
+		{time.Unix(0, -60_000_000_001), -2},
+		{time.Unix(0, -60_000_000_000), -1},
+		{time.Unix(0, -1), -1},
+		{time.Unix(0, 0), 0},
+		{time.Unix(0, 59_900_000_000), 0},
+		{time.Unix(0, 60_000_000_000), 1},
+	}
+	for _, tc := range cases {
+		if got := attemptBucket(tc.t); got != tc.want {
+			t.Errorf("attemptBucket(%v) = %d, want %d", tc.t.UTC(), got, tc.want)
+		}
+	}
 }
 
 // insertEnrollment plants one synthetic enrollments row with an explicit state
