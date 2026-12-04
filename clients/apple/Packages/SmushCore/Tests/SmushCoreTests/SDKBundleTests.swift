@@ -44,7 +44,10 @@ private struct CounterTreeShape: Equatable {
     let buttonTestId: String?
     let buttonDisabled: Bool
     let hasOnPress: Bool
+}
 
+// In an extension so the struct keeps its memberwise initializer for expected shapes.
+extension CounterTreeShape {
     init(tree: UiTree) throws {
         let screen = tree.root
         XCTAssertEqual(screen.type, "Screen")
