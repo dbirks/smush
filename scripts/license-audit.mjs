@@ -661,4 +661,6 @@ export function main(repoDir = repo) {
 
 // Importable (see scripts/test-license-audit.mjs); only the CLI run reports and exits.
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) process.exit(main());
+// exitCode, not exit(): exit() drops whatever is still queued on a piped stdout (the --json report is
+// larger than a pipe buffer and was cut off mid-string under CI).
+if (isMain) process.exitCode = main();
