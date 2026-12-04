@@ -9,6 +9,7 @@ import (
 
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/version"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
@@ -31,6 +32,11 @@ func newRoot(app *App) *cobra.Command {
 	root.SetOut(app.Out)
 	root.SetErr(app.Err)
 	root.SetIn(app.input)
+	// Cobra only registers --version when Version is non-empty. The template mirrors the human
+	// output of `smush version` (CLI-01: the flag and the subcommand must agree); --json is not
+	// consulted because Cobra short-circuits the flag before PersistentPreRunE runs.
+	root.Version = version.Version
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.PersistentFlags().BoolVar(&app.JSON, "json", false, "Output JSON")
 	root.PersistentFlags().StringVar(&app.Server, "server", os.Getenv("SMUSH_SERVER"), "Server URL")
 	root.PersistentFlags().BoolVar(&app.NonInteractive, "non-interactive", app.NonInteractive, "Disable prompts")

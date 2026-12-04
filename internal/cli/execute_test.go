@@ -54,10 +54,9 @@ func executeInRealStdio(t *testing.T, args ...string) (code int, stdout, stderr 
 }
 
 // TestExecuteExitCodes pins CLI-01 (M1-R-012) at the Execute entry point: usage mistakes exit 2
-// with the message on stderr and nothing on stdout; --help and the version subcommand exit 0 with
-// output on stdout. NOTE: `smush --version` is not implemented (root.Version is empty, so Cobra
-// does not register the flag); it is reported as an unknown flag and exits 2. `smush version` is
-// the working path and is covered here too.
+// with the message on stderr and nothing on stdout; --help, --version and the version subcommand
+// exit 0 with output on stdout. `smush --version` (registered because root.Version is set) prints
+// the same text as `smush version`, the working path covered by the last case below.
 func TestExecuteExitCodes(t *testing.T) {
 	t.Setenv("SMUSH_SERVER", "http://127.0.0.1:9")
 	cases := []struct {
@@ -70,7 +69,7 @@ func TestExecuteExitCodes(t *testing.T) {
 	}{
 		{"unknown command", []string{"frobnicate-apples"}, 2, "", `unknown command "frobnicate-apples" for "smush"`, true},
 		{"unknown flag", []string{"--definitely-not-a-flag"}, 2, "", "unknown flag", true},
-		{"version flag not implemented", []string{"--version"}, 2, "", "unknown flag: --version", true},
+		{"version flag", []string{"--version"}, 0, version.Version, "", false},
 		{"help flag", []string{"--help"}, 0, "Manage a self-hosted Smush instance", "", false},
 		{"version subcommand", []string{"version"}, 0, version.Version, "", false},
 	}
