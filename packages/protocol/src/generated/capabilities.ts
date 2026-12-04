@@ -3578,7 +3578,7 @@ export const capabilityRegistry = [
       "version": 1
     },
   {
-      "description": "Delete one app-relative file; removing an absent file succeeds.",
+      "description": "Delete one app-relative file; removing an absent file succeeds. Removing a directory path fails with NOT_FOUND.",
       "errors": [
         "INVALID_ARGUMENT",
         "NOT_FOUND",

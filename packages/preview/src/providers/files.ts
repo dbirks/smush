@@ -7,7 +7,8 @@ import { fail, ok, type MethodMetadata, type ProviderContext, type ProviderResul
  * (absolute paths, `..` and leading dots are rejected with `INVALID_ARGUMENT`), 1 MiB per
  * file, one shared 20 MiB budget per app, utf8/base64 data, atomic replace with
  * `{path,sizeBytes,created}`, deterministic `list` with synthetic directory rows, idempotent
- * `remove`, and `QUOTA` failures that leave prior content untouched. Grant `storage.files`
+ * `remove` that refuses directory paths with `NOT_FOUND`, and `QUOTA` failures that leave prior
+ * content untouched. Grant `storage.files`
  * is enforced by the provider registry, like every other device method.
  */
 
@@ -215,6 +216,10 @@ export function createFileStore(limits: FileStoreLimits = FILE_LIMITS, now: () =
       if (typeof path !== "string") return path;
       const existing = files.get(path);
       if (!existing) {
+        // A directory is not a file: refuse it like the native hosts do, and leave the subtree alone.
+        if (dirExists(path)) {
+          return { code: "NOT_FOUND", message: `no file at path '${path}' (it is a directory)` };
+        }
         // Registry: `files.remove` is idempotent — removing an absent file succeeds.
         return { path, deleted: false };
       }

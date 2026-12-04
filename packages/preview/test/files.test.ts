@@ -163,6 +163,15 @@ describe("files.* preview provider (Step 0 of docs/research/files-capability.md)
     expect(errorCode(invoke(host, "files.list", { dir: "plain.txt" }))).toBe("NOT_FOUND");
     // A path below a plain file is simply absent, never a leaked traversal.
     expect(errorCode(invoke(host, "files.read", { path: "plain.txt/deeper" }))).toBe("NOT_FOUND");
+    expect(invoke(host, "files.remove", { path: "plain.txt/deeper" })).toEqual({
+      ok: true,
+      result: { path: "plain.txt/deeper", deleted: false },
+    });
+    // A directory path is not a file either: files.remove answers NOT_FOUND, as on Android and watchOS.
+    invoke(host, "files.write", { path: "nest/deep/leaf.txt", data: "y" });
+    expect(errorCode(invoke(host, "files.remove", { path: "nest" }))).toBe("NOT_FOUND");
+    expect(errorCode(invoke(host, "files.remove", { path: "nest/deep" }))).toBe("NOT_FOUND");
+    expect(invoke(host, "files.list", { dir: "nest" })).toMatchObject({ ok: true, result: [{ path: "nest/deep" }] });
   });
 
   it("reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact", () => {
@@ -214,11 +223,8 @@ describe("files.* preview provider (Step 0 of docs/research/files-capability.md)
     });
     expect(errorCode(invoke(host, "files.read", { path: "del.txt" }))).toBe("NOT_FOUND");
     invoke(host, "files.write", { path: "dir/keep.txt", data: "k" });
-    // A directory is not a file: nothing is deleted, but the call still succeeds.
-    expect(invoke(host, "files.remove", { path: "dir" })).toEqual({
-      ok: true,
-      result: { path: "dir", deleted: false },
-    });
+    // A directory is not a file: the call fails with NOT_FOUND and the directory survives.
+    expect(errorCode(invoke(host, "files.remove", { path: "dir" }))).toBe("NOT_FOUND");
     expect(invoke(host, "files.list", { dir: "dir" })).toMatchObject({ ok: true, result: [{ path: "dir/keep.txt" }] });
   });
 

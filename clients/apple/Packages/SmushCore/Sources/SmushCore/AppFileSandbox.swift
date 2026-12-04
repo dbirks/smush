@@ -313,7 +313,8 @@ struct AppFileSandbox: Sendable {
             return RemoveResult(path: validated.normalized, deleted: false)
         }
         guard !isDir.boolValue else {
-            throw Self.invalidArg("Cannot remove a directory: \(validated.normalized)")
+            // A directory is not a file (aligned with Android and the mock): NOT_FOUND, directory untouched.
+            throw SmushError(code: .NOT_FOUND, message: "no file at path '\(validated.normalized)' (it is a directory)")
         }
 
         try FileManager.default.removeItem(at: targetURL)

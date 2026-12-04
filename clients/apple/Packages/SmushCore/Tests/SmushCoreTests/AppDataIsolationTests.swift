@@ -590,6 +590,23 @@ final class AppDataIsolationTests: XCTestCase {
         XCTAssertEqual(rmSecond?.ok, true)
         XCTAssertEqual(rmSecond?.result?["deleted"]?.boolValue, false)
 
+        // 8b. A directory path is not a file: NOT_FOUND (not INVALID_ARGUMENT, not deleted:false), and the
+        //     directory stays on disk. `notes/` still exists after step 8 deleted its only file.
+        let rmDir = await broker?.handle(
+            BridgeRequest(requestId: "fd-dir", method: "files.remove", args: ["path": "notes"]),
+            context: context(for: Self.appA, grants: grantsA)
+        )
+        XCTAssertEqual(rmDir?.ok, false, "files.remove must refuse a directory path")
+        XCTAssertEqual(rmDir?.error?.code, .NOT_FOUND, "files.remove on a directory must be NOT_FOUND")
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: appDirectory(base, Self.appA)
+                    .appendingPathComponent("files", isDirectory: true)
+                    .appendingPathComponent("notes", isDirectory: true).path
+            ),
+            "files.remove must leave the directory untouched"
+        )
+
         // 9. wipeStorage deletes app A's files while leaving app B's files intact.
         try await broker?.wipeStorage(appId: Self.appA)
         XCTAssertFalse(
