@@ -36,6 +36,18 @@ request carries an access token. The `nonce` claim is the only shape change the 
 nonce adds; proofs without it are unchanged, which is why `proof-valid.json` and its
 siblings are still verified with no nonce present (`requireNonce` omitted/false).
 
+## htu normalization
+
+The proof `htu` is compared against the request URL after both sides are run through
+one normalisation (RFC 9449 §4.1; RFC 3986 §6.2): absolute `http(s)` URL required;
+scheme and host lowercased; default ports dropped (80 for http, 443 for https), other
+ports significant; path percent-escapes of unreserved characters (RFC 3986 §2.3)
+decoded, so `%7E` compares equal to `~` while `%2F`/`%20` stay escaped; significant
+path bytes and trailing slash preserved; query and fragment stripped. So a client may
+sign `https://example.com/api/v1/x` while the server sees `HTTPS://EXAMPLE.COM:443/…`.
+`proof-bad-htu.json` covers a different host; the Go table tests (`TestNormalizeHTU`
+in `internal/devices`) cover the port/case/encoding vectors.
+
 ## Server nonce
 
 Nonces are derived, not stored:

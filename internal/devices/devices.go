@@ -40,6 +40,10 @@ type Service struct {
 	TrustProxy bool
 	// IatSkew is the allowed iat skew for DPoP proofs (default IatSkew = 60s).
 	IatSkew time.Duration
+
+	// refreshLimit bounds unauthenticated /auth/refresh attempts per client IP
+	// over a sliding window (M3-001). In-memory: it resets on restart.
+	refreshLimit *slidingLimiter
 }
 
 // New returns a devices service over db with the injected clock.
@@ -47,7 +51,12 @@ func New(db *sql.DB, now func() time.Time) *Service {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Service{db: db, now: now, IatSkew: IatSkew}
+	return &Service{
+		db:           db,
+		now:          now,
+		IatSkew:      IatSkew,
+		refreshLimit: newSlidingLimiter(MaxRefreshAttemptsPerIP, refreshRateWindow, refreshLimiterMaxKeys),
+	}
 }
 
 // CreateFromEnrollment inserts the devices row (status active) for an approved

@@ -62,6 +62,69 @@ func validateTokenFormat(token, prefix string) (string, error) {
 	return tokenHash(token), nil
 }
 
+// refreshLookupSQL fetches a refresh token joined with its device status.
+const refreshLookupSQL = `SELECT t.id, t.device_id, t.family_id, t.jwk_thumbprint, t.used_at, t.revoked_at, t.expires_at, d.status
+   FROM device_tokens t JOIN devices d ON d.id = t.device_id
+  WHERE t.token_hash = ? AND t.kind = 'refresh'`
+
+// refreshTokenRow is one device_tokens refresh row joined with its device.
+type refreshTokenRow struct {
+	id           string
+	deviceID     string
+	familyID     string
+	thumbprint   string
+	usedAt       *string
+	revokedAt    *string
+	expiresAt    string
+	deviceStatus string
+}
+
+// checkRefreshToken is the read-only authentication step of the refresh route
+// (M3-001): it looks the refresh token up by hash and validates its binding to
+// the proof key, the device status, revocation and expiry BEFORE the proof's
+// jti is admitted to the replay store, so an invalid token writes nothing to
+// the replay store. One bounded exception: a token already marked used is a
+// rotation-family reuse — the whole family is revoked (A-02 reuse detection)
+// before the error is returned.
+func (s *Service) checkRefreshToken(ctx context.Context, hash, proofThumbprint string) error {
+	now := s.now().UTC()
+	var row refreshTokenRow
+	err := s.db.QueryRowContext(ctx, refreshLookupSQL, hash).Scan(
+		&row.id, &row.deviceID, &row.familyID, &row.thumbprint, &row.usedAt, &row.revokedAt, &row.expiresAt, &row.deviceStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "invalid refresh token")
+	}
+	if err != nil {
+		return fmt.Errorf("devices: look up refresh token: %w", err)
+	}
+	// Key-bound: the proof must be signed by the key the token was issued to.
+	if row.thumbprint != proofThumbprint {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "refresh token key mismatch")
+	}
+	if row.deviceStatus != "active" {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "device is not active")
+	}
+	if row.revokedAt != nil {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "refresh token revoked")
+	}
+	if row.usedAt != nil {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE device_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL`,
+			store.FormatTime(now), row.familyID); err != nil {
+			return fmt.Errorf("devices: revoke token family: %w", err)
+		}
+		return httpx.Errorf(httpx.CodeUnauthenticated, "refresh token reuse detected")
+	}
+	exp, err := store.ParseTime(row.expiresAt)
+	if err != nil {
+		return err
+	}
+	if !exp.After(now) {
+		return httpx.Errorf(httpx.CodeUnauthenticated, "refresh token expired")
+	}
+	return nil
+}
+
 // RotateRefresh exchanges a valid refresh token for a fresh access/refresh pair
 // (rotation, A-02). The previous refresh token is marked used; reusing a used refresh
 // token revokes the whole rotation family (token family reuse detection).
@@ -74,25 +137,11 @@ func (s *Service) RotateRefresh(ctx context.Context, proofThumbprint, refreshTok
 	if proofThumbprint == "" {
 		return "", "", httpx.Errorf(httpx.CodeUnauthenticated, "missing key binding")
 	}
-
-	type refreshTokenRow struct {
-		id           string
-		deviceID     string
-		familyID     string
-		thumbprint   string
-		usedAt       *string
-		revokedAt    *string
-		expiresAt    string
-		deviceStatus string
-	}
 	var row refreshTokenRow
 	reused := false
 	err = store.Tx(ctx, s.db, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx,
-			`SELECT t.id, t.device_id, t.family_id, t.jwk_thumbprint, t.used_at, t.revoked_at, t.expires_at, d.status
-			   FROM device_tokens t JOIN devices d ON d.id = t.device_id
-			  WHERE t.token_hash = ? AND t.kind = 'refresh'`, hash,
-		).Scan(&row.id, &row.deviceID, &row.familyID, &row.thumbprint, &row.usedAt, &row.revokedAt, &row.expiresAt, &row.deviceStatus)
+		err := tx.QueryRowContext(ctx, refreshLookupSQL, hash).Scan(
+			&row.id, &row.deviceID, &row.familyID, &row.thumbprint, &row.usedAt, &row.revokedAt, &row.expiresAt, &row.deviceStatus)
 		if errors.Is(err, sql.ErrNoRows) {
 			return httpx.Errorf(httpx.CodeUnauthenticated, "invalid refresh token")
 		}

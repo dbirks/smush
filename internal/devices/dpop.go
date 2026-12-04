@@ -14,16 +14,17 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
-	"github.com/dbirks/smush/internal/store"
 
 	"github.com/go-jose/go-jose/v4"
 )
@@ -229,9 +230,6 @@ func (d *DPoP) VerifyRequest(w http.ResponseWriter, r *http.Request, accessToken
 	return thumbprint, nil
 }
 
-// jtiTTL is how long a DPoP jti stays in the replay cache before PurgeJTI may drop it.
-const jtiTTL = 5 * time.Minute
-
 const dpopTyp = "dpop+jwt"
 
 // ThumbprintEC returns the RFC 7638 SHA-256 thumbprint (base64url, unpadded) of an
@@ -317,9 +315,11 @@ type dpopClaims struct {
 //
 //	header: typ "dpop+jwt", alg ES256 (none/HS*/RS* rejected), public P-256 jwk header
 //	claims: jti non-empty, <=64 chars and not replayed; htm == method; htu ==
-//	        scheme://host/path (query and fragment ignored, compared normalised);
-//	        iat within the skew of now; ath == base64url(sha256(accessToken)) when
-//	        accessToken != "" and absent otherwise
+//	        the request URL after NormalizeHTU (absolute http(s), scheme+host
+//	        lowercased, default port dropped, unreserved-char percent-escapes
+//	        decoded, query/fragment stripped); iat within the skew of now; ath
+//	        == base64url(sha256(accessToken)) when accessToken != "" and absent
+//	        otherwise
 //
 // Returns the RFC 7638 thumbprint of the proof key. A replayed jti returns a DENIED
 // problem. Server nonces are not enforced here; see VerifyProofWithNonce.
@@ -347,27 +347,50 @@ func verifyProof(ctx context.Context, db *sql.DB, now time.Time, skew time.Durat
 	return verifyProofNonced(ctx, db, now, skew, nil, false, proof, method, htu, accessToken)
 }
 
+// verifyProofNonced verifies the proof (header, signature, claims, nonce) and
+// then admits its jti to the replay store (duplicate jti => DENIED, full store
+// => UNAVAILABLE). It is the default entry point for routes with no state to
+// check before the proof is consumed.
 func verifyProofNonced(ctx context.Context, db *sql.DB, now time.Time, skew time.Duration, nonces *NonceManager, require bool, proof, method, htu, accessToken string) (string, error) {
+	thumbprint, jti, err := verifyProofCore(now, skew, nonces, require, proof, method, htu, accessToken)
+	if err != nil {
+		return "", err
+	}
+	if err := admitJTI(ctx, db, now, jti, jtiStoreCap); err != nil {
+		return "", err
+	}
+	return thumbprint, nil
+}
+
+// verifyProofCore verifies a DPoP proof — header allowlist, signature, JWK,
+// claims (jti, iat, htm, htu, ath) and the nonce policy — WITHOUT touching the
+// database: no replay-store read or write. It returns the proof key's
+// thumbprint and the jti so the caller can admit it (admitJTI) once any
+// surrounding state has been validated; the refresh route uses this split to
+// authenticate the refresh token and its key binding before the jti is
+// admitted, so an invalid token writes nothing (M3-001). Invalid proofs fail
+// before any jti is recorded.
+func verifyProofCore(now time.Time, skew time.Duration, nonces *NonceManager, require bool, proof, method, htu, accessToken string) (thumbprint, jti string, err error) {
 	if strings.TrimSpace(proof) == "" {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "missing DPoP proof")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "missing DPoP proof")
 	}
 	// Parse with an ES256-only allowlist: alg none, HS* and RS* are rejected here.
 	jws, err := jose.ParseSignedCompact(proof, []jose.SignatureAlgorithm{jose.ES256})
 	if err != nil {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: %v", err)
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: %v", err)
 	}
 	if len(jws.Signatures) != 1 {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: expected exactly one signature")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: expected exactly one signature")
 	}
 
 	// Re-parse the protected header strictly (go-jose would accept a private jwk).
 	protectedB64, _, ok := strings.Cut(proof, ".")
 	if !ok {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: not compact serialization")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof: not compact serialization")
 	}
 	rawProtected, err := base64.RawURLEncoding.DecodeString(protectedB64)
 	if err != nil {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof header")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof header")
 	}
 	var hdr struct {
 		Alg string          `json:"alg"`
@@ -375,34 +398,34 @@ func verifyProofNonced(ctx context.Context, db *sql.DB, now time.Time, skew time
 		Jwk json.RawMessage `json:"jwk"`
 	}
 	if err := json.Unmarshal(rawProtected, &hdr); err != nil {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof header")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof header")
 	}
 	if hdr.Alg != "ES256" {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "unsupported DPoP proof algorithm")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "unsupported DPoP proof algorithm")
 	}
 	if hdr.Typ != dpopTyp {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof typ must be dpop+jwt")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof typ must be dpop+jwt")
 	}
 	if len(hdr.Jwk) == 0 {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof missing jwk header")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof missing jwk header")
 	}
 	pub, thumbprint, err := parsePublicP256(hdr.Jwk)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	payload, err := jws.Verify(pub)
 	if err != nil {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof signature: %v", err)
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof signature: %v", err)
 	}
 	var claims dpopClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof claims")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "invalid DPoP proof claims")
 	}
 
-	// jti: present, bounded, unique (replay cache).
+	// jti: present, bounded; uniqueness (replay) is enforced by admitJTI.
 	if claims.JTI == "" || len(claims.JTI) > 64 {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof jti must be 1-64 characters")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof jti must be 1-64 characters")
 	}
 
 	// iat: numeric date within the skew window.
@@ -410,67 +433,126 @@ func verifyProofNonced(ctx context.Context, db *sql.DB, now time.Time, skew time
 	if err != nil {
 		f, ferr := claims.Iat.Float64()
 		if ferr != nil || f != float64(int64(f)) {
-			return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof iat must be a numeric date")
+			return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof iat must be a numeric date")
 		}
 		iat = int64(f)
 	}
 	iatTime := time.Unix(iat, 0).UTC()
 	if d := now.Sub(iatTime); d > skew || d < -skew {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof iat outside allowed skew")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof iat outside allowed skew")
 	}
 
 	// htm: exact method match.
 	if claims.HTM != method {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof htm does not match request method")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof htm does not match request method")
 	}
 
-	// htu: scheme://host/path, no query or fragment.
-	if normalizeHTU(claims.HTU) != normalizeHTU(htu) {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof htu does not match request URL")
+	// htu: compared after normalisation (M3-004); both the proof claim and the
+	// request URL go through the same function so equivalent URL forms match.
+	expected, err := NormalizeHTU(htu)
+	if err != nil {
+		return "", "", fmt.Errorf("devices: normalise request URL: %w", err)
+	}
+	got, err := NormalizeHTU(claims.HTU)
+	if err != nil {
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof htu must be an absolute http(s) URL")
+	}
+	if got != expected {
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof htu does not match request URL")
 	}
 
 	// ath: required exactly when an access token is presented.
 	if accessToken != "" {
 		if claims.Ath == "" {
-			return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof missing ath")
+			return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof missing ath")
 		}
-		expected := athHash(accessToken)
-		if subtle.ConstantTimeCompare([]byte(claims.Ath), []byte(expected)) != 1 {
-			return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof ath does not match access token")
+		expectedAth := athHash(accessToken)
+		if subtle.ConstantTimeCompare([]byte(claims.Ath), []byte(expectedAth)) != 1 {
+			return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof ath does not match access token")
 		}
 	} else if claims.Ath != "" {
-		return "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof must not carry ath for a token request")
+		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "DPoP proof must not carry ath for a token request")
 	}
 
 	// Server nonce: enforced when required, and always checked when present.
 	if nonces != nil {
 		if claims.Nonce == "" {
 			if require {
-				return "", nonceChallenge(nonces, now, "DPoP proof missing server nonce")
+				return "", "", nonceChallenge(nonces, now, "DPoP proof missing server nonce")
 			}
 		} else if !nonces.Accepts(claims.Nonce, now) {
-			return "", nonceChallenge(nonces, now, "DPoP proof server nonce is stale or invalid")
+			return "", "", nonceChallenge(nonces, now, "DPoP proof server nonce is stale or invalid")
 		}
 	}
-
-	// Replay check: record the jti; a second use of the same jti is DENIED.
-	if _, err := db.ExecContext(ctx,
-		`INSERT INTO dpop_jti (jti, seen_at, expires_at) VALUES (?, ?, ?)`,
-		claims.JTI, store.FormatTime(now), store.FormatTime(now.Add(jtiTTL))); err != nil {
-		if isUniqueViolation(err) {
-			return "", httpx.Errorf(httpx.CodeDenied, "replayed proof")
-		}
-		return "", fmt.Errorf("devices: record jti: %w", err)
-	}
-	return thumbprint, nil
+	return thumbprint, claims.JTI, nil
 }
 
-// normalizeHTU strips the query and fragment so htu compares scheme://host/path only.
-func normalizeHTU(u string) string {
-	if i := strings.IndexAny(u, "?#"); i >= 0 {
-		return u[:i]
+// NormalizeHTU normalises an absolute http(s) URL for DPoP htu comparison
+// (RFC 9449 §4.1; case and percent normalisation per RFC 3986 §6.2). Both
+// sides of the comparison — the proof's htu claim and the request URL — are
+// passed through this function before they are compared:
+//
+//   - the input must be an absolute http:// or https:// URL with a host;
+//     anything else is an error;
+//   - scheme and host are lowercased (RFC 3986 §6.2.2.1);
+//   - the default port is dropped (80 for http, 443 for https); any other port
+//     is significant and kept;
+//   - the path keeps its significant bytes and its trailing slash; only
+//     percent-escapes of unreserved characters (RFC 3986 §2.3) are decoded
+//     (§6.2.2.2), e.g. %7E becomes ~, while %2F, %20 etc. stay escaped;
+//   - query and fragment are stripped.
+//
+// It returns the canonical "scheme://host/path" form.
+func NormalizeHTU(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() {
+		return "", fmt.Errorf("not an absolute URL")
 	}
-	return u
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("scheme %q is not http or https", u.Scheme)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("missing host")
+	}
+	if strings.Contains(host, ":") { // IPv6 literal: re-add the brackets
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		if !(scheme == "https" && port == "443") && !(scheme == "http" && port == "80") {
+			host += ":" + port
+		}
+	}
+	return scheme + "://" + host + htuDecodeUnreserved(u.EscapedPath()), nil
+}
+
+// htuDecodeUnreserved applies RFC 3986 §6.2.2.2 percent-decoding to a
+// percent-encoded path: only escapes of unreserved characters (§2.3: ALPHA /
+// DIGIT / "-" / "." / "_" / "~") are decoded; every other byte — including the
+// % and the hex digits of escapes of reserved characters — is preserved.
+func htuDecodeUnreserved(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); {
+		if p[i] == '%' && i+2 < len(p) {
+			dec, err := hex.DecodeString(p[i+1 : i+3])
+			if err == nil && htuUnreserved(dec[0]) {
+				b.WriteByte(dec[0])
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(p[i])
+		i++
+	}
+	return b.String()
+}
+
+// htuUnreserved reports whether b is an RFC 3986 §2.3 unreserved character.
+func htuUnreserved(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+		b == '-' || b == '.' || b == '_' || b == '~'
 }
 
 // athHash is base64url(sha256(accessToken)) without padding (RFC 9449 §4.1).
@@ -479,15 +561,11 @@ func athHash(accessToken string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// isUniqueViolation reports whether the driver error is a UNIQUE constraint failure
-// (no portable SQLSTATE is exposed by the modernc sqlite driver error type).
-func isUniqueViolation(err error) bool {
-	return strings.Contains(err.Error(), "UNIQUE constraint failed")
-}
-
 // RequestURL reconstructs the DPoP htu from a request: scheme://host/path without
-// query or fragment. The scheme comes from r.TLS; X-Forwarded-Proto is honoured only
-// when trustProxy is set (never trust the header directly).
+// query or fragment, as received (normalisation happens in VerifyProof via
+// NormalizeHTU, applied to both sides of the comparison). The scheme comes from
+// r.TLS; X-Forwarded-Proto is honoured only when trustProxy is set (never trust
+// the header directly).
 func RequestURL(r *http.Request, trustProxy bool) string {
 	scheme := "http"
 	if r.TLS != nil {
@@ -507,12 +585,4 @@ func RequestURL(r *http.Request, trustProxy bool) string {
 		path = "/"
 	}
 	return scheme + "://" + host + path
-}
-
-// PurgeJTI deletes dpop_jti rows whose TTL (5 minutes) has passed.
-func PurgeJTI(ctx context.Context, db *sql.DB, now time.Time) error {
-	if _, err := db.ExecContext(ctx, `DELETE FROM dpop_jti WHERE expires_at <= ?`, store.FormatTime(now)); err != nil {
-		return fmt.Errorf("devices: purge jti: %w", err)
-	}
-	return nil
 }

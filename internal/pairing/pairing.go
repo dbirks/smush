@@ -48,9 +48,15 @@ const (
 	PollInterval = 5 * time.Second
 	// MaxPendingEnrollments is the global cap on pending (unexpired) enrollments.
 	MaxPendingEnrollments = 20
-	// MaxEnrollmentsPerIP is the per-client-IP enrollment rate per rate window.
+	// MaxEnrollmentsPerIP is the per-client-IP enrollment attempt rate per sliding
+	// rateWindow; rejected attempts are counted too (M3-002).
 	MaxEnrollmentsPerIP = 5
-	// rateWindow is the sliding window for the per-IP rate.
+	// MaxGlobalEnrollmentsPerWindow is the global enrollment attempt rate per
+	// sliding rateWindow across all clients (M3-002): it bounds the creation rate
+	// even when no single client is close to its per-IP limit, so a distributed
+	// flood cannot refill the pending slots window after window.
+	MaxGlobalEnrollmentsPerWindow = 50
+	// rateWindow is the sliding window for the enrollment attempt limits.
 	rateWindow = 10 * time.Minute
 
 	// verificationHint tells the administrator how to approve the enrollment.
@@ -92,8 +98,13 @@ type Service struct {
 	// wiring when the server sits behind a trusted proxy.
 	TrustProxy bool
 
-	mu       sync.Mutex
-	hits     map[string][]time.Time // client IP -> enrollment attempt times (rate limit)
+	// Enrollment attempt limits (M3-002): global (all clients) and per-client-IP,
+	// each a sliding window over attempts (allowed or rejected). In-memory and
+	// bounded (rateLimitMaxKeys tracked clients): they reset on restart, while the
+	// DB-backed pending cap below survives it.
+	globalLimit *slidingLimiter
+	perIPLimit  *slidingLimiter
+
 	createMu sync.Mutex
 }
 
@@ -104,32 +115,29 @@ func New(db *sql.DB, devices *devices.Service, trust TrustSource, now func() tim
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		db:      db,
-		devices: devices,
-		trust:   trust,
-		now:     now,
-		hits:    map[string][]time.Time{},
+		db:          db,
+		devices:     devices,
+		trust:       trust,
+		now:         now,
+		globalLimit: newSlidingLimiter(MaxGlobalEnrollmentsPerWindow, rateWindow, rateLimitMaxKeys),
+		perIPLimit:  newSlidingLimiter(MaxEnrollmentsPerIP, rateWindow, rateLimitMaxKeys),
 	}
 }
 
-// allowEnrollment applies the in-memory per-IP rate limit (MaxEnrollmentsPerIP per
-// sliding 10-minute window) using the injected clock. It consumes one slot.
-func (s *Service) allowEnrollment(ip string, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cutoff := now.Add(-rateWindow)
-	recent := s.hits[ip][:0]
-	for _, t := range s.hits[ip] {
-		if t.After(cutoff) {
-			recent = append(recent, t)
-		}
+// allowEnrollment applies the global and per-client-IP sliding-window attempt
+// limits (M3-002) using the injected clock. Both counters record every attempt
+// (allowed or rejected) over the window, and it consumes one slot in each. It
+// returns the QUOTA problem when either limit is exhausted.
+func (s *Service) allowEnrollment(ip string, now time.Time) error {
+	globalOK := s.globalLimit.Allow("global", now)
+	ipOK := s.perIPLimit.Allow(ip, now)
+	if !globalOK {
+		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts, slow down")
 	}
-	if len(recent) >= MaxEnrollmentsPerIP {
-		s.hits[ip] = recent
-		return false
+	if !ipOK {
+		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts from this client")
 	}
-	s.hits[ip] = append(recent, now)
-	return true
+	return nil
 }
 
 // p256JWK is the normalized enrollment JWK stored in the database.
@@ -228,6 +236,11 @@ func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequ
 	now := s.now().UTC()
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
+	// Attempt limits first (M3-002): they count attempts over a sliding window,
+	// not pending rows, so a flood cannot refill the pending slots repeatedly.
+	if err := s.allowEnrollment(clientIP, now); err != nil {
+		return nil, err
+	}
 	var pending int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM enrollments WHERE state = ? AND expires_at > ?`,
@@ -236,9 +249,6 @@ func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequ
 	}
 	if pending >= MaxPendingEnrollments {
 		return nil, httpx.Errorf(httpx.CodeQuota, "too many pending enrollments")
-	}
-	if !s.allowEnrollment(clientIP, now) {
-		return nil, httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts from this client")
 	}
 
 	var codeBytes [32]byte
@@ -299,26 +309,36 @@ type tokenResult struct {
 }
 
 // Poll implements the device poll step. The DPoP proof must be signed by the
-// enrollment key (thumbprint match, else DENIED). A pending enrollment answers
-// CONFLICT authorization_pending (or slow_down when polled too fast); an approved
-// enrollment is redeemed exactly once, transactionally issuing the key-bound token
-// pair; denied/expired/redeemed enrollments are rejected.
+// enrollment key (thumbprint match). An unknown device code and an invalid or
+// mismatched proof return the SAME public error after comparable processing —
+// the proof is always verified before the code is looked up — so a client
+// cannot use the response to confirm a code it suspects or has leaked
+// (M3-003). A pending enrollment answers CONFLICT authorization_pending (or
+// slow_down when polled too fast); an approved enrollment is redeemed exactly
+// once, transactionally issuing the key-bound token pair; denied/expired/
+// redeemed enrollments are rejected.
 func (s *Service) Poll(ctx context.Context, deviceCode, proof, method, htu string) (*PollOutcome, error) {
 	now := s.now().UTC()
+	// Verify the proof first (M3-003): every poll, known code or not, pays the
+	// same proof verification before the answer is chosen.
+	thumbprint, err := devices.VerifyProof(ctx, s.db, now, proof, method, htu, "")
+	if err != nil {
+		if _, ok := devices.NonceChallenge(err); ok {
+			// A nonce challenge is a protocol retry signal (401 use_dpop_nonce),
+			// identical for every code: pass it through unchanged.
+			return nil, err
+		}
+		return nil, invalidPoll()
+	}
 	enr, err := s.getEnrollmentByCode(ctx, sha256hex(deviceCode))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "unknown device code")
+		return nil, invalidPoll()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("pairing: look up enrollment: %w", err)
 	}
-
-	thumbprint, err := devices.VerifyProof(ctx, s.db, now, proof, method, htu, "")
-	if err != nil {
-		return nil, err
-	}
 	if thumbprint != enr.JWKThumbprint {
-		return nil, httpx.Errorf(httpx.CodeDenied, "proof key does not match enrollment")
+		return nil, invalidPoll()
 	}
 
 	switch enr.State {
@@ -407,6 +427,13 @@ func (s *Service) redeem(ctx context.Context, enr *enrollment, now time.Time) (*
 			ServerID:     serverID,
 		},
 	}, nil
+}
+
+// invalidPoll is the uniform public error for an unknown device code and for an
+// invalid proof or a proof signed by the wrong key (M3-003): identical code and
+// message in both cases, so the rendered HTTP body cannot distinguish them.
+func invalidPoll() *httpx.Problem {
+	return httpx.Errorf(httpx.CodeInvalidArgument, "invalid device code or proof")
 }
 
 func expiredToken() *httpx.Problem {

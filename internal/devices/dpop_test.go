@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -458,4 +459,115 @@ func mustURL(t *testing.T, s string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
+}
+
+// TestNormalizeHTU (M3-004): the shared htu normalisation rule — lowercased
+// scheme+host, default port dropped, unreserved-char percent-decoding only,
+// query/fragment stripped, significant path and trailing slash kept.
+func TestNormalizeHTU(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"identity", "https://example.com/api/v1/x", "https://example.com/api/v1/x", false},
+		{"uppercase host + default https port", "https://EXAMPLE.COM:443/api/v1/x", "https://example.com/api/v1/x", false},
+		{"default http port dropped", "http://EXAMPLE.com:80/x", "http://example.com/x", false},
+		{"non-default https port kept", "https://example.com:8443/x", "https://example.com:8443/x", false},
+		{"non-default http port kept", "http://example.com:8080/x", "http://example.com:8080/x", false},
+		{"query stripped", "https://example.com/x?a=1", "https://example.com/x", false},
+		{"fragment stripped", "https://example.com/x#f", "https://example.com/x", false},
+		{"query and fragment stripped", "https://example.com/x?a=1#f", "https://example.com/x", false},
+		{"unreserved %7E decoded", "https://example.com/%7Euser/x", "https://example.com/~user/x", false},
+		{"unreserved %5F decoded", "https://example.com/%5Fx", "https://example.com/_x", false},
+		{"reserved escape kept (slash)", "https://example.com/a%2Fb", "https://example.com/a%2Fb", false},
+		{"reserved escape kept (space)", "https://example.com/a%20b", "https://example.com/a%20b", false},
+		{"path case preserved", "https://example.com/aB/x", "https://example.com/aB/x", false},
+		{"ipv6 default port dropped", "https://[::1]:443/x", "https://[::1]/x", false},
+		{"relative rejected", "/api/v1/x", "", true},
+		{"schemeless rejected", "example.com/x", "", true},
+		{"non-http scheme rejected", "ftp://example.com/x", "", true},
+		{"missing host rejected", "https:///x", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeHTU(tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("got error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("equivalences", func(t *testing.T) {
+		eq := func(a, b string) {
+			na, errA := NormalizeHTU(a)
+			nb, errB := NormalizeHTU(b)
+			if errA != nil || errB != nil {
+				t.Fatalf("normalise %q / %q: %v / %v", a, b, errA, errB)
+			}
+			if na != nb {
+				t.Fatalf("%q and %q must match: %q vs %q", a, b, na, nb)
+			}
+		}
+		neq := func(a, b string) {
+			na, _ := NormalizeHTU(a)
+			nb, _ := NormalizeHTU(b)
+			if na == nb {
+				t.Fatalf("%q and %q must differ, both %q", a, b, na)
+			}
+		}
+		eq("https://EXAMPLE.COM:443/api", "https://example.com/api")
+		eq("https://example.com/%7Euser", "https://example.com/~user")
+		neq("https://example.com/api/", "https://example.com/api")     // trailing slash significant
+		neq("https://example.com:8443/api", "https://example.com/api") // different port rejected
+		neq("https://example.com/a%2Fb", "https://example.com/a/b")
+	})
+}
+
+// TestAdmitJTICapFailsClosed (M3-001): replay admission is bounded by a cap on
+// live rows and fails closed (UNAVAILABLE, retryable) at the cap without
+// writing; under the cap, a duplicate jti is still DENIED.
+func TestAdmitJTICapFailsClosed(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	ctx := context.Background()
+	now := clk.Now()
+
+	const cap = 3
+	for i := 1; i <= cap; i++ {
+		if err := admitJTI(ctx, db, now, fmt.Sprintf("a%d", i), cap); err != nil {
+			t.Fatalf("admit %d: %v", i, err)
+		}
+	}
+	err := admitJTI(ctx, db, now, "overflow", cap)
+	if err == nil || problemCode(t, err) != httpx.CodeUnavailable {
+		t.Fatalf("want UNAVAILABLE at the cap, got %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM dpop_jti`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != cap {
+		t.Fatalf("rows = %d, want %d (fail-closed must not write)", n, cap)
+	}
+
+	// Under the cap, a duplicate jti is a replay (DENIED).
+	db2 := testutil.DB(t)
+	if err := admitJTI(ctx, db2, now, "r1", 10); err != nil {
+		t.Fatal(err)
+	}
+	err = admitJTI(ctx, db2, now, "r1", 10)
+	if err == nil || problemCode(t, err) != httpx.CodeDenied {
+		t.Fatalf("want DENIED replay, got %v", err)
+	}
 }

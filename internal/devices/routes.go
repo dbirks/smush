@@ -73,7 +73,19 @@ func (s *Service) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 
 // handleRefresh: POST /auth/refresh (AuthNone + DPoP proof, no ath). Rotates the
 // refresh token and returns a fresh key-bound pair.
+//
+// Order matters (M3-001): the per-IP rate limit runs first, then the token is
+// format-checked, then the proof is verified WITHOUT admitting its jti, and only
+// then are the token's existence and its binding to the proof key checked
+// (read-only). The jti is admitted to the replay store only after all of that,
+// so an unauthenticated caller with bogus tokens writes nothing; the store
+// itself is bounded and fails closed (UNAVAILABLE) when full.
 func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) error {
+	now := s.now().UTC()
+	// Per-client-IP sliding-window limit on unauthenticated attempts (M3-001).
+	if !s.refreshLimit.Allow(requestClientIP(r), now) {
+		return httpx.Errorf(httpx.CodeQuota, "too many refresh attempts, slow down")
+	}
 	var body struct {
 		RefreshToken string `json:"refreshToken"`
 	}
@@ -83,9 +95,22 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) error {
 	if body.RefreshToken == "" {
 		return httpx.Errorf(httpx.CodeInvalidArgument, "refreshToken is required")
 	}
-	proof := r.Header.Get("DPoP")
-	thumbprint, err := verifyProof(r.Context(), s.db, s.now().UTC(), s.IatSkew, proof, r.Method, RequestURL(r, s.TrustProxy), "")
+	hash, err := validateTokenFormat(body.RefreshToken, RefreshPrefix)
 	if err != nil {
+		return err
+	}
+	// Verify the proof without admitting its jti (no replay-store write yet).
+	thumbprint, jti, err := verifyProofCore(now, s.IatSkew, nil, false, r.Header.Get("DPoP"), r.Method,
+		RequestURL(r, s.TrustProxy), "")
+	if err != nil {
+		return err
+	}
+	// Authenticate the refresh token and its key binding (read-only).
+	if err := s.checkRefreshToken(r.Context(), hash, thumbprint); err != nil {
+		return err
+	}
+	// Only now is the jti admitted to the replay store (bounded, fail-closed).
+	if err := admitJTI(r.Context(), s.db, now, jti, jtiStoreCap); err != nil {
 		return err
 	}
 	access, refresh, err := s.RotateRefresh(r.Context(), thumbprint, body.RefreshToken)

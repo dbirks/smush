@@ -101,6 +101,15 @@ Actors and auth (resolved by `api` middleware, exposed via `httpx.ActorFrom(ctx)
 - `device`: `Authorization: DPoP <access token>` + `DPoP: <proof JWS>` header.
 - `preview`: none on the admin origin; the preview origin talks only via postMessage to the console.
 
+DPoP htu normalisation (RFC 9449 §4.1; RFC 3986 §6.2, implemented once in
+`devices.NormalizeHTU` and applied to both the proof `htu` and the request URL before
+comparing): the value must be an absolute `http(s)` URL with a host, otherwise it is
+rejected; scheme and host are lowercased; the default port is dropped (80 for http,
+443 for https) while any other port is significant; in the path only percent-escapes
+of unreserved characters (RFC 3986 §2.3: `ALPHA / DIGIT / "-" / "." / "_" / "~"`) are
+decoded (e.g. `%7E` == `~`), every other byte stays escaped and significant, and the
+trailing slash is preserved; query and fragment are stripped.
+
 Admin scopes: `admin` (all), `dev`, `deploy`, `logs.read`, `backend.admin`, `vault`, `devices`.
 
 Route ownership (package → routes) is listed in `api/openapi.yaml` with `x-smush-package`.

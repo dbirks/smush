@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -417,6 +418,102 @@ func TestRefreshRotation(t *testing.T) {
 			t.Fatalf("code=%s, want UNAUTHENTICATED", code)
 		}
 	})
+}
+
+// TestRefreshBogusTokensWriteNoReplayRows (M3-001): N valid self-signed proofs
+// with fresh jtis but bogus (well-formed, unknown) refresh tokens are rejected
+// with 401 and write ZERO rows to the replay store.
+func TestRefreshBogusTokensWriteNoReplayRows(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, clk.Now)
+	key := testKey(t)
+	seedDevice(t, svc, key) // a device exists; the tokens below are bogus
+
+	srv := newTestServer(t, svc, testAdminActor(t))
+	refreshURL := srv.URL + "/api/v1/auth/refresh"
+
+	var seed [32]byte
+	const n = 10
+	for i := 0; i < n; i++ {
+		seed[0] = byte(i) // distinct well-formed-but-unknown token each round
+		bogus := RefreshPrefix + base64.RawURLEncoding.EncodeToString(seed[:])
+		c := proofClaims{JTI: fmt.Sprintf("bogus-%d", i), HTM: "POST", HTU: refreshURL, Iat: clk.Now().Unix()}
+		status, _, code := doJSON(t, "POST", refreshURL, map[string]string{"refreshToken": bogus},
+			map[string]string{"DPoP": buildProof(t, key, c)})
+		if status != 401 || code != httpx.CodeUnauthenticated {
+			t.Fatalf("attempt %d: status=%d code=%s, want 401 UNAUTHENTICATED", i, status, code)
+		}
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM dpop_jti`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("%d bogus refreshes wrote %d replay rows, want 0", n, rows)
+	}
+}
+
+// TestRefreshWrongKeyWritesNothing (M3-001): a valid refresh token presented
+// with a proof signed by a different key is rejected before the jti is
+// admitted, so nothing is written to the replay store.
+func TestRefreshWrongKeyWritesNothing(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, clk.Now)
+	key := testKey(t)
+	other := testKey(t)
+	_, _, refresh := seedDevice(t, svc, key) // token bound to key
+
+	srv := newTestServer(t, svc, testAdminActor(t))
+	refreshURL := srv.URL + "/api/v1/auth/refresh"
+	c := proofClaims{JTI: "wrongkey-1", HTM: "POST", HTU: refreshURL, Iat: clk.Now().Unix()}
+	status, _, code := doJSON(t, "POST", refreshURL, map[string]string{"refreshToken": refresh},
+		map[string]string{"DPoP": buildProof(t, other, c)})
+	if status != 401 || code != httpx.CodeUnauthenticated {
+		t.Fatalf("status=%d code=%s, want 401 UNAUTHENTICATED", status, code)
+	}
+	var rows int
+	if err := db.QueryRow(`SELECT count(*) FROM dpop_jti`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("wrong-key refresh wrote %d replay rows, want 0", rows)
+	}
+}
+
+// TestRefreshReplayStillProtected (M3-001): a valid refresh still admits its
+// proof jti to the replay store, so replaying the same proof (against the
+// freshly rotated token) is DENIED.
+func TestRefreshReplayStillProtected(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, clk.Now)
+	key := testKey(t)
+	_, _, refresh := seedDevice(t, svc, key)
+
+	srv := newTestServer(t, svc, testAdminActor(t))
+	refreshURL := srv.URL + "/api/v1/auth/refresh"
+	proof := buildProof(t, key, proofClaims{JTI: "replay-route", HTM: "POST", HTU: refreshURL, Iat: clk.Now().Unix()})
+
+	status, raw, code := doJSON(t, "POST", refreshURL, map[string]string{"refreshToken": refresh},
+		map[string]string{"DPoP": proof})
+	if status != 200 || code != "" {
+		t.Fatalf("valid refresh: status=%d code=%s body=%s", status, code, raw)
+	}
+	var res struct {
+		RefreshToken string `json:"refreshToken"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	// The same proof is replayed against the freshly rotated token: the jti is
+	// already in the replay store, so the second use is DENIED.
+	status, _, code = doJSON(t, "POST", refreshURL, map[string]string{"refreshToken": res.RefreshToken},
+		map[string]string{"DPoP": proof})
+	if status != 403 || code != httpx.CodeDenied {
+		t.Fatalf("replay: status=%d code=%s, want 403 DENIED", status, code)
+	}
 }
 
 func TestDeviceRoutes(t *testing.T) {
