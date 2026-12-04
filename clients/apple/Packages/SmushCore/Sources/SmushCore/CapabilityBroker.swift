@@ -153,6 +153,7 @@ public actor CapabilityBroker {
         guard isSafeAppId(appId) else {
             throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
         }
+        try rejectSymbolicStoragePath(appId: appId)
         liveGrants.removeValue(forKey: appId)
         if let db = databases.removeValue(forKey: appId) {
             db.close()
@@ -600,10 +601,35 @@ public actor CapabilityBroker {
         if let existing = databases[appId] {
             return existing
         }
+        try rejectSymbolicStoragePath(appId: appId)
         let dbURL = appDirectory(for: appId).appendingPathComponent("storage.sqlite", isDirectory: false)
         let db = try AppStorageDB(dbURL: dbURL, maxStorageBytes: maxStorageBytes)
         databases[appId] = db
         return db
+    }
+
+    /// AC-07: an app's storage path is derived from its appId, so opening or wiping app data
+    /// must refuse whenever any component of that path (the apps root, the app directory, or the
+    /// SQLite file itself) has been replaced by a symbolic link. Without this, a link planted
+    /// inside app A's directory silently redirects A's rows into app B's database.
+    private func rejectSymbolicStoragePath(appId: String) throws {
+        let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
+        let appDir = appDirectory(for: appId)
+        let candidates = [
+            appsRoot.path,
+            appDir.path,
+            appDir.appendingPathComponent("storage.sqlite", isDirectory: false).path
+        ]
+        for path in candidates {
+            if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: path),
+               !destination.isEmpty {
+                throw SmushError(
+                    code: .DENIED,
+                    message: "App storage path is a symbolic link",
+                    retryable: false
+                )
+            }
+        }
     }
 
     private func appDirectory(for appId: String) -> URL {
@@ -659,6 +685,10 @@ public actor CapabilityBroker {
 
     private func isSafeAppId(_ appId: String) -> Bool {
         guard !appId.isEmpty, appId.count <= 128, !appId.contains("..") else { return false }
+        // "." resolves to the shared apps root, which would place one app's database among every
+        // other app's namespace (and let wipeStorage remove all apps). Leading/trailing dots are
+        // not produced by reverse-DNS app ids, so rejecting them costs nothing.
+        guard !appId.hasPrefix("."), !appId.hasSuffix(".") else { return false }
         guard let range = appId.range(of: "^[a-zA-Z0-9._-]+$", options: .regularExpression) else { return false }
         return range == appId.startIndex..<appId.endIndex
     }

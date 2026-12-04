@@ -1357,7 +1357,9 @@ public actor ReleaseCache {
     }
 
     private func validatedAppDirectory(_ appId: String) throws -> URL {
+        // A leading or trailing dot ("." in particular) would resolve to the shared apps root.
         guard !appId.isEmpty, appId.count <= 128, !appId.contains(".."),
+              !appId.hasPrefix("."), !appId.hasSuffix("."),
               let range = appId.range(of: "^[a-zA-Z0-9._-]+$", options: .regularExpression),
               range == appId.startIndex..<appId.endIndex else {
             throw ReleaseCacheError.invalidAppId(appId)
