@@ -4,7 +4,7 @@ export default tseslint.config(
   {
     ignores: [
       '**/dist/**', '**/node_modules/**', '**/generated/**', 'clients/**', 'engines/**',
-      '**/*.d.ts', 'internal/**', 'web/test-results/**', 'web/playwright-report/**', '.work-*/**', 'protocol/fixtures/bundles/**',
+      '**/*.d.ts', 'internal/**', 'web/test-results/**', 'web/playwright-report/**', '.work-*/**', 'protocol/fixtures/bundles/**', 'fixtures/parity/**/bundle.js',
     ],
   },
   ...tseslint.configs.recommended,
