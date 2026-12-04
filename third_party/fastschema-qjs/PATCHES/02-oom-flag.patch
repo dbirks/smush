@@ -1,14 +1,33 @@
-# Reset the OOM flag on engine entry, consume it before formatting errors, and handle null throws.
 --- a/context.go
 +++ b/context.go
-@@ -279,10 +279,20 @@
+@@ -12,9 +12,10 @@
+ type Context struct {
+ 	context.Context
+ 
+-	handle  *Handle
+-	runtime *Runtime
+-	global  *Value
++	handle      *Handle
++	runtime     *Runtime
++	global      *Value
++	outOfMemory bool
+ }
+ 
+ func (c *Context) Call(name string, args ...uint64) *Value {
+@@ -279,10 +280,26 @@
  	return c.Call("JS_HasException", c.Raw()).Bool()
  }
  
-+// TakeOutOfMemory consumes the engine's allocation failure flag without
-+// formatting the exception, which itself may allocate and fail.
++// TakeOutOfMemory latches the engine allocation failure for the context lifetime
++// without formatting the exception, which itself may allocate and fail.
 +func (c *Context) TakeOutOfMemory() bool {
-+	return c.Call("Smush_TakeOutOfMemory", c.Raw()).Raw() != 0
++	if c.outOfMemory {
++		return true
++	}
++	if c.Call("Smush_TakeOutOfMemory", c.Raw()).Raw() != 0 {
++		c.outOfMemory = true
++	}
++	return c.outOfMemory
 +}
 +
  // Exception returns and clears the current pending exception.
@@ -22,14 +41,6 @@
  
  	return val.Exception()
  }
-@@ -377,6 +387,7 @@
- 		argc,
- 		argvPtr,
- 	}
-+	c.TakeOutOfMemory() // Reset before entering the engine.
- 	result := c.Call("QJS_Call", jsCallArgs...)
- 
- 	return normalizeJsValue(c, result)
 --- a/eval.go
 +++ b/eval.go
 @@ -1,5 +1,10 @@
@@ -43,31 +54,7 @@
  func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
  	if file == "" {
  		return nil, ErrInvalidFileName
-@@ -13,6 +18,7 @@
- 
- 	defer option.Free()
- 
-+	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
- 	result := c.Call("QJS_Load", c.Raw(), evalOptions)
- 
- 	return normalizeJsValue(c, result)
-@@ -28,6 +34,7 @@
- 	evalOptions := option.Handle()
- 	defer option.Free()
- 
-+	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
- 	result := c.Call("QJS_Eval", c.Raw(), evalOptions)
- 
- 	return normalizeJsValue(c, result)
-@@ -39,6 +46,7 @@
- 	evalOptions := option.Handle()
- 	defer option.Free()
- 
-+	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
- 	result := c.Call("QJS_Compile2", c.Raw(), evalOptions)
- 	if result, err = normalizeJsValue(c, result); err != nil {
- 		return nil, err
-@@ -56,16 +64,24 @@
+@@ -56,16 +61,24 @@
  }
  
  func normalizeJsValue(c *Context, value *Value) (*Value, error) {
@@ -96,15 +83,7 @@
  
 --- a/value.go
 +++ b/value.go
-@@ -351,6 +351,7 @@
- 	defer v.context.FreeHandle(argvPtr)
- 
- 	jsCallArgs := []uint64{v.Ctx(), fn.Raw(), v.Raw(), argc, argvPtr}
-+	v.context.TakeOutOfMemory() // Reset before entering the engine.
- 	result := v.Call("QJS_Call", jsCallArgs...)
- 
- 	return normalizeJsValue(v.context, result)
-@@ -391,6 +392,9 @@
+@@ -391,6 +391,9 @@
  
  func (v *Value) Exception() error {
  	cause := v.String()
@@ -114,11 +93,13 @@
  
  	stack := v.GetPropertyStr("stack")
  	defer stack.Free()
-@@ -519,6 +523,7 @@
+@@ -519,7 +522,8 @@
  		return nil, newInvalidJsInputErr("Promise", v)
  	}
  
-+	v.context.TakeOutOfMemory() // Reset before entering the engine.
- 	result := v.Call("js_std_await", v.Ctx(), v.Raw())
+-	result := v.Call("js_std_await", v.Ctx(), v.Raw())
++	// js_std_await consumes its argument; preserve the caller-owned value.
++	result := v.Call("js_std_await", v.Ctx(), v.Clone().Raw())
  
  	return normalizeJsValue(v.context, result)
+ }

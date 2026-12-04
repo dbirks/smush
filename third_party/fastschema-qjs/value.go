@@ -351,7 +351,6 @@ func (v *Value) InvokeJS(fname string, args ...*Value) (*Value, error) {
 	defer v.context.FreeHandle(argvPtr)
 
 	jsCallArgs := []uint64{v.Ctx(), fn.Raw(), v.Raw(), argc, argvPtr}
-	v.context.TakeOutOfMemory() // Reset before entering the engine.
 	result := v.Call("QJS_Call", jsCallArgs...)
 
 	return normalizeJsValue(v.context, result)
@@ -523,8 +522,8 @@ func (v *Value) Await() (*Value, error) {
 		return nil, newInvalidJsInputErr("Promise", v)
 	}
 
-	v.context.TakeOutOfMemory() // Reset before entering the engine.
-	result := v.Call("js_std_await", v.Ctx(), v.Raw())
+	// js_std_await consumes its argument; preserve the caller-owned value.
+	result := v.Call("js_std_await", v.Ctx(), v.Clone().Raw())
 
 	return normalizeJsValue(v.context, result)
 }

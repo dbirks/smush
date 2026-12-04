@@ -18,7 +18,6 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 
 	defer option.Free()
 
-	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
 	result := c.Call("QJS_Load", c.Raw(), evalOptions)
 
 	return normalizeJsValue(c, result)
@@ -34,7 +33,6 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
 	result := c.Call("QJS_Eval", c.Raw(), evalOptions)
 
 	return normalizeJsValue(c, result)
@@ -46,7 +44,6 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err er
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	c.TakeOutOfMemory() // Reset the previous operation before entering the engine.
 	result := c.Call("QJS_Compile2", c.Raw(), evalOptions)
 	if result, err = normalizeJsValue(c, result); err != nil {
 		return nil, err

@@ -51,13 +51,22 @@ func hasPrefixX(k string) bool {
 // extractResponse validates the settled handle() result against the BE-02
 // response contract: {status 100-599, headers (filtered), body JSON <=
 // MaxResponseBytes}.
-func extractResponse(g *guest, v *qjs.Value, maxBodyBytes int) (*backend.Response, error) {
+func extractResponse(g *guest, v *qjs.Value, maxBodyBytes int) (response *backend.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = g.panicErr("response", r)
+			response = nil
+		}
+	}()
 	if v == nil || !v.IsObject() {
 		return nil, httpx.Errorf(httpx.CodeInternal, "handler must return an object {status, headers, body}")
 	}
 
 	statusV := v.GetPropertyStr("status")
 	defer g.freeSafe(statusV)
+	if g.takeOOMSafe() {
+		return nil, qjs.ErrOutOfMemory
+	}
 	if statusV == nil || !statusV.IsNumber() || statusV.IsNaN() || statusV.IsInfinity() {
 		return nil, httpx.Errorf(httpx.CodeInternal, "handler response is missing numeric status")
 	}
@@ -70,14 +79,28 @@ func extractResponse(g *guest, v *qjs.Value, maxBodyBytes int) (*backend.Respons
 	var headers map[string]string
 	hv := v.GetPropertyStr("headers")
 	defer g.freeSafe(hv)
+	if g.takeOOMSafe() {
+		return nil, qjs.ErrOutOfMemory
+	}
 	if hv != nil && hv.IsObject() {
 		names, err := hv.GetOwnPropertyNames()
+		if g.takeOOMSafe() {
+			return nil, qjs.ErrOutOfMemory
+		}
 		if err == nil {
 			seen := make(map[string]string, len(names))
 			for _, n := range names {
 				pv := hv.GetPropertyStr(n)
+				if g.takeOOMSafe() {
+					g.freeSafe(pv)
+					return nil, qjs.ErrOutOfMemory
+				}
 				if pv != nil && pv.IsString() {
 					seen[n] = pv.String()
+					if g.takeOOMSafe() {
+						g.freeSafe(pv)
+						return nil, qjs.ErrOutOfMemory
+					}
 				}
 				g.freeSafe(pv)
 			}
@@ -88,6 +111,9 @@ func extractResponse(g *guest, v *qjs.Value, maxBodyBytes int) (*backend.Respons
 	body := json.RawMessage("null")
 	bv := v.GetPropertyStr("body")
 	defer g.freeSafe(bv)
+	if g.takeOOMSafe() {
+		return nil, qjs.ErrOutOfMemory
+	}
 	if bv != nil && !bv.IsUndefined() {
 		s, err := g.stringifyJSON(bv)
 		if err != nil {

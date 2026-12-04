@@ -38,7 +38,7 @@ func TestOOMCannotBeCaughtByGuest(t *testing.T) {
 	}
 }
 
-func TestOOMFlagResetOnNextEval(t *testing.T) {
+func TestOOMFlagStaysStickyOnNextEval(t *testing.T) {
 	g, err := newGuestUnreported(context.Background(), guestConfig{denyDir: t.TempDir(), memoryBytes: 8 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestOOMFlagResetOnNextEval(t *testing.T) {
 	}
 	v, err = g.eval("throw-null-after-oom", `throw null`)
 	g.freeSafe(v)
-	if err == nil || strings.Contains(err.Error(), "out of memory") {
+	if err == nil || !strings.Contains(err.Error(), "out of memory") {
 		t.Fatalf("throw null after OOM: %v", err)
 	}
 }

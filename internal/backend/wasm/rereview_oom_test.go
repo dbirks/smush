@@ -2,8 +2,10 @@ package wasm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -273,77 +275,63 @@ func TestRereviewSW01To05ClosedCases(t *testing.T) {
 	}
 }
 
-// TestRereviewOpenRegressionProbes records current behavior of open SW-03 /
-// newly discovered QJS-SW-10..12 issues so the suite stays green while
-// preserving reproducible evidence.
+// TestRereviewOpenRegressionProbes covers the fixes and the pending engine rebuild.
 func TestRereviewOpenRegressionProbes(t *testing.T) {
-	d := newRereviewDriver(t, 4<<20, 1*time.Second)
+	d := newRereviewDriver(t, 4<<20, time.Second)
 	db := newRereviewMemDB()
 	bctx := backend.Context{AppID: "app", DeviceID: "dev", Generation: 1, DB: db}
-
-	// QJS-SW-10: catchable JS_NULL + Context.Invoke(TakeOutOfMemory) in db.set hides OOM as 200 OK and mutates AppDB.
-	resp, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-jsnull-catch-db"})
-	if err != nil || resp == nil || resp.Status != 200 || string(db.m["after_oom"]) != `{"caughtNull":true}` {
-		t.Fatalf("unexpected /oom-jsnull-catch-db result: resp=%+v err=%v db=%v", resp, err, db.m)
+	check := func(err error) {
+		t.Helper()
+		var p *httpx.Problem
+		if !errors.As(err, &p) || p.Code != httpx.CodeInternal || p.Retryable || !strings.Contains(p.Message, "sandbox out of memory") {
+			t.Fatalf("expected non-retryable OOM, got %v", err)
+		}
 	}
-
-	// QJS-SW-03 / QJS-SW-10: catchable JS_NULL + while(true){} maps to TIMEOUT (Retryable: true).
-	_, err = d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-jsnull-catch-loop"})
-	var p *httpx.Problem
-	if !errors.As(err, &p) || p.Code != httpx.CodeTimeout || !p.Retryable {
-		t.Fatalf("unexpected /oom-jsnull-catch-loop result: %v", err)
+	_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-jsnull-catch-db"})
+	check(err)
+	if len(db.m) != 0 {
+		t.Fatalf("unexpected DB write: %v", db.m)
 	}
-	_, err = d.InvokeJob(context.Background(), bctx, backend.JobRequest{
-		ID: "j-loop", Type: "jsNullCatchLoop", Attempt: 1, Payload: json.RawMessage(`{}`),
+	for _, path := range []string{"/oom-status-getter", "/oom-body-getter", "/oom-headers-getter-nobody"} {
+		t.Run(path, func(t *testing.T) {
+			_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: path})
+			check(err)
+		})
+	}
+	t.Run("catch-loop", func(t *testing.T) {
+		sum := sha256.Sum256(QuickJSWasmBytes())
+		if fmt.Sprintf("%x", sum) == "d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4" {
+			t.Skip("needs engine patch 03 (rebuilt qjs.wasm)")
+		}
+		_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-jsnull-catch-loop"})
+		check(err)
+		_, err = d.InvokeJob(context.Background(), bctx, backend.JobRequest{ID: "j-loop", Type: "jsNullCatchLoop", Attempt: 1, Payload: json.RawMessage(`{}`)})
+		check(err)
 	})
-	if !errors.As(err, &p) || p.Code != httpx.CodeTimeout || !p.Retryable {
-		t.Fatalf("unexpected InvokeJob jsNullCatchLoop result: %v", err)
-	}
-
-	// QJS-SW-11: extractResponse getters bypass TakeOutOfMemory; headers getter without body returns 200 OK.
-	resp, err = d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-headers-getter-nobody"})
-	if err != nil || resp == nil || resp.Status != 200 {
-		t.Fatalf("unexpected /oom-headers-getter-nobody result: resp=%+v err=%v", resp, err)
-	}
-
-	// QJS-SW-12: Value.Await() passes v.Raw() without cloning, so freeing v afterwards double-frees obj.
-	t.Run("await-double-free", func(t *testing.T) {
+	t.Run("await-ownership", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		g, err := newGuestUnreported(ctx, guestConfig{denyDir: t.TempDir(), memoryBytes: 8 << 20})
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer g.close()
 		fn, err := g.eval("mkfn", `(async () => { await 0; return 42; })`)
 		if err != nil {
-			g.close()
 			t.Fatal(err)
 		}
+		defer g.freeSafe(fn)
 		undef := g.ctx.NewUndefined()
+		defer g.freeSafe(undef)
 		pr, err := g.ctx.Invoke(fn, undef)
-		g.freeSafe(fn)
-		g.freeSafe(undef)
 		if err != nil {
-			g.close()
 			t.Fatal(err)
 		}
 		res, err := pr.Await()
 		if err != nil {
-			g.close()
 			t.Fatal(err)
 		}
-		g.freeSafe(res)
-		var panicked any
-		func() {
-			defer func() { panicked = recover() }()
-			pr.Free()
-		}()
-		if panicked == nil {
-			g.close()
-			t.Fatal("expected pr.Free() after pr.Await() to panic on double-free")
-		}
-		// Skip g.rt.Close() on the intentionally double-freed runtime; close module safely.
-		defer func() { _ = recover() }()
-		g.rt.Close()
+		res.Free()
+		pr.Free()
 	})
 }

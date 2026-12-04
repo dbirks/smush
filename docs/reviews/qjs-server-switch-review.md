@@ -136,3 +136,11 @@ Re-reviewed against `HEAD` (`a4f9e6e`, commits `7735525`, `25a4527`, `a4f9e6e`) 
 - `go vet ./internal/backend/wasm/`: **PASS**
 - `flock ~/.cache/pi-orch/smush/go.lock go test -race -count=1 ./internal/backend/wasm/`: **PASS**
 - `make test-engine`: **PASS** — `SUMMARY: 17 cases, 0 failed checks`
+
+
+## Fixes (fix-qjs-sw10)
+
+- Patch 03 makes an active engine OOM bypass bytecode catch/finally unwinding, async rejection, and promise reactions; it adds no exports. The embedded module has not been rebuilt.
+- The Go binding latches a consumed OOM for the context lifetime, and host callbacks reject after OOM before side effects. Response getters and string conversions propagate OOM; `Await` supplies the owned reference consumed by QuickJS.
+- Regression tests cover blocked database writes, response getters and promise ownership. Catch-and-loop tests remain skipped for the embedded module with SHA-256 `d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4`; they must pass once the engine is rebuilt with patch 03. While that old binary is in use, a catch-and-loop can still be classified as a retryable timeout because the closed module cannot expose its flag.
+- Validation: backend race suite, backend and third-party vet, gofmt, engine shim tests, patch application and C syntax check passed locally. The shim tests exercise the native shim, not the rebuilt server WASM.

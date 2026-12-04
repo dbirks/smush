@@ -12,9 +12,10 @@ import (
 type Context struct {
 	context.Context
 
-	handle  *Handle
-	runtime *Runtime
-	global  *Value
+	handle      *Handle
+	runtime     *Runtime
+	global      *Value
+	outOfMemory bool
 }
 
 func (c *Context) Call(name string, args ...uint64) *Value {
@@ -279,10 +280,16 @@ func (c *Context) HasException() bool {
 	return c.Call("JS_HasException", c.Raw()).Bool()
 }
 
-// TakeOutOfMemory consumes the engine's allocation failure flag without
-// formatting the exception, which itself may allocate and fail.
+// TakeOutOfMemory latches the engine allocation failure for the context lifetime
+// without formatting the exception, which itself may allocate and fail.
 func (c *Context) TakeOutOfMemory() bool {
-	return c.Call("Smush_TakeOutOfMemory", c.Raw()).Raw() != 0
+	if c.outOfMemory {
+		return true
+	}
+	if c.Call("Smush_TakeOutOfMemory", c.Raw()).Raw() != 0 {
+		c.outOfMemory = true
+	}
+	return c.outOfMemory
 }
 
 // Exception returns and clears the current pending exception.
@@ -387,7 +394,6 @@ func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (*Value, error)
 		argc,
 		argvPtr,
 	}
-	c.TakeOutOfMemory() // Reset before entering the engine.
 	result := c.Call("QJS_Call", jsCallArgs...)
 
 	return normalizeJsValue(c, result)

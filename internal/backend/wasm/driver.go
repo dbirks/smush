@@ -349,6 +349,16 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	defer g.close()
+	defer func() {
+		if r := recover(); r != nil {
+			resp = nil
+			err = g.panicErr("invoke", r)
+		}
+		if g.takeOOMSafe() {
+			resp = nil
+			err = classifyGuestError("invoke", qjs.ErrOutOfMemory, d.limits.MemoryBytes)
+		}
+	}()
 
 	if err := g.lockdown(); err != nil {
 		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
@@ -379,6 +389,9 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 	defer g.freeSafe(result)
 
 	resp, err = extractResponse(g, result, d.limits.MaxResponseBytes)
+	if errors.Is(err, qjs.ErrOutOfMemory) {
+		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
+	}
 	d.guestLog(ring, g)
 	return resp, err
 }
@@ -422,6 +435,16 @@ func (d *Driver) InvokeJob(ctx context.Context, bctx backend.Context, job backen
 		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	defer g.close()
+	defer func() {
+		if r := recover(); r != nil {
+			resp = nil
+			err = g.panicErr("invoke", r)
+		}
+		if g.takeOOMSafe() {
+			resp = nil
+			err = classifyGuestError("invoke", qjs.ErrOutOfMemory, d.limits.MemoryBytes)
+		}
+	}()
 
 	if err := g.lockdown(); err != nil {
 		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))

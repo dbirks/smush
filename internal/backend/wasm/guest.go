@@ -233,7 +233,13 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 
 	attach := func(target *qjs.Value, name string, async func(this *qjs.This)) {
 		tmp := "__smush_host_" + name
-		c.SetAsyncFunc(tmp, async)
+		c.SetAsyncFunc(tmp, func(this *qjs.This) {
+			if g.takeOOMSafe() {
+				rejectErr(c, this, qjs.ErrOutOfMemory)
+				return
+			}
+			async(this)
+		})
 		val := global.GetPropertyStr(tmp)
 		target.SetPropertyStr(name, val)
 		global.DeleteProperty(tmp)
@@ -261,6 +267,10 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 				rejectErr(c, this, fmt.Errorf("smush.db.set: value must be JSON-serializable"))
 				return
 			}
+			if g.takeOOMSafe() {
+				rejectErr(c, this, qjs.ErrOutOfMemory)
+				return
+			}
 			if err := dbh.Set(dbCtx, key, raw); err != nil {
 				rejectErr(c, this, err)
 				return
@@ -269,6 +279,10 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 		})
 		attach(db, "delete", func(this *qjs.This) {
 			key := strArg(c, this.Args(), 0)
+			if g.takeOOMSafe() {
+				rejectErr(c, this, qjs.ErrOutOfMemory)
+				return
+			}
 			if err := dbh.Delete(dbCtx, key); err != nil {
 				rejectErr(c, this, err)
 				return
@@ -299,8 +313,14 @@ func (g *guest) installHost(bctx backend.Context, onLog func(level, msg string))
 
 	logTmp := "__smush_host_log"
 	c.SetFunc(logTmp, func(this *qjs.This) (*qjs.Value, error) {
+		if g.takeOOMSafe() {
+			return nil, qjs.ErrOutOfMemory
+		}
 		level := strArg(c, this.Args(), 0)
 		msg := strArg(c, this.Args(), 1)
+		if g.takeOOMSafe() {
+			return nil, qjs.ErrOutOfMemory
+		}
 		if onLog != nil {
 			onLog(level, msg)
 		}
