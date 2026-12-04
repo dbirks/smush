@@ -320,6 +320,8 @@ public final class SmushHostController: ObservableObject {
         case .inactive, .background:
             activeInstance?.sendLifecycle(.suspend)
             if phase == .background {
+                // AC-23: a debug session ends when the app leaves the foreground (not on a transient .inactive).
+                debugSessionClient.closeForBackground()
                 Task { await outboxSuspendFlusher.handleBackground() }
             }
         @unknown default:
@@ -374,7 +376,12 @@ public final class SmushHostController: ObservableObject {
         let key = DebugSessionClient.serverKey(for: session)
         remoteDebuggingStore.setEnabled(enabled, forServerKey: key)
         remoteDebuggingEnabled = enabled
-        debugSessionClient.setEnabled(enabled && !isSafeMode)
+        // The user toggle is an explicit start (AC-23): it may reopen a session closed for background.
+        if enabled && !isSafeMode {
+            debugSessionClient.startSession(explicit: true)
+        } else {
+            debugSessionClient.setEnabled(false)
+        }
     }
 
     public func restoreRemoteDebuggingPreference() async {
@@ -393,7 +400,12 @@ public final class SmushHostController: ObservableObject {
         let key = DebugSessionClient.serverKey(for: session)
         let saved = remoteDebuggingStore.isEnabled(forServerKey: key)
         remoteDebuggingEnabled = saved
-        debugSessionClient.setEnabled(saved && !isSafeMode)
+        // A restored preference never silently reopens a session that was closed for background (AC-23).
+        if saved && !isSafeMode {
+            await debugSessionClient.resumeAfterForeground()
+        } else {
+            debugSessionClient.setEnabled(false)
+        }
     }
 
     public func refreshCachedApps() async {
@@ -929,32 +941,38 @@ public final class SmushHostController: ObservableObject {
             return OutboxFlushReport()
         }
 
+        let cache = self.releaseCache
+        let api = self.apiClient
+        let store = self.serverStore
+        let coordinator = self.tokenCoordinator
+        let key = deviceKey
+
         let report = try? await box.flush(
             pairing: pairing,
-            generation: { [releaseCache] appId in
-                (try? await releaseCache.state(for: appId))?.currentGeneration
+            generation: { appId in
+                (try? await cache.state(for: appId))?.currentGeneration
             },
-            allowed: { [releaseCache] appId, operation in
-                let grants = (try? await releaseCache.policyGrants(
+            allowed: { appId, operation in
+                let grants = (try? await cache.policyGrants(
                     for: appId, deviceId: deviceId, now: Date()
                 )) ?? []
                 return Outbox.isOperationAllowed(operation: operation, grants: grants)
             },
-            send: { [apiClient, serverStore, tokenCoordinator, releaseCache, deviceKey] item in
+            send: { item in
                 let resolvedAppUuid = item.appUuid
-                    ?? (try? await releaseCache.state(for: item.appId))?.appUuid
-                try await tokenCoordinator.executeWithRefresh(
-                    apiClient: apiClient,
-                    serverStore: serverStore,
-                    key: deviceKey
+                    ?? (try? await cache.state(for: item.appId))?.appUuid
+                try await coordinator.executeWithRefresh(
+                    apiClient: api,
+                    serverStore: store,
+                    key: key
                 ) { baseURL, accessToken in
                     try await OutboxReplayHTTP.send(
                         item: item,
                         appUuid: resolvedAppUuid,
                         baseURL: baseURL,
                         accessToken: accessToken,
-                        deviceKey: deviceKey,
-                        apiClient: apiClient
+                        deviceKey: key,
+                        apiClient: api
                     )
                 }
             }
