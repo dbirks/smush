@@ -62,6 +62,7 @@ Apple system libraries and frameworks (platform-provided, linked dynamically, ne
   - framework:Combine os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:CoreGraphics os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:CryptoKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:Darwin os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:Foundation os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:ImageIO os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:Security os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
