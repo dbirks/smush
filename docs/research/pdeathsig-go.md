@@ -4,7 +4,7 @@ Research only. No Go code was changed by this task; the verdict section gives ex
 Environment for the measurements: `go1.27.4-X:nodwarf5 linux/amd64`, `CGO_ENABLED=0`, Linux
 7.3.6-arch1-1 (Arch), 8 cores. CI runs the same supervisor built with plain `go build` on
 `ubuntu-24.04` (`.github/workflows/android.yml:19,43`) and on macOS runners
-(`.github/workflows/apple-simulator.yml`), i.e. both the Linux `Pdeathsig` path and the
+(`.github/workflows/apple-simulator.yml:30,233`), i.e. both the Linux `Pdeathsig` path and the
 macOS parent-watch path are exercised.
 
 ## TL;DR verdict
@@ -12,14 +12,16 @@ macOS parent-watch path are exercised.
 **Change needed.** `PR_SET_PDEATHSIG` is armed against the *thread* that ran `fork`, and the
 Go runtime recycles that thread; when any later goroutine locks that thread and exits without
 unlocking, the runtime kills the thread and the kernel SIGKILLs the API child — mid-test, while
-the supervisor is alive. This is not hypothetical: reproduced below with the current code shape
-(child killed by SIGKILL in 5 of 6 rounds), and not reproduced with the locked-holder shape
-(0 of 6). Today nothing inside `scripts/testserver` or its Linux stdlib usage locks a thread and
-exits while locked, so the bug is latent — one dependency or refactor away from a confusing
-"child exited before ready"/502 flake. Fix: run `Start` **and** `Wait` in one long-lived goroutine
-that is locked to its OS thread (exact code below). Alternative if the team prefers the simpler
-code: delete `Pdeathsig` and rely on the RR18-001 child-side watcher, accepting ≤1 s detection
-and no kill of a wedged child.
+the supervisor is alive. This is not hypothetical: reproduced below with the current shape
+(`Start` from an unlocked goroutine; child SIGKILLed in 5 of 6 rounds of 3000 locking-then-exiting
+goroutines), and never with the locked-holder shape (0 of 6). The rate is scheduler-dependent — one
+run of a variant that also had the unlocked `Wait` goroutine did not reproduce — which is what makes
+it a CI flake rather than a deterministic failure. Today nothing inside `scripts/testserver` or its
+Linux stdlib usage locks a thread and exits while locked, so the bug is latent: one dependency or
+refactor away from a confusing "child exited before ready"/502. Fix: run `Start` **and** `Wait` in
+one long-lived goroutine that is locked to its OS thread (exact code below). Alternative if the team
+prefers the simpler code: delete `Pdeathsig` and rely on the RR18-001 child-side watcher, accepting
+≤1 s detection and no kill of a wedged child.
 
 ## What the code does today
 
@@ -63,8 +65,9 @@ and no kill of a wedged child.
   `childProcAttr` sets no `Credential` and the API child forks no grandchildren.
 
 Go's own implementation: `syscall/exec_linux.go` records the forking **process** PID
-(`rawSyscall(SYS_GETPID,…)`, line 281 of Go 1.27's tree), arms `PR_SET_PDEATHSIG` in the child
-(line 555) and then self-delivers the signal if `getppid() != recorded` (lines 558-568) — the
+(`rawSyscall(SYS_GETPID,…)`, lines 280-282 of Go 1.27's tree), arms `PR_SET_PDEATHSIG` in the child
+(line 555) and then self-delivers the signal if `getppid() != recorded` (lines 561-569, with the
+`SYS_KILL` at 566) — the
 "parent already dead" race from the man page. Note that `syscall` does **not** call
 `runtime.LockOSThread` around the fork: `runtime_BeforeFork`/`runtime_AfterFork`
 (`runtime/proc.go:5204-5233`) only block signals and poison the stack guard. `os/exec` docs for
@@ -123,9 +126,10 @@ Two distinct mechanisms, and the answer differs:
 
 1. **Ordinary (unlocked) threads are not retired.** An idle M is parked (`stopm` → `mPark`) and
    later **reused**, not destroyed; the only documented/implemented thread-kill path in a pure-Go
-   program is a locked goroutine exiting while locked (`exit2`, above). Go 1.27 has no cgo
-   `uncacheM`-style thread recycling left (`grep -n extraMCount runtime/*.go` → nothing), and the
-   shipped binaries are `CGO_ENABLED=0` (`Makefile:8`), so cgo callback threads are not in play
+   program is a locked goroutine exiting while locked (`exit2`, above). I found no
+   `uncacheM`/`extraMCount`-style cgo thread recycling in the Go 1.27.4 runtime
+   (`grep -n extraMCount $GOROOT/src/runtime/*.go` → nothing), and the shipped binaries are
+   `CGO_ENABLED=0` (`Makefile:8`), so cgo callback threads are not in play
    for the testserver binary. Consequence: the current code is *not* killed by the mere fact that
    the starting goroutine returns — my run of that shape confirms the thread survives (tid still
    present in `/proc/self/task`, child alive).
@@ -189,7 +193,9 @@ func reapSig(pid int) string {
 	return "still-running"
 }
 
-// shape A (repo today): Start from an unlocked goroutine, Wait from another unlocked goroutine.
+// shape A (repo today): Start from an unlocked goroutine. The final comparison omits the
+// separate unlocked Wait goroutine to keep the wait status observable; an earlier variant with
+// one did not reproduce in a single run (see Supporting observations).
 func shapeA(n int) string {
 	cmd := mk()
 	started := make(chan int, 1)
@@ -240,7 +246,7 @@ func main() {
 	ak, bk := 0, 0
 	for i := 1; i <= rounds; i++ {
 		a, b := shapeA(n), shapeB(n)
-		if a != "still-running" {
+		if a != "still-running" && a != "exited=0" {
 			ak++
 		}
 		if b == "signaled=9(SIGKILL=true)" {
@@ -374,7 +380,7 @@ Real limitations of the poll (all also true of any userspace watchdog):
    `scripts/testserver/warm.go:34`), `api.New`, `Bootstrap` and `Listen`; a supervisor that died in
    that window left a child whose recorded parent was already launchd, i.e. a permanent orphan
    holding the DB single-writer lock and the fixture dir. The RR18-001 work in the tree fixes this
-   properly (supplier passes its own PID via `SMUSH_TESTSERVER_PARENT_PID`, the child compares
+   properly (the supervisor passes its own PID via `SMUSH_TESTSERVER_PARENT_PID`, the child compares
    `os.Getppid()` against it **first thing** and exits if it no longer matches
    — `child.go:94-96`), which is exactly the right shape; a PID-1 supervisor would still defeat it,
    but the testserver is always launched by a harness, never as PID 1.
@@ -418,7 +424,7 @@ More robust alternatives if we ever want one mechanism for both platforms:
   2026-12-04 — <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>
 - Linux man-pages 6.19, `prctl(2)` index/caveats, fetched 2026-12-04
   — <https://man7.org/linux/man-pages/man2/prctl.2.html>
-- Go 1.27.4 local tree (`go env GOROOT`): `syscall/exec_linux.go:92-96,281,555-568`,
+- Go 1.27.4 local tree (`go env GOROOT`): `syscall/exec_linux.go:92-96,280-282,553-570`,
   `runtime/proc.go:4561-4580,5204-5233,5658-5671`, `os/exec/exec.go:635-638`,
   `syscall/exec_pdeathsig_test.go` (upstream regression tests for this field); `go doc
   syscall.SysProcAttr` matches the pkg.go.dev text.
