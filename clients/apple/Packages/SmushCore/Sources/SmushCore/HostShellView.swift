@@ -208,6 +208,10 @@ public final class SmushHostController: ObservableObject {
         if !options.fixtureApps.isEmpty {
             // TEST-ONLY launcher navigation path (AC-08): install the fixture releases and stop there, so the
             // native app list stays on screen as the launcher instead of auto-opening the first installed app.
+            isSafeMode = false
+            activeAppId = nil
+            activeInstance = nil
+            activeSheet = nil
             Task {
                 await self.seedFixtureAppsForTesting(names: options.fixtureApps, bundle: bundle)
             }
@@ -244,7 +248,8 @@ public final class SmushHostController: ObservableObject {
         switch phase {
         case .active:
             activeInstance?.sendLifecycle(.resume)
-            guard !isSafeMode, LaunchOptions.fromEnvironment().demoName == nil else { return }
+            let options = LaunchOptions.fromEnvironment()
+            guard !isSafeMode, options.demoName == nil, options.fixtureApps.isEmpty else { return }
             Task {
                 guard let session = try? await serverStore.load(), session.isPaired else { return }
                 if let lastSyncAt, Date().timeIntervalSince(lastSyncAt) < 5 {
@@ -419,11 +424,26 @@ public final class SmushHostController: ObservableObject {
     /// the same TEST ONLY trust key the counter demo uses before staging, and every step goes through the normal
     /// `ReleaseCache` stage/boot path; nothing here runs without the `-SmushFixtureApps` launch flag.
     public func seedFixtureAppsForTesting(names: [String], bundle: Bundle = .main) async {
+        // Start from a completely clean slate so cached apps, active-app state, or failure journals from
+        // earlier tests on a shared simulator cannot leak into this launch.
+        debugSessionClient.invalidateRefs()
+        for instance in instances.values {
+            instance.stop()
+        }
+        instances.removeAll()
+        activeAppId = nil
+        activeInstance = nil
+        activeSheet = nil
+        isSafeMode = false
+        try? await broker.wipeAllStorage()
+        try? await releaseCache.wipeAll()
+
         let trustedKeys: [String: Curve25519.Signing.PublicKey]
         do {
             trustedKeys = try ReleaseVerifier.pinnedKeyMap(pinned: [Self.demoTestOnlyTrustKey])
         } catch {
             syncStatus = "Fixture seeding failed: \(error.localizedDescription)"
+            await refreshCachedApps()
             return
         }
         let expectedTarget = profile == .watch ? "watchos" : "ios"
@@ -432,6 +452,7 @@ public final class SmushHostController: ObservableObject {
         for logical in names {
             guard let fixture = Self.fixtureResourceName(logical) else {
                 syncStatus = "Fixture seeding failed: rejected name '\(logical)'"
+                await refreshCachedApps()
                 return
             }
             guard
@@ -441,6 +462,7 @@ public final class SmushHostController: ObservableObject {
                     name: "fixture-\(fixture)", ext: "js", subdirectories: subdirectories, in: bundle)
             else {
                 syncStatus = "Fixture seeding failed: missing fixture '\(fixture)'"
+                await refreshCachedApps()
                 return
             }
             do {
@@ -450,7 +472,6 @@ public final class SmushHostController: ObservableObject {
                     trustedKeys: trustedKeys,
                     expectedTarget: expectedTarget
                 )
-                // Start from a clean slate so a previous run's failure journal cannot leak into this one.
                 try await releaseCache.wipeApp(appId: manifest.appId)
                 try await releaseCache.stageAndActivate(
                     signedRelease: signedRelease,
@@ -460,6 +481,7 @@ public final class SmushHostController: ObservableObject {
                 )
             } catch {
                 syncStatus = "Fixture seeding failed: \(error.localizedDescription)"
+                await refreshCachedApps()
                 return
             }
         }
@@ -1175,12 +1197,12 @@ private struct NativeAppsListView: View {
             if !controller.installedApps.isEmpty {
                 Section("Installed Apps") {
                     ForEach(controller.installedApps) { summary in
-                        Button {
-                            Task {
-                                await controller.launchCachedApp(appId: summary.appId)
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Button {
+                                Task {
+                                    await controller.launchCachedApp(appId: summary.appId)
+                                }
+                            } label: {
                                 HStack {
                                     Text(summary.displayName)
                                     if summary.isLauncher {
@@ -1194,15 +1216,18 @@ private struct NativeAppsListView: View {
                                             .foregroundStyle(.green)
                                     }
                                 }
-                                Text("\(summary.appId) · gen \(summary.currentGeneration.map(String.init) ?? "-")")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .accessibilityLabel(summary.displayName)
+                            .accessibilityIdentifier("launcher-app-\(summary.appId)")
+                            Text("\(summary.appId) · gen \(summary.currentGeneration.map(String.init) ?? "-")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            if let err = summary.lastFailure {
+                                Text("Fallback note: \(err)")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                if let err = summary.lastFailure {
-                                    Text("Fallback note: \(err)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .lineLimit(1)
-                                }
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
                             }
                         }
                     }

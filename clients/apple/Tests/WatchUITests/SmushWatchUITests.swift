@@ -114,11 +114,12 @@ final class SmushWatchUITests: XCTestCase {
         app.launchArguments = ["-SmushFixtureApps", "app-a,app-b"]
         app.launch()
 
-        let rowA = app.staticTexts["Test App A"].firstMatch
-        let rowB = app.staticTexts["Test App B"].firstMatch
+        XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].waitForExistence(timeout: 20),
+                      "Launcher surface should be on screen")
+        let rowA = app.buttons["Test App A"].firstMatch
+        let rowB = app.buttons["Test App B"].firstMatch
         XCTAssertTrue(rowA.waitForExistence(timeout: 20), "Launcher should list the first installed app")
-        XCTAssertTrue(rowB.waitForExistence(timeout: 10), "Launcher should list the second installed app")
-        XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].exists, "Launcher surface should be on screen")
+        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "Launcher should list the second installed app")
         attachScreenshot(named: "watch-launcher-two-apps")
 
         // Open app A and use its own UI.
@@ -161,10 +162,12 @@ final class SmushWatchUITests: XCTestCase {
         app.launchArguments = ["-SmushFixtureApps", "crash,app-b"]
         app.launch()
 
-        let crashRow = app.staticTexts["Crashing App"].firstMatch
+        XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].waitForExistence(timeout: 20),
+                      "Launcher surface should be on screen")
+        let crashRow = app.buttons["Crashing App"].firstMatch
+        let rowB = app.buttons["Test App B"].firstMatch
         XCTAssertTrue(crashRow.waitForExistence(timeout: 20), "Launcher must still list the app that crashes at boot")
-        XCTAssertTrue(app.staticTexts["Test App B"].firstMatch.waitForExistence(timeout: 10),
-                      "Launcher must still list the healthy app")
+        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "Launcher must still list the healthy app")
         XCTAssertTrue(scrollUntilVisible(crashRow, in: app), "Crashing app row should be reachable")
         crashRow.tap()
 
@@ -178,7 +181,6 @@ final class SmushWatchUITests: XCTestCase {
         attachScreenshot(named: "watch-launcher-crash-recovered")
 
         // The unrelated app still opens after another app's boot failed.
-        let rowB = app.staticTexts["Test App B"].firstMatch
         XCTAssertTrue(scrollUntilVisible(rowB, in: app), "App B row should be reachable after the crash")
         rowB.tap()
         XCTAssertTrue(app.buttons["increment"].waitForExistence(timeout: 20),
@@ -218,6 +220,12 @@ final class SmushWatchUITests: XCTestCase {
         }
         for _ in 0..<maxSwipes {
             app.swipeUp()
+            if element.exists && element.isHittable {
+                return true
+            }
+        }
+        for _ in 0..<(maxSwipes * 2) {
+            app.swipeDown()
             if element.exists && element.isHittable {
                 return true
             }

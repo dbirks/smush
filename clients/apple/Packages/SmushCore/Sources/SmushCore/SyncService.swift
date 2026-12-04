@@ -46,6 +46,9 @@ public actor SyncService {
     private let outbox: Outbox?
     private let outboxSender: OutboxReplaySender?
     private let nowProvider: @Sendable () -> Date
+    private var pendingAcksByAppId: [String: [DeviceAckRequest]] = [:]
+
+    static let maxAckDetailScalars = 512
 
     public init(
         apiClient: APIClient,
@@ -142,6 +145,13 @@ public actor SyncService {
             await broker.setReleaseCache(releaseCache)
             await broker.setGrants(grantedSet, for: app.appId)
             await broker.setPairing(outboxPairing)
+
+            // Retry any previously unsent terminal/healthy acks before short-circuiting on cached sequence state.
+            await flushPendingAcks(
+                forAppId: app.appId,
+                currentSequence: app.deployment.sequence,
+                deviceKey: deviceKey
+            )
 
             let existingState = try? await releaseCache.state(for: app.appId)
             if let existingState {
@@ -321,20 +331,29 @@ public actor SyncService {
                             appInstance.sendLifecycle(.suspend)
                         }
                     }
+                    var rollbackAcks: [DeviceAckRequest] = []
                     if let failedAck = try? ackMachine.transition(
                         to: .failed,
                         observedGeneration: app.deployment.desiredGeneration,
-                        detail: reason
+                        detail: Self.boundedAckDetail(reason)
                     ) {
-                        try? await sendAck(failedAck, deviceKey: deviceKey)
+                        rollbackAcks.append(failedAck)
                     }
                     if let rolledBackAck = try? ackMachine.transition(
                         to: .rolledBack,
                         observedGeneration: restored.manifest.generation,
-                        detail: "Rolled back locally to generation \(restored.manifest.generation): \(reason)"
+                        detail: Self.boundedAckDetail(
+                            "Rolled back locally to generation \(restored.manifest.generation): \(reason)"
+                        )
                     ) {
-                        try? await sendAck(rolledBackAck, deviceKey: deviceKey)
+                        rollbackAcks.append(rolledBackAck)
                     }
+                    await deliverOrQueueAcks(
+                        rollbackAcks,
+                        forAppId: app.appId,
+                        deviceKey: deviceKey,
+                        retryOnFailure: isPermanentFailure
+                    )
                     outcomes.append(SyncAppOutcome(
                         appId: app.appId,
                         appUuid: app.appUuid,
@@ -364,9 +383,14 @@ public actor SyncService {
                 if let failedAck = try? ackMachine.transition(
                     to: .failed,
                     observedGeneration: app.deployment.desiredGeneration,
-                    detail: reason
+                    detail: Self.boundedAckDetail(reason)
                 ) {
-                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                    await deliverOrQueueAcks(
+                        [failedAck],
+                        forAppId: app.appId,
+                        deviceKey: deviceKey,
+                        retryOnFailure: isPermanentFailure && !isAuthOrCancel
+                    )
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -391,9 +415,9 @@ public actor SyncService {
                 if let healthyAck = try? ackMachine.transition(
                     to: .healthy,
                     observedGeneration: cached.manifest.generation,
-                    detail: "Healthy on generation \(cached.manifest.generation)"
+                    detail: Self.boundedAckDetail("Healthy on generation \(cached.manifest.generation)")
                 ) {
-                    try? await sendAck(healthyAck, deviceKey: deviceKey)
+                    await deliverOrQueueAcks([healthyAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -403,20 +427,24 @@ public actor SyncService {
                 ))
 
             case .rolledBack(let failedGen, let reason, let fallback):
+                var rollbackAcks: [DeviceAckRequest] = []
                 if let failedAck = try? ackMachine.transition(
                     to: .failed,
                     observedGeneration: failedGen,
-                    detail: reason
+                    detail: Self.boundedAckDetail(reason)
                 ) {
-                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                    rollbackAcks.append(failedAck)
                 }
                 if let rolledBackAck = try? ackMachine.transition(
                     to: .rolledBack,
                     observedGeneration: fallback.manifest.generation,
-                    detail: "Rolled back locally to generation \(fallback.manifest.generation): \(reason)"
+                    detail: Self.boundedAckDetail(
+                        "Rolled back locally to generation \(fallback.manifest.generation): \(reason)"
+                    )
                 ) {
-                    try? await sendAck(rolledBackAck, deviceKey: deviceKey)
+                    rollbackAcks.append(rolledBackAck)
                 }
+                await deliverOrQueueAcks(rollbackAcks, forAppId: app.appId, deviceKey: deviceKey)
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
                     appUuid: app.appUuid,
@@ -432,9 +460,9 @@ public actor SyncService {
                 if let failedAck = try? ackMachine.transition(
                     to: .failed,
                     observedGeneration: failedGen,
-                    detail: reason
+                    detail: Self.boundedAckDetail(reason)
                 ) {
-                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                    await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -449,7 +477,7 @@ public actor SyncService {
                     observedGeneration: app.deployment.desiredGeneration,
                     detail: "No runnable release after activation"
                 ) {
-                    try? await sendAck(failedAck, deviceKey: deviceKey)
+                    await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -458,6 +486,10 @@ public actor SyncService {
                     status: .failed(reason: "No runnable release after activation")
                 ))
             }
+        }
+
+        for pendingAppId in Array(pendingAcksByAppId.keys) where !syncedAppIds.contains(pendingAppId) {
+            await flushPendingAcks(forAppId: pendingAppId, currentSequence: nil, deviceKey: deviceKey)
         }
 
         // Ensure cached apps omitted from sync.apps also have their grants reconciled (default deny).
@@ -592,7 +624,108 @@ public actor SyncService {
         }
     }
 
+    static func boundedAckDetail(_ detail: String) -> String {
+        let scalars = detail.unicodeScalars
+        guard scalars.count > maxAckDetailScalars else { return detail }
+        return String(scalars.prefix(maxAckDetailScalars))
+    }
+
+    private static func boundedAck(_ ack: DeviceAckRequest) -> DeviceAckRequest {
+        guard let detail = ack.detail else { return ack }
+        let clamped = boundedAckDetail(detail)
+        guard clamped != detail else { return ack }
+        return DeviceAckRequest(
+            appUuid: ack.appUuid,
+            sequence: ack.sequence,
+            status: ack.status,
+            observedGeneration: ack.observedGeneration,
+            detail: clamped
+        )
+    }
+
+    private static func isNonRetryableAckError(_ error: Error) -> Bool {
+        if let apiError = error as? APIClientError,
+           case .httpError(let statusCode, let problem) = apiError {
+            if problem?.code == .STALE_REVISION || statusCode == 409 || statusCode == 404 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func deliverOrQueueAcks(
+        _ acks: [DeviceAckRequest],
+        forAppId appId: String,
+        deviceKey: DeviceKey,
+        retryOnFailure: Bool = true
+    ) async {
+        guard !acks.isEmpty else { return }
+        var remaining = pendingAcksByAppId[appId] ?? []
+        var sendBlocked = !remaining.isEmpty
+        for ack in acks {
+            let bounded = Self.boundedAck(ack)
+            if sendBlocked {
+                if retryOnFailure {
+                    remaining.append(bounded)
+                }
+                continue
+            }
+            do {
+                try await sendAck(bounded, deviceKey: deviceKey)
+            } catch {
+                if retryOnFailure && !Self.isNonRetryableAckError(error) {
+                    remaining.append(bounded)
+                    sendBlocked = true
+                }
+            }
+        }
+        if remaining.isEmpty {
+            pendingAcksByAppId.removeValue(forKey: appId)
+        } else {
+            pendingAcksByAppId[appId] = remaining
+        }
+    }
+
+    private func flushPendingAcks(
+        forAppId appId: String,
+        currentSequence: Int?,
+        deviceKey: DeviceKey
+    ) async {
+        guard var queue = pendingAcksByAppId[appId], !queue.isEmpty else { return }
+        if let currentSequence {
+            queue.removeAll { $0.sequence < currentSequence }
+        }
+        guard !queue.isEmpty else {
+            pendingAcksByAppId.removeValue(forKey: appId)
+            return
+        }
+        var remaining: [DeviceAckRequest] = []
+        var sendBlocked = false
+        for ack in queue {
+            if sendBlocked {
+                remaining.append(ack)
+                continue
+            }
+            let bounded = Self.boundedAck(ack)
+            do {
+                try await sendAck(bounded, deviceKey: deviceKey)
+            } catch {
+                if Self.isNonRetryableAckError(error) {
+                    continue
+                }
+                remaining.append(bounded)
+                sendBlocked = true
+            }
+        }
+        if remaining.isEmpty {
+            pendingAcksByAppId.removeValue(forKey: appId)
+        } else {
+            pendingAcksByAppId[appId] = remaining
+        }
+    }
+
     private func sendAck(_ ack: DeviceAckRequest, deviceKey: DeviceKey) async throws {
+        let bounded = Self.boundedAck(ack)
         try await tokenCoordinator.executeWithRefresh(
             apiClient: apiClient,
             serverStore: serverStore,
@@ -602,7 +735,7 @@ public actor SyncService {
                 baseURL: baseURL,
                 key: deviceKey,
                 accessToken: accessToken,
-                ack: ack
+                ack: bounded
             )
         }
     }
