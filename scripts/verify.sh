@@ -138,6 +138,7 @@ step engine-versions bash -c 'node --test scripts/check-engine-versions.test.mjs
 step engine-source bash scripts/fetch-quickjs.sh  # sha256-pinned, skips when present; third-party verifies the license in it
 step quickjs-cache-test bash scripts/test-fetch-quickjs.sh  # RR14-002: the committed manifest, not the cache's own, is the trust anchor
 step third-party   third_party_fresh
+step license-selftest node --test scripts/test-license-audit.mjs
 step test-go       make test-go
 step test-ts       make test-ts
 step target-matrix bash -c 'node --test scripts/check-target-matrix.test.mjs && node scripts/check-target-matrix.mjs'
