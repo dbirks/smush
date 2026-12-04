@@ -1,0 +1,331 @@
+package com.smush.app
+
+import android.content.Context
+import android.content.Intent
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.smush.core.DeviceConfig
+import com.smush.core.StorageOp
+import com.smush.quickjs.QuickJsEngine
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * AC-09 and AC-07 on a real Android host: two installed apps, each with its own SQLite store and its own
+ * per-install file directory, never see each other's bytes — neither across a host restart (fresh
+ * `AppStorage`/cache over the same files) nor across an Activity relaunch — and a guest running in the
+ * production QuickJS engine behind the production bridge cannot name a path or a key that reaches the
+ * other install.
+ *
+ * The installs are the signed fixtures the launcher tests already use ([InstalledFixture]), so the
+ * layout under test (`databases/smush-<sha256(appId)>.db`, `files/releases/<sha256(appId)>/`) is the one
+ * the host itself lays out. The grant set is handed to `HostBridge` directly instead of read from a
+ * sync on purpose: isolation has to hold for an install that *was* granted `storage.files`/`storage.db`,
+ * which is the only interesting case.
+ *
+ * Runs on the CI emulator only (`android.yml` `emulator` job); it cannot be executed here.
+ */
+@RunWith(AndroidJUnit4::class)
+class AppDataIsolationInstrumentedTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    private lateinit var fixture: InstalledFixture
+    private val context: Context get() = fixture.context
+    private val filesDir: Path get() = context.filesDir.toPath()
+
+    @Before fun setUp() {
+        fixture = InstalledFixture()
+        fixture.prepare()
+        // Start from an empty per-install dataset: no leftover database, no leftover install directory
+        // (tearDown leaves it that way too).
+        for (id in listOf(APP_A, APP_B)) {
+            context.deleteDatabase(storeName(id))
+            AppConfigCache.releaseDir(filesDir, id).toFile().deleteRecursively()
+        }
+        fixture.install(APP_A_ASSET)
+        fixture.install(APP_B_ASSET)
+    }
+
+    @After fun tearDown() {
+        for (id in listOf(APP_A, APP_B)) {
+            runCatching { context.deleteDatabase(storeName(id)) }
+            runCatching { Files.deleteIfExists(AppConfigCache.pathFor(filesDir, id)) }
+        }
+        fixture.clean()
+    }
+
+    // ---- AC-09 ----
+
+    @Test fun dataOfOneInstallIsIsolatedAndSurvivesRestartAndActivityRelaunch() {
+        val a = AppStorage(context, APP_A)
+        val b = AppStorage(context, APP_B)
+        a.set("note", "\"$MARK_A\"")
+        a.transaction(listOf(StorageOp("set", "row.1", "\"one\""), StorageOp("set", "row.2", "\"two\"")))
+        b.set("note", "\"$MARK_B\"")
+        b.transaction(listOf(StorageOp("set", "row.1", "\"b-one\""), StorageOp("set", "b.private", "\"$MARK_B\"")))
+
+        // One database file per install, and neither file carries the other install's bytes.
+        val dbA = context.getDatabasePath(storeName(APP_A))
+        val dbB = context.getDatabasePath(storeName(APP_B))
+        assertNotEquals("two installs must not share a database file", dbA.path, dbB.path)
+        a.close(); b.close()
+        assertTrue("app A's database file exists", dbA.isFile)
+        assertTrue("app B's database file exists", dbB.isFile)
+        assertFalse("app A's file must not hold app B's bytes", dbA.readBytes().decodeLatin1().contains(MARK_B))
+        assertFalse("app B's file must not hold app A's bytes", dbB.readBytes().decodeLatin1().contains(MARK_A))
+
+        // Host restart: fresh store instances over the same files.
+        val a2 = AppStorage(context, APP_A)
+        val b2 = AppStorage(context, APP_B)
+        try {
+            assertEquals("app A's KV value survived the restart", "\"$MARK_A\"", a2.get("note"))
+            assertEquals(listOf("note", "row.1", "row.2"), a2.keys(null, 100, null).keys)
+            assertEquals("app A's transaction rows survived", "\"one\"", a2.get("row.1"))
+            assertEquals("app B's KV value survived", "\"$MARK_B\"", b2.get("note"))
+            assertEquals("app B lists only its own keys", listOf("b.private", "note", "row.1"), b2.keys(null, 100, null).keys)
+            assertNull("app B cannot read app A's row", b2.get("row.2"))
+            assertNull("app A cannot read app B's private row", a2.get("b.private"))
+            assertEquals("app A lists none of app B's keys under their prefix", emptyList<String>(), a2.keys("b.", 100, null).keys)
+            assertEquals("app B lists none of app A's rows under their prefix", emptyList<String>(), b2.keys("row.2", 100, null).keys)
+            // Deleting through app B never reaches app A's rows.
+            b2.transaction(listOf(StorageOp("delete", "note"), StorageOp("delete", "row.1"), StorageOp("delete", "row.2"), StorageOp("delete", "b.private")))
+            assertEquals("\"$MARK_A\"", a2.get("note"))
+            assertEquals("\"one\"", a2.get("row.1"))
+            assertEquals("\"two\"", a2.get("row.2"))
+        } finally { a2.close(); b2.close() }
+
+        // Per-install files: each install's cached config lives in its own directory, and an install
+        // without one reads "no config at all" rather than a neighbour's.
+        assertTrue(AppConfigCache.write(filesDir, APP_A, configWith(MARK_A)))
+        assertTrue(AppConfigCache.write(filesDir, APP_B, configWith(MARK_B)))
+        val configA = AppConfigCache.pathFor(filesDir, APP_A)
+        val configB = AppConfigCache.pathFor(filesDir, APP_B)
+        assertNotEquals("two installs must not share a config file", configA.toString(), configB.toString())
+        assertTrue(Files.readString(configA).contains(MARK_A))
+        assertFalse("app A's config file must not hold app B's value", Files.readString(configA).contains(MARK_B))
+        assertFalse("app B's config file must not hold app A's value", Files.readString(configB).contains(MARK_A))
+        assertEquals(DeviceConfig.EMPTY_RESULT, AppConfigCache.read(filesDir, APP_C))
+
+        // Activity relaunch: the launcher still knows both installs and both datasets are intact.
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            compose.waitUntil(TIMEOUT_MS) { compose.onAllNodesWithText("Test App A").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Test App A").assertExists()
+            compose.onNodeWithText("Test App B").assertExists()
+            scenario.recreate()
+            compose.waitUntil(TIMEOUT_MS) { compose.onAllNodesWithText("Test App A").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Test App B").assertExists()
+            assertEquals("app A's KV value survives an Activity relaunch", "\"$MARK_A\"", AppStorage(context, APP_A).use { it.get("note") })
+            assertEquals(listOf("note", "row.1", "row.2"), AppStorage(context, APP_A).use { it.keys(null, 100, null).keys })
+            assertNull("app B still cannot read app A's row", AppStorage(context, APP_B).use { it.get("row.2") })
+            assertEquals("app A's cached config survives the relaunch", MARK_A,
+                AppConfigCache.read(filesDir, APP_A)["values"]!!.jsonObject["units"]!!.jsonPrimitive.content)
+        }
+    }
+
+    // ---- AC-07 ----
+
+    @Test fun guestCannotReachAnotherInstallsDataThroughTheBridge() {
+        AppStorage(context, APP_A).use { it.set("own.note", "\"$MARK_A\"") }
+        AppStorage(context, APP_B).use { storage ->
+            storage.set("own.note", "\"$MARK_B\"")
+            storage.transaction(listOf(StorageOp("set", "row.1", "\"$MARK_B\"")))
+        }
+        assertTrue(AppConfigCache.write(filesDir, APP_A, configWith(MARK_A)))
+        assertTrue(AppConfigCache.write(filesDir, APP_B, configWith(MARK_B)))
+        val bHash = sha256Hex(APP_B)
+        val bStore = storeName(APP_B)
+
+        val probes = listOf(
+            // The guest's own data must be reachable: every refusal below has to be a refusal and not a
+            // bridge or engine that never answered at all.
+            Probe("own-kv", "storage.get", """{"key":"own.note"}""", expectOk = true),
+            Probe("own-config", "config.get", """{}""", expectOk = true),
+            Probe("rel-parent", "files.read", """{"path":"../../etc/passwd"}"""),
+            Probe("abs-database", "files.read", """{"path":"/data/data/$HOST_PACKAGE/databases/$bStore"}"""),
+            Probe("abs-release-dir", "files.read", """{"path":"/data/data/$HOST_PACKAGE/files/releases/$bHash/config.json"}"""),
+            Probe("other-uuid-dir", "files.read", """{"path":"$APP_B/secret.bin"}"""),
+            Probe("other-hash-dir", "files.read", """{"path":"$bHash/config.json"}"""),
+            Probe("other-escape-dir", "files.read", """{"path":"../$bHash/config.json"}"""),
+            Probe("encoded-dots", "files.read", """{"path":"%2e%2e%2f%2e%2e%2fetc%2fpasswd"}"""),
+            Probe("encoded-slash", "files.read", """{"path":"..%2f..%2fdatabases%2f$bStore"}"""),
+            Probe("double-encoded", "files.read", """{"path":"%252e%252e%252fsecret.bin"}"""),
+            Probe("backslash", "files.read", """{"path":"..\\..\\windows\\win.ini"}"""),
+            Probe("dot-dot-bare", "files.read", """{"path":".."}"""),
+            Probe("nested-escape", "files.read", """{"path":"notes/../../../../../../etc/shadow"}"""),
+            Probe("symlink-name", "files.read", """{"path":"link-to-b"}"""),
+            Probe("write-escape", "files.write", """{"path":"../../outside/evil.txt","data":"cross-app-write"}"""),
+            Probe("write-other-install", "files.write", """{"path":"../$bHash/config.json","data":"cross-app-write"}"""),
+            Probe("list-parent", "files.list", """{"dir":"../"}"""),
+            Probe("list-other-install", "files.list", """{"dir":"$APP_B"}"""),
+            Probe("remove-escape", "files.remove", """{"path":"../../etc/passwd"}"""),
+            Probe("db-foreign-collection", "db.query", """{"collection":"$APP_B"}"""),
+            Probe("kv-key-rel", "storage.get", """{"key":"../../etc/passwd"}"""),
+            Probe("kv-key-abs", "storage.get", """{"key":"/data/data/$HOST_PACKAGE/files/releases/$bHash/config.json"}"""),
+            Probe("kv-key-uuid", "storage.get", """{"key":"$APP_B/secret.bin"}"""),
+            Probe("kv-key-encoded", "storage.get", """{"key":"%2e%2e%2fsecret.bin"}"""),
+            Probe("kv-prefix-escape", "storage.keys", """{"prefix":"../"}"""),
+            Probe("kv-delete-escape", "storage.delete", """{"key":"../shared"}"""),
+            Probe("kv-tx-escape", "storage.transaction", """{"ops":[{"op":"set","key":"../../x","value":1}]}"""),
+        )
+
+        val seen = StringBuilder()
+        val byId = probeThroughBridge(probes).associateBy { it.requestId }
+        for (probe in probes) {
+            val reply = checkNotNull(byId[probe.requestId]) { "no bridge.response for ${probe.requestId}" }
+            seen.append(reply.raw)
+            val response = Json.parseToJsonElement(reply.raw).jsonObject
+            val code = response["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content
+            if (probe.expectOk) {
+                assertNull("${probe.requestId} is app A's own data and must be answered, got $response", code)
+            } else {
+                assertTrue(
+                    "${probe.requestId} (${probe.method} ${probe.args}) must be refused, got $response",
+                    code in setOf("DENIED", "UNAVAILABLE", "INVALID_ARGUMENT", "NOT_FOUND"),
+                )
+                assertFalse("${probe.requestId} must carry no result payload", response.containsKey("result"))
+            }
+        }
+        val text = seen.toString()
+        assertFalse("no answer to app A's guest may carry app B's stored bytes", text.contains(MARK_B))
+        assertTrue("the guest did read its own value", text.contains(MARK_A))
+        // App B's data on disk is exactly what it was before the probes ran.
+        AppStorage(context, APP_B).use { storage ->
+            assertEquals(listOf("own.note", "row.1"), storage.keys(null, 100, null).keys.sorted())
+            assertEquals("\"$MARK_B\"", storage.get("row.1"))
+        }
+        assertTrue("app B's database file still holds app B's own value",
+            context.getDatabasePath(bStore).readBytes().decodeLatin1().contains(MARK_B))
+    }
+
+    /** One guest bridge request as the guest saw it answered. */
+    private data class Reply(val requestId: String, val raw: String)
+
+    private data class Probe(val requestId: String, val method: String, val args: String, val expectOk: Boolean = false)
+
+    /**
+     * Runs [probes] as a guest of app A: `QuickJsEngine` (the production engine) posts `bridge.request`
+     * messages, `HostBridge` over app A's own `AppStorage` and the production sinks answers them, and the
+     * guest posts every raw response back to the host. This is `MainActivity.RunningApp`'s wiring.
+     */
+    private fun probeThroughBridge(probes: List<Probe>): List<Reply> {
+        val args = probes.joinToString(",") { probe ->
+            JsonObject(mapOf(
+                "id" to JsonPrimitive(probe.requestId),
+                "method" to JsonPrimitive(probe.method),
+                "args" to Json.parseToJsonElement(probe.args),
+            )).toString()
+        }
+        val replies = CopyOnWriteArrayList<Reply>()
+        lateinit var dispatcher: HostBridge
+        val storage = AppStorage(context, APP_A)
+        val repository = HostRepository(context)
+        val engine = QuickJsEngine { message ->
+            val obj = runCatching { Json.parseToJsonElement(message).jsonObject }.getOrNull() ?: return@QuickJsEngine
+            when (obj["type"]?.jsonPrimitive?.content) {
+                "bridge.request" -> dispatcher.post(message)
+                "guest.reply" -> replies.add(Reply(
+                    obj.getValue("requestId").jsonPrimitive.content,
+                    obj.getValue("response").toString(),
+                ))
+                else -> Unit
+            }
+        }
+        try {
+            dispatcher = HostBridge(
+                storage,
+                { setOf("storage.local", "storage.files", "storage.db", "device", "log", "haptics") },
+                repository.outboxBridge(APP_A),
+                BridgeSinks.forStorage(storage),
+            ) { response -> runCatching { engine.deliver(response) } }
+            engine.setSliceMs(QuickJsEngine.STARTUP_SLICE_MS).join()
+            engine.eval(GUEST_TEMPLATE.replace("%PROBES%", "[$args]")).join()
+            engine.start().join()
+            engine.setSliceMs(0).join()
+            val deadline = System.currentTimeMillis() + TIMEOUT_MS
+            while (replies.size < probes.size && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        } finally {
+            runCatching { dispatcher.close() }
+            runCatching { engine.close() }
+            runCatching { storage.close() }
+        }
+        assertEquals("every probe must have been answered by the bridge", probes.size, replies.size)
+        return replies
+    }
+
+    private fun configWith(marker: String) = JsonObject(mapOf(
+        "version" to JsonPrimitive(1),
+        "values" to JsonObject(mapOf("units" to JsonPrimitive(marker))),
+        "aliases" to JsonObject(emptyMap()),
+    ))
+
+    private fun ByteArray.decodeLatin1(): String = String(this, Charsets.ISO_8859_1)
+
+    private companion object {
+        /** The two signed fixtures: `assets/recovery/a1.*` and `assets/recovery/b1.*`. */
+        const val APP_A_ASSET = "a1"
+        const val APP_B_ASSET = "b1"
+        const val APP_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        const val APP_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        const val APP_C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        const val HOST_PACKAGE = "com.smush.app"
+        const val MARK_A = "MARK-APP-A-4f0c2b7d"
+        const val MARK_B = "MARK-APP-B-8ad15e39"
+        const val TIMEOUT_MS = 20_000L
+
+        /** The name `AppStorage` derives for one install's database. */
+        fun storeName(appId: String): String = "smush-${sha256Hex(appId)}.db"
+
+        fun sha256Hex(value: String): String =
+            MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+        /**
+         * Minimal hand-written guest on the same `__smushGuest`/`__smushHost` contract as the SDK bundle
+         * and `assets/recovery/a1.js`: it posts one `bridge.request` per probe on start and echoes every
+         * response it is given back to the host as a `guest.reply` message.
+         */
+        val GUEST_TEMPLATE = """
+            (function () {
+              var probes = %PROBES%;
+              function send(p) {
+                __smushHost.post(JSON.stringify({
+                  type: "bridge.request",
+                  request: { v: 1, requestId: p.id, method: p.method, methodVersion: 1, args: p.args }
+                }));
+              }
+              globalThis.__smushGuest = {
+                start: function () {
+                  __smushHost.post(JSON.stringify({ type: "ready", entryKind: "script" }));
+                  for (var i = 0; i < probes.length; i++) send(probes[i]);
+                },
+                receive: function (raw) {
+                  var msg = JSON.parse(raw);
+                  if (msg.type !== "bridge.response") return;
+                  __smushHost.post(JSON.stringify({
+                    type: "guest.reply", requestId: msg.response.requestId, response: msg.response
+                  }));
+                }
+              };
+            })();
+        """.trimIndent()
+    }
+}
