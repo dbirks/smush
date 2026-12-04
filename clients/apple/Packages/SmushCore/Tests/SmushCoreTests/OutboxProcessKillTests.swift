@@ -4,6 +4,57 @@ import Security
 import XCTest
 @testable import SmushCore
 
+// Simulator test hosts can lack Keychain entitlements. Keep the software key in
+// the shared kill-test directory so the restarted process uses the same identity.
+private struct FileKeychainAccess: KeychainAccessing {
+    let directory: URL
+
+    private func itemURL(_ attributes: [String: Any]) -> URL? {
+        guard let service = attributes[kSecAttrService as String] as? String,
+              let account = attributes[kSecAttrAccount as String] as? String else { return nil }
+        let name = Data("\(service):\(account)".utf8).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("keychain-\(name)")
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: AnyObject?) {
+        guard let url = itemURL(query) else { return (errSecParam, nil) }
+        guard FileManager.default.fileExists(atPath: url.path) else { return (errSecItemNotFound, nil) }
+        guard let data = try? Data(contentsOf: url) else { return (errSecIO, nil) }
+        return (errSecSuccess, data as AnyObject)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        guard let url = itemURL(attributes), let data = attributes[kSecValueData as String] as? Data else {
+            return errSecParam
+        }
+        guard !FileManager.default.fileExists(atPath: url.path) else { return errSecDuplicateItem }
+        do {
+            try data.write(to: url, options: .atomic)
+            return errSecSuccess
+        } catch { return errSecIO }
+    }
+
+    func update(_ query: [String: Any], attributesToUpdate: [String: Any]) -> OSStatus {
+        guard let url = itemURL(query), let data = attributesToUpdate[kSecValueData as String] as? Data else {
+            return errSecParam
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return errSecItemNotFound }
+        do {
+            try data.write(to: url, options: .atomic)
+            return errSecSuccess
+        } catch { return errSecIO }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        guard let url = itemURL(query) else { return errSecParam }
+        guard FileManager.default.fileExists(atPath: url.path) else { return errSecItemNotFound }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return errSecSuccess
+        } catch { return errSecIO }
+    }
+}
+
 private final class KillServerTrust: NSObject, URLSessionDelegate, @unchecked Sendable {
     let certificate: Data
     init(_ certificate: Data) { self.certificate = certificate }
@@ -24,6 +75,7 @@ private struct KillState: Codable {
     let deviceId: String
     let accessToken: String
     let keyTag: String
+    let keyThumbprint: String
     let itemId: String
     let baseline: Int
 }
@@ -94,7 +146,8 @@ final class OutboxProcessKillTests: XCTestCase {
         let env = try KillEnv()
         defer { env.session.invalidateAndCancel() }
         let tag = "dev.smush.process-kill.\(UUID().uuidString)"
-        let deviceKey = try DeviceKey.loadOrCreate(tag: tag)
+        let deviceKey = try DeviceKey.loadOrCreate(tag: tag, keychain: FileKeychainAccess(directory: dir))
+        XCTAssertEqual(deviceKey.storageKind, .keychainSoftware)
         let enrollment = try await env.client.startEnrollment(baseURL: env.baseURL, key: deviceKey, label: "kill test", platform: "ios")
         let approval = try JSONSerialization.data(withJSONObject: ["phrase": enrollment.userPhrase])
         _ = try await env.admin("POST", "/admin/enrollments/approve-phrase", body: approval)
@@ -115,7 +168,8 @@ final class OutboxProcessKillTests: XCTestCase {
         let pairing = OutboxPairing(serverId: env.baseURL.absoluteString, deviceId: device.deviceId)
         let item = try await box.enqueue(appId: env.desc.appId, appUuid: env.desc.appUuid, pairing: pairing, generation: 1,
             operation: "jobs.submit", payload: #"{"type":"research","input":{"text":"fake"}}"#, idempotencyKey: key)
-        let state = KillState(deviceId: device.deviceId, accessToken: device.accessToken, keyTag: tag, itemId: item.id, baseline: baseline)
+        let state = KillState(deviceId: device.deviceId, accessToken: device.accessToken, keyTag: tag,
+                              keyThumbprint: deviceKey.thumbprint, itemId: item.id, baseline: baseline)
         try JSONEncoder().encode(state).write(to: dir.appendingPathComponent("state.json"), options: .atomic)
         _ = try await box.flush(pairing: pairing, generation: { _ in 1 }, allowed: { _, _ in true }) { item in
             // Wait for the real server's committed response, but kill before flush can mark it sent.
@@ -139,7 +193,9 @@ final class OutboxProcessKillTests: XCTestCase {
         let state = try JSONDecoder().decode(KillState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))
         let env = try KillEnv()
         defer { env.session.invalidateAndCancel() }
-        let deviceKey = try DeviceKey.loadOrCreate(tag: state.keyTag)
+        let deviceKey = try DeviceKey.loadOrCreate(tag: state.keyTag, keychain: FileKeychainAccess(directory: dir))
+        XCTAssertEqual(deviceKey.storageKind, .keychainSoftware)
+        XCTAssertEqual(deviceKey.thumbprint, state.keyThumbprint)
         let store = try SQLiteOutboxStore(dbURL: dir.appendingPathComponent("outbox.sqlite"))
         defer { store.close() }
         let box = Outbox(store: store)

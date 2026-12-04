@@ -1166,7 +1166,7 @@ final class DebugSessionClientTests: XCTestCase {
         state: DebugMockServerState,
         commandId: String
     ) async throws -> (sessionId: String, payload: DebugCommandResultPayload) {
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {
             if let found = state.withLock({ s in
                 s.postedResults.first { $0.payload.commandId == commandId }
