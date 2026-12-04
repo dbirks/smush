@@ -117,7 +117,24 @@ public struct UiNodeView: View {
             EmptyView()
         } else {
             coreView
+                .modifier(LayoutContainerAccessibility(isLayoutContainer: isIdentifiedLayoutContainer))
                 .modifier(CommonNodeModifier(props: node.props))
+        }
+    }
+
+    /// A layout container with a testId becomes its own accessibility container. Without this,
+    /// watchOS propagates the container's identifier onto every descendant (each child in the A2UI
+    /// starter reported `root` instead of its own testId), so UI tests and assistive tech could not
+    /// tell the children apart. Buttons and other interactive nodes are not containers here.
+    private var isIdentifiedLayoutContainer: Bool {
+        guard let testId = node.props["testId"]?.stringValue, !testId.isEmpty else { return false }
+        switch node.type {
+        case KnownUiNodeType.Screen.rawValue, KnownUiNodeType.VStack.rawValue,
+             KnownUiNodeType.HStack.rawValue, KnownUiNodeType.ZStack.rawValue,
+             KnownUiNodeType.ScrollView.rawValue, KnownUiNodeType.List.rawValue:
+            return true
+        default:
+            return false
         }
     }
 
@@ -960,6 +977,19 @@ public enum SFSymbolMapper {
 
     public static func symbol(for name: String) -> String {
         table[name] ?? "questionmark.square"
+    }
+}
+
+private struct LayoutContainerAccessibility: ViewModifier {
+    let isLayoutContainer: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isLayoutContainer {
+            content.accessibilityElement(children: .contain)
+        } else {
+            content
+        }
     }
 }
 
