@@ -43,11 +43,14 @@ fastschema/qjs is MIT licensed, copyright (c) 2025 Nguyen Ngoc Phuong and
 Contributors; QuickJS-NG is MIT licensed. The full MIT notices are in `LICENSE.fastschema` and `LICENSE.quickjs-ng`;
 the QuickJS-NG Unicode-3.0 notice is in the repository's `NOTICE`.
 
-The next engine build adds a sticky runtime OOM flag, consumed by
-`Smush_TakeOutOfMemory`. It records `JS_ThrowOutOfMemory` even when allocating
-its exception fails; it is separate from the temporary recursion guard. The
-currently vendored artifact predates this export. A reproducible rebuild,
-ABI check, re-vendor and updated SHA-256 pin are required before applying the
-proposed binding patch and integrating OOM classification. Clear the flag before each guest operation and consume it after failure. A
-subsequent explicit throw clears the flag, including `throw null`; verify
-caught and rethrown OOM behavior against the rebuilt artifact.
+Engine patches, applied in order by `build.sh` from `engine-patches/`:
+
+- `01-oom-flag.patch` adds a sticky runtime OOM flag, set only in `JS_ThrowOutOfMemory` (even when allocating its
+  exception fails) and cleared only by the exported `Smush_TakeOutOfMemory`.
+- `02-await-abort-on-oom.patch` makes the libc job pumps (`js_std_loop`, the pending-job drain and `js_std_await`)
+  stop as soon as the flag is set.
+- `03-oom-uncatchable.patch` makes the flag uncatchable in the interpreter, async-function resume and promise
+  reaction jobs.
+
+The vendored artifact (run 47430179380, SHA-256 `95a02d92…`) carries all three patches. The Go binding latches the
+flag for the guest's lifetime (`docs/reviews/qjs-server-switch-review.md`).
