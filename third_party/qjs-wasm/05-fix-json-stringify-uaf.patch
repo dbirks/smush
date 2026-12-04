@@ -1,0 +1,29 @@
+--- a/qjswasm/helpers.c
++++ b/qjswasm/helpers.c
+@@ -593,18 +593,19 @@
+     }
+ 
+     size_t len = strlen(ptr);
+-    uint64_t *result = malloc(sizeof(uint64_t));
++    // The Go binding frees only result, so keep the bytes in the same allocation.
++    uint64_t *result = malloc(sizeof(*result) + len + 1);
+     if (!result)
+     {
+-        JS_FreeValue(ctx, ref);
+         JS_FreeCString(ctx, ptr);
+-        return NULL; // Allocation failure
++        JS_FreeValue(ctx, ref);
++        return NULL;
+     }
+-
+-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
+-    *result = ((uint64_t)(uintptr_t)ptr << 32) | (uint32_t)len;
+-    JS_FreeValue(ctx, ref);
++    char *copy = (char *)(result + 1);
++    memcpy(copy, ptr, len + 1);
++    *result = ((uint64_t)(uintptr_t)copy << 32) | (uint32_t)len;
+     JS_FreeCString(ctx, ptr);
++    JS_FreeValue(ctx, ref);
+     return result;
+ }
+ 

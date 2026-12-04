@@ -1,0 +1,12 @@
+--- a/qjswasm/helpers.c
++++ b/qjswasm/helpers.c
+@@ -271,7 +271,8 @@
+ 
+ bool QJS_IsError(JSContext *ctx, JSValue val)
+ {
+-    return JS_IsError(ctx, val);
++    (void)ctx;
++    return JS_IsError(val);
+ }
+ 
+ bool QJS_IsUninitialized(JSValue val)
