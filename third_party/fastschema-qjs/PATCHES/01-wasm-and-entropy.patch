@@ -1,0 +1,38 @@
+--- a/runtime.go
++++ b/runtime.go
+@@ -2,7 +2,7 @@
+ 
+ import (
+ 	"context"
+-	_ "embed"
++	"crypto/rand"
+ 	"errors"
+ 	"fmt"
+ 	"runtime/debug"
+@@ -13,9 +13,6 @@
+ 	wsp1 "github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+ )
+ 
+-//go:embed qjs.wasm
+-var wasmBytes []byte
+-
+ var (
+ 	compiledQJSModule   wazero.CompiledModule
+ 	cachedRuntimeConfig wazero.RuntimeConfig
+@@ -51,7 +48,7 @@
+ 	if len(quickjsWasmBytes) > 0 && len(quickjsWasmBytes[0]) > 0 {
+ 		qjsBytes = quickjsWasmBytes[0]
+ 	} else {
+-		qjsBytes = wasmBytes
++		return fmt.Errorf("QuickJSWasmBytes is required")
+ 	}
+ 
+ 	// Calculate hash of the bytes to check if we need to recompile
+@@ -140,6 +137,7 @@
+ 		compiledQJSModule,
+ 		wazero.NewModuleConfig().
+ 			WithStartFunctions(option.StartFunctionName).
++			WithRandSource(rand.Reader).
+ 			WithSysWalltime().
+ 			WithSysNanotime().
+ 			WithSysNanosleep().

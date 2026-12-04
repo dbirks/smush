@@ -368,6 +368,9 @@ because redistributing the built engine also redistributes that data.
 | Component | Version | License | Purpose |
 | --- | --- | --- | --- |
 | quickjs-ng | 0.18.0 | MIT | embedded JS engine, https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip (sha256-pinned, sources fetched not committed; license verified in fetched source at engines/quickjs/src/quickjs-amalgam.c:9 (MIT)) |
+| ↳ quickjs-ng: vendored fastschema/qjs binding | data | MIT | secondary license of the embedded engine; text stored verbatim in third_party/fastschema-qjs/LICENSE, reproduced in full in NOTICE (upstream: https://github.com/fastschema/qjs) |
+| ↳ quickjs-ng: wasi-sdk 29 libc statically linked into server WASM | data | MIT AND BSD-2-Clause | secondary license of the embedded engine; text stored verbatim in third_party/qjs-wasm/LICENSE.wasi-libc, reproduced in full in NOTICE (upstream: https://github.com/WebAssembly/wasi-libc/tree/ac020b86fd44bafe60aa4fa12f407d16e3731329) |
+| ↳ quickjs-ng: wasi-sdk 29 compiler-rt statically linked into server WASM | data | Apache-2.0 WITH LLVM-exception | secondary license of the embedded engine; text stored verbatim in third_party/qjs-wasm/LICENSE.compiler-rt, reproduced in full in NOTICE (upstream: https://github.com/llvm/llvm-project/tree/222fc11f2b8f25f6a0f4976272ef1bb7bf49521d/compiler-rt) |
 | ↳ quickjs-ng: Unicode Character Database data compiled into the engine (the generated libunicode tables) | data | Unicode-3.0 | secondary license of the embedded engine; text stored verbatim in scripts/notices/unicode-3.0.txt, reproduced in full in NOTICE (upstream: https://www.unicode.org/license.txt) |
 
 Audit summary: 289 components (48 Go, 197 npm, 43 native/toolchain, 1 embedded engine), 33 recorded-only, 0 violations.

@@ -1,7 +1,6 @@
 # Server QuickJS wasm build
 
-This manual CI build prepares an artifact for evaluation; it does not replace the
-module embedded by fastschema/qjs. Run the `Build QuickJS wasm` workflow from
+This manual CI build prepares the artifact embedded by the server. Run the `Build QuickJS wasm` workflow from
 Actions, or on a Linux x86_64 machine with git, curl, sha256sum, tar, CMake,
 Ninja and Go installed run `third_party/qjs-wasm/build.sh /absolute/output/path`
 then `go run third_party/qjs-wasm/check-exports.go /absolute/output/path/qjs.wasm third_party/qjs-wasm/exports-target.txt`.
@@ -30,22 +29,25 @@ stack-first layout (1 MiB stack). Its loader export has the extra attributes
 argument and it imports WASI `random_get`. No Go code in the binding or backend
 calls the loader export; C registers it with QuickJS.
 
-The binding instantiates WASI and uses `wazero.NewModuleConfig()` without
-`WithRandSource`. [wazero v1.11.0 defaults to a deterministic source](https://github.com/tetratelabs/wazero/blob/v1.11.0/config.go#L651-L660),
-including for `random_get`. Neither the architecture nor ADR-0002 specifies a
-deterministic sandbox random policy. For the production vendoring step, configure
-`WithRandSource(crypto/rand.Reader)` so guest random-dependent paths do not
-silently receive predictable bytes; use an injected deterministic source in
-tests where needed. This does not make `Math.random` cryptographically secure
-or expose a Web Crypto API. Verify the new module's behavior during integration;
-this build-only change does not modify the Go runtime.
-The final artifact still needs functional testing through wazero, including WASI
-initialization, stack and memory behavior, before any engine swap. The workflow builds twice at the same work path and compares bytes; CMake and
+The vendored binding configures WASI with `WithRandSource(crypto/rand.Reader)`,
+supplying host cryptographic entropy to `random_get`. This does not make
+`Math.random` cryptographically secure or expose a Web Crypto API. The backend
+embeds a copy of the pinned module and verifies its SHA-256 at process init.
+
+The workflow builds twice at the same work path and compares bytes; CMake and
 Ninja versions are recorded but depend on the runner image. Run 47411753451
-produced identical wasm and manifests before its ABI check failed. QJS-04 runtime integration and
-QJS-07 wasi-libc/compiler-rt licence audit are deferred to the vendoring step. See `docs/research/qjs-optionA-feasibility.md` and
+produced identical wasm and manifests before its ABI check failed. The vendored artifact comes from run 47422370594. See `docs/research/qjs-optionA-feasibility.md` and
 `docs/research/qjs-server-ci-build.md` for the remaining risks.
 
 fastschema/qjs is MIT licensed, copyright (c) 2025 Nguyen Ngoc Phuong and
 Contributors; QuickJS-NG is MIT licensed. The full MIT notices are in `LICENSE.fastschema` and `LICENSE.quickjs-ng`;
 the QuickJS-NG Unicode-3.0 notice is in the repository's `NOTICE`.
+
+The next engine build adds a sticky runtime OOM flag, consumed by
+`Smush_TakeOutOfMemory`. It records `JS_ThrowOutOfMemory` even when allocating
+its exception fails; it is separate from the temporary recursion guard. The
+currently vendored artifact predates this export. A reproducible rebuild,
+ABI check, re-vendor and updated SHA-256 pin are required before applying the
+proposed binding patch and integrating OOM classification. Clear the flag before each guest operation and consume it after failure. A
+subsequent explicit throw clears the flag, including `throw null`; verify
+caught and rethrown OOM behavior against the rebuilt artifact.

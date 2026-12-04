@@ -1,0 +1,3 @@
+01-wasm-and-entropy.patch: require caller-supplied engine bytes and use OS cryptographic entropy for WASI random_get.
+The upstream QuickJSWasmBytes option already supplies the bytes. The module-loader callback is entirely C-side; the 0.18.0 build patches preserve the exported Go ABI.
+02-oom-flag.patch: consume the exported OOM flag before formatting exceptions and handle null throws. Reset the flag on each eval/call entry. The vendored WASM retains it until consumed.

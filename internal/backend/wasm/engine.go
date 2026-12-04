@@ -4,47 +4,36 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
 )
 
-// Engine pin (docs/research/qjs-wasm-upgrade.md option B).
-//
-// The QuickJS-NG module that executes backend bundles is not ours: it is
-// embedded by github.com/fastschema/qjs and selected by the dependency
-// version in go.mod, so a silent dependency bump silently changes which
-// engine advisories are reachable (docs/THREAT-MODEL.md, ADR-0002). These
-// constants make that coupling explicit: TestEnginePin asserts them and the
-// driver logs the same identity once per process when the module is loaded.
-// Changing go.mod's qjs requirement requires changing these together with the
-// research doc, THREAT-MODEL and the docs/ARCHITECTURE.md §1 pin row.
+// Engine pin: the embedded server module is verified before any guest starts.
 const (
 	// engineName is the engine identifier used in logs and the pin test.
 	engineName = "quickjs-ng"
 
-	// engineDepModule is the Go module that embeds the wasm we execute.
+	// engineDepModule is the Go binding used to execute the module.
 	engineDepModule = "github.com/fastschema/qjs"
 
 	// engineDepVersionPinned is the qjs version in go.mod; only a fallback
 	// for identifying the module file when build info is unavailable.
 	engineDepVersionPinned = "v0.0.6"
 
-	// engineModuleFile is the embedded module inside that module.
+	// engineModuleFile is the historical upstream module filename.
 	engineModuleFile = "qjs.wasm"
 
-	// enginePinnedVersion is the engine version the pinned dependency ships
-	// (docs/research/qjs-wasm-upgrade.md §1).
-	enginePinnedVersion = "0.10.1"
+	// enginePinnedVersion is the engine version embedded by this package.
+	enginePinnedVersion = "0.18.0"
 
 	// enginePinnedSHA256 is sha256 of the embedded qjs.wasm of that version.
-	enginePinnedSHA256 = "88fcbeead33cca3ec8394feb0fb3eec8047ec9ac5062aba7a63799cee11989b7"
+	enginePinnedSHA256 = "8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf"
 
 	// enginePinHint is the action required whenever the pin assertions fail.
 	enginePinHint = "backend QuickJS engine changed: update " +
@@ -96,37 +85,20 @@ var (
 	engineOnce sync.Once
 )
 
-// engineModuleBytes reads the qjs.wasm the binding embeds. The binding exposes
-// no accessor for its //go:embed bytes, so the module is located on disk from
-// the build's module graph (module cache, or the main module's vendor tree).
-func engineModuleBytes() ([]byte, string, error) {
-	var errs []string
-	for _, path := range engineModuleCandidates() {
-		b, err := os.ReadFile(path)
-		if err == nil && len(b) > 0 {
-			return b, path, nil
-		}
-		if err != nil {
-			errs = append(errs, path+": "+err.Error())
-		}
+//go:embed qjs-0.18.0.wasm
+var embeddedEngine []byte
+
+// QuickJSWasmBytes returns a copy of the verified server engine for other hosts.
+func QuickJSWasmBytes() []byte { return bytes.Clone(embeddedEngine) }
+
+func init() {
+	if sum := sha256.Sum256(embeddedEngine); hex.EncodeToString(sum[:]) != enginePinnedSHA256 {
+		panic("backend QuickJS engine checksum mismatch")
 	}
-	return nil, "", fmt.Errorf("%s not found on disk (%s); %s", engineDepModule,
-		strings.Join(errs, ", "), enginePinHint)
 }
 
-// engineModuleCandidates returns the plausible locations of the engine module,
-// keyed by the dependency version recorded in the binary's build info so a
-// bumped dependency is found and reported instead of being missed silently.
-func engineModuleCandidates() []string {
-	version := engineDepVersion()
-	var out []string
-	for _, root := range moduleCacheRoots() {
-		out = append(out, filepath.Join(root, moduleEscape(engineDepModule)+"@"+version, engineModuleFile))
-	}
-	for _, root := range mainModuleRoots() {
-		out = append(out, filepath.Join(root, "vendor", engineDepModule, engineModuleFile))
-	}
-	return out
+func engineModuleBytes() ([]byte, string, error) {
+	return embeddedEngine, "internal/backend/wasm/qjs-0.18.0.wasm", nil
 }
 
 // engineDepVersion is the qjs version this binary was built against.
@@ -139,89 +111,6 @@ func engineDepVersion() string {
 		}
 	}
 	return engineDepVersionPinned
-}
-
-// moduleEscape applies the go module cache's path escaping (uppercase -> "!x").
-func moduleEscape(path string) string {
-	if strings.IndexFunc(path, unicodeIsUpper) < 0 {
-		return path
-	}
-	var b strings.Builder
-	for _, r := range path {
-		if unicodeIsUpper(r) {
-			b.WriteRune('!')
-			b.WriteRune(r + ('a' - 'A'))
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-func unicodeIsUpper(r rune) bool { return r >= 'A' && r <= 'Z' }
-
-// moduleCacheRoots lists candidate GOMODCACHE directories.
-func moduleCacheRoots() []string {
-	var roots []string
-	add := func(p string) {
-		if p != "" {
-			roots = append(roots, filepath.Clean(p))
-		}
-	}
-	add(os.Getenv("GOMODCACHE"))
-	if gp := os.Getenv("GOPATH"); gp != "" {
-		for _, e := range filepath.SplitList(gp) {
-			add(filepath.Join(e, "pkg", "mod"))
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		add(filepath.Join(home, "go", "pkg", "mod"))
-	}
-	return roots
-}
-
-// mainModuleRoots lists candidate roots of the running main module (for
-// -mod=vendor builds, where the dependency's qjs.wasm lives under vendor/).
-func mainModuleRoots() []string {
-	var roots []string
-	add := func(p string) {
-		if p != "" {
-			p = filepath.Clean(p)
-			for _, r := range roots {
-				if r == p {
-					return
-				}
-			}
-			roots = append(roots, p)
-		}
-	}
-	if mod := os.Getenv("GOMOD"); mod != "" && filepath.Base(mod) == "go.mod" {
-		add(filepath.Dir(mod))
-	}
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "gomod" && filepath.Base(s.Value) == "go.mod" {
-				add(filepath.Dir(s.Value))
-			}
-		}
-	}
-	// Last resort: walk up from the working directory (tests run in the
-	// package directory, so this finds the repo root).
-	if cwd, err := os.Getwd(); err == nil {
-		dir := cwd
-		for i := 0; dir != "" && i < 12; i++ {
-			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-				add(dir)
-				break
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	return roots
 }
 
 // engineVersionFromBytes reports whether the module bytes carry the expected
@@ -306,10 +195,7 @@ func engineIdentityReport(r engineReport) (slog.Level, string, []any) {
 	}
 }
 
-// reportEngine identifies the engine module on first load and logs it (BE-02,
-// research option B). It is deliberately non-fatal in every branch: a pin
-// mismatch or an unreadable module must be loud in the log, not a startup
-// failure. TestEnginePin is what turns the same expectation into a build gate.
+// reportEngine logs the verified engine identity on first load.
 func reportEngine(log *slog.Logger, cfg guestConfig) {
 	if log == nil {
 		log = slog.Default()

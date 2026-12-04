@@ -1,7 +1,7 @@
 # QuickJS-NG engine versions (R-01)
 
 Smush executes guest JavaScript on three QuickJS-NG runtimes (ADR-0004: one engine family everywhere). They are
-pinned in three different places, by three different artifacts, and today they sit on three different releases.
+pinned in three different places, by three different artifacts, and today preview lags native and server.
 That is the open item **R-01** in `docs/STATUS.md`.
 
 This page is the human-readable record. The machine-readable record is `fixtures/engine-versions.json`, and
@@ -13,7 +13,7 @@ from its source.
 |---|---|---|---|---|
 | Native: Apple `CQuickJS`, Android NDK, C harness, `make test-engine` | `engines/quickjs/VERSION` (`tag=`, `sha256=`), fetched and hash-checked by `scripts/fetch-quickjs.sh` into `engines/quickjs/src/` (gitignored) | **0.18.0** | <https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0> (2026-11-01) — amalgamation URL pinned in the file | MIT (engine); our shim in `engines/quickjs/shim/` is Apache-2.0 |
 | Browser preview (`@smush/preview`, `packages/preview`) | `packages/preview/package.json` dependency `@jitl/quickjs-ng-wasmfile-release-sync` `0.32.0` (+ `quickjs-emscripten-core` `0.32.0`), resolved in `pnpm-lock.yaml`; the engine version is read out of the shipped `dist/emscripten-module.wasm` bytes | **0.12.1** | <https://github.com/quickjs-ng/quickjs/releases/tag/v0.12.1> (2026-02-12), vendored by quickjs-emscripten [`vendor/quickjs-ng/VERSION` at `v0.32.0`](https://github.com/justjake/quickjs-emscripten/blob/v0.32.0/vendor/quickjs-ng/VERSION) | MIT (engine and both npm packages) |
-| Server `wasm-js` backend (BE-02, `internal/backend/wasm`, on wazero) | `internal/backend/wasm/engine.go` `enginePinnedVersion` + `enginePinnedSHA256` for the `qjs.wasm` embedded in `github.com/fastschema/qjs` `v0.0.6` (requirement in `go.mod`), asserted by `internal/backend/wasm/engine_pin_test.go` | **0.10.1** | <https://github.com/quickjs-ng/quickjs/releases/tag/v0.10.1> (2025-05-13); binding last released 2025-10-28 (<https://github.com/fastschema/qjs>) | MIT (`LICENSE` of `fastschema/qjs`; engine MIT) |
+| Server `wasm-js` backend | Embedded `internal/backend/wasm/qjs-0.18.0.wasm`, SHA-256 pinned in `engine.go`; vendored binding `fastschema/qjs` v0.0.6 | **0.18.0** | [Workflow run 47422370594](https://github.com/dbirks/smush/actions/runs/47422370594), commit `461716f4f380f81ffd09378751f1812919cddbca`; reproducible double build, SHA-256 `8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf` | MIT (binding and engine); wasi-libc and compiler-rt notices in NOTICE |
 
 What the check reads, per engine (all three must agree with `fixtures/engine-versions.json`):
 
@@ -21,7 +21,7 @@ What the check reads, per engine (all three must agree with `fixtures/engine-ver
 node scripts/check-engine-versions.mjs
 native  0.18.0   engines/quickjs/VERSION tag
 preview 0.12.1   packages/preview/node_modules/@jitl/quickjs-ng-wasmfile-release-sync/dist/emscripten-module.wasm (via @jitl/quickjs-ng-wasmfile-release-sync@0.32.0)
-wasm    0.10.1   internal/backend/wasm/engine.go enginePinnedVersion
+wasm    0.18.0   internal/backend/wasm/engine.go enginePinnedVersion
 ```
 
 The preview row is read from the engine binary itself (the version literal is its own NUL-delimited string in the
@@ -33,7 +33,7 @@ its lockfile cannot drift apart silently.
 
 ## What differs between 0.10.1 and 0.18.0 that matters to Smush
 
-Between our two WASM pins and the native pin there are ten QuickJS-NG releases
+Between the older preview pin and the native/server pin there are ten QuickJS-NG releases
 (v0.11.0 2025-10-28, v0.12.0/v0.12.1 2026-02-10/12, v0.13.0 2026-03-21, v0.14.0 2026-04-11, v0.15.0/v0.15.1
 2026-05-21/06-04, v0.16.0/v0.16.1/v0.16.2 2026-07-31/08-04/08-20, v0.17.0 2026-09-18, v0.18.0 2026-11-01 —
 <https://github.com/quickjs-ng/quickjs/releases>). The changes that affect how a guest behaves, or how our
@@ -55,8 +55,7 @@ containment works, are these:
   code.
 * **Memory-limit accounting.** `JS_SetMemoryLimit` byte accounting on the WASI build was fixed in 0.17.0
   ([#1711](https://github.com/quickjs-ng/quickjs/pull/1711)) and WASI stack-overflow protection became configurable
-  ([#1700](https://github.com/quickjs-ng/quickjs/pull/1700)); both are WASI-only and do **not** apply to either of
-  our WASM surfaces (an Emscripten build for preview, `fastschema/qjs`'s own module for the backend). The preview
+  ([#1700](https://github.com/quickjs-ng/quickjs/pull/1700)); both are WASI-only and apply to the server but not the Emscripten preview. The preview
   lag that does apply is in the wrapper, not the engine: under Emscripten `malloc_usable_size` is not consulted for
   blocks above the 512-byte arena, so the limit only trips when the WASM heap is exhausted — measured upstream in
   <https://github.com/justjake/quickjs-emscripten/pull/287>, and quickjs-emscripten issue #271 records that
@@ -75,9 +74,9 @@ containment works, are these:
   [#1495](https://github.com/quickjs-ng/quickjs/pull/1495), restated in 0.18.0 by
   [#1818](https://github.com/quickjs-ng/quickjs/pull/1818)). Our own policy: the backend bytecode cache is an
   internally produced artifact; never deserialize a foreign blob.
-* **Security fixes that the two lagging engines do not have.** quickjs-ng publishes advisories at
+* **Security fixes that the lagging preview engine does not have.** quickjs-ng publishes advisories at
   <https://github.com/quickjs-ng/quickjs/security/advisories> (2026-12 check). The ones whose vulnerable range
-  covers preview (0.12.1) or the backend (0.10.1): GHSA-m53g-qx47-3h38 (critical, dense-array copy constructors,
+  covers the old preview (0.12.1) or former backend (0.10.1): GHSA-m53g-qx47-3h38 (critical, dense-array copy constructors,
   `< 0.14.1`, first tagged fix ships in 0.15.0), GHSA-r6vf-p8wr-4vg9 (high, `set_array_length` UAF, `< 0.14.0`),
   GHSA-52gx-967m-hxp3 (high, `ArrayBuffer.prototype.transfer` UAF, `<= 0.15.1`; preview only — the native shim
   never creates external ArrayBuffers), GHSA-3jf7-4qfx-xc2h (medium, `JSON.stringify` heap-address leak,

@@ -69,6 +69,9 @@ export const NOTICE_END = '# END generated section';
 // The text lives in scripts/notices/ so the audit emits upstream's wording verbatim rather
 // than a hard-coded copy; a missing file is an audit finding (see loadExtraNotices).
 export const EXTRA_NOTICES = [
+  {component: 'quickjs-ng', license: 'MIT', title: 'fastschema/qjs binding license', applies: 'vendored fastschema/qjs binding', file: 'third_party/fastschema-qjs/LICENSE', source: 'https://github.com/fastschema/qjs'},
+  {component: 'quickjs-ng', license: 'MIT AND BSD-2-Clause', title: 'wasi-libc licenses and notices', applies: 'wasi-sdk 29 libc statically linked into server WASM', file: 'third_party/qjs-wasm/LICENSE.wasi-libc', source: 'https://github.com/WebAssembly/wasi-libc/tree/ac020b86fd44bafe60aa4fa12f407d16e3731329'},
+  {component: 'quickjs-ng', license: 'Apache-2.0 WITH LLVM-exception', title: 'LLVM compiler-rt license', applies: 'wasi-sdk 29 compiler-rt statically linked into server WASM', file: 'third_party/qjs-wasm/LICENSE.compiler-rt', source: 'https://github.com/llvm/llvm-project/tree/222fc11f2b8f25f6a0f4976272ef1bb7bf49521d/compiler-rt'},
   {
     component: 'quickjs-ng',
     license: 'Unicode-3.0',

@@ -1,0 +1,9 @@
+wrapper_commit=461716f4f380f81ffd09378751f1812919cddbca
+engine_commit=d7215b0ad3fc2c562e8317fd9bca058fd4863804
+wasi_sdk_sha256=87d1d1a2879d139cdc624b968efad3d4a97b8078cdff95e63ac88ecafd1a0171
+binaryen_sha256=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+cmake version 3.31.6
+ninja 1.13.2
+clang version 21.1.4-wasi-sdk (https://github.com/llvm/llvm-project 222fc11f2b8f25f6a0f4976272ef1bb7bf49521d)
+wasm-opt version 133 (version_133)
+8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf  qjs.wasm

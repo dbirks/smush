@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/dbirks/smush/internal/api"
+	"github.com/dbirks/smush/internal/backend/wasm"
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/fastschema/qjs"
@@ -431,8 +432,9 @@ func (p *uiWirePage) startGuest(ctx context.Context, bundle string) {
 	p.t.Helper()
 	rt, err := qjs.New(qjs.Option{
 		Context: ctx, CloseOnContextDone: true,
-		CWD:         filepath.Join(os.TempDir(), "smush-ui-wire-deny-missing"), // absent dir blocks readFile
-		MemoryLimit: 16 << 20, MaxStackSize: 4 << 20, Stdout: io.Discard, Stderr: io.Discard,
+		QuickJSWasmBytes: wasm.QuickJSWasmBytes(),
+		CWD:              filepath.Join(os.TempDir(), "smush-ui-wire-deny-missing"), // absent dir blocks readFile
+		MemoryLimit:      16 << 20, MaxStackSize: 4 << 20, Stdout: io.Discard, Stderr: io.Discard,
 	})
 	if err != nil {
 		p.t.Fatalf("quickjs runtime: %v", err)

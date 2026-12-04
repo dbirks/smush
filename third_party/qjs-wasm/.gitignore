@@ -1,0 +1,4 @@
+!dist/
+!dist/qjs-0.18.0.wasm
+!dist/SHA256SUMS
+!dist/build-manifest.txt

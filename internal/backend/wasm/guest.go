@@ -87,6 +87,7 @@ func newGuestUnreported(ctx context.Context, cfg guestConfig) (*guest, error) {
 	}
 	rt, err := qjs.New(qjs.Option{
 		Context:            ctx,
+		QuickJSWasmBytes:   QuickJSWasmBytes(),
 		CWD:                cfg.denyDir,
 		CloseOnContextDone: true,
 		MemoryLimit:        int(cfg.memoryBytes),

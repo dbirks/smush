@@ -36,6 +36,10 @@ func TestEnginePinHintWorded(t *testing.T) {
 }
 
 func TestEnginePinSHA256(t *testing.T) {
+	const expectedSHA256 = "8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf"
+	if enginePinnedSHA256 != expectedSHA256 {
+		t.Fatalf("%s: pinned sha256 = %s, want %s", enginePinHint, enginePinnedSHA256, expectedSHA256)
+	}
 	b, path, err := engineModuleBytes()
 	if err != nil {
 		t.Fatalf("%s: cannot read the embedded %s module: %v", enginePinHint, engineDepModule, err)
@@ -80,8 +84,8 @@ func TestEnginePinVersion(t *testing.T) {
 		t.Errorf("%s: %s does not contain the %s/%s marker",
 			enginePinHint, path, engineName, enginePinnedVersion)
 	}
-	if engineVersionFromBytes(b, "0.18.0") {
-		t.Errorf("%s: %s mentions an unexpected engine version 0.18.0", enginePinHint, path)
+	if engineVersionFromBytes(b, "0.10.1") {
+		t.Errorf("%s: %s mentions an unexpected engine version 0.10.1", enginePinHint, path)
 	}
 	t.Logf("engine version: %s (reported) / %s (module bytes)", version, enginePinnedVersion)
 }
@@ -156,7 +160,7 @@ func TestEngineIdentityReportIsLoud(t *testing.T) {
 	// A swapped engine must warn with the pin hint, and so must an engine we
 	// cannot identify at all.
 	for name, rep := range map[string]engineReport{
-		"upgraded": {version: "0.18.0", sha256hex: strings.Repeat("a", 64), modulePath: "/tmp/other.wasm"},
+		"upgraded": {version: "0.19.0", sha256hex: strings.Repeat("a", 64), modulePath: "/tmp/other.wasm"},
 		"unknown":  {version: "", sha256hex: ""},
 	} {
 		level, msg, _ := engineIdentityReport(rep)
