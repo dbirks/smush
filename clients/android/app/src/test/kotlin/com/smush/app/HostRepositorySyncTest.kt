@@ -46,7 +46,7 @@ import org.junit.Before
 import org.junit.Test
 
 class HostRepositorySyncTest {
-    private lateinit var tempDir: Path
+    internal lateinit var tempDir: Path
 
     @Before
     fun setUp() {
@@ -60,7 +60,7 @@ class HostRepositorySyncTest {
 
     // ---- Shared fixture helpers ----
 
-    private data class TestKeyFixture(
+    internal data class TestKeyFixture(
         val keyId: String,
         val publicKeyBytes: ByteArray,
         val publicKeyBase64: String,
@@ -76,7 +76,7 @@ class HostRepositorySyncTest {
         }
     }
 
-    private fun loadTestSigningKey(): TestKeyFixture {
+    internal fun loadTestSigningKey(): TestKeyFixture {
         val fixturesDir = locateFixturesDir()
         val seedHex = File(fixturesDir, "releases/test-signing-key.txt").readText().trim()
         val seed = hexToBytes(seedHex)
@@ -100,7 +100,7 @@ class HostRepositorySyncTest {
         return release to bundle
     }
 
-    private fun signRelease(
+    internal fun signRelease(
         key: TestKeyFixture,
         appId: String,
         appUuid: String,
@@ -138,7 +138,7 @@ class HostRepositorySyncTest {
         return SignedRelease(manifestJson, signature, key.keyId, "Ed25519")
     }
 
-    private fun sha256Ref(bytes: ByteArray): String =
+    internal fun sha256Ref(bytes: ByteArray): String =
         "sha256:" + MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -158,7 +158,7 @@ class HostRepositorySyncTest {
         }
     }
 
-    private class FakeHostPrefs : HostPrefs {
+    internal class FakeHostPrefs : HostPrefs {
         private val data = ConcurrentHashMap<String, Any>()
 
         override fun allKeys(): Set<String> = data.keys.toSet()
@@ -223,11 +223,12 @@ class HostRepositorySyncTest {
         }
     }
 
-    private class FakeHostApi(
+    internal class FakeHostApi(
         var syncResponse: JsonObject,
     ) : HostApi {
         val objects = mutableMapOf<String, ByteArray>()
         val acks = mutableListOf<JsonObject>()
+        var ackHook: (JsonObject) -> Unit = {}
         val replayed = mutableListOf<OutboxItem>()
 
         override fun refresh(refreshToken: String): JsonObject = buildJsonObject {
@@ -242,6 +243,7 @@ class HostRepositorySyncTest {
         }
 
         override fun ack(accessToken: String, body: JsonObject): JsonObject {
+            ackHook(body)
             acks.add(body)
             return buildJsonObject { put("ok", true) }
         }
@@ -257,7 +259,7 @@ class HostRepositorySyncTest {
         }
     }
 
-    private class FakeJsEngine(
+    internal class FakeJsEngine(
         private val onPost: (String) -> Unit,
         private val onStart: (source: String, post: (String) -> Unit) -> Unit,
     ) : JsEngine {
@@ -309,7 +311,7 @@ class HostRepositorySyncTest {
             })
         }.toString()
 
-    private fun validUiCommitMessage(text: String = "hello"): String {
+    internal fun validUiCommitMessage(text: String = "hello"): String {
         val tree = UiTree(1, "inst-1", 1, UiNode("root", "Text", buildJsonObject { put("text", text) }, emptyList()))
         return buildJsonObject {
             put("type", "ui.commit")
@@ -317,7 +319,7 @@ class HostRepositorySyncTest {
         }.toString()
     }
 
-    private fun syncResponseJson(
+    internal fun syncResponseJson(
         apps: List<JsonObject>,
         grants: List<JsonObject> = emptyList(),
         serverId: String = "srv-test-1",
@@ -328,7 +330,7 @@ class HostRepositorySyncTest {
         put("grants", buildJsonArray { grants.forEach { add(it) } })
     }
 
-    private fun appEntry(
+    internal fun appEntry(
         appUuid: String,
         sequence: Long,
         desiredGeneration: Long,
@@ -345,7 +347,7 @@ class HostRepositorySyncTest {
     }
 
     /** `apps[].config` payload: the effective per-install config a device caches (CFG-01). */
-    private fun appConfig(values: String, aliases: String = "{}", version: Int = 3): JsonElement =
+    internal fun appConfig(values: String, aliases: String = "{}", version: Int = 3): JsonElement =
         Json.parseToJsonElement("""{"version":$version,"values":$values,"aliases":$aliases}""")
 
     /** A release's `configSchema` (CFG-01) as a signed manifest carries it. */
@@ -404,7 +406,7 @@ class HostRepositorySyncTest {
         acks.filter { it["appUuid"]?.jsonPrimitive?.content == appUuid }
             .map { it.getValue("status").jsonPrimitive.content }
 
-    private fun makeDeps(
+    internal fun makeDeps(
         key: TestKeyFixture,
         api: FakeHostApi,
         prefs: FakeHostPrefs = FakeHostPrefs(),

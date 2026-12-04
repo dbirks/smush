@@ -64,6 +64,10 @@ internal data class HostDeps(
     val bootTimeoutMs: Long = 2_000L,
     /** Host clock for grant expiry (NATIVE-001); tests inject a controllable one. */
     val clock: () -> Long = System::currentTimeMillis,
+    /** Release journal IO, injectable for process-crash recovery tests. */
+    val cacheIo: CacheIo = RealCacheIo,
+    /** Process-death test hook after independently durable host writes. */
+    val syncBoundary: (String) -> Unit = {},
     /**
      * Host-side diagnostics that must never depend on a guest (`log.*` is a guest capability). The
      * default tolerates a host with no logger — JVM unit tests leave `android.util.Log` as a throwing
@@ -278,14 +282,17 @@ class HostRepository internal constructor(
         .also { installScopes.put(it, id) }
 
     /** Cached `config.get` result for [id] (CFG-01): empty objects when no compatible config is cached. */
-    fun cachedConfig(id: String): JsonObject = AppConfigCache.read(deps.filesDir(), id)
+    fun cachedConfig(id: String): JsonObject {
+        val gen = generation(id) ?: return DeviceConfig.EMPTY_RESULT
+        return AppConfigCache.read(deps.filesDir(), id, gen)
+    }
     private val prefs = deps.prefs
     private val credentials = deps.credentials
     private val generations = deps.generations
     /** Installs whose pushed config was refused; keeps the host log to one line per install. */
     private val rejectedConfigs = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache =
-        ReleaseCache(AppConfigCache.releaseDir(deps.filesDir(), app), verifier, appId = app)
+        ReleaseCache(AppConfigCache.releaseDir(deps.filesDir(), app), verifier, appId = app, io = deps.cacheIo)
     private fun pinnedVerifier(): ReleaseVerifier {
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
         val keys = saved.getValue("credentials").jsonObject.getValue("trustRoot").jsonArray.associate {
@@ -331,13 +338,13 @@ class HostRepository internal constructor(
      * object is all an app without a schema can ever be served, so that — and nothing else — may reach
      * the cache.
      */
-    private fun cacheConfig(id: String, config: JsonElement?, schema: JsonElement?) {
+    private fun cacheConfig(id: String, generation: Long, config: JsonElement?, schema: JsonElement?) {
         if (config == null || config is JsonNull) return
         if (!configMatchesSchema(config, schema)) {
             logRejectedConfig(id, schema)
             return
         }
-        runCatching { AppConfigCache.write(deps.filesDir(), id, config) }
+        runCatching { AppConfigCache.write(deps.filesDir(), id, config, generation) }
     }
 
     /** `values` of a config payload against the active release's `configSchema` (see [cacheConfig]). */
@@ -423,7 +430,11 @@ class HostRepository internal constructor(
      * per queued item — so a time-limited grant stops applying the instant it lapses, with no new
      * sync and no restart.
      */
-    fun grants(id: String): Set<String> = liveGrants(prefs.getStringSet("$id.grants", emptySet()), deps.clock())
+    fun grants(id: String): Set<String> {
+        val gen = generation(id)
+        val key = if (gen == null) "$id.grants" else "$id.$gen.grants"
+        return liveGrants(prefs.getStringSet(key, emptySet()), deps.clock())
+    }
 
     /** This device's enrolled id, or null before pairing; scopes a `device/sync` grant row (NATIVE-001). */
     private fun deviceId(): String? = runCatching {
@@ -481,15 +492,18 @@ class HostRepository internal constructor(
         }
         val verifier = ReleaseVerifier(rotatedKeys)
         val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()), deviceId(), deps.clock())
-        val grantEditor = prefs.edit()
-        prefs.allKeys().filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
-        for (item in response.getValue("apps").jsonArray) {
-            val id = runCatching { item.jsonObject.getValue("appUuid").jsonPrimitive.content }.getOrNull() ?: continue
-            // Live allows only, deny already subtracted, each carrying its own expiry instant so the
-            // grant stops applying at that instant without a new sync (deny wins, NATIVE-001).
-            grantEditor.putStringSet("$id.grants", grantsByApp[id] ?: emptySet())
+        // Apps absent from the response must not retain formerly granted capabilities.
+        val responseIds = response.getValue("apps").jsonArray.mapNotNull {
+            runCatching { it.jsonObject.getValue("appUuid").jsonPrimitive.content }.getOrNull()
+        }.toSet()
+        val removedGrants = prefs.allKeys().filter { key ->
+            key.endsWith(".grants") && responseIds.none { key.startsWith("$it.") }
         }
-        check(grantEditor.commit())
+        if (removedGrants.isNotEmpty()) {
+            val editor = prefs.edit()
+            removedGrants.forEach { editor.remove(it) }
+            check(editor.commit())
+        }
         val errors = mutableListOf<Exception>()
         generations.clear()
         for (item in response.getValue("apps").jsonArray) {
@@ -500,23 +514,37 @@ class HostRepository internal constructor(
             val sequence = deployment.getValue("sequence").jsonPrimitive.long
             val releaseCache = cache(id, verifier)
             val isLauncher = app["isLauncher"]?.jsonPrimitive?.booleanOrNull ?: false
-            // Config travels with every app entry (CFG-01): cache it on receipt so `config.get`
-            // answers offline, but only for an install that already has an active release, and only
-            // when its values match that release's schema. The first-boot config is held here and
-            // cached below, once this deployment activates.
-            val activeRelease = releaseCache.current()
-            if (activeRelease != null) cacheConfig(id, app["config"], activeConfigSchema(activeRelease, verifier))
-            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
-                if (releaseCache.current() != null) saveLauncherRole(id, isLauncher)
-                continue
-            }
             val generation = deployment.getValue("desiredGeneration").jsonPrimitive.long
+            val progress = AckProgress(AppConfigCache.releaseDir(deps.filesDir(), id), deps.cacheIo)
             fun ack(status: String, detail: String? = null) {
-                authorized { token -> api.ack(token, buildJsonObject {
+                fun send() = authorized { token -> api.ack(token, buildJsonObject {
                     put("appUuid", id); put("sequence", sequence); put("status", status)
                     if (status == "healthy") put("observedGeneration", generation)
                     if (detail != null) put("detail", detail.take(512))
-                }) }
+                }) }.let { Unit }
+                if (status in listOf("downloading", "activating", "healthy")) progress.send(sequence, status, ::send)
+                else send()
+            }
+            fun publishActiveData() {
+                check(prefs.edit().putStringSet("$id.$generation.grants", grantsByApp[id] ?: emptySet()).commit())
+                deps.syncBoundary("grants")
+                val active = releaseCache.current() ?: return
+                val schema = activeConfigSchema(active, verifier)
+                // Preserve a compatible older configuration when the new payload is invalid or absent.
+                val previous = AppConfigCache.readRaw(deps.filesDir(), id)
+                if ((app["config"] == null || !configMatchesSchema(app["config"]!!, schema)) &&
+                    previous != null && configMatchesSchema(previous, schema)) cacheConfig(id, generation, previous, schema)
+                cacheConfig(id, generation, app["config"], schema)
+                deps.syncBoundary("config")
+            }
+            val activeRelease = releaseCache.current()
+            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
+                if (activeRelease != null && generation(id) == generation) {
+                    publishActiveData()
+                    saveLauncherRole(id, isLauncher)
+                    if (progress.rank(sequence) >= 0) ack("healthy")
+                }
+                continue
             }
             try {
                 ack("downloading")
@@ -548,12 +576,17 @@ class HostRepository internal constructor(
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
                 saveLauncherRole(id, isLauncher)
-                // The release this config was delivered for is now the active one, so its schema is
-                // the one to validate against (a first-boot config reaches the cache here).
-                cacheConfig(id, app["config"], manifest.configSchema)
-                    generations[id] = generation
+                // Publish generation-bound data only after the activation journal is durable.
+                generations[id] = generation
+                publishActiveData()
                 } finally { dispatcher.close(); engine.close(); storage.close() }
             } catch (e: Exception) {
+                // ready() can fail during cleanup after the journal has already committed.
+                // Never report a committed activation as a failed deployment.
+                if (runCatching { releaseCache.sequence() >= sequence && releaseCache.current() != null }.getOrDefault(false)) {
+                    errors.add(e)
+                    continue
+                }
                 val previous = releaseCache.recover()
                 runCatching { ack("failed", e.message ?: "Install failed") }
                 if (previous != null) runCatching { ack("rolled_back", "Retained previous release") }
@@ -590,9 +623,9 @@ internal object AppConfigCache {
     fun pathFor(filesDir: Path, appId: String): Path = releaseDir(filesDir, appId).resolve("config.json")
 
     /** Atomically replace the cached config; returns false and keeps the old file when invalid. */
-    fun write(filesDir: Path, appId: String, config: JsonElement?): Boolean {
+    fun write(filesDir: Path, appId: String, config: JsonElement?, generation: Long? = null): Boolean {
         val validated = DeviceConfig.validate(config) ?: return false
-        val path = pathFor(filesDir, appId)
+        val path = generation?.let { releaseDir(filesDir, appId).resolve("config-$it.json") } ?: pathFor(filesDir, appId)
         java.nio.file.Files.createDirectories(path.parent)
         val temp = java.nio.file.Files.createTempFile(path.parent, ".config-", ".tmp")
         try {
@@ -602,15 +635,20 @@ internal object AppConfigCache {
                 channel.force(true)
             }
             java.nio.file.Files.move(temp, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            if (generation != null) write(filesDir, appId, config)
         } finally {
             java.nio.file.Files.deleteIfExists(temp)
         }
         return true
     }
 
+    fun readRaw(filesDir: Path, appId: String): JsonElement? = runCatching {
+        Json.parseToJsonElement(String(java.nio.file.Files.readAllBytes(pathFor(filesDir, appId)), Charsets.UTF_8))
+    }.getOrNull()
+
     /** Cached `config.get` result; a missing, unreadable or corrupt cache reads as an empty config. */
-    fun read(filesDir: Path, appId: String): JsonObject = runCatching {
-        val file = pathFor(filesDir, appId)
+    fun read(filesDir: Path, appId: String, generation: Long? = null): JsonObject = runCatching {
+        val file = generation?.let { releaseDir(filesDir, appId).resolve("config-$it.json") } ?: pathFor(filesDir, appId)
         if (!java.nio.file.Files.isRegularFile(file) || java.nio.file.Files.size(file) > DeviceConfig.MAX_TOTAL_BYTES.toLong()) {
             DeviceConfig.EMPTY_RESULT
         } else {

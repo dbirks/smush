@@ -9,7 +9,7 @@ import kotlinx.serialization.json.Json
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 
-internal interface CacheIo {
+interface CacheIo {
     fun directories(path: Path)
     fun tempFile(root: Path, prefix: String): Path
     fun tempDirectory(root: Path, prefix: String): Path
@@ -19,7 +19,7 @@ internal interface CacheIo {
     fun delete(path: Path)
 }
 
-internal object RealCacheIo : CacheIo {
+object RealCacheIo : CacheIo {
     override fun directories(path: Path) { Files.createDirectories(path) }
     override fun tempFile(root: Path, prefix: String): Path = Files.createTempFile(root, prefix, ".tmp")
     override fun tempDirectory(root: Path, prefix: String): Path = Files.createTempDirectory(root, prefix)
@@ -35,8 +35,7 @@ internal object RealCacheIo : CacheIo {
 }
 
 /** Immutable release directories and atomically replaced pointer files. */
-class ReleaseCache private constructor(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long, private val appId: String?, private val io: CacheIo) {
-    constructor(root: Path, verifier: ReleaseVerifier, clock: () -> Long = System::currentTimeMillis, appId: String? = null) : this(root, verifier, clock, appId, RealCacheIo)
+class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null, private val io: CacheIo = RealCacheIo) {
     internal constructor(root: Path, verifier: ReleaseVerifier, io: CacheIo) : this(root, verifier, System::currentTimeMillis, null, io)
     init { io.directories(root) }
     private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let { String(Files.readAllBytes(it), Charsets.UTF_8) }
