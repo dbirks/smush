@@ -232,6 +232,7 @@ jobs:
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushPhone -only-testing:SmushCoreTests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushCoreTests.xcresult \
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
@@ -250,6 +251,7 @@ jobs:
           xcrun simctl bootstatus "${WATCH_SIM_UDID}" -b
           xcodebuild test \
             -scheme SmushCore \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
             -only-testing:SmushCoreTests \
             -skip-testing:SmushCoreTests/DebugSessionClientTests \
             -skip-testing:SmushCoreTests/OutboxTests \
@@ -300,6 +302,7 @@ jobs:
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushWatch -only-testing:SmushWatchUITests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
             -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath build/SmushWatchUITests.xcresult \
@@ -319,6 +322,7 @@ jobs:
           xcodebuild test \
             -project Smush.xcodeproj \
             -scheme SmushPhone -only-testing:SmushPhoneUITests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
             -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushPhoneUITests.xcresult \

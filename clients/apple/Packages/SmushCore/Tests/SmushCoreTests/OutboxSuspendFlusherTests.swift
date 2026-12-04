@@ -172,7 +172,8 @@ final class OutboxSuspendFlusherTests: XCTestCase {
         await started.wait()
         // Second suspend transition while the first flush is still running.
         await flusher.handleBackground()
-        await flusher.waitUntilIdle()
+        // No waitUntilIdle() here: the first cycle is still blocked on `done`, so waiting for idle would deadlock
+        // (CI 47262450676 hung here for 40 minutes).
 
         // Still blocked: nothing may have completed or re-started.
         XCTAssertEqual(recorder.flushStarts, 1)
