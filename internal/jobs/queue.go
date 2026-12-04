@@ -428,7 +428,8 @@ func (q *Queue) sameOperationOrConflict(ctx context.Context, j *Job, hash string
 			if op.ScheduledAt != "" {
 				schedule, err = parseTime(op.ScheduledAt)
 			}
-			matches = err == nil && j.MaxAttempts == op.MaxAttempts && j.TimeoutMs == op.TimeoutMs && j.ScheduledAt.Equal(schedule)
+			matches = err == nil && j.MaxAttempts == op.MaxAttempts && j.TimeoutMs == op.TimeoutMs &&
+				j.ScheduledAt.Equal(schedule) && j.Generation == op.Generation && j.SafeToRetry == op.SafeToRetry
 		}
 	}
 	if !matches {

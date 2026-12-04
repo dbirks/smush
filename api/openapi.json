@@ -6926,7 +6926,10 @@
           "UNAUTHENTICATED",
           "FORBIDDEN",
           "UNAVAILABLE",
-          "INTERNAL"
+          "INTERNAL",
+          "INCOMPATIBLE",
+          "NOT_FOUND",
+          "QUOTA"
         ],
         "responses": {
           "200": {
@@ -6937,6 +6940,15 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/QuotaExceeded"
           },
           "500": {
             "$ref": "#/components/responses/Internal"
@@ -6989,7 +7001,10 @@
           "FORBIDDEN",
           "UNAVAILABLE",
           "INTERNAL",
-          "INVALID_ARGUMENT"
+          "INVALID_ARGUMENT",
+          "INCOMPATIBLE",
+          "NOT_FOUND",
+          "QUOTA"
         ],
         "responses": {
           "200": {
@@ -7000,6 +7015,15 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/QuotaExceeded"
           },
           "500": {
             "$ref": "#/components/responses/Internal"

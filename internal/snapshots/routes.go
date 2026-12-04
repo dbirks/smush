@@ -358,7 +358,7 @@ func (s *Service) handleBackupRekey(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	if !req.Confirm {
-		active, _, err := s.backupKeyCounts(r.Context())
+		active, err := s.currentKeyID(r.Context())
 		if err != nil {
 			return err
 		}

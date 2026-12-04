@@ -82,6 +82,14 @@ func TestBackupKeyRoutes(t *testing.T) {
 	if result.Rekeyed != 1 {
 		t.Fatalf("confirm: %+v", result)
 	}
+	rec = ve.request(http.MethodGet, "/admin/backups/keys", nil)
+	if rec.Code != 200 {
+		t.Fatalf("keys after rekey: %d %s", rec.Code, rec.Body)
+	}
+	decodeJSON(t, rec, &keys)
+	if len(keys.Items) != 2 || keys.Items[0].KeyID != "master" || keys.Items[0].Dependent != 0 || keys.Items[1].Dependent != 1 {
+		t.Fatalf("keys after rekey: %+v", keys)
+	}
 	if err := ve.svc.CheckKeyRetirement(ctx, "master"); err != nil {
 		t.Fatal(err)
 	}

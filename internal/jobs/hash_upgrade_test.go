@@ -54,4 +54,18 @@ func TestLegacyHashUpgradeReplay(t *testing.T) {
 	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
 		t.Fatalf("type conflict: %v", err)
 	}
+	req.Type = "research"
+	req.Generation = 7
+	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
+		t.Fatalf("generation conflict: %v", err)
+	}
+	req.Generation = 0
+	req.SafeToRetry = true
+	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
+		t.Fatalf("safeToRetry conflict: %v", err)
+	}
+	req.SafeToRetry = false
+	if job, created, err = q.Submit(context.Background(), req); err != nil || created || job == nil || job.ID != "legacy-job" {
+		t.Fatalf("replay after conflicts: job=%+v created=%v err=%v", job, created, err)
+	}
 }

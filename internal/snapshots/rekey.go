@@ -305,17 +305,29 @@ func (s *Service) listAllSnapshots(ctx context.Context) ([]*Snapshot, error) {
 	return out, nil
 }
 
-// backupKeyCounts inventories the active and referenced key versions. Missing
-// legacy manifest key IDs are read from the envelope before counting.
-func (s *Service) backupKeyCounts(ctx context.Context) (string, map[string]int, error) {
+// currentKeyID returns the active backup key id and zeroes the returned key
+// material. It refuses when no key source is configured.
+func (s *Service) currentKeyID(ctx context.Context) (string, error) {
 	if s.keys == nil {
-		return "", nil, errUnavailable("snapshots: no key source is configured")
+		return "", errUnavailable("snapshots: no key source is configured")
 	}
-	active, key, err := s.keys.CurrentKey(ctx)
+	id, key, err := s.keys.CurrentKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	zero(key)
+	return id, nil
+}
+
+// backupKeyCounts inventories the active and referenced key versions in one
+// snapshot pass. Missing legacy manifest key IDs are read from the envelope
+// before counting, so every inventoried key carries its dependent count and
+// unused key versions up to the active one are reported with 0.
+func (s *Service) backupKeyCounts(ctx context.Context) (string, map[string]int, error) {
+	active, err := s.currentKeyID(ctx)
 	if err != nil {
 		return "", nil, err
 	}
-	zero(key)
 	ids := map[string]int{active: 0}
 	if version, err := versionForKeyID(active); err == nil {
 		for i := 1; i <= version; i++ {
@@ -342,14 +354,10 @@ func (s *Service) backupKeyCounts(ctx context.Context) (string, map[string]int, 
 			}
 			id = h.keyID
 		}
-		ids[id] = 0
-	}
-	for id := range ids {
-		count, err := s.DependentBackups(ctx, id)
-		if err != nil {
-			return "", nil, err
+		if strings.TrimSpace(id) == "" {
+			return "", nil, errInvalid("snapshots: key id is required")
 		}
-		ids[id] = count
+		ids[id]++
 	}
 	return active, ids, nil
 }
