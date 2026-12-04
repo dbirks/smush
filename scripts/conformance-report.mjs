@@ -41,7 +41,7 @@ function usage() {
   --cases <file>        case list (default fixtures/conformance/cases.json)
   --mock <file>         Vitest JUnit XML for the mock runtime
   --android <glob>      Gradle JUnit XML file(s) for Android (glob allowed, merged)
-  --apple <file>        Apple results: converted JUnit XML, or xcresulttool test-results JSON
+  --apple <file...>     Apple results: converted JUnit XML, or xcresulttool test-results JSON (glob/multi)
   --go <file>           go test -json output (NDJSON)
   --require <list>      comma-separated runtimes that must be present (default: cases.json "required")
   --allow-missing       do not fail on a listed test that is absent from a supplied results file
@@ -55,19 +55,34 @@ function usage() {
 
 export function parseArgs(argv) {
   const opts = { cases: 'fixtures/conformance/cases.json', inputs: {}, require: null, notes: [], allowMissing: false, title: null, out: null, help: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const next = () => {
+  let i = 0;
+  const next = () => {
+    i += 1;
+    if (i >= argv.length) throw new Error(`${argv[i - 1]} needs a value`);
+    return argv[i];
+  };
+  const nextValues = () => {
+    const values = [next()];
+    while (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
       i += 1;
-      if (i >= argv.length) throw new Error(`${arg} needs a value`);
-      return argv[i];
-    };
+      values.push(argv[i]);
+    }
+    return values;
+  };
+  const addInput = (runtime) => {
+    const values = nextValues();
+    const prev = opts.inputs[runtime];
+    if (!prev) opts.inputs[runtime] = values.length === 1 ? values[0] : values;
+    else opts.inputs[runtime] = [...(Array.isArray(prev) ? prev : [prev]), ...values];
+  };
+  for (; i < argv.length; i += 1) {
+    const arg = argv[i];
     switch (arg) {
       case '--cases': opts.cases = next(); break;
-      case '--mock': opts.inputs.mock = next(); break;
-      case '--android': opts.inputs.android = next(); break;
-      case '--apple': opts.inputs.apple = next(); break;
-      case '--go': opts.inputs.go = next(); break;
+      case '--mock': addInput('mock'); break;
+      case '--android': addInput('android'); break;
+      case '--apple': addInput('apple'); break;
+      case '--go': addInput('go'); break;
       case '--require': opts.require = next().split(',').map((s) => s.trim()).filter(Boolean); break;
       case '--allow-missing': opts.allowMissing = true; break;
       case '--partial': opts.partial = true; break;
@@ -197,16 +212,61 @@ export function parseGoTestJSON(text) {
   return out;
 }
 
-/** `xcrun xcresulttool get test-results tests --format json` → JUnit-shaped cases. */
+const RUN_NODE_TYPES = new Set(['Repetition', 'Test Case Run']);
+const BRANCH_NODE_TYPES = new Set(['Arguments', 'Device']);
+const SUITE_NODE_TYPES = new Set(['Unit test bundle', 'UI test bundle', 'Test Suite', 'Suite']);
+
+function findFailureMessage(node) {
+  for (const child of node.children ?? []) {
+    if (!child || typeof child !== 'object') continue;
+    if (child.nodeType === 'Failure Message') return child.name ?? child.details ?? '';
+    const nested = findFailureMessage(child);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function resolveXcresultCase(node) {
+  const kids = Array.isArray(node.children) ? node.children : [];
+  const branches = kids.filter((c) => c && typeof c === 'object' && BRANCH_NODE_TYPES.has(c.nodeType));
+  if (branches.length > 0) {
+    const outcomes = branches.map(resolveXcresultCase);
+    outcomes.sort((a, b) => SEVERITY.indexOf(a.status) - SEVERITY.indexOf(b.status));
+    return outcomes[0];
+  }
+  const runs = [];
+  const collectRuns = (n) => {
+    for (const c of n.children ?? []) {
+      if (!c || typeof c !== 'object') continue;
+      if (RUN_NODE_TYPES.has(c.nodeType)) runs.push(c);
+      else collectRuns(c);
+    }
+  };
+  collectRuns(node);
+  const target = runs.length > 0 ? runs.at(-1) : node;
+  const verdict = String(target.result ?? '').toLowerCase();
+  const status = verdict.startsWith('fail')
+    ? 'fail'
+    : verdict.startsWith('pass') || verdict.startsWith('expected failure')
+      ? 'pass'
+      : 'skip';
+  const detail = status === 'fail'
+    ? firstLine(String(target.failReason ?? target.failureDetail?.message ?? node.failReason ?? node.failureDetail?.message ?? findFailureMessage(target) ?? findFailureMessage(node) ?? target.details ?? node.details ?? ''))
+    : '';
+  return { status, detail };
+}
+
+/** `xcrun xcresulttool get test-results tests [--format json]` → JUnit-shaped cases. */
 export function parseXcresulttool(json) {
   const data = JSON.parse(json);
   const cases = [];
-  const seen = new Set();
-  // The document nests suites under a top-level whose key moved between Xcode versions, so walk
-  // every object and pick up "Test Case" nodes wherever they live.
-  const walk = (node) => {
+  const byKey = new Map();
+  // The document nests suites under `testNodes` (Xcode 16+) or older wrappers, so walk
+  // every object and pick up "Test Case" nodes wherever they live, resolving retries from
+  // Repetition / Test Case Run children rather than the rolled-up Test Case result.
+  const walk = (node, suiteTrail) => {
     if (Array.isArray(node)) {
-      for (const item of node) walk(item);
+      for (const item of node) walk(item, suiteTrail);
       return;
     }
     if (!node || typeof node !== 'object') return;
@@ -214,19 +274,24 @@ export function parseXcresulttool(json) {
       const identifier = String(node.nodeIdentifier ?? node.name ?? '');
       const parts = identifier.split('/').filter(Boolean);
       const method = (parts.length > 1 ? parts.at(-1) : parts[0] ?? '').replace(/\(\)$/, '');
-      const suite = parts.length > 1 ? parts.slice(0, -1).join('.') : String(node.name ?? 'unknown');
-      const verdict = String(node.result ?? '').toLowerCase();
-      const status = verdict.startsWith('fail') ? 'fail' : verdict.startsWith('skip') ? 'skip' : verdict.startsWith('pass') ? 'pass' : 'skip';
+      const suite = parts.length > 1 ? parts.slice(0, -1).join('.') : (suiteTrail.length > 0 ? suiteTrail.join('.') : String(node.name ?? 'unknown'));
+      const { status, detail } = resolveXcresultCase(node);
       const key = `${suite}/${method}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        cases.push({ classname: suite, name: method, status, detail: firstLine(String(node.failReason ?? node.failureDetail?.message ?? '')) });
+      const existing = byKey.get(key);
+      if (!existing) {
+        const entry = { classname: suite, name: method, status, detail };
+        byKey.set(key, entry);
+        cases.push(entry);
+      } else if (SEVERITY.indexOf(status) < SEVERITY.indexOf(existing.status)) {
+        existing.status = status;
+        if (detail) existing.detail = detail;
       }
       return;
     }
-    for (const value of Object.values(node)) walk(value);
+    const nextTrail = SUITE_NODE_TYPES.has(node.nodeType) && node.name ? [...suiteTrail, String(node.name)] : suiteTrail;
+    for (const value of Object.values(node)) walk(value, nextTrail);
   };
-  walk(data);
+  walk(data, []);
   return cases;
 }
 
@@ -249,31 +314,26 @@ function expandGlob(pattern) {
 
 /** Parse the supplied results for one runtime. Returns {cases, source} or null when not supplied. */
 export function loadResults(runtime, spec) {
-  if (!spec) return null;
-  const files = expandGlob(spec);
+  if (!spec || (Array.isArray(spec) && spec.length === 0)) return null;
+  const specs = Array.isArray(spec) ? spec : [spec];
+  const files = specs.flatMap((pattern) => expandGlob(pattern));
   const parsed = [];
   let found = false;
   for (const file of files) {
-    const text = readIf(path.isAbsolute(file) ? file : path.join(REPO_ROOT, file));
+    const abs = path.isAbsolute(file) ? file : path.join(REPO_ROOT, file);
+    const text = readIf(abs);
     if (text === null) continue;
     found = true;
-    const abs = path.isAbsolute(file) ? file : path.join(REPO_ROOT, file);
-    if (runtime === 'go' || (runtime === 'apple' && abs.endsWith('.json'))) {
-      parsed.push(...(abs.endsWith('.json') ? (looksLikeGoJson(text) ? parseGoTestJSON(text) : parseXcresulttool(text)) : parseJUnit(text)));
+    if (runtime === 'apple' && abs.endsWith('.json')) {
+      parsed.push(...parseXcresulttool(text));
+    } else if (runtime === 'go' && abs.endsWith('.json')) {
+      parsed.push(...parseGoTestJSON(text));
     } else {
       parsed.push(...parseJUnit(text));
     }
   }
   if (!found) return null; // a listed but absent file is "not-run", never a pass
-  return { cases: parsed, source: spec };
-}
-
-function looksLikeGoJson(text) {
-  for (const line of text.split('\n', 5)) {
-    if (!line.trim()) continue;
-    return line.trimStart().startsWith('{') && (line.includes('"Action"') || line.includes('"Test"'));
-  }
-  return false;
+  return { cases: parsed, source: specs.join(', ') };
 }
 
 // ------------------------------------------------------------------ matching

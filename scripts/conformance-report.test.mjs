@@ -238,3 +238,189 @@ test('JSON output contains the same matrix as markdown', async () => {
     assert.equal(doc.exitCode, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('parseArgs accepts multiple files after --apple', () => {
+  const opts = parseArgs(['--apple', 'ios.json', 'watch.json', 'ui.json', '--partial', '--require', '']);
+  assert.deepEqual(opts.inputs.apple, ['ios.json', 'watch.json', 'ui.json']);
+  assert.equal(opts.partial, true);
+  assert.deepEqual(opts.require, []);
+});
+
+test('parseXcresulttool reads Xcode testNodes JSON, retries, and multiple Apple bundles against cases.json', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const os = await import('node:os');
+
+  // Matches `xcrun xcresulttool get test-results tests --path <bundle>` schema (docs/research/xcresult-attempts.md §1).
+  const iosBundle = {
+    testPlanConfigurations: [{ configurationId: '1', configurationName: 'Test Scheme Action' }],
+    devices: [{ deviceId: 'sim-ios', deviceName: 'iPhone 17', platform: 'iOS Simulator' }],
+    testNodes: [
+      {
+        nodeType: 'Test Plan',
+        name: 'SmushPhone',
+        result: 'Failed',
+        children: [
+          {
+            nodeType: 'Unit test bundle',
+            name: 'SmushCoreTests',
+            result: 'Failed',
+            children: [
+              {
+                nodeType: 'Test Suite',
+                name: 'EngineTests',
+                result: 'Failed',
+                children: [
+                  {
+                    nodeType: 'Test Case',
+                    name: 'testInfiniteLoopIsInterrupted()',
+                    nodeIdentifier: 'EngineTests/testInfiniteLoopIsInterrupted()',
+                    result: 'Passed',
+                  },
+                  {
+                    nodeType: 'Test Case',
+                    name: 'testTimerInterruptReportsFatal()',
+                    nodeIdentifier: 'EngineTests/testTimerInterruptReportsFatal()',
+                    result: 'Failed',
+                    children: [
+                      {
+                        nodeType: 'Failure Message',
+                        name: 'EngineTests.swift:170: failed - expected fatal envelope',
+                        result: 'Failed',
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                nodeType: 'Test Suite',
+                name: 'CapabilityBrokerStorageTests',
+                result: 'Passed',
+                children: [
+                  {
+                    nodeType: 'Test Case',
+                    name: 'testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe()',
+                    nodeIdentifier: 'CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe()',
+                    result: 'Passed',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const watchBundle = {
+    testPlanConfigurations: [{ configurationId: '1', configurationName: 'Test Scheme Action' }],
+    devices: [{ deviceId: 'sim-watch', deviceName: 'Apple Watch Series 11', platform: 'watchOS Simulator' }],
+    testNodes: [
+      {
+        nodeType: 'Test Plan',
+        name: 'SmushCore',
+        result: 'Passed',
+        children: [
+          {
+            nodeType: 'Unit test bundle',
+            name: 'SmushCoreTests',
+            result: 'Passed',
+            children: [
+              {
+                nodeType: 'Test Suite',
+                name: 'EngineTests',
+                result: 'Passed',
+                children: [
+                  {
+                    nodeType: 'Test Case',
+                    name: 'testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine()',
+                    nodeIdentifier: 'EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine()',
+                    result: 'Passed',
+                  },
+                ],
+              },
+              {
+                nodeType: 'Test Suite',
+                name: 'OutboxTests',
+                result: 'Passed',
+                children: [
+                  {
+                    nodeType: 'Test Case',
+                    name: 'testQuotasRowsAndBytesPerApp()',
+                    nodeIdentifier: 'OutboxTests/testQuotasRowsAndBytesPerApp()',
+                    result: 'Passed',
+                  },
+                ],
+              },
+              {
+                nodeType: 'Test Suite',
+                name: 'ReleaseCacheTests',
+                result: 'Passed',
+                children: [
+                  {
+                    // Aggregate result stays Failed on some Xcode bundles; last Repetition determines pass.
+                    nodeType: 'Test Case',
+                    name: 'testBootWatchdogCancellationResolvesWithoutHanging()',
+                    nodeIdentifier: 'ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging()',
+                    result: 'Failed',
+                    details: 'Passed after 1 retry',
+                    children: [
+                      {
+                        nodeType: 'Repetition',
+                        name: 'Retry 1',
+                        nodeIdentifier: '1',
+                        result: 'Failed',
+                        children: [{ nodeType: 'Failure Message', name: 'transient timeout', result: 'Failed' }],
+                      },
+                      {
+                        nodeType: 'Repetition',
+                        name: 'Retry 2',
+                        nodeIdentifier: '2',
+                        result: 'Passed',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsedWatch = parseXcresulttool(JSON.stringify(watchBundle));
+  assert.equal(parsedWatch.find((c) => c.name === 'testBootWatchdogCancellationResolvesWithoutHanging').status, 'pass');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smush-apple-conformance-'));
+  try {
+    const iosPath = path.join(dir, 'SmushCoreTests.json');
+    const watchPath = path.join(dir, 'SmushCoreWatchTests.json');
+    const out = path.join(dir, 'conformance-apple.json');
+    fs.writeFileSync(iosPath, JSON.stringify(iosBundle));
+    fs.writeFileSync(watchPath, JSON.stringify(watchBundle));
+
+    let exitCode = 0;
+    try {
+      execFileSync(process.execPath, [
+        path.join(HERE, 'conformance-report.mjs'),
+        '--apple', iosPath, watchPath,
+        '--partial', '--require', '',
+        '--json-out', out,
+      ]);
+    } catch (err) {
+      exitCode = err.status;
+    }
+    assert.equal(exitCode, 1); // intentional failure in iosBundle triggers exit 1
+    const doc = JSON.parse(fs.readFileSync(out, 'utf8'));
+    const byId = Object.fromEntries(doc.rows.map((r) => [r.id, r.cells.apple]));
+    assert.equal(byId['timeout-interrupts-runaway-script'].status, 'pass');
+    assert.equal(byId['memory-budget-contained'].status, 'pass');
+    assert.equal(byId['jobs-budget-quota'].status, 'pass');
+    assert.equal(byId['storage-quota-budget'].status, 'pass');
+    assert.equal(byId['cancellation-stops-inflight-work'].status, 'pass');
+    assert.equal(byId['timer-fault-reports-fatal-and-disposes'].status, 'fail');
+    assert.match(byId['timer-fault-reports-fatal-and-disposes'].detail, /EngineTests\.swift:170/);
+    assert.equal(byId['stale-instance-event-dropped'].status, 'not-run');
+    assert.equal(byId['stale-generation-rejected'].status, 'n/a');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

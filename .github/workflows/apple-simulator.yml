@@ -10,6 +10,8 @@ on:
       - 'protocol/**'
       - 'scripts/testserver/**'
       - 'internal/**'
+      - 'scripts/conformance-report.mjs'
+      - 'fixtures/conformance/**'
       - '.github/workflows/apple-simulator.yml'
   workflow_dispatch:
 
@@ -473,6 +475,68 @@ jobs:
               xcrun xcresulttool export attachments --path "$bundle" --output-path "build/screenshots/$name" || true
             fi
           done
+
+      - name: Export xcresult test results to JSON
+        if: always()
+        continue-on-error: true
+        working-directory: clients/apple
+        run: |
+          set +e
+          mkdir -p build/conformance
+          rm -f build/conformance/*.json build/conformance/*.json.tmp
+          for bundle in \
+            build/SmushCoreTests.xcresult \
+            build/SmushCoreWatchTests.xcresult \
+            build/SmushWatchUITests.xcresult \
+            build/SmushPhoneUITests.xcresult; do
+            [ -d "$bundle" ] || continue
+            name="$(basename "$bundle" .xcresult)"
+            tmp="build/conformance/${name}.json.tmp"
+            out="build/conformance/${name}.json"
+            if xcrun xcresulttool get test-results tests --path "$bundle" > "$tmp"; then
+              mv "$tmp" "$out"
+            else
+              echo "::warning::${name}: xcresulttool get test-results tests failed"
+              rm -f "$tmp"
+            fi
+          done
+          exit 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: always()
+        continue-on-error: true
+        with:
+          node-version: '26'
+
+      - name: Generate Apple conformance report
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          files=()
+          for f in clients/apple/build/conformance/*.json; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          if [ "${#files[@]}" -gt 0 ]; then
+            node scripts/conformance-report.mjs --apple "${files[@]}" \
+              --partial --require '' --out conformance-apple.md \
+              --json-out conformance-apple.json || true
+          else
+            node scripts/conformance-report.mjs \
+              --partial --require '' --out conformance-apple.md \
+              --json-out conformance-apple.json || true
+          fi
+          exit 0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: conformance-apple
+          path: |
+            conformance-apple.json
+            conformance-apple.md
+          if-no-files-found: warn
 
       - name: Upload test results and screenshots
         if: always()
