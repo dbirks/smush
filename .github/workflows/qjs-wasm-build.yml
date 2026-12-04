@@ -28,7 +28,7 @@ jobs:
           cmp "$RUNNER_TEMP/qjs-output/qjs.wasm" "$RUNNER_TEMP/qjs-rebuild/qjs.wasm"
           cmp "$RUNNER_TEMP/qjs-output/build-manifest.txt" "$RUNNER_TEMP/qjs-rebuild/build-manifest.txt"
       - name: Verify final export ABI
-        run: go run third_party/qjs-wasm/check-exports.go "$RUNNER_TEMP/qjs-output/qjs.wasm" third_party/qjs-wasm/exports.txt
+        run: go run third_party/qjs-wasm/check-exports.go "$RUNNER_TEMP/qjs-output/qjs.wasm" third_party/qjs-wasm/exports-target.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qjs-wasm-0.18.0

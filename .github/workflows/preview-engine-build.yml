@@ -73,7 +73,9 @@ jobs:
           set -euo pipefail
           git init -q upstream
           git -C upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
-          git -C upstream fetch -q --depth 1 origin "${UPSTREAM_BRANCH}"
+          # prepareVariants.ts searches commit messages for both git-subtree-dir and
+          # git-subtree-split (and reads the commit date); it needs the full history.
+          git -C upstream fetch -q --filter=blob:none origin "${UPSTREAM_BRANCH}"
           # The branch may be force-pushed at any time; this job only ever proceeds on the
           # reviewed commit, and fails loudly the moment the branch stops pointing at it.
           test "$(git -C upstream rev-parse FETCH_HEAD)" = "${UPSTREAM_COMMIT}"

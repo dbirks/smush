@@ -257,10 +257,6 @@ func main() {
 	if err != nil {
 		fail("%v", err)
 	}
-	if mode == "target" {
-		expected = []byte(strings.ReplaceAll(string(expected), "memory min=3 max=none\n", "memory min=20 max=none\n"))
-		expected = []byte(strings.ReplaceAll(string(expected), "stack 165408\n", "stack 1048576\n"))
-	}
 	if actual != string(expected) {
 		fail("ABI mismatch\nactual:\n%s", actual)
 	}

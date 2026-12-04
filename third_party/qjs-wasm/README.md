@@ -4,7 +4,7 @@ This manual CI build prepares an artifact for evaluation; it does not replace th
 module embedded by fastschema/qjs. Run the `Build QuickJS wasm` workflow from
 Actions, or on a Linux x86_64 machine with git, curl, sha256sum, tar, CMake,
 Ninja and Go installed run `third_party/qjs-wasm/build.sh /absolute/output/path`
-then `go run third_party/qjs-wasm/check-exports.go /absolute/output/path/qjs.wasm third_party/qjs-wasm/exports.txt`.
+then `go run third_party/qjs-wasm/check-exports.go /absolute/output/path/qjs.wasm third_party/qjs-wasm/exports-target.txt`.
 The script downloads and verifies the toolchains, clones sources into a temporary
 directory, applies the numbered patches in order, and outputs `qjs.wasm` and
 `SHA256SUMS` and `build-manifest.txt`. It requires substantial temporary disk space.
@@ -24,12 +24,25 @@ The last fix stores the bytes and handle in one allocation because the unchanged
 Go binding frees the handle only. The split-source build does not need the
 amalgamation-specific include change described in the feasibility study.
 `exports.txt` records the shipped v0.0.6 function signatures, imports and memory
-geometry. Use `--shipped` after the manifest argument to validate the original
-module; the default validates the new 20-page, stack-first layout (1 MiB stack).
+geometry. Pass it with `--shipped` to validate the original module. The default
+uses the explicitly supplied `exports-target.txt` for the new 20-page,
+stack-first layout (1 MiB stack). Its loader export has the extra attributes
+argument and it imports WASI `random_get`. No Go code in the binding or backend
+calls the loader export; C registers it with QuickJS.
+
+The binding instantiates WASI and uses `wazero.NewModuleConfig()` without
+`WithRandSource`. [wazero v1.11.0 defaults to a deterministic source](https://github.com/tetratelabs/wazero/blob/v1.11.0/config.go#L651-L660),
+including for `random_get`. Neither the architecture nor ADR-0002 specifies a
+deterministic sandbox random policy. For the production vendoring step, configure
+`WithRandSource(crypto/rand.Reader)` so guest random-dependent paths do not
+silently receive predictable bytes; use an injected deterministic source in
+tests where needed. This does not make `Math.random` cryptographically secure
+or expose a Web Crypto API. Verify the new module's behavior during integration;
+this build-only change does not modify the Go runtime.
 The final artifact still needs functional testing through wazero, including WASI
 initialization, stack and memory behavior, before any engine swap. The workflow builds twice at the same work path and compares bytes; CMake and
-Ninja versions are recorded but depend on the runner image. A successful CI run
-is still needed to establish reproducibility. QJS-04 runtime integration and
+Ninja versions are recorded but depend on the runner image. Run 47411753451
+produced identical wasm and manifests before its ABI check failed. QJS-04 runtime integration and
 QJS-07 wasi-libc/compiler-rt licence audit are deferred to the vendoring step. See `docs/research/qjs-optionA-feasibility.md` and
 `docs/research/qjs-server-ci-build.md` for the remaining risks.
 
