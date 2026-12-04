@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeServerFile(t *testing.T, p Paths, body string) {
@@ -171,5 +172,100 @@ func TestDefaultPreviewListen(t *testing.T) {
 		if _, err := DefaultPreviewListen(bad); err == nil {
 			t.Fatalf("DefaultPreviewListen(%q) succeeded, want error", bad)
 		}
+	}
+}
+
+// TestLoadServerMaxConfigBackupAgeDefault pins ADR-0024 wiring: the age bound defaults to 720h
+// (30 days) with no file, with a file that omits the [snapshots] table, and with an empty value.
+func TestLoadServerMaxConfigBackupAgeDefault(t *testing.T) {
+	for _, body := range []string{
+		"",
+		"listen = \"127.0.0.1:8080\"\n",
+		"listen = \"127.0.0.1:8080\"\n[snapshots]\nmax_config_backup_age = \"\"\n",
+	} {
+		p := tempPaths(t)
+		if body != "" {
+			writeServerFile(t, p, body)
+		}
+		got, err := LoadServer(p)
+		if err != nil {
+			t.Fatalf("LoadServer(%q): %v", body, err)
+		}
+		if got.Snapshots.MaxConfigBackupAge != DefaultMaxConfigBackupAge {
+			t.Fatalf("LoadServer(%q) max_config_backup_age = %q, want %q", body, got.Snapshots.MaxConfigBackupAge, DefaultMaxConfigBackupAge)
+		}
+		d, err := got.MaxConfigBackupAge()
+		if err != nil {
+			t.Fatalf("MaxConfigBackupAge(%q): %v", body, err)
+		}
+		if d != 720*time.Hour {
+			t.Fatalf("MaxConfigBackupAge(%q) = %s, want 720h", body, d)
+		}
+	}
+}
+
+// TestLoadServerMaxConfigBackupAgeValid covers accepted values, including both inclusive bounds, and
+// that Validate lets them through.
+func TestLoadServerMaxConfigBackupAgeValid(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"24h", 24 * time.Hour},
+		{"1h", time.Hour},
+		{"8760h", 8760 * time.Hour},
+		{"720h", 720 * time.Hour},
+	} {
+		p := tempPaths(t)
+		writeServerFile(t, p, "listen = \"127.0.0.1:8080\"\n[snapshots]\nmax_config_backup_age = \""+tc.in+"\"\n")
+		got, err := LoadServer(p)
+		if err != nil {
+			t.Fatalf("LoadServer(%s): %v", tc.in, err)
+		}
+		if got.Snapshots.MaxConfigBackupAge != tc.in {
+			t.Fatalf("LoadServer(%s) = %q, want the value verbatim", tc.in, got.Snapshots.MaxConfigBackupAge)
+		}
+		d, err := got.MaxConfigBackupAge()
+		if err != nil {
+			t.Fatalf("MaxConfigBackupAge(%s): %v", tc.in, err)
+		}
+		if d != tc.want {
+			t.Fatalf("MaxConfigBackupAge(%s) = %s, want %s", tc.in, d, tc.want)
+		}
+		if err := got.Validate(); err != nil {
+			t.Fatalf("Validate(%s): %v", tc.in, err)
+		}
+	}
+}
+
+// TestValidateMaxConfigBackupAgeRange rejects malformed, too small, too large and negative bounds at
+// startup, with an error that names the key and the allowed range (ADR-0024).
+func TestValidateMaxConfigBackupAgeRange(t *testing.T) {
+	for _, bad := range []string{"nonsense", "1d", "30", "-24h", "0s", "59m59s", "8761h", "87600h"} {
+		srv := Server{Listen: "127.0.0.1:8080", PreviewListen: "127.0.0.1:8081", Snapshots: Snapshots{MaxConfigBackupAge: bad}}
+		err := srv.Validate()
+		if err == nil {
+			t.Fatalf("Validate(max_config_backup_age=%q) = nil, want error", bad)
+		}
+		if !strings.Contains(err.Error(), "snapshots.max_config_backup_age") {
+			t.Fatalf("error %q does not name snapshots.max_config_backup_age", err)
+		}
+		if _, perr := ParseMaxConfigBackupAge(bad); perr == nil {
+			t.Fatalf("ParseMaxConfigBackupAge(%q) = nil, want error", bad)
+		}
+	}
+	err := Server{Snapshots: Snapshots{MaxConfigBackupAge: "30m"}}.Validate()
+	if err == nil || !strings.Contains(err.Error(), "1h") || !strings.Contains(err.Error(), "8760h") {
+		t.Fatalf("error %q must name the allowed range", err)
+	}
+}
+
+// TestLoadServerMaxConfigBackupAgeUnknownKey keeps the strict-table rule for the new table: a typo
+// inside [snapshots] is a startup error, not a silently ignored setting.
+func TestLoadServerMaxConfigBackupAgeUnknownKey(t *testing.T) {
+	p := tempPaths(t)
+	writeServerFile(t, p, "[snapshots]\nmax_config_backup_age = \"24h\"\n")
+	if _, err := LoadServer(p); err == nil {
+		t.Fatal("LoadServer accepted an unknown [snapshots] key")
 	}
 }

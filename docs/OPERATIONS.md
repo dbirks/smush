@@ -133,11 +133,25 @@ back), inserts in one transaction, and audits `backup.restore-config` with the p
 there is no current configuration left to back up and the audit event carries
 `preRestoreBackupSkipped: "app row absent"`.
 
-**Age limit.** A config backup older than the maximum restore age — 30 days
-(`snapshots.DefaultMaxConfigBackupAge`; the server builds the service with the default and exposes no
-configuration key for it) — is refused with `CONFLICT` naming the limit: the older the export, the
-wider the window for resurrecting state that has since been revoked, lapsed, or deliberately rolled
-forward. Pass `{"allowOld":true}` alongside `dryRun` or `confirm` to override after reviewing the plan.
+**Age limit.** A config backup older than the maximum restore age is refused with `CONFLICT` naming
+the limit: the older the export, the wider the window for resurrecting state that has since been
+revoked, lapsed, or deliberately rolled forward. The limit is the server setting
+`snapshots.max_config_backup_age` (ADR-0024), 720 hours — 30 days — when unset. Set it in
+`<config>/server.toml` (`$SMUSH_HOME/config/server.toml` by default) as a Go duration string and
+restart the server; it is read once at startup, never per request:
+
+```toml
+# <config>/server.toml — optional, 720h (30 days) when the table or key is absent
+[snapshots]
+max_config_backup_age = "168h"   # one week; must be >= 1h and <= 8760h (one year)
+```
+
+`smush serve` rejects a malformed value or one outside `1h`–`8760h` at startup with an error naming
+`snapshots.max_config_backup_age`, so the guard can be tightened or relaxed within a year but never
+switched off; the range is enforced in `config.Validate` (`internal/config/config.go`) and the parsed
+value is what the snapshots service is built with (`internal/api/server.go`), so the refusal a client
+sees always quotes the configured bound. Pass `{"allowOld":true}` alongside `dryRun` or `confirm` to
+override the limit for one restore after reviewing the plan.
 
 **Skipped grants.** Read `conflicts[]` in the plan and the receipt; every entry is a row the restore
 did not insert. For grants the reasons are:

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -19,6 +20,15 @@ const ServerFile = "server.toml"
 
 // DefaultListen is the loopback-only default bind address (S-01).
 const DefaultListen = "127.0.0.1:8080"
+
+// Bounds for snapshots.max_config_backup_age (ADR-0024). The default matches
+// snapshots.DefaultMaxConfigBackupAge; the limits keep a typo from silently disabling the restore
+// age guard (under 1h) or from turning it into a 10-year loophole (over 8760h).
+const (
+	DefaultMaxConfigBackupAge = "720h"
+	MinConfigBackupAgeBound   = time.Hour
+	MaxConfigBackupAgeBound   = 8760 * time.Hour
+)
 
 // Server is the contents of <config>/server.toml. Secrets never live here: they are in the vault / key
 // directory (S-02).
@@ -30,6 +40,17 @@ type Server struct {
 	PublicURL       string `toml:"public_url"`     // base URL devices use, e.g. https://10.0.0.54:8443
 	DevInsecureHTTP bool   `toml:"dev_insecure_http"`
 	LogLevel        string `toml:"log_level"`
+
+	// Snapshots is the [snapshots] table of the backup/restore service settings.
+	Snapshots Snapshots `toml:"snapshots"`
+}
+
+// Snapshots is the [snapshots] table of <config>/server.toml.
+type Snapshots struct {
+	// MaxConfigBackupAge bounds how old a configuration backup may be and still restore without the
+	// explicit allowOld override (ADR-0024). A Go duration string (e.g. "24h", "720h"); empty means
+	// DefaultMaxConfigBackupAge. Must be between 1h and 8760h (one year) inclusive.
+	MaxConfigBackupAge string `toml:"max_config_backup_age"`
 }
 
 // DefaultServer returns the configuration used when server.toml is absent or omits keys.
@@ -42,7 +63,34 @@ func DefaultServer() Server {
 		Listen:        DefaultListen,
 		PreviewListen: preview,
 		LogLevel:      "info",
+		Snapshots:     Snapshots{MaxConfigBackupAge: DefaultMaxConfigBackupAge},
 	}
+}
+
+// ParseMaxConfigBackupAge parses a snapshots.max_config_backup_age duration string and enforces the
+// 1h..8760h bounds. An empty value returns the default.
+func ParseMaxConfigBackupAge(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = DefaultMaxConfigBackupAge
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("config: snapshots.max_config_backup_age %q is not a Go duration (for example \"24h\" or \"720h\"): %w", v, err)
+	}
+	if d < MinConfigBackupAgeBound || d > MaxConfigBackupAgeBound {
+		return 0, fmt.Errorf("config: snapshots.max_config_backup_age %q is out of range: must be at least %s and at most %s "+
+			"(the config-restore age guard cannot be disabled or stretched beyond one year, see ADR-0024)",
+			v, MinConfigBackupAgeBound, MaxConfigBackupAgeBound)
+	}
+	return d, nil
+}
+
+// MaxConfigBackupAge returns the parsed snapshots.max_config_backup_age bound (the default when unset).
+// An unset or zero-valued Snapshots table validates and parses like the default, so callers that got
+// the Server from Validate may parse again without expecting an error.
+func (s Server) MaxConfigBackupAge() (time.Duration, error) {
+	return ParseMaxConfigBackupAge(s.Snapshots.MaxConfigBackupAge)
 }
 
 // LoadServer reads <config>/server.toml. A missing file yields the defaults; unknown keys or malformed TOML
@@ -82,6 +130,9 @@ func LoadServer(p Paths) (Server, error) {
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = def.LogLevel
+	}
+	if cfg.Snapshots.MaxConfigBackupAge == "" {
+		cfg.Snapshots.MaxConfigBackupAge = def.Snapshots.MaxConfigBackupAge
 	}
 	return cfg, nil
 }
@@ -151,6 +202,9 @@ func (s Server) Validate() error {
 		if err := lvl.UnmarshalText([]byte(s.LogLevel)); err != nil {
 			return fmt.Errorf("config: log_level %q: %w", s.LogLevel, err)
 		}
+	}
+	if _, err := ParseMaxConfigBackupAge(s.Snapshots.MaxConfigBackupAge); err != nil {
+		return err
 	}
 	return nil
 }

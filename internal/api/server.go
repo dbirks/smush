@@ -109,6 +109,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	// ADR-0024: the config-restore age guard is a server setting, not a compile-time constant, so
+	// operators can tighten it; Validate has already rejected anything unparseable or out of range.
+	maxConfigAge, err := cfg.MaxConfigBackupAge()
+	if err != nil {
+		return nil, err
+	}
 	if err := o.Paths.Ensure(); err != nil {
 		return nil, err
 	}
@@ -168,7 +174,10 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return nil, err
 	}
 	gens := releases.NewStore(db, nil, o.Now)
-	snapshotSvc, err := snapshots.New(snapshots.Options{DB: db, Objects: objStore, Apps: apps, Keys: keys, Generations: gens, Audit: auditLog, Now: o.Now})
+	snapshotSvc, err := snapshots.New(snapshots.Options{
+		DB: db, Objects: objStore, Apps: apps, Keys: keys, Generations: gens, Audit: auditLog, Now: o.Now,
+		MaxConfigBackupAge: maxConfigAge,
+	})
 	if err != nil {
 		_ = apps.Close()
 		_ = db.Close()
@@ -229,6 +238,9 @@ func normalizeServerConfig(cfg config.Server) config.Server {
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = def.LogLevel
+	}
+	if cfg.Snapshots.MaxConfigBackupAge == "" {
+		cfg.Snapshots.MaxConfigBackupAge = def.Snapshots.MaxConfigBackupAge
 	}
 	return cfg
 }
