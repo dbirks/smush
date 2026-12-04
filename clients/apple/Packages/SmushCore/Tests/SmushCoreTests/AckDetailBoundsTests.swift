@@ -121,10 +121,10 @@ private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
         return try Data(contentsOf: url)
     }
 
-    func failNextPendingAckWrite() {
+    func failNextPendingAckWrite(_ count: Int = 1) {
         lock.lock()
         defer { lock.unlock() }
-        pendingAckWriteFailures = 1
+        pendingAckWriteFailures = count
     }
 
     func clearPendingAckWriteFailures() {
@@ -997,7 +997,7 @@ final class AckDetailBoundsTests: XCTestCase {
                                 publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
         state.withLock { $0.ackErrorOverride = { _ in (503, "UNAVAILABLE", "server down", true) } }
         let io = AckFaultIO()
-        io.failNextPendingAckWrite()
+        io.failNextPendingAckWrite(2)
         let (service, _, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey, releaseCacheIO: io)
         let transitions: [DeviceAckRequest] = [
             DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .downloading, observedGeneration: 1),
@@ -1011,7 +1011,7 @@ final class AckDetailBoundsTests: XCTestCase {
             } catch {
                 XCTAssertEqual((error as NSError).code, Int(POSIXErrorCode.EIO.rawValue))
             }
-            io.failNextPendingAckWrite()
+            io.failNextPendingAckWrite(2)
         }
         // Clear the outstanding injected failure before the healthy observation.
         io.clearPendingAckWriteFailures()
@@ -1299,7 +1299,7 @@ final class AckDetailBoundsTests: XCTestCase {
             s.ackErrorOverride = { _ in (503, "UNAVAILABLE", "server down", true) }
         }
         let faultIO = AckFaultIO()
-        faultIO.failNextPendingAckWrite()
+        faultIO.failNextPendingAckWrite(2)
         let (sync, _, deviceKey, _) = try await makeSyncService(
             state: state, tempRoot: tempRoot, trustKey: trustKey, releaseCacheIO: faultIO
         )

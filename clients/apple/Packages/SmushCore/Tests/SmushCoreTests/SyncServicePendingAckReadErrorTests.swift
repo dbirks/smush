@@ -44,15 +44,17 @@ private final class PendingAckRecorder: @unchecked Sendable {
     private var enforceTransitions = false
     private var gate: DispatchSemaphore?
     private var entered = false
-    func reset() { lock.lock(); values = []; state = .queued; failStatus = nil; stale = false; enforceTransitions = false; gate = nil; entered = false; lock.unlock() }
-    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil, initialState: DeviceAckStatus? = nil, stale: Bool = false) {
-        lock.lock(); failStatus = fail; enforceTransitions = enforce; self.gate = gate; self.stale = stale
+    private var gateStatus: DeviceAckStatus?
+    func reset() { lock.lock(); values = []; state = .queued; failStatus = nil; stale = false; enforceTransitions = false; gate = nil; gateStatus = nil; entered = false; lock.unlock() }
+    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil, initialState: DeviceAckStatus? = nil, stale: Bool = false, gateStatus: DeviceAckStatus? = nil) {
+        lock.lock(); failStatus = fail; enforceTransitions = enforce; self.gate = gate; self.stale = stale; self.gateStatus = gateStatus
         if let initialState { state = initialState }
         lock.unlock()
     }
     func respond(_ value: DeviceAckRequest) -> Int {
         lock.lock()
-        let wait = gate; gate = nil; entered = true
+        let wait = gateStatus == nil || gateStatus == value.status ? gate : nil
+        if wait != nil { gate = nil; entered = true }
         lock.unlock()
         wait?.wait()
         lock.lock(); defer { lock.unlock() }
@@ -181,6 +183,40 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         try await service.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: key)
         XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed, .failed, .rolledBack])
         XCTAssertEqual(PendingAckRecorder.shared.currentState(), .rolledBack)
+        let remaining = await service.pendingAcks(forAppId: appId)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testWriteAheadSurvivesInterruptedRollbackDelivery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io)
+        let gate = DispatchSemaphore(value: 0)
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, gate: gate, initialState: .activating, gateStatus: .rolledBack)
+        let batch = [ack(.failed), ack(.rolledBack, generation: 1)]
+        let testAppId = appId
+        let delivery = Task { try await service.deliverOrQueueAcks(batch, forAppId: testAppId, deviceKey: key) }
+        defer { gate.signal() }
+        while !PendingAckRecorder.shared.hasEntered() { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .failed)
+        let (restarted, restartKey) = try await makeService(root: root, io: io)
+        try await restarted.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: restartKey)
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .rolledBack)
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed, .failed, .rolledBack])
+        gate.signal()
+        try await delivery.value
+    }
+
+    func testWriteAheadFailureDoesNotPreventSuccessfulDelivery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let io = PendingAckFaultIO(); io.recover(); io.failWrites(true)
+        let (service, key) = try await makeService(root: root, io: io)
+        PendingAckRecorder.shared.reset()
+        try await service.deliverOrQueueAcks([ack(.failed)], forAppId: appId, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed])
         let remaining = await service.pendingAcks(forAppId: appId)
         XCTAssertTrue(remaining.isEmpty)
     }

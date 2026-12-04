@@ -902,25 +902,12 @@ public actor SyncService {
     ) async throws {
         await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
-        let wasDirty = dirtyPendingAckAppIds.contains(appId)
         var previous = pendingAcksByAppId[appId] ?? []
         var staged = previous
         for ack in acks { Self.enqueueAck(ack, into: &staged) }
         if !acks.isEmpty {
             setInMemoryPendingAcks(Self.normalizedPendingAcks(staged), forAppId: appId)
             dirtyPendingAckAppIds.insert(appId)
-        }
-        // Retry only the prior snapshot; newly staged direct sends are not durable yet.
-        if wasDirty && loadedPendingAckAppIds.contains(appId) {
-            do {
-                try await releaseCache.setPendingAcks(previous, for: appId)
-                dirtyPendingAckAppIds.remove(appId)
-            } catch {
-                if !previous.isEmpty { throw error }
-                Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
-            }
-        } else if !wasDirty {
-            dirtyPendingAckAppIds.remove(appId)
         }
         if !loadedPendingAckAppIds.contains(appId) {
             do {
@@ -930,7 +917,7 @@ public actor SyncService {
                 for ack in acks { Self.enqueueAck(ack, into: &merged) }
                 setInMemoryPendingAcks(Self.normalizedPendingAcks(merged), forAppId: appId)
                 loadedPendingAckAppIds.insert(appId)
-                if previous != disk { dirtyPendingAckAppIds.insert(appId) }
+                if previous != disk || !acks.isEmpty { dirtyPendingAckAppIds.insert(appId) }
             } catch {
                 dirtyPendingAckAppIds.insert(appId)
                 Self.logger.error("Pending acknowledgement queue read failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)")
@@ -945,6 +932,13 @@ public actor SyncService {
             for ack in acks { Self.enqueueAck(ack, into: &deferred) }
             try await updatePendingAcks(deferred, forAppId: appId)
             return
+        }
+        // Make the staged batch durable before direct delivery when possible. A failed
+        // write leaves it dirty in memory; delivery can still succeed.
+        do {
+            try await persistPendingAcks(forAppId: appId)
+        } catch {
+            Self.logger.error("Pending acknowledgement write-ahead failed: \(String(describing: error), privacy: .private)")
         }
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
@@ -981,7 +975,7 @@ public actor SyncService {
         }
 
         setInMemoryPendingAcks(Self.normalizedPendingAcks(remaining), forAppId: appId)
-        if remaining != previous || dirtyPendingAckAppIds.contains(appId) {
+        if !acks.isEmpty || remaining != previous || dirtyPendingAckAppIds.contains(appId) {
             do {
                 try await updatePendingAcks(remaining, forAppId: appId)
             } catch {

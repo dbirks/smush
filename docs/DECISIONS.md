@@ -672,3 +672,13 @@ retains the previous value for that same status. This can change validation or r
 with sending every input. The input contract is one activation flow per app, gated by `HostShellView`'s
 `isSyncing`; the public actor API itself does not enforce that contract, and cancellation does not prove a prior
 flow has finished.
+
+RR24-001 partly reverses RR20-002: a loaded staged queue is written before direct sends on a best-effort
+basis. A failed write is logged and delivery continues; undelivered acknowledgements must still be durable
+or the operation throws. The extra happy-path write is accepted. A failed cleanup can replay accepted entries,
+which the server handles as idempotent transitions or conflicts.
+
+RR24-002 and RR24-003 are accepted under the compaction and waiter tradeoffs above: compaction can reorder
+observations across sequences, and stalled holders or retryable head errors can delay later work indefinitely.
+RR24-004 is accepted because preserving undelivered acknowledgements requires reporting a persistence failure
+even after an earlier send succeeded; callers cannot infer that a thrown operation delivered nothing.
