@@ -48,8 +48,6 @@
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "notifications.request": {
-    "watchos": "Needs on-device consent UX (native-consent-ux)",
-    "ios": "Needs on-device consent UX (native-consent-ux)",
     "android": "Needs on-device consent UX (native-consent-ux)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
@@ -61,8 +59,6 @@
     "android": "Android permission status integration pending (native-android-methods)"
   },
   "permissions.request": {
-    "watchos": "Needs on-device consent UX (native-consent-ux)",
-    "ios": "Needs on-device consent UX (native-consent-ux)",
     "android": "Needs on-device consent UX (native-consent-ux)"
   },
   "ui.alert": {

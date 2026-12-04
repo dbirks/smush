@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 #if canImport(UserNotifications)
 import UserNotifications
 #endif
@@ -78,6 +81,7 @@ public actor CapabilityBroker {
     public let maxStorageBytes: Int
     private var databases: [String: AppStorageDB] = [:]
     private var liveGrants: [String: Set<String>] = [:]
+    private var notificationTimes: [String: [Date]] = [:]
     private var logRing: [LogEntry] = []
     private let maxLogEntries = 200
     private var outboxStore: (any OutboxStore)?
@@ -250,11 +254,35 @@ public actor CapabilityBroker {
         case "capabilities.describe", "capabilities.status":
             return await handleCapabilities(request, context: context, grants: grants)
 
-        case "permissions.status":
+        case "permissions.status", "permissions.request":
             guard request.args.count == 1, let capability = request.args["capability"]?.stringValue,
                   capability.count <= 64,
                   capability.range(of: "^[a-z][a-zA-Z]*(\\.[a-z][a-zA-Z]*)?$", options: .regularExpression) != nil else {
                 return invalidArg(request.requestId, "Missing or invalid capability")
+            }
+            if request.method == "permissions.request" {
+                if capability == "permissions" || capability.hasPrefix("permissions.") {
+                    return denied(request.requestId, grant: "permissions")
+                }
+                if ["notifications", "notifications.request", "notifications.permission"].contains(capability) {
+                    do {
+                        let state = try await notificationPermission()
+                        return .success(requestId: request.requestId, result: .object(["capability": .string(capability), "state": .string(state)]))
+                    } catch {
+                        return .failure(requestId: request.requestId, error: SmushError(code: .INTERNAL, message: "Unable to request notification permission"))
+                    }
+                }
+                if ["voice", "voice.record", "voice.dictate"].contains(capability) {
+                    #if canImport(AVFoundation) && (os(iOS) || os(watchOS))
+                    guard Bundle.main.bundleURL.pathExtension == "app" else {
+                        return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Microphone permission unavailable"))
+                    }
+                    let allowed = await AVAudioApplication.requestRecordPermission()
+                    return .success(requestId: request.requestId, result: .object(["capability": .string(capability), "state": .string(allowed ? "granted" : "denied")]))
+                    #else
+                    return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Microphone permission unavailable"))
+                    #endif
+                }
             }
             let registryGrant = Self.registryMetadataById[capability]?.grant
             let granted = grants.contains(capability) || (registryGrant.map { grants.contains($0) } ?? false)
@@ -269,22 +297,70 @@ public actor CapabilityBroker {
             guard request.args.isEmpty else {
                 return invalidArg(request.requestId, "notifications.permission takes no arguments")
             }
+            do {
+                let status = try await notificationPermission()
+                return .success(requestId: request.requestId, result: .object(["status": .string(status)]))
+            } catch {
+                return .failure(requestId: request.requestId, error: SmushError(code: .INTERNAL, message: "Unable to request notification permission"))
+            }
+
+        case "notifications.request":
+            guard grants.contains(request.method) || grants.contains("notifications") else {
+                return denied(request.requestId, grant: "notifications")
+            }
+            guard Set(request.args.keys).isSubset(of: ["title", "body", "at"]),
+                  let title = request.args["title"]?.stringValue, !title.isEmpty, title.utf8.count <= 192,
+                  let body = request.args["body"]?.stringValue, !body.isEmpty, body.utf8.count <= 1024 else {
+                return invalidArg(request.requestId, "Invalid notification arguments")
+            }
+            let now = nowProvider()
+            var scheduled = now
+            if let atValue = request.args["at"] {
+                guard let at = atValue.stringValue, at.utf8.count <= 40,
+                      at.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$"#, options: .regularExpression) != nil else {
+                    return invalidArg(request.requestId, "Invalid notification time")
+                }
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = at.contains(".") ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+                guard let parsed = formatter.date(from: at), parsed > now else {
+                    return invalidArg(request.requestId, "Notification time must be in the future")
+                }
+                scheduled = parsed
+            }
             #if canImport(UserNotifications)
-            // UNUserNotificationCenter.current() traps outside an app bundle (SwiftPM xctest runners).
             guard Bundle.main.bundleURL.pathExtension == "app" else {
-                return .success(requestId: request.requestId, result: .object(["status": .string("unavailable")]))
+                return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Notifications unavailable"))
             }
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            let status: String
-            switch settings.authorizationStatus {
-            case .authorized, .provisional, .ephemeral: status = "granted"
-            case .denied: status = "denied"
-            case .notDetermined: status = "prompt"
-            @unknown default: status = "unavailable"
+            do {
+                let permission = try await notificationPermission()
+                guard permission == "granted" else {
+                    if permission == "denied" { return denied(request.requestId, grant: "notifications") }
+                    return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Notifications unavailable"))
+                }
+                let current = nowProvider()
+                var times = notificationTimes[context.appId, default: []].filter { current.timeIntervalSince($0) < 3600 }
+                guard times.count < 10 else {
+                    return .failure(requestId: request.requestId, error: SmushError(code: .QUOTA, message: "Notification rate limit exceeded"))
+                }
+                times.append(current)
+                notificationTimes[context.appId] = times
+                let id = UUID().uuidString.lowercased()
+                let content = UNMutableNotificationContent()
+                let displayName = (try? await releaseCache?.state(for: context.appId).displayName) ?? context.appId
+                content.title = "\(displayName): \(title)"
+                content.body = body
+                content.threadIdentifier = context.appId
+                content.sound = .default
+                let trigger = request.args["at"] == nil ? nil : UNTimeIntervalNotificationTrigger(timeInterval: max(1, scheduled.timeIntervalSinceNow), repeats: false)
+                try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                return .success(requestId: request.requestId, result: .object(["id": .string(id), "scheduledAt": .string(formatter.string(from: scheduled))]))
+            } catch {
+                return .failure(requestId: request.requestId, error: SmushError(code: .INTERNAL, message: "Unable to schedule notification"))
             }
-            return .success(requestId: request.requestId, result: .object(["status": .string(status)]))
             #else
-            return .success(requestId: request.requestId, result: .object(["status": .string("unavailable")]))
+            return .failure(requestId: request.requestId, error: SmushError(code: .UNAVAILABLE, message: "Notifications unavailable"))
             #endif
 
         case "config.get":
@@ -425,7 +501,7 @@ public actor CapabilityBroker {
         "log.debug", "log.info", "log.warn", "log.error",
         "device.info", "device.capabilities",
         "capabilities.describe", "capabilities.status",
-        "notifications.permission", "permissions.status",
+        "notifications.permission", "notifications.request", "permissions.status", "permissions.request",
         "config.get",
         "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
         "files.read", "files.write", "files.list", "files.remove",
@@ -439,6 +515,23 @@ public actor CapabilityBroker {
         "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
         "apps.listInstalled"
     ]
+
+    private func notificationPermission() async throws -> String {
+        #if canImport(UserNotifications)
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return "unavailable" }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: return "granted"
+        case .denied: return "denied"
+        case .notDetermined:
+            return try await center.requestAuthorization(options: [.alert, .sound]) ? "granted" : "denied"
+        @unknown default: return "unavailable"
+        }
+        #else
+        return "unavailable"
+        #endif
+    }
 
     private static let registryMetadata: [CapabilityMetadata] = [
         CapabilityMetadata(id: "ai.chat", version: 1, grant: "ai.chat", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "INCOMPATIBLE", "DENIED", "UNAVAILABLE", "OFFLINE", "QUOTA", "TIMEOUT", "INTERNAL"], sensitive: true, consent: "ai-provider", idempotent: false, description: "Send a bounded message list to a configured provider alias and return one assistant reply."),
@@ -461,7 +554,7 @@ public actor CapabilityBroker {
         CapabilityMetadata(id: "device.info", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Report minimal non-identifying platform and device-class information for the active host."),
         CapabilityMetadata(id: "files.list", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "List entries under one app-relative directory, defaulting to the sandbox root."),
         CapabilityMetadata(id: "files.read", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "query", offline: "works", timeoutMs: 5000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Read one app-relative file as UTF-8 text or base64."),
-        CapabilityMetadata(id: "files.remove", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Delete one app-relative file; removing an absent file succeeds."),
+        CapabilityMetadata(id: "files.remove", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "DENIED", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Delete one app-relative file; removing an absent file succeeds. Removing a directory path fails with NOT_FOUND."),
         CapabilityMetadata(id: "files.write", version: 1, grant: "storage.files", targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "CONFLICT", "DENIED", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Write or replace one app-relative file atomically from UTF-8 text or base64 data."),
         CapabilityMetadata(id: "haptics.play", version: 1, grant: nil, targets: ["watchos", "ios", "android", "preview"], location: "device", interaction: "mutation", offline: "works", timeoutMs: 10000, errors: ["INVALID_ARGUMENT", "UNAVAILABLE", "QUOTA", "INTERNAL"], sensitive: false, consent: nil, idempotent: false, description: "Play one bounded haptic pattern; preview hosts return a simulated acknowledgement."),
         CapabilityMetadata(id: "jobs.cancel", version: 1, grant: "jobs.submit", targets: ["watchos", "ios", "android", "preview"], location: "server", interaction: "mutation", offline: "unavailable", timeoutMs: 30000, errors: ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "DENIED", "UNAVAILABLE", "OFFLINE", "TIMEOUT", "INTERNAL"], sensitive: false, consent: nil, idempotent: true, description: "Request cancellation of a queued or running job owned by this app."),

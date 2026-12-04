@@ -279,7 +279,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "files.read", "files.write", "files.list", "files.remove",
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
-            "haptics.play", "notifications.permission", "permissions.status",
+            "haptics.play", "notifications.permission", "notifications.request", "permissions.status", "permissions.request",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
         ]).union(serverBackedOnApple).union(hostUIBackedOnApple)
         let allGrants = Set(catalog.compactMap(\.grant))
@@ -294,8 +294,10 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                 validArgs = ["method": "device.info"]
             } else if entry.id == "capabilities.status" {
                 validArgs = ["method": "db.query"]
-            } else if entry.id == "permissions.status" {
+            } else if entry.id == "permissions.status" || entry.id == "permissions.request" {
                 validArgs = ["capability": "storage.get"]
+            } else if entry.id == "notifications.request" {
+                validArgs = ["title": "Parity", "body": "Parity"]
             } else if entry.id == "haptics.play" {
                 validArgs = ["pattern": "success"]
             } else if entry.id == "storage.get" {

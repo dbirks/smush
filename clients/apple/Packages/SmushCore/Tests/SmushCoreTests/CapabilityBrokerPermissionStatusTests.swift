@@ -24,4 +24,23 @@ final class CapabilityBrokerPermissionStatusTests: XCTestCase {
         )
         XCTAssertEqual(invalid.error?.code, .INVALID_ARGUMENT)
     }
+    func testRequestUsesNativeAndGrantFallbacks() async {
+        let broker = CapabilityBroker()
+        let context = CapabilityBroker.AppContext(appId: "test.app", grantedCapabilities: ["ai.chat"])
+        for capability in ["permissions", "permissions.status", "permissions.request"] {
+            let result = await broker.handle(BridgeRequest(requestId: "deny", method: "permissions.request", args: ["capability": .string(capability)]), context: context)
+            XCTAssertEqual(result.error?.code, .DENIED)
+        }
+        for capability in ["notifications", "notifications.request", "notifications.permission"] {
+            let result = await broker.handle(BridgeRequest(requestId: "notification", method: "permissions.request", args: ["capability": .string(capability)]), context: context)
+            XCTAssertEqual(result.result?["state"]?.stringValue, "unavailable")
+        }
+        let voice = await broker.handle(BridgeRequest(requestId: "voice", method: "permissions.request", args: ["capability": "voice"]), context: context)
+        XCTAssertEqual(voice.error?.code, .UNAVAILABLE)
+        let fallback = await broker.handle(BridgeRequest(requestId: "grant", method: "permissions.request", args: ["capability": "ai.models"]), context: context)
+        XCTAssertEqual(fallback.result?["state"]?.stringValue, "granted")
+        let invalid = await broker.handle(BridgeRequest(requestId: "invalid", method: "permissions.request", args: [:]), context: context)
+        XCTAssertEqual(invalid.error?.code, .INVALID_ARGUMENT)
+    }
+
 }
