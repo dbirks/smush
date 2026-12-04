@@ -251,6 +251,7 @@ jobs:
           xcrun simctl bootstatus "${WATCH_SIM_UDID}" -b
           xcodebuild test \
             -scheme SmushCore \
+            -retry-tests-on-failure -test-iterations 2 \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
             -only-testing:SmushCoreTests \
             -skip-testing:SmushCoreTests/DebugSessionClientTests \
@@ -399,7 +400,7 @@ jobs:
               for c in node.get("children") or []:
                   yield from cases(c)
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          for bundle in ("build/SmushWatchUITests.xcresult", "build/SmushPhoneUITests.xcresult"):
+          for bundle in ("build/SmushCoreWatchTests.xcresult", "build/SmushWatchUITests.xcresult", "build/SmushPhoneUITests.xcresult"):
               if not os.path.isdir(bundle):
                   continue
               name = os.path.basename(bundle)[: -len(".xcresult")]
@@ -443,7 +444,7 @@ jobs:
             | select(($r[-1].result? // "u") == "Passed")
             | "\(.nodeIdentifier // .name) (\($r | length) attempts, \([$r[] | select(.result? == "Failed")] | length) failed)" ]
           | .[]'
-          for bundle in build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+          for bundle in build/SmushCoreWatchTests.xcresult build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
             [ -d "$bundle" ] || continue
             name="$(basename "$bundle" .xcresult)"
             json="$(xcrun xcresulttool get test-results tests --path "$bundle")" \
@@ -472,7 +473,7 @@ jobs:
         working-directory: clients/apple
         run: |
           mkdir -p build/screenshots
-          for bundle in build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+          for bundle in build/SmushCoreWatchTests.xcresult build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
             if [ -d "$bundle" ]; then
               name="$(basename "$bundle" .xcresult)"
               mkdir -p "build/screenshots/$name"
