@@ -607,3 +607,21 @@ server client of ADR-0027). Tests:
 `testNilHostUIReturnsUnavailableAfterGrantChecks` and `testWeakHostUIReferenceDoesNotRetainHost`) and
 `clients/android/core/src/test/kotlin/com/smush/core/CapabilityBrokerHostUITest.kt`. Not compiled locally on Apple; no
 device or emulator run is claimed. Related: ADR-0026, ADR-0027.
+
+## ADR-0029 Android delivers scheduled notifications inside a bounded window, not exactly
+Status: accepted (2026-12-04). Context: `notifications.request` with a future `at` is scheduled on Android through
+`AlarmManager` (`clients/android/app/src/main/kotlin/com/smush/app/AndroidHostUI.kt`, RR12-003). It used the inexact
+`AlarmManager.set(RTC_WAKEUP, …)`, which Android may defer by up to an hour. The two-phase emulator test of delivery after
+process death (`ScheduledNotificationProcessDeathTest`, `clients/android/scripts/ci-scheduled-notification-test.sh`) saw
+nothing within 90 s in Android run `47329646670`. With an open-ended delay neither the user nor a test can tell a late
+alarm from a lost one. Exact alarms on Android 12+ need the special exact-alarm access (`SCHEDULE_EXACT_ALARM`). That
+access is user-granted, denied by default for new installs on Android 13+, and a policy-reviewed permission for store
+apps. A notification app does not qualify for `USE_EXACT_ALARM`.
+Decision: when `AlarmManager.canScheduleExactAlarms()` is true, schedule with `setExactAndAllowWhileIdle(RTC_WAKEUP, at, …)`;
+otherwise use `setWindow(RTC_WAKEUP, at, 10 min, …)`. Android 12+ enforces a 10-minute minimum window, so 10 minutes is
+the tightest bound available without the special access. Smush does not request exact-alarm access. Contract:
+on Android a scheduled notification is delivered **no earlier than `at` and normally within 10 minutes after it**, also
+after the host process dies. Delivery after a device reboot is still not re-armed (documented limitation in
+`AndroidHostUI.kt`). Apple (`UNCalendarNotificationTrigger`/`UNTimeIntervalNotificationTrigger`) is unaffected.
+`docs/sdk/devices.md` states the window. The CI test schedules ~20 s ahead and polls up to 12 minutes for the posted
+notification. Related: ADR-0028, RR12-003, rereview-14.
