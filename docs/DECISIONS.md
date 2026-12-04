@@ -747,3 +747,144 @@ The repository's v1 schema is updated together with the server (`protocol/schema
 
 Clients require a server that supplies deployment status in sync and `error.details.currentStatus`
 on an invalid-transition ack CONFLICT. Older servers are unsupported.
+
+## ADR-0033 Self-built, CI-reproduced QuickJS-NG WebAssembly engines
+
+Status: accepted (2026-12-04). Decision about the **build and adoption mechanism** only: both build paths exist and
+one of them has produced a reviewed artifact, while neither artifact is committed. At this baseline the server
+`wasm-js` engine is still 0.10.1 and the browser preview is still 0.12.1; the server-side vendoring change that
+consumes this artifact is in progress (uncommitted in the shared tree when this ADR was written).
+
+Context: three runtime surfaces run three QuickJS-NG versions — native 0.18.0, browser preview 0.12.1, server
+`wasm-js` backend 0.10.1 (`docs/research/quickjs-ng.md`; ADR-0004 as amended by ADR-0019) — and both lagging
+surfaces sit inside **GHSA-m53g-qx47-3h38** (critical, CVSS 3.1 9.4, range `<0.14.1`; no `v0.14.1` tag exists, the
+fix ships in **v0.15.0**): a use-after-free in the ES2023 dense-array copy constructors behind
+`toReversed`/`toSorted`/`toSpliced`/`with`, plain guest-reachable builtins needing no host API. It is a
+repository advisory with an empty npm ecosystem string, so `pnpm audit` and govulncheck cannot see it and no gate
+of ours flags it (`docs/THREAT-MODEL.md` QuickJS-NG row). There is **no upstream release we can consume for
+either WASM surface**: `github.com/fastschema/qjs` v0.0.6 (2025-10-28) is still `master` with no SECURITY.md and a
+maintainer on record calling the project unmaintained (`docs/research/qjs-wasm-upgrade.md` §1), so the 0.10.1
+inside its embedded `qjs.wasm` has no fix path; and the browser artifact comes from
+`@jitl/quickjs-ng-wasmfile-release-sync` 0.32.0, whose engine (0.12.1) only moves when quickjs-emscripten
+**PR #287** merges and releases — still open and unreviewed (`docs/research/preview-engine-upgrade.md` §2). The
+interim position is option B — keep the old engines, make the exposure loud, and contain it: enforced pins
+(`scripts/check-engine-versions.mjs`, `internal/backend/wasm/engine_pin_test.go`), the WASI deny mount and the
+server deny tests (ADR-0019). That mitigates blast radius but closes nothing.
+
+Decision: we build **both** WebAssembly engines ourselves, in CI, from pinned commits, and vendor the outputs.
+
+- **Both builds are manual `workflow_dispatch`-only jobs** — `permissions: contents: read`, `persist-credentials:
+  false`, no secrets, nothing published, nothing committed by the workflow; the only tooling they install is the
+  digest-pinned toolchain they download and verify. An engine bump is an operator event, not a per-PR cost, so the
+  steady-state CI consumption is zero.
+- **Server engine** (`.github/workflows/qjs-wasm-build.yml` + `third_party/qjs-wasm/build.sh`): builds the
+  command-model `qjswasm` target — the ABI `fastschema/qjs` speaks — from `quickjs-ng/quickjs`@
+  `d7215b0ad3fc2c562e8317fd9bca058fd4863804` (v0.18.0) with the `fastschema/qjs`@`461716f4…` wrapper applied under
+  our five numbered patches, on wasi-sdk 29.0 and binaryen 133, each downloaded by URL and verified against a
+  pinned SHA-256 before anything executes. The job builds **twice and `cmp`s** the wasm and the manifest.
+  Outputs: `qjs.wasm`, `SHA256SUMS`, `build-manifest.txt`.
+- **Preview engine** (`.github/workflows/preview-engine-build.yml` + `third_party/preview-engine/`): builds the one
+  variant we ship from quickjs-emscripten **PR #287's exact commit** `0479295d1853367a226fc597dd644b41dcfc6dfd`
+  (`DilankaAsiri/quickjs-emscripten`, branch `quickjs-ng-v0.18.0`), refusing to run if the branch head has moved.
+  It attests that the PR's vendored engine sources equal the official v0.18.0 amalgam
+  (`quickjs-amalgam.zip` sha256 `6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e`, the same pin as
+  `engines/quickjs/VERSION`) plus the PR's patches, links inside `emscripten/emsdk:5.0.1@sha256:c89732ef…`
+  (digest-pinned, `EMSDK_USE_DOCKER=1` so a system `emcc` can never be substituted), then packs, **rebuilds and
+  `cmp`s** the tarball, checks the 0.18.0 version literal with the R-01 reader and the variant's 67-symbol FFI
+  fingerprint, and uploads tarball + `SHA256SUMS` + `PREVIEW-BUILD.json`.
+- **Vendoring is a human, reviewable commit.** The artifact becomes load-bearing only when its bytes, its
+  sha256 and its build manifest are committed under version control (`internal/backend/wasm/` for the server,
+  `packages/preview/vendor/quickjs-emscripten/` for the preview) and reviewed like code; the design docs are
+  `docs/research/qjs-server-ci-build.md` and `docs/research/qjs-preview-ci-build.md`.
+- **The committed bytes are then pinned by the existing R-01 machinery**, which becomes the enforcement half:
+  `scripts/check-engine-versions.mjs` + `fixtures/engine-versions.json` for all three surfaces and
+  `internal/backend/wasm/engine_pin_test.go` (constant ↔ bytes ↔ live probe ↔ fixture) for the server. A pin that
+  moves without the fixture moves CI-red.
+
+Observed evidence (both dispatched at `403cff2` on 2026-12-04; `gh run view`, artifact re-downloaded and rehashed
+locally):
+
+- Server, run [`47412474178`](https://github.com/dbirks/smush/actions/runs/47412474178) → job `build`
+  **success**. The double build produced byte-identical output (`cmp qjs.wasm`, `cmp build-manifest.txt`) at
+  sha256 `babead2a6e908781922b23c470d41d4989d73ea35e379bddc0686f04c96194e9` (1,075,514 B; the uploaded artifact zip
+  `qjs-wasm-0.18.0` is 384,693 B with zip digest `62e96857dba71b219e505e74611717b51802c348defec5fd01c7da740f5e1cf8`
+  — the zip digest is not the engine digest). The ABI gate printed
+  `ABI OK: 126 manifest entries; memory min=20 max=none stack=1048576`: the 126-line target manifest of
+  `third_party/qjs-wasm/exports-target.txt` = 99 exports (98 functions + `memory`) + 25 imports
+  (`env.jsFunctionProxy` + 24 `wasi_snapshot_preview1`, **including the newly imported `random_get`**) + memory
+  geometry + stack pointer, i.e. one memory of 20 initial pages (max none) with a stack-first
+  `-z,stack-size=1048576` region — the shape review finding QJS-02 asked for (the guest's JS-level cap stays
+  `qjsStackCap` = 4 MiB, `internal/backend/wasm/guest.go:20`; the linker region is the C stack beneath it, per
+  `docs/research/qjs-server-ci-build.md` R3). `build-manifest.txt` records the two source commits,
+  the two toolchain digests, and the host tool versions actually used (cmake 3.31.6, ninja 1.13.2, clang
+  21.1.4-wasi-sdk, wasm-opt 133); the artifact's embedded version literal is `0.18.0`. An earlier dispatch,
+  `47411753451`, had already rebuilt identically before its ABI check failed.
+- Preview, run [`47412478862`](https://github.com/dbirks/smush/actions/runs/47412478862) **reached packing**: steps
+  1–13 green (engine-pin assert, PR-head pin, amalgam+patch attestation, emsdk pull, `@jitl/quickjs-ffi-types`
+  build, the variant link, TS transpile), and the job concluded `failure` **at the `Pack the tarball` step**, which
+  skipped `Rebuild and compare the packed variant`, `Verify and attest the packed artifact` and `Upload the
+  artifact`. The cause was the pnpm flag form (`ERROR Unknown option: 'ignore-scripts'` from
+  `pnpm pack --ignore-scripts`); the checked-in workflow now uses `pnpm --config.ignore-scripts=true pack` and has
+  **not been re-dispatched since**. So: the preview build is proven as far as compiling and linking the pinned
+  commit, there is **no preview artifact, checksum, reproducibility result or version-literal attestation yet**, and
+  the earlier `47411741837`/`47411829234` dispatches also failed. Nothing preview-side is vendored.
+
+Consequences:
+
+1. **We own a fork of an unmaintained binding.** `third_party/qjs-wasm/` carries the `fastschema/qjs`
+   `qjswasm/` C wrapper (MIT) plus five auditable patches: module-loader attributes arity, `JS_IsError` arity,
+   export visibility (`BUILDING_QJS_SHARED` + explicit `qjswasm` link options), obsolete declarations, and
+   `05-fix-json-stringify-uaf.patch`, which fixes the `QJS_JSONStringify` use-after-free that ADR-0002 currently
+   works around by capturing native `JSON.stringify`. Every future engine bump re-reviews that patch series
+   against the new source. We inherit maintenance of ~1.6 k lines of C we did not write.
+2. **Entropy: the new module imports WASI `random_get`** and the shipped one does not. wazero v1.11.0 defaults
+   `random_get` to a *deterministic* source unless `WithRandSource` is set, and the binding instantiates the module
+   with a config it builds itself (`github.com/fastschema/qjs@v0.0.6/runtime.go:141-149`: no `WithRandSource`, and no
+   option to inject one), so this cannot be fixed from `internal/backend/wasm`. The vendoring commit must patch the
+   Go binding too (vendored source behind a `replace`) to pass `WithRandSource(crypto/rand.Reader)`, or
+   guest-random-dependent paths silently get predictable bytes; tests inject a deterministic source instead. This
+   seeds `Math.random` from OS entropy — it does not make it cryptographically secure for guests and adds no Web Crypto.
+3. **New licence obligations for a self-built artifact.** The server `qjs.wasm` statically links `wasi-libc` and
+   LLVM `compiler-rt` from wasi-sdk 29, which `scripts/license-audit.mjs`, `NOTICE` and `docs/THIRD-PARTY.md` do
+   not cover yet (review finding QJS-07 — must be closed by the vendoring commit, before the bytes land, not after).
+   The MIT texts we already carry (`third_party/qjs-wasm/LICENSE.fastschema`, `LICENSE.quickjs-ng`) and the
+   Unicode-3.0 notice cover the engine and the wrapper; the preview tarball keeps the upstream package LICENSE and
+   the engine notices, with emsdk (Apache-2.0 with LLVM exception) as build-time tooling only.
+4. **Every engine bump is a manual pipeline, and the artifact is stale unless re-built.** Bump = edit the pins in
+   the build script / workflow env, dispatch, read the run log, the manifest and the ABI line, review the artifact,
+   hand-commit bytes + sha256 + manifest, flip the R-01 pins and fixture, re-run the engine checks and the
+   backend/preview suites. Nothing automates that. Reproducibility is measured, not proven: the in-job rebuild `cmp`
+   (QJS-06) shows the recipe is stable *on that runner image today* and `TestEnginePinSHA256` guards the committed
+   bytes, but `cmake`/`ninja` come from the runner image and are only *recorded* in the manifest, so an image move
+   can change the output even when every pinned input did not.
+5. **Dependabot cannot track any of this** (the repo has no `.github/dependabot.yml` at all, and a
+   commit-pinned artifact build is not a dependency ecosystem it understands). Currency comes from the pin tests
+   failing loudly plus re-reading upstream (`quickjs-ng` releases, the PR's status) on each review cycle; a
+   `wazero` ≥1.12 bump remains separately forbidden by ADR-0002's ABI note.
+6. **Runtime behaviour moves with the engine** and must be re-measured in the same change that vendors the bytes:
+   0.18.0 makes OOM/`InternalError` uncatchable (#1810/#1814), makes stack overflow a catchable `RangeError`
+   (#1700) and corrects `JS_SetMemoryLimit` accounting on WASI (#1711), so the error taxonomy in
+   `internal/backend/wasm/limits.go` and the preview memory-limit expectations change; review finding QJS-04 (no
+   wazero runtime smoke at 0.18.0, no `_start`-less lazy-WASI-init evidence, still-pinned 0.10.1) is owned by that
+   vendoring change, not by this ADR.
+
+Alternatives considered:
+
+- **Wait for upstream.** `fastschema/qjs` has no release vehicle (v0.0.6 *is* master, no disclosure channel), and
+  preview's 0.18.0 depends on PR #287 merging and releasing, which is unreviewed since 2026-11-24 on a fork branch
+  whose head can move. Waiting keeps two surfaces inside a critical, guest-reachable UAF indefinitely and keeps
+  R-01 drift; it also gives us no `random_get`, no UAF fix in the wrapper, and no interrupt path.
+- **Replace the engine.** Server option C (`aperturerobotics` reactor, engine 0.17.0, raw C ABI → rewrite the
+  `smush.db.*`/log/async glue) or option D (delete the `wasm-js` backend kind); preview option D is unavailable
+  (no npm package ships QuickJS-NG ≥0.15 for the browser), E/F mean owning a 26-package monorepo or our own binding
+  plus all parity evidence. All are costlier and none lands 0.18.0 on both WASM surfaces, which is what ADR-0004
+  actually wants.
+- **Pin and deny (option B, the current interim).** Keep 0.10.1/0.12.1, enforce the pins, deny-test the sandbox,
+  document the exposure. It is the reason today's exposure is bounded, and it remains the status quo until the
+  vendored bytes land, but it is a documentation strategy, not a remediation: it closes zero advisories, and
+  preview-specific B (deleting the four ES2023 methods in the guest realm) was already declined for the
+  preview↔device divergence it creates against ADR-0019 (`docs/research/preview-engine-upgrade.md` §6).
+
+Related: ADR-0002, ADR-0004, ADR-0019; `docs/research/{quickjs-ng,qjs-wasm-upgrade,qjs-optionA-feasibility,qjs-server-ci-build,preview-engine-upgrade,qjs-preview-ci-build}.md`;
+`docs/reviews/qjs-wasm-build-review.md` (QJS-01/02/03/05/06 fixed in `a351efb`/`bc72a1a`; QJS-04 and QJS-07 open by design);
+`third_party/qjs-wasm/README.md`, `third_party/preview-engine/README.md`.
