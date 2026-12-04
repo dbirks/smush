@@ -118,23 +118,45 @@ func TestMapError(t *testing.T) {
 		t.Fatal("want a not-null constraint failure")
 	}
 
-	fkProblem := wantProblem(t, MapError(fkErr))
-	if fkProblem.Code != httpx.CodeNotFound {
-		t.Fatalf("foreign key code = %s, want %s (%v)", fkProblem.Code, httpx.CodeNotFound, fkErr)
-	}
-	if !strings.Contains(fkProblem.Message, "FOREIGN KEY") {
-		t.Fatalf("foreign key message %q lost the driver detail", fkProblem.Message)
-	}
-	if uniq := wantProblem(t, MapError(uniqErr)); uniq.Code != httpx.CodeConflict {
-		t.Fatalf("unique code = %s, want %s", uniq.Code, httpx.CodeConflict)
-	}
-	if nn := wantProblem(t, MapError(nnErr)); nn.Code != httpx.CodeInvalidArgument {
-		t.Fatalf("not-null code = %s, want %s", nn.Code, httpx.CodeInvalidArgument)
+	// Each constraint class keeps its code and gets a generic message: the driver text names the
+	// violated table and column, so it must stay out of the client message and reachable only by
+	// unwrapping, where a log line can use it.
+	for _, tc := range []struct {
+		err  error
+		code string
+		msg  string
+		want string // fragment the unwrapped cause must still carry
+	}{
+		{fkErr, httpx.CodeNotFound, "conflicting reference", "foreign key"},
+		{uniqErr, httpx.CodeConflict, "record already exists", "unique"},
+		{nnErr, httpx.CodeInvalidArgument, "value fails a storage constraint", "not null"},
+	} {
+		mapped := MapError(tc.err)
+		p := wantProblem(t, mapped)
+		if p.Code != tc.code || p.Message != tc.msg {
+			t.Fatalf("mapped = %s %q, want %s %q (%v)", p.Code, p.Message, tc.code, tc.msg, tc.err)
+		}
+		lower := strings.ToLower(p.Message)
+		for _, leak := range []string{
+			"constraint failed", "foreign key", "unique", "not null", "sqlite", "store:",
+			"servers", "signing_keys", "generations", "schema_migrations", "app_id", "key_id",
+			"applied_at", "manifest_json",
+		} {
+			if strings.Contains(lower, leak) {
+				t.Fatalf("message %q leaks driver/schema text %q", p.Message, leak)
+			}
+		}
+		if cause := errors.Unwrap(mapped); cause == nil || !strings.Contains(strings.ToLower(cause.Error()), tc.want) {
+			t.Fatalf("unwrapped cause = %v, want it to carry %q for logging", cause, tc.want)
+		}
 	}
 
 	busy := wantProblem(t, MapError(errors.New("could not begin: database is locked (5)")))
 	if busy.Code != httpx.CodeUnavailable || !busy.Retryable {
 		t.Fatalf("busy = %+v, want retryable UNAVAILABLE", busy)
+	}
+	if busy.Message != "database is busy; retry" {
+		t.Fatalf("busy message %q, want the generic one without driver text", busy.Message)
 	}
 
 	// Unrecognised errors, including plain sql.ErrNoRows and existing Problems, pass through.
@@ -151,8 +173,12 @@ func TestMapError(t *testing.T) {
 	if got := MapError(nil); got != nil {
 		t.Fatalf("MapError(nil) = %v", got)
 	}
-	if inc := wantProblem(t, MapError(ErrUnknownMigration)); inc.Code != httpx.CodeIncompatible {
+	inc := wantProblem(t, MapError(ErrUnknownMigration))
+	if inc.Code != httpx.CodeIncompatible {
 		t.Fatalf("unknown migration code = %s, want %s", inc.Code, httpx.CodeIncompatible)
+	}
+	if strings.Contains(strings.ToLower(inc.Message), "migration version") {
+		t.Fatalf("unknown migration message %q repeats the driver/identifier text", inc.Message)
 	}
 }
 
@@ -179,9 +205,13 @@ func TestTxMapsForeignKey(t *testing.T) {
 	if p.Code != httpx.CodeNotFound {
 		t.Fatalf("Tx code = %s, want %s (%v)", p.Code, httpx.CodeNotFound, err)
 	}
-	// Callers that pattern-match the driver text (internal/jobs) must still find it.
-	if !strings.Contains(strings.ToLower(err.Error()), "foreign key") {
-		t.Fatalf("mapped error %q lost the constraint text", err)
+	// The client message is generic, but the driver text is still there for anyone who unwraps it.
+	if strings.Contains(err.Error(), "foreign key") {
+		t.Fatalf("mapped error %q carries driver text in the client message", err)
+	}
+	cause := errors.Unwrap(err)
+	if cause == nil || !strings.Contains(strings.ToLower(cause.Error()), "foreign key") {
+		t.Fatalf("unwrapped cause = %v, want the foreign key driver text", cause)
 	}
 }
 

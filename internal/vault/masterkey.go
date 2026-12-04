@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,15 +43,27 @@ type keyRing struct {
 }
 
 // ErrKeyMissing identifies a master key that must be restored from backup.
+//
+// The Error text is client-safe: it names the version only, never the key file path, because this
+// error is returned verbatim from secret resolution (internal/vault/vault.go decryptLocked) and so
+// can reach an API response. Path is kept on the type for log lines and CLI output only.
 type ErrKeyMissing struct {
 	Version int
 	Path    string
 }
 
 func (e *ErrKeyMissing) Error() string {
+	return fmt.Sprintf("restore master key version %d from backup", e.Version)
+}
+
+// Detail returns the operator-facing message with the key file path. Log and CLI only: never put
+// this on an error the API can see.
+func (e *ErrKeyMissing) Detail() string {
 	return fmt.Sprintf("restore master key version %d from backup into %s", e.Version, e.Path)
 }
 
+// Unwrap exposes a Problem so httpx.WriteError renders a fixed code and the path-free message
+// instead of treating the error as an unknown internal failure.
 func (e *ErrKeyMissing) Unwrap() error {
 	return httpx.Errorf("FAILED_PRECONDITION", "%s", e.Error())
 }
@@ -157,6 +170,8 @@ func (k *keyRing) loadFile(path string, version int) (*keyVersion, error) {
 	}
 	b, err := k.readGuarded(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		// The path goes to the log line only; the error itself stays client-safe.
+		slog.Warn("vault: master key file missing", "version", version, "path", path)
 		return nil, &ErrKeyMissing{Version: version, Path: path}
 	}
 	if err != nil {

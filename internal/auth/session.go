@@ -56,7 +56,10 @@ func (s *Service) state() *sessionState {
 // limited per client IP and per username (MaxFailedLogins per FailedLoginWindow, in-memory,
 // using the injected clock); further attempts return a QUOTA *httpx.Problem. Attempts are reserved
 // atomically before password verification (and cleared/refunded on success), and concurrent
-// password verifications are bounded to 2. On success the caller receives the raw cookie value
+// password verifications are bounded to 2. Every rejected attempt performs exactly one Argon2id
+// verification (unknown or password-less usernames verify against a fixed dummy hash) and returns
+// the identical UNAUTHENTICATED "invalid credentials" problem, so neither the message nor the
+// timing discloses whether the account exists. On success the caller receives the raw cookie value
 // (only its sha256 is stored) and the CSRF token for the session. Sessions live SessionLifetime
 // absolutely and SessionIdle while unused.
 func (s *Service) Login(ctx context.Context, username, password, clientIP string) (cookie, csrf string, err error) {
@@ -80,7 +83,16 @@ func (s *Service) Login(ctx context.Context, username, password, clientIP string
 		verify = st.verifyHook
 	}
 	adminID, phc, err := s.passwordHashOf(ctx, username)
-	matched := err == nil && phc != "" && verify(phc, password)
+	// Constant work: an unknown username, or one whose login is disabled because no password is
+	// configured, verifies against the fixed dummy hash with the same Argon2id parameters instead
+	// of skipping the verification. Rejected logins therefore cost the same whether or not the
+	// account exists, so response time is not a user-enumeration oracle. The dummy result is always
+	// discarded: the dummy password is not a credential.
+	constantWork := err == sql.ErrNoRows || (err == nil && phc == "")
+	if constantWork {
+		phc, err = dummyHash(), nil
+	}
+	matched := err == nil && phc != "" && verify(phc, password) && !constantWork
 	<-st.verifySem
 	if err != nil && err != sql.ErrNoRows {
 		s.refundAttempt(keys, reservedAt)

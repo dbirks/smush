@@ -4,22 +4,55 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
 )
 
-// MapError translates a raw SQLite error into an *httpx.Problem so domain packages stop
-// surfacing driver text as 500 INTERNAL (M1-R-016). It is deliberately conservative: only errors
-// it recognises are rewritten, everything else (including sql.ErrNoRows, which callers test for
-// with errors.Is, and context errors, which httpx renders itself) is returned unchanged. An error
-// that already carries a *httpx.Problem passes through untouched, so it is safe to call on every
-// return path.
+// mappedError pairs the client-safe Problem MapError chose with the original driver error. The
+// Problem is everything a client receives (httpx.WriteError finds it with errors.As); the driver
+// text, which names tables and columns, is reachable only by unwrapping — for log lines — and is
+// written to the log at mapping time so operators do not lose it.
+type mappedError struct {
+	problem *httpx.Problem
+	cause   error
+}
+
+func (m *mappedError) Error() string { return m.problem.Error() }
+
+// Unwrap returns the original driver error (or the wrapped error MapError was given).
+func (m *mappedError) Unwrap() error { return m.cause }
+
+// As reports the mapped Problem so errors.As keeps finding a *httpx.Problem, and code checks and
+// rendering behave as if MapError had returned the Problem itself.
+func (m *mappedError) As(target any) bool {
+	if p, ok := target.(**httpx.Problem); ok {
+		*p = m.problem
+		return true
+	}
+	return false
+}
+
+// mapped logs the driver text that is no longer sent to the client and wraps it in the Problem.
+func mapped(p *httpx.Problem, cause error) error {
+	slog.Warn("store: mapped database error", "code", p.Code, "err", cause)
+	return &mappedError{problem: p, cause: cause}
+}
+
+// MapError translates a raw SQLite error into an error carrying an *httpx.Problem so domain
+// packages stop surfacing driver text as 500 INTERNAL (M1-R-016). It is deliberately conservative:
+// only errors it recognises are rewritten, everything else (including sql.ErrNoRows, which callers
+// test for with errors.Is, and context errors, which httpx renders itself) is returned unchanged.
+// An error that already carries a *httpx.Problem passes through untouched, so it is safe to call on
+// every return path.
 //
-// The original driver text is kept inside the problem message: it names the violated constraint,
-// which is what operators need, and callers that pattern-match on it (internal/jobs,
-// internal/devices) keep working.
+// Client-visible messages are generic per code: the driver text can name the violated table and
+// column, which is internals disclosure to an untrusted caller. It stays in the chain for Unwrap
+// and goes to the log line. Callers that pattern-match raw driver text (internal/jobs,
+// internal/devices, internal/registry, internal/idempotency) inspect the driver error before it is
+// mapped, so they keep working.
 //
 // FOREIGN KEY failures map to NOT_FOUND: SQLite reports the same text ("FOREIGN KEY constraint
 // failed") whether a child row referenced a missing parent or a DELETE/UPDATE would orphan a
@@ -37,26 +70,26 @@ func MapError(err error) error {
 		return err
 	}
 	if errors.Is(err, ErrUnknownMigration) {
-		return httpx.Errorf(httpx.CodeIncompatible, "%s", err)
+		return mapped(httpx.Errorf(httpx.CodeIncompatible, "database schema is newer than this server"), err)
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	switch {
 	case strings.Contains(lower, "foreign key constraint failed"):
-		return httpx.Errorf(httpx.CodeNotFound, "references a record that does not exist: %s", msg)
+		return mapped(httpx.Errorf(httpx.CodeNotFound, "conflicting reference"), err)
 	case strings.Contains(lower, "unique constraint failed"),
 		strings.Contains(lower, "constraint failed: unique"),
 		strings.Contains(lower, "primary key must be unique"):
-		return httpx.Errorf(httpx.CodeConflict, "record already exists: %s", msg)
+		return mapped(httpx.Errorf(httpx.CodeConflict, "record already exists"), err)
 	case strings.Contains(lower, "not null constraint failed"),
 		strings.Contains(lower, "constraint failed: not null"),
 		strings.Contains(lower, "check constraint failed"),
 		strings.Contains(lower, "constraint failed: check"):
-		return httpx.Errorf(httpx.CodeInvalidArgument, "value fails a storage constraint: %s", msg)
+		return mapped(httpx.Errorf(httpx.CodeInvalidArgument, "value fails a storage constraint"), err)
 	case strings.Contains(lower, "database is locked"), strings.Contains(lower, "database table is busy"):
-		return httpx.Errorf(httpx.CodeUnavailable, "database is busy; retry: %s", msg)
+		return mapped(httpx.Errorf(httpx.CodeUnavailable, "database is busy; retry"), err)
 	case strings.Contains(lower, "database or disk is full"), strings.Contains(lower, "disk i/o error"):
-		return httpx.Errorf(httpx.CodeUnavailable, "database cannot be written: %s", msg)
+		return mapped(httpx.Errorf(httpx.CodeUnavailable, "database cannot be written"), err)
 	}
 	return err
 }

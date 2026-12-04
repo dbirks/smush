@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -31,11 +32,39 @@ func HashPassword(pw string) (string, error) {
 		return "", err
 	}
 	dk := argon2.IDKey([]byte(pw), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return phcEncode(salt, dk), nil
+}
+
+// phcEncode renders salt/dk as an Argon2id PHC string with the package's fixed parameters, so
+// every hash produced here verifies at the same cost as a stored password hash.
+func phcEncode(salt, dk []byte) string {
 	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
 		argonMemory, argonTime, argonThreads,
 		base64.StdEncoding.EncodeToString(salt),
-		base64.StdEncoding.EncodeToString(dk)), nil
+		base64.StdEncoding.EncodeToString(dk))
 }
+
+// dummyPassword is the password behind the constant-work hash below. It is not a credential:
+// Login discards the result of verifying against it (see Service.Login).
+const dummyPassword = "smush-dummy-login-constant-work-password"
+
+// dummySalt is fixed so the constant-work hash is reproducible within a process. It guards no
+// secret and is not a security parameter.
+var dummySalt = [argonSaltLen]byte{
+	0x73, 0x6d, 0x75, 0x73, 0x68, 0x2d, 0x64, 0x75,
+	0x6d, 0x6d, 0x79, 0x2d, 0x73, 0x61, 0x6c, 0x74,
+}
+
+// dummyHashOnce computes the constant-work PHC hash lazily, exactly once per process, so a
+// rejected login for a nonexistent username costs one Argon2id verification like any other.
+var dummyHashOnce = sync.OnceValue(func() string {
+	dk := argon2.IDKey([]byte(dummyPassword), dummySalt[:], argonTime, argonMemory, argonThreads, argonKeyLen)
+	return phcEncode(dummySalt[:], dk)
+})
+
+// dummyHash returns a fixed Argon2id PHC hash with the same parameters as real hashes
+// ($argon2id$v=19$m=65536,t=3,p=2, 16-byte salt, 32-byte key), computed once lazily.
+func dummyHash() string { return dummyHashOnce() }
 
 // VerifyPassword reports whether pw matches an Argon2id PHC hash, in constant time.
 func VerifyPassword(hash, pw string) bool {
