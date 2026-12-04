@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -64,6 +65,36 @@ func TestFixture(t *testing.T) {
 		if !found {
 			t.Errorf("manifest missing target %q: %v", target, generation.Manifest.Targets)
 		}
+	}
+}
+
+// TestLockedHolderSurvivesHostileThreads (regression guard for
+// docs/research/pdeathsig-go.md): Pdeathsig is armed against the OS thread that
+// forks. The Go runtime reuses that thread, and a goroutine that locks a thread and
+// exits while locked makes the runtime kill it — so a child started from an UNLOCKED
+// goroutine can be SIGKILLed by the kernel mid-test although the supervisor is alive.
+// startChild instead starts and reaps the child from one locked holder goroutine, so
+// the child must survive the same churn that reproduces the bug for the unlocked shape
+// (5/6 rounds in the research's standalone repro).
+func TestLockedHolderSurvivesHostileThreads(t *testing.T) {
+	s, err := start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	pid := s.childPID()
+	if pid == 0 {
+		t.Fatal("no child running")
+	}
+	// Ordinary thread-pinning code: lock a thread and return without unlocking, which
+	// the runtime documents as terminating the thread (runtime.LockOSThread).
+	for i := 0; i < 5000; i++ {
+		ch := make(chan struct{})
+		go func() { runtime.LockOSThread(); close(ch) }()
+		<-ch
+	}
+	if !pidAlive(pid) {
+		t.Fatalf("child %d died after hostile locked-thread churn: Pdeathsig fired on a retired forking thread", pid)
 	}
 }
 

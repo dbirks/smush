@@ -346,14 +346,36 @@ func (s *supervisor) startChild() (*apiChild, string, error) {
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = childProcAttr()
-	if err := cmd.Start(); err != nil {
-		return nil, "", fmt.Errorf("start child: %w", err)
+	c := &apiChild{cmd: cmd, exited: make(chan struct{})}
+	type startedResult struct {
+		pid int
+		err error
 	}
-	c := &apiChild{cmd: cmd, pid: cmd.Process.Pid, exited: make(chan struct{})}
+	started := make(chan startedResult, 1)
 	go func() {
+		// Pdeathsig is armed against the OS thread that forks, and the Go runtime
+		// reuses that thread: a later goroutine that locks it and exits while locked
+		// makes the runtime kill the thread, and the kernel SIGKILLs the child
+		// although the supervisor is still alive (go.dev/issue/27505, go.dev/issue/20395;
+		// docs/research/pdeathsig-go.md). So one goroutine owns this child's OS thread
+		// from Start until the child is reaped: it starts AND waits for it, and the
+		// deferred UnlockOSThread runs only after Wait, so the thread goes back to the
+		// pool alive. One locked thread per live child; restart() reaps before starting.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cmd.Start(); err != nil {
+			started <- startedResult{err: err}
+			return
+		}
+		started <- startedResult{pid: cmd.Process.Pid}
 		c.exitErr = cmd.Wait()
 		close(c.exited)
 	}()
+	res := <-started
+	if res.err != nil {
+		return nil, "", fmt.Errorf("start child: %w", res.err)
+	}
+	c.pid = res.pid
 	if s.statusFile != "" {
 		status, _ := json.Marshal(map[string]any{"pid": c.pid, "dir": s.dir})
 		_ = os.WriteFile(s.statusFile+".tmp", status, 0600)
