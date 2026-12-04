@@ -34,6 +34,10 @@ done
 git clone --filter=blob:none --no-checkout https://github.com/quickjs-ng/quickjs.git "$work/wrapper/qjswasm/quickjs"
 git -C "$work/wrapper/qjswasm/quickjs" checkout --detach "$engine"
 test "$(git -C "$work/wrapper/qjswasm/quickjs" rev-parse HEAD)" = "$engine"
+for patch in "$root"/third_party/qjs-wasm/engine-patches/*.patch; do
+  git -C "$work/wrapper/qjswasm/quickjs" apply --check "$patch"
+  git -C "$work/wrapper/qjswasm/quickjs" apply "$patch"
+done
 src="$work/wrapper/qjswasm/quickjs"
 cmake -S "$src" -B "$work/build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$work/wasi/share/cmake/wasi-sdk.cmake" \

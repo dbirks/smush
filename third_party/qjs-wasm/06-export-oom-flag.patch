@@ -1,0 +1,9 @@
+--- a/qjswasm/qjswasm.cmake
++++ b/qjswasm/qjswasm.cmake
+@@ -150,5 +150,6 @@
+     "LINKER:--export=QJS_GetRuntime"
+     "LINKER:--export=QJS_Panic"
++    "LINKER:--export=Smush_TakeOutOfMemory"
+ 
+     "LINKER:--export=malloc"
+     "LINKER:--export=free"
