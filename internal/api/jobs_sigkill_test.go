@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -272,7 +273,8 @@ func sigkillStartServe(t *testing.T, bin, home, logDir, tag string) *sigkillServ
 	if err != nil {
 		t.Fatal(err)
 	}
-	listen, preview := sigkillFreeAddr(t), sigkillFreeAddr(t)
+	listen := sigkillFreeAddr(t)
+	preview := sigkillFreeAddr(t, listen) // never the same port as listen (CI 47269034702 got 9672 twice)
 	cmd := exec.Command(bin, "serve",
 		"--data-dir", home,
 		"--listen", listen,
@@ -409,11 +411,14 @@ func sigkillJSON(t *testing.T, raw []byte, v any) {
 }
 
 // sigkillFreeAddr reserves a loopback address by binding and releasing it.
-func sigkillFreeAddr(t *testing.T) string {
+func sigkillFreeAddr(t *testing.T, exclude ...string) string {
 	t.Helper()
 	start := int(time.Now().UnixNano() % 1000)
 	for i := 0; i < 1000; i++ {
 		addr := fmt.Sprintf("127.0.0.1:%d", 9000+(start+i)%1000)
+		if slices.Contains(exclude, addr) {
+			continue
+		}
 		ln, err := net.Listen("tcp", addr)
 		if err == nil {
 			_ = ln.Close()
