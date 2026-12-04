@@ -1187,7 +1187,7 @@ class CapabilityBroker(
         /**
          * Safe registry rows for `capabilities.describe` (SDK-03): the twelve output fields of
          * `protocol/capabilities/capabilities.json` for every registered method, regenerated from
-         * the canonical registry. `CapabilityDescribeParityTest` re-reads the registry and fails
+         * the canonical registry. `CapabilityContractTest.describeRowsMatchTheCanonicalRegistryIncludingVersions` re-reads the registry and fails
          * on drift, the same way `CapabilityRegistryParityTest` does for the grant table.
          */
         internal val CAPABILITY_INFO: List<JsonObject> by lazy {

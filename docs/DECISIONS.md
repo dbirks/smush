@@ -452,3 +452,158 @@ watchOS package row still lists the pre-`e5550f4` ad-hoc flags and is stale), `d
 independent CI A/B reproductions). CI state at record time: the newest green `apple-simulator.yml` run is still
 `47238288700` (`8e86e31`) and runs at or after `b5fefc1` were in progress — this ADR is a configuration decision, **not**
 a green-CI or device claim (see `docs/STATUS.md`).
+
+## ADR-0026 Advertised target matrix is enforced against host dispatch
+Status: accepted (2026-12-04). Context: SDK-07 (`SMUSH_IMPLEMENTATION_SPEC.md:401`) requires the build to fail when
+"generated docs/types differ from canonical schemas **or advertised target matrix contradicts test results**". The
+`targets` array on each registry row was an unchecked claim: `docs/research/host-coverage.md` (report-only audit) counted
+53 methods, every one of them declaring `watchos, ios, android, preview`, while the two mobile brokers actually
+dispatched 29 — the other 24 sat in the `default:` branch answering `UNAVAILABLE`, and the only native "coverage" of them
+was the deny/unavailable loop in `testRegistryGrantParity` / `CapabilityDenialTest.kt`. Apps read those rows through
+`capabilities.describe` and the generated SDK matrix, so an advertised-but-absent method showed up as a field failure
+instead of a build failure.
+Decision: `scripts/check-target-matrix.mjs` (7f2703c) runs as verify step `target-matrix` (`scripts/verify.sh:143`, which
+runs its own unit tests first) and compares three sources of truth: every `"id"`/`"targets"` pair in
+`protocol/capabilities/*.json` (excluding `catalog.json` and the gap file; a duplicate id or missing `targets` aborts),
+Apple's outer `case` labels under `switch request.method` in
+`clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift` (nested switches and the metadata table are
+excluded; one set serves both `watchos` and `ios`), Android's `private val SUPPORTED` in
+`clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt`, and preview's registered providers
+(`packages/preview/src/providers/index.ts`, covering literal `id:`, `method("…")` and the `makeLogMethod` family, plus
+`host.ts` method dispatches). A claimed target with no host dispatch fails **unless** `protocol/target-gaps.json` records
+that method+target with a non-blank reason; by convention the reason names the owning task in parentheses
+(`"ai.models": {"android": "Admin-only route; no device API (native-ai-models)"}`). Three further failures close the loop:
+a gap whose host has since implemented the method fails (`remove the stale gap entry`), a gap naming a target the registry
+does not claim fails, and a gap with an empty reason fails. Implemented-but-not-claimed and
+implemented-but-absent-from-the-registry are warnings, so a host may land ahead of the registry. Every extractor throws
+rather than returning an empty set, so the
+gate fails closed. The gap file lives at `protocol/target-gaps.json`, deliberately outside `protocol/capabilities/`, so
+SDK generation and the registry invariants ignore it.
+Consequences: registry `targets` became a claim under CI, so widening one is a cross-host statement and every host must
+dispatch or explain; the accepted-gap list is auditable and shrinking — 23 gap cells right after the Android server bridge
+landed (`8ff31f0`) against **one method / three cells at record time** (`ai.models` on `watchos`, `ios` and `android`; the
+last six preview gaps closed in `a5d86ae`) — and closing a gap belongs in the implementing PR because a stale entry fails
+the build; the check is **source-level only**, as `protocol/capabilities/README.md` §Target matrix states in words — it proves the
+dispatch table names the method, not that the behaviour conforms, so conformance cases and per-host suites remain the
+behavioural evidence and this removes only the silent over-claim; because the extractors are textual, reformatting the
+Apple dispatch indentation or renaming Android's `SUPPORTED` breaks extraction loudly (4 node:test cases pin both shapes
+and the negative paths) instead of quietly passing; the admin console used to print ✓ for every claimed target with the
+gaps invisible (`docs/reviews/node-free-check-2026-12-04/README.md`), which is why `web/src/pages/Sdk.tsx` now bundles the
+gap file and renders the reason next to the missing ✓ (20cbcae, with `web/src/pages/Sdk.test.tsx`); the cost is friction —
+a new method means four dispatch tables or a written gap. Alternatives considered and rejected: **narrowing each registry row's `targets` to what a host does today**
+(no gap file at all) — `targets` is the portability promise that `capabilities.describe`, the generated docs and the SDK
+types render, and trimming it to current mobile coverage would erase claims for methods one dispatch line away
+(`ui.*`, `navigation.*`) while leaving the same code paths untested; **per-host registries** — the same rows are also the
+grant matrix and the `capabilities.describe` payload that server and hosts must agree on byte-for-byte
+(`internal/permissions`, `CapabilityRegistryParityTest`, `CapabilityContractTest`), so a per-host table forks the
+contract instead of enforcing it.
+Evidence: commit 7f2703c (checker + unit tests + verify step + gap file, moved out of `protocol/capabilities/` so SDK
+generation ignores it). Code/tests: `scripts/check-target-matrix.mjs` (`extractApple`, `extractAndroid`,
+`extractPreview`, `compare`), `scripts/check-target-matrix.test.mjs` (4 cases, incl.
+`comparison rejects missing, stale and invalid gaps and warns on unclaimed support`), `scripts/verify.sh:143`,
+`protocol/target-gaps.json`, `protocol/capabilities/README.md` §Target matrix, `web/src/pages/Sdk.tsx` (+
+`web/src/pages/Sdk.test.tsx`, 20cbcae). Gate output at record time: `watchos 52 implemented / 1 gap, ios 52 / 1,
+android 52 / 1, preview 53 / 0`, `target-matrix: OK`. Related:
+ADR-0016 and ADR-0023 (what the outbox rows actually promise), ADR-0027 and ADR-0028 (the two host paths this gate now
+holds to account).
+
+## ADR-0027 Native hosts call server-located capabilities directly when online; the outbox remains the offline/durable path
+Status: accepted (2026-12-04). Context: nine registry methods declare `location: "server"` (`ai.chat`, `ai.models`,
+`backend.request`, `connections.request`, `jobs.submit`/`get`/`list`/`cancel`, `voice.transcribe`). On the device hosts
+they were reachable only as **outbox payloads**: the four enqueueable operations (`jobs.submit`, `connections.request`,
+`ai.chat`, `backend.request`) were turned into replay requests by `Outbox.buildRequestSpec` / `ApiClient.replay` and
+delivered by `SyncService` / `ApiClient` — durable queue as the only transport (`docs/research/host-coverage.md` marks them
+`P`, transport tested and handler server-side), while `jobs.get`, `jobs.list`, `jobs.cancel` and `connections.list` had no
+native path at all and answered `UNAVAILABLE` (`docs/sdk/devices.md` said so in words until `7da0766` refreshed it). An
+app on Wi-Fi paid a durable write to read a job state back.
+Decision: dispatch server-located methods through an injected client and keep the outbox as the offline/durable path.
+Apple: `clients/apple/Packages/SmushCore/Sources/SmushCore/ServerCapabilityClient.swift` (431db86; multipart
+transcription transport 3f48f64, voice wiring 9c40a38) — `ServerCapabilityClient` protocol plus
+`DPoPServerCapabilityClient`, injected with `broker.setServerClient(_:)` and built only while paired
+(`SyncService.makeServerCapabilityClient`, `HostShellView.configureBrokerServerClient`). Android:
+`clients/android/core/src/main/kotlin/com/smush/core/ServerCapabilityClient.kt` (8ff31f0; voice a34b1d5) —
+`ServerCapabilityClient` / `ApiServerCapabilityClient` plus `internal object ServerCapabilityProtocol`, whose comment says
+out loud that its validation, routing, response shaping and error mapping match Apple's `DPoPServerCapabilityClient`;
+injected through `HostBridge` and built by `pairedServerCapabilityClient(context)`, which returns null unless the stored
+session says paired (`HostBridge.kt:129-136`). Both brokers keep the AC-27 order (registry row → grant → `UNAVAILABLE`),
+validate arguments before touching the network, resolve the app's server UUID, then call. Routes and headers are the outbox
+replay contract (`docs/ARCHITECTURE.md` §Outbox replay contract), not a new dialect: `POST /api/v1/apps/{uuid}/jobs`,
+`GET /api/v1/jobs/{id}`, `GET /api/v1/apps/{uuid}/jobs`, `POST /api/v1/jobs/{id}/cancel`,
+`GET /api/v1/apps/{uuid}/connections`, `POST /api/v1/apps/{uuid}/connections/{alias}/request`,
+`POST /api/v1/providers/{alias}/chat?app={uuid}`, `{GET|POST|PUT|PATCH|DELETE} /api/v1/apps/{uuid}/backend{path}` and
+`POST /api/v1/providers/{alias}/transcribe?app={uuid}` (multipart), each with the device DPoP proof and an
+`Idempotency-Key` — the caller's key (`jobs.submit` requires it as an argument, `backend.request` takes it from args or the
+call), otherwise a generated lowercase UUID for the other mutating calls and never on a GET. Offline is the registry
+`offline` field, not an implicit queue: an unreachable server
+answers `OFFLINE` (retryable), mapped by Apple's `mapURLError` (`notConnectedToInternet`, `cannotFindHost`,
+`cannotConnectToHost`, `dnsLookupFailed`, `dataNotAllowed`, …) and by Android's mapping of
+`UnknownHostException` / `ConnectException` / `NoRouteToHostException` / `SocketException`. `capabilities.status` reports
+`configured:false` with `reason:"not_configured"` for these methods whenever the client or the app UUID is missing
+(`CapabilityBroker.swift:967-1000`, `CapabilityBroker.kt:270-290`).
+Consequences: **`ai.models` stays unavailable on devices, recorded rather than hidden** — the server lists providers only
+on `GET /admin/providers` (`Auth: httpx.AuthAdmin`, `internal/providers/routes.go:48`), so there is no device-facing
+models route for a host to call; `protocol/target-gaps.json` keeps `"Admin-only route; no device API
+(native-ai-models)"` for `watchos`, `ios` and `android` and both brokers answer `UNAVAILABLE` after the grant check, so
+closing it is a server-route decision, not host work; the same `Idempotency-Key`/body pair is now produced by two
+implementations per host (replay builder and direct client), which is safe precisely because the key contract is shared —
+a `jobs.submit` enqueued offline keeps its caller key and hits the server's stored-receipt window the same way a direct
+submit does, and a key reused with a different body is still `409 CONFLICT` — the cost is a second implementation of the
+replay contract, pinned by ADR-0016's fixtures on one side and the route tests on the other; K-01 semantics are untouched
+(`jobs.submit` direct answers the server's `queued`, the outbox answers `queued_local`) and `jobs.submit` is now the only
+method declaring `offline: "queued"` — `voice.transcribe` claimed `queued` while no host ever queued it (both submitted the
+multipart upload immediately and answered `OFFLINE` when disconnected), so RR12-007 in `docs/reviews/rereview-12.md` settled
+it as a contract change to `"unavailable"`: durable offline audio upload is out of v1 scope for retention and consent
+reasons, a recording captured while offline keeps its local handle, and the app retries transcription once it is back
+online; native dispatch moved from 29 to 52 methods on both mobile hosts, and ADR-0026's gate is what makes that claim
+stick; the evidence is unit/contract level — `ServerCapabilityMethodTests.swift` (8 cases, iOS-only, the file
+is wrapped in `#if !os(watchOS)`), `ServerCapabilityMethodsTest.kt` and `ServerCapabilityWiringTest.kt` on Android, and
+the Apple commits say "not compiled locally" in their own messages (`431db86`, `9c40a38`) and
+`docs/TEST-MATRIX.md` still carries `TBD-run` for both Apple suites, so nothing here is a device or green-CI claim; the
+Android numbers are the commit-message local JVM totals (`8ff31f0` reports `:core:test` + `:app:testDebugUnitTest` 243/0),
+not an emulator or device result. Alternative considered and rejected: keep the outbox as the only native
+server transport and emulate the missing reads with enqueue-then-poll — a read that must be durably acknowledged first is
+not a read, and `jobs.get`/`jobs.list`/`jobs.cancel`/`connections.list` would have stayed unusable while online.
+Evidence: commits 431db86 (Apple direct dispatch + fake-client and URLProtocol route tests), 3f48f64 and 9c40a38 (Apple
+transcription transport and `voice.*`), 8ff31f0 (Android port, 8 gaps closed), a34b1d5 (Android `voice.*`, 3 more closed).
+Code/tests: `clients/apple/Packages/SmushCore/{Sources/SmushCore/ServerCapabilityClient.swift,Sources/SmushCore/CapabilityBroker.swift:406-414,1692,Tests/SmushCoreTests/ServerCapabilityMethodTests.swift}`,
+`clients/android/core/src/{main/kotlin/com/smush/core/{ServerCapabilityClient.kt,CapabilityBroker.kt},test/kotlin/com/smush/core/ServerCapabilityMethodsTest.kt}`,
+`clients/android/app/src/{main/kotlin/com/smush/app/HostBridge.kt,test/kotlin/com/smush/app/ServerCapabilityWiringTest.kt}`,
+`docs/ARCHITECTURE.md` §Outbox replay contract, `protocol/target-gaps.json`, `docs/sdk/offline.md`.
+Related: ADR-0016 (fixture-pinned replay shape), ADR-0023 (real-server replay evidence), ADR-0026 (target-matrix gate),
+ADR-0028 (the other injected host port). `docs/sdk/devices.md` and `docs/research/host-coverage.md` were refreshed to the
+post-direct-dispatch state in `7da0766`.
+
+## ADR-0028 Host-UI capabilities run through an injected CapabilityHostUI so the broker stays UI-free
+Status: accepted (2026-12-04). Context: `ui.alert`, `ui.toast`, `navigation.*`, `apps.listInstalled`,
+`voice.record`/`voice.dictate` and (on Android) the OS consent prompts and notification posting all need a view layer,
+and `CapabilityBroker` is deliberately view-free on both hosts — Apple's is an actor in a SwiftPM library whose tests run
+in a package bundle, Android's is a class in `:core`, a plain Kotlin JVM module (`clients/android/core/build.gradle.kts`
+applies only the `kotlin.jvm` and `serialization` plugins and depends on serialization, okhttp and tink). The device-family
+methods had been `UNAVAILABLE` there, which is what ADR-0026 now forbids claiming without dispatching.
+Decision: one injected host-UI port per host instead of moving the broker into the view layer (6e3677e).
+Apple: `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityHostUI.swift`, a `@MainActor protocol`
+(`showToast`, `showAlert(async) -> Int?`, `record`, `dictate`, `navigate`, `openApp`, `listInstalledApps`), held **weakly**
+(`CapabilityBroker.swift:92`), injected through `setHostUI`, dispatched by `handleHostUICapability` after the grant check
+(`CapabilityBroker.swift:422-430,494-498,1457`), and implemented by `SmushHostController`
+(`HostShellView.swift:174`: toast overlay, alert on a once-resumed continuation, per-app route stacks, launcher-backed
+`openApp`, verified-release inventory for `apps.listInstalled`). Android:
+`clients/android/core/src/main/kotlin/com/smush/core/CapabilityHostUI.kt` (adds `permissionStatus`,
+`requestPermission`, `postNotification` and `supportsNavigation`), implemented by
+`clients/android/app/src/main/kotlin/com/smush/app/AndroidHostUI.kt` (9800ba5, 6a07b41, a34b1d5). An unattached host
+answers `UNAVAILABLE` and reports `configured:false`, so a headless or pre-first-frame launch degrades instead of hanging.
+Consequences: the broker gained the device-family methods without importing SwiftUI, UIKit or Compose, and the port is now
+contract surface — every new host-UI method means a protocol addition on both hosts, exactly-once continuation resume is
+a hard requirement (a double-resumed alert continuation crashes Swift, and cancellation must be `CANCELLED`/`null` rather
+than a fabricated button index), and per-app navigation stacks live in the controller, so `navigation.pop` and
+`navigation.replace` semantics are host state the broker cannot inspect or repair — the v1 wording is the RR12-005
+disposition in `docs/reviews/rereview-12.md`: navigation is guest-rendered, the host stack returns the authoritative
+`screen`/`depth`/`canPop` and caps at 16 (`HostShellView.swift:1394`, `MAX_NAVIGATION_DEPTH` in
+`CapabilityBroker.kt:1103`), back leaves the app, and `openApp` delivers root only. A weak reference means a dismissed
+controller cannot resurrect a prompt.
+Evidence: commits 6e3677e (Apple port, fake-host tests), 9800ba5 / 6a07b41 / a34b1d5 (Android port, consent, navigation,
+voice), 62958c3 / 9c40a38 (Apple `voice.dictate` and `voice.record` through the same port, `voice.transcribe` over the
+server client of ADR-0027). Tests:
+`clients/apple/Packages/SmushCore/Tests/SmushCoreTests/HostUICapabilityTests.swift` (11 cases at record time, incl.
+`testNilHostUIReturnsUnavailableAfterGrantChecks` and `testWeakHostUIReferenceDoesNotRetainHost`) and
+`clients/android/core/src/test/kotlin/com/smush/core/CapabilityBrokerHostUITest.kt`. Not compiled locally on Apple; no
+device or emulator run is claimed. Related: ADR-0026, ADR-0027.
