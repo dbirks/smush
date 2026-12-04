@@ -223,7 +223,7 @@
     "frameworks": [
       "AppIntents",
       "AppKit", "Combine", "CoreGraphics", "CryptoKit", "Darwin", "Foundation", "ImageIO",
-      "Security", "SwiftUI", "UIKit", "WatchKit", "XCTest"
+      "Security", "SwiftUI", "UIKit", "UserNotifications", "WatchKit", "XCTest"
     ],
     "linkedLibraries": {
       "sqlite3": {

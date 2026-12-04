@@ -340,6 +340,7 @@ or a `.package(url:)` dependency fails this audit until it is recorded in the ma
 | framework:Security | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:SwiftUI | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:UIKit | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
+| framework:UserNotifications | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:WatchKit | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | framework:XCTest | os-provided | NOASSERTION (recorded) | provided by the operating system, not shipped | Apple system framework, dynamically linked, not redistributed |
 | spm:SmushCore | 0.1.0-dev | Apache-2.0 | built into the iOS/watchOS apps (first-party code) | first-party Swift package (hosts the pinned QuickJS-NG amalgamation) |
@@ -368,4 +369,4 @@ because redistributing the built engine also redistributes that data.
 | quickjs-ng | 0.18.0 | MIT | embedded JS engine, https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/quickjs-amalgam.zip (sha256-pinned, sources fetched not committed; license verified in fetched source at engines/quickjs/src/quickjs-amalgam.c:9 (MIT)) |
 | ↳ quickjs-ng: Unicode Character Database data compiled into the engine (the generated libunicode tables) | data | Unicode-3.0 | secondary license of the embedded engine; text stored verbatim in scripts/notices/unicode-3.0.txt, reproduced in full in NOTICE (upstream: https://www.unicode.org/license.txt) |
 
-Audit summary: 287 components (48 Go, 197 npm, 41 native/toolchain, 1 embedded engine), 31 recorded-only, 0 violations.
+Audit summary: 288 components (48 Go, 197 npm, 42 native/toolchain, 1 embedded engine), 32 recorded-only, 0 violations.

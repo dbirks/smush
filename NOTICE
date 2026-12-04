@@ -68,6 +68,7 @@ Apple system libraries and frameworks (platform-provided, linked dynamically, ne
   - framework:Security os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:SwiftUI os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:UIKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
+  - framework:UserNotifications os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:WatchKit os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - framework:XCTest os-provided — NOASSERTION <https://developer.apple.com/library/archive/documentation/Xcode/Reference/xcode_license.html>
   - system:sqlite3 os-provided — blessing <https://sqlite.org/copyright.html>
