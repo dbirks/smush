@@ -80,6 +80,11 @@ func createGlobalCompiledModule(
 }
 
 // New creates a QuickJS runtime with optional configuration.
+// NewWASIModuleConfig supplies cryptographic entropy to WASI random_get.
+func NewWASIModuleConfig() wazero.ModuleConfig {
+	return wazero.NewModuleConfig().WithRandSource(rand.Reader)
+}
+
 func New(options ...Option) (runtime *Runtime, err error) {
 	defer func() {
 		rerr := AnyToError(recover())
@@ -135,9 +140,8 @@ func New(options ...Option) (runtime *Runtime, err error) {
 	if runtime.module, err = runtime.wrt.InstantiateModule(
 		option.Context,
 		compiledQJSModule,
-		wazero.NewModuleConfig().
+		NewWASIModuleConfig().
 			WithStartFunctions(option.StartFunctionName).
-			WithRandSource(rand.Reader).
 			WithSysWalltime().
 			WithSysNanotime().
 			WithSysNanosleep().

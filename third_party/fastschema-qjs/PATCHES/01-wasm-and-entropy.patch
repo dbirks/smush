@@ -1,3 +1,4 @@
+# Require caller-supplied WASM and use crypto/rand for WASI entropy.
 --- a/runtime.go
 +++ b/runtime.go
 @@ -2,7 +2,7 @@
@@ -9,16 +10,16 @@
  	"errors"
  	"fmt"
  	"runtime/debug"
-@@ -13,9 +13,6 @@
+@@ -12,9 +12,6 @@
+ 	"github.com/tetratelabs/wazero/api"
  	wsp1 "github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
  )
- 
+-
 -//go:embed qjs.wasm
 -var wasmBytes []byte
--
+ 
  var (
  	compiledQJSModule   wazero.CompiledModule
- 	cachedRuntimeConfig wazero.RuntimeConfig
 @@ -51,7 +48,7 @@
  	if len(quickjsWasmBytes) > 0 && len(quickjsWasmBytes[0]) > 0 {
  		qjsBytes = quickjsWasmBytes[0]
@@ -28,11 +29,24 @@
  	}
  
  	// Calculate hash of the bytes to check if we need to recompile
-@@ -140,6 +137,7 @@
+@@ -83,6 +80,11 @@
+ }
+ 
+ // New creates a QuickJS runtime with optional configuration.
++// NewWASIModuleConfig supplies cryptographic entropy to WASI random_get.
++func NewWASIModuleConfig() wazero.ModuleConfig {
++	return wazero.NewModuleConfig().WithRandSource(rand.Reader)
++}
++
+ func New(options ...Option) (runtime *Runtime, err error) {
+ 	defer func() {
+ 		rerr := AnyToError(recover())
+@@ -138,7 +140,7 @@
+ 	if runtime.module, err = runtime.wrt.InstantiateModule(
+ 		option.Context,
  		compiledQJSModule,
- 		wazero.NewModuleConfig().
+-		wazero.NewModuleConfig().
++		NewWASIModuleConfig().
  			WithStartFunctions(option.StartFunctionName).
-+			WithRandSource(rand.Reader).
  			WithSysWalltime().
  			WithSysNanotime().
- 			WithSysNanosleep().

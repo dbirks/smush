@@ -81,3 +81,15 @@ Reviewed against commit `afee43c624b842cc2e4fc1c96cb27440f58af033`:
 - `node scripts/check-engine-versions.mjs`: **FAIL (unrelated dirty-tree preview bump)** — `native 0.18.0`, `wasm 0.18.0`, `preview 0.18.0` (another worker's uncommitted `packages/preview/package.json` / `pnpm-lock.yaml` / `packages/preview/vendor/` edit caused `preview` to disagree with `fixtures/engine-versions.json` `0.12.1`).
 - `node scripts/license-audit.mjs`: **FAIL (unrelated dirty-tree workflow edit)** — `license audit: 288 components ... VIOLATIONS (1): [freshness] docs/THIRD-PARTY.md is stale` (only diff is `XcodeGen` removed by another worker's uncommitted edit to `.github/workflows/apple-simulator.yml`; clean at `afee43c`).
 - `flock ~/.cache/pi-orch/smush/go.lock go test -race -count=1 ./internal/backend/...`: **PASS** — `ok github.com/dbirks/smush/internal/backend 8.979s`, `ok github.com/dbirks/smush/internal/backend/oci 1.527s`, `ok github.com/dbirks/smush/internal/backend/wasm 11.911s`.
+
+## Fixes (fix-qjs-oom-async)
+
+- **QJS-SW-01 — partially addressed; follow-up required.** The Go panic path attempts to consume the OOM flag before classifying an interrupt or trap, and safely falls back to timeout when the module has already closed. An async allocation failure after `await` still leaves `js_std_await` spinning; a one-second deadline probe returned `TIMEOUT`, because wazero has already closed the module and the flag cannot be read. This is not an OOM classification and must not be considered closed.
+- **QJS-SW-02 — addressed.** Normalization consumes the OOM flag regardless of the returned value or pending exception. A detached microtask regression test exercises the successful-main-promise case.
+- **QJS-SW-03 — addressed at the Go return boundary.** A caught allocation failure is rejected using the flag, including job calls; OOM problems are non-retryable. This does not prevent catchable null from continuing to execute guest code before the boundary.
+- **QJS-SW-04 — addressed at the module configuration level.** The test verifies that the actual module configuration uses `crypto/rand.Reader`; QuickJS's `Math.random()` is time-seeded and there is no guest Web Crypto API in this build. The test relies on the pinned wazero configuration representation.
+- **QJS-SW-05 — addressed.** OOM classification uses `errors.Is` with the binding's sentinel rather than guest message matching; the forged-message test checks the result.
+
+### Follow-up
+
+Patch the WASM C implementation of `js_std_await` to stop pumping immediately when `JS_ExecutePendingJob` fails or the runtime OOM flag is set, preserving the flag and returning to Go before the wall-clock deadline closes the module. To prevent guest code from continuing after the catchable `JS_NULL` fallback, also make the runtime OOM flag uncatchable in `OP_catch`, `js_async_function_resume`, and `promise_reaction_job`. Rebuild and pin the WASM and add the async-after-`await` regression test; a Go read after module closure cannot recover the flag.

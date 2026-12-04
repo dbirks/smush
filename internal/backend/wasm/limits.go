@@ -2,8 +2,11 @@ package wasm
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
+
+	"github.com/fastschema/qjs"
 
 	"github.com/dbirks/smush/internal/httpx"
 )
@@ -83,9 +86,13 @@ func classifyGuestFault(what string, raw string, memLimit int64) *httpx.Problem 
 		// the guest is fresh per request, so this cannot affect other
 		// invocations.
 		return httpx.Errorf(httpx.CodeInternal, "handler terminated the sandbox (exit)")
-	case strings.Contains(lower, "out of memory"):
-		// QuickJS heap cap (BE-02 memory budget) tripped; guest contained.
-		return httpx.Errorf(httpx.CodeInternal, "sandbox out of memory (budget %d bytes)", memLimit)
 	}
 	return httpx.Errorf(httpx.CodeInternal, "%s: %s", what, sanitize(stringsError(raw)))
+}
+
+func classifyGuestError(what string, err error, memLimit int64) *httpx.Problem {
+	if errors.Is(err, qjs.ErrOutOfMemory) {
+		return httpx.Errorf(httpx.CodeInternal, "sandbox out of memory (budget %d bytes)", memLimit)
+	}
+	return classifyGuestFault(what, err.Error(), memLimit)
 }

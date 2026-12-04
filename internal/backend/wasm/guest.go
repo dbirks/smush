@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -116,8 +117,19 @@ func newGuestUnreported(ctx context.Context, cfg guestConfig) (*guest, error) {
 // site funnels through this to keep host stacks out of client-visible
 // errors.
 func (g *guest) panicErr(what string, r any) error {
+	// A trap may leave the module callable; a closed module will panic here.
+	if g.takeOOMSafe() {
+		g.dead = true
+		return classifyGuestError(what, qjs.ErrOutOfMemory, g.memLimit)
+	}
 	g.dead = true // the module is closed/dead: further qjs calls panic
 	return classifyGuestFault(what, fmt.Sprintf("%v", r), g.memLimit)
+}
+
+// takeOOMSafe handles modules already closed by wazero on cancellation.
+func (g *guest) takeOOMSafe() (oom bool) {
+	defer func() { _ = recover() }()
+	return g.ctx.TakeOutOfMemory()
 }
 
 // freeSafe releases a value unless the guest has faulted; a Free after a
@@ -368,6 +380,9 @@ func (g *guest) loadBundle(p *prepared) error {
 		if err == nil {
 			g.freeSafe(v)
 			return nil
+		}
+		if g.dead || errors.Is(err, qjs.ErrOutOfMemory) {
+			return err
 		}
 	}
 	v, err := g.eval("bundle", string(p.source))

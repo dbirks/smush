@@ -67,23 +67,21 @@ func normalizeJsValue(c *Context, value *Value) (*Value, error) {
 	// Read the flag before exception formatting can allocate or fail.
 	oom := c.TakeOutOfMemory()
 	hasException := c.HasException()
-	if hasException {
+	if oom {
 		value.Free()
-		if oom {
+		if hasException {
 			v := c.Call("JS_GetException", c.Raw())
 			v.Free()
-			return nil, ErrOutOfMemory
 		}
-
+		return nil, ErrOutOfMemory
+	}
+	if hasException {
+		value.Free()
 		return nil, c.Exception()
 	}
 
 	if value.IsError() {
 		defer value.Free()
-		if oom {
-			return nil, ErrOutOfMemory
-		}
-
 		return nil, value.Exception()
 	}
 

@@ -181,7 +181,7 @@ func (d *Driver) compileBundleCached(ctx context.Context, bundle []byte) ([]byte
 	defer cancel()
 	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
-		return nil, classifyGuestFault("validate", err.Error(), 4<<20)
+		return nil, classifyGuestError("validate", err, 4<<20)
 	}
 	defer g.close()
 	bytecode, err := g.compileBundle(ctx, string(bundle))
@@ -253,12 +253,12 @@ func (d *Driver) Health(ctx context.Context, appID string, generation int64) err
 	defer cancel()
 	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
-		return classifyGuestFault("health", err.Error(), 4<<20)
+		return classifyGuestError("health", err, 4<<20)
 	}
 	defer g.close()
 	v, err := g.eval("health", "1")
 	if err != nil {
-		return classifyGuestFault("health", err.Error(), 4<<20)
+		return classifyGuestError("health", err, 4<<20)
 	}
 	g.freeSafe(v)
 	return nil
@@ -346,24 +346,24 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 		log:         d.log,
 	})
 	if err != nil {
-		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	defer g.close()
 
 	if err := g.lockdown(); err != nil {
-		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
 	}
 	if err := g.installHost(bctx, func(level, msg string) {
 		ring.append(level + ": " + msg)
 	}); err != nil {
-		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	if err := g.loadBundle(p); err != nil {
 		return nil, asProblem(err, httpx.Errorf(httpx.CodeInternal, "backend bundle failed to load: %s", sanitize(err)))
 	}
 	ok, err := g.handleOK()
 	if err != nil {
-		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
 	}
 	if !ok {
 		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "backend bundle does not export globalThis.__smushBackend.handle")
@@ -374,7 +374,7 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 	result, err := g.callHandle(reqVal, ctxVal)
 	if err != nil {
 		d.guestLog(ring, g)
-		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
 	}
 	defer g.freeSafe(result)
 
@@ -419,17 +419,17 @@ func (d *Driver) InvokeJob(ctx context.Context, bctx backend.Context, job backen
 		log:         d.log,
 	})
 	if err != nil {
-		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	defer g.close()
 
 	if err := g.lockdown(); err != nil {
-		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
 	}
 	if err := g.installHost(bctx, func(level, msg string) {
 		ring.append(level + ": " + msg)
 	}); err != nil {
-		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+		return nil, classifyGuestError("invoke", err, d.limits.MemoryBytes)
 	}
 	if err := g.loadBundle(p); err != nil {
 		return nil, asProblem(err, httpx.Errorf(httpx.CodeInternal, "backend bundle failed to load: %s", sanitize(err)))
@@ -452,7 +452,7 @@ func (d *Driver) InvokeJob(ctx context.Context, bctx backend.Context, job backen
         catch (e) { return JSON.stringify({thrown: true, error: String(e), retryable: !(e && e.retryable === false)}); }
     })()`)
 	if err != nil {
-		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+		return nil, asProblem(err, classifyGuestError("invoke", err, d.limits.MemoryBytes))
 	}
 	defer g.freeSafe(result)
 	d.guestLog(ring, g)
@@ -506,6 +506,9 @@ func (d *Driver) ringFor(appID string) *logRing {
 // Guest faults classified deeper in the stack (e.g. TIMEOUT from the
 // wall-time deadline) must not be re-wrapped as INTERNAL.
 func asProblem(err error, fallback *httpx.Problem) *httpx.Problem {
+	if errors.Is(err, qjs.ErrOutOfMemory) {
+		return httpx.Errorf(httpx.CodeInternal, "sandbox out of memory")
+	}
 	var p *httpx.Problem
 	if errors.As(err, &p) {
 		return p
