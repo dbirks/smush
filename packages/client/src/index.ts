@@ -132,8 +132,10 @@ export function createClient({ server, token, fetchImpl }: ClientOptions) {
     approvePhrase: (body: JsonObject) => request<JsonObject>("POST", "/enrollments/approve-phrase", body),
     listJobs: (appId: string, query?: PageQuery) => request<Page>("GET", `/apps/${id(appId)}/jobs${pageQuery(query)}`),
     createJob: (appId: string, body: JsonObject) => request<JsonObject>("POST", `/apps/${id(appId)}/jobs`, body),
-    getJob: (jobId: string) => request<JsonObject>("GET", `/jobs/${id(jobId)}`),
-    cancelJob: (jobId: string) => request<JsonObject>("POST", `/jobs/${id(jobId)}/cancel`, {}),
+    // The /jobs/{id} routes are app-scoped through the required `?app=` query parameter
+    // (M1-B2-007); the server rejects the call with INVALID_ARGUMENT without it.
+    getJob: (appId: string, jobId: string) => request<JsonObject>("GET", `/jobs/${id(jobId)}?app=${id(appId)}`),
+    cancelJob: (appId: string, jobId: string) => request<JsonObject>("POST", `/jobs/${id(jobId)}/cancel?app=${id(appId)}`, {}),
     inspectPermissions: (appId: string) => request<JsonObject>("GET", `/apps/${id(appId)}/permissions`),
     listCapabilities: () => request<JsonObject>("GET", "/sdk/capabilities"),
     getCapability: (method: string) => request<JsonObject>("GET", `/sdk/capabilities/${id(method)}`),

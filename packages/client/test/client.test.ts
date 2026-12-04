@@ -49,6 +49,7 @@ describe("createClient request shape", () => {
     const c = client(fetchImpl);
     const body = { name: "sample app" };
     const id = "a/b";
+    const jobId = "job/1";
     await c.listApps();
     await c.createApp(body);
     await c.listGenerations(id);
@@ -59,8 +60,8 @@ describe("createClient request shape", () => {
     await c.approvePhrase(body);
     await c.listJobs(id);
     await c.createJob(id, body);
-    await c.getJob(id);
-    await c.cancelJob(id);
+    await c.getJob(id, jobId);
+    await c.cancelJob(id, jobId);
     await c.inspectPermissions(id);
     await c.listCapabilities();
     await c.getCapability("db.query");
@@ -79,8 +80,8 @@ describe("createClient request shape", () => {
       "POST https://smush.invalid/api/v1/enrollments/approve-phrase",
       "GET https://smush.invalid/api/v1/apps/a%2Fb/jobs",
       "POST https://smush.invalid/api/v1/apps/a%2Fb/jobs",
-      "GET https://smush.invalid/api/v1/jobs/a%2Fb",
-      "POST https://smush.invalid/api/v1/jobs/a%2Fb/cancel",
+      "GET https://smush.invalid/api/v1/jobs/job%2F1?app=a%2Fb",
+      "POST https://smush.invalid/api/v1/jobs/job%2F1/cancel?app=a%2Fb",
       "GET https://smush.invalid/api/v1/apps/a%2Fb/permissions",
       "GET https://smush.invalid/api/v1/sdk/capabilities",
       "GET https://smush.invalid/api/v1/sdk/capabilities/db.query",
@@ -127,7 +128,34 @@ describe("createClient request shape", () => {
 
   it("answers an empty 204 body with undefined instead of a parse error", async () => {
     const { fetchImpl } = stubFetch({ status: 204, text: "" });
-    await expect(client(fetchImpl).getJob("job-1")).resolves.toBeUndefined();
+    await expect(client(fetchImpl).getJob("app-1", "job-1")).resolves.toBeUndefined();
+  });
+
+  it("scopes job lookup and cancellation with the required app query parameter", async () => {
+    // M1-B2-007: internal/jobs/routes.go appParam() rejects either call without ?app=.
+    const { calls, fetchImpl } = stubFetch({ body: { id: "job-1", appId: "app-1" } });
+    const c = client(fetchImpl);
+    await c.getJob("app 1", "job/1");
+    await c.cancelJob("app 1", "job/1");
+    expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "GET https://smush.invalid/api/v1/jobs/job%2F1?app=app%201",
+      "POST https://smush.invalid/api/v1/jobs/job%2F1/cancel?app=app%201",
+    ]);
+    expect(calls[0]?.body).toBeUndefined();
+    expect(calls[1]?.body).toBe("{}");
+    const url = new URL(calls[0]!.url);
+    expect(url.searchParams.get("app")).toBe("app 1");
+    expect(decodeURIComponent(url.pathname)).toBe("/api/v1/jobs/job/1");
+  });
+
+  it("keeps the app id out of the job path and the job id out of the app parameter", async () => {
+    const { calls, fetchImpl } = stubFetch({ body: {} });
+    const c = client(fetchImpl);
+    await c.getJob("app-x", "job-y");
+    await c.cancelJob("app-x", "job-y");
+    expect(calls[0]?.url).toBe("https://smush.invalid/api/v1/jobs/job-y?app=app-x");
+    expect(calls[1]?.url).toBe("https://smush.invalid/api/v1/jobs/job-y/cancel?app=app-x");
+    expect(calls[0]?.url).not.toContain("app-x%2F");
   });
 
   it("adds pagination query parameters", async () => {
@@ -151,7 +179,7 @@ describe("error mapping", () => {
   ): Promise<unknown> {
     const fetchImpl = vi.fn(async () => new Response(init.text ?? "", { status, headers: init.headers ?? {} })) as unknown as typeof fetch;
     return client(fetchImpl)
-      .getJob("job-1")
+      .getJob("app-1", "job-1")
       .catch((err: unknown) => err);
   }
 
@@ -239,7 +267,7 @@ describe("token confidentiality", () => {
       const c = createClient({ server: "https://smush.invalid", token: TOKEN, fetchImpl: ok.fetchImpl });
       await c.listApps();
       await c.createApp({ withToken: TOKEN });
-      await expect(createClient({ server: "https://smush.invalid", token: TOKEN, fetchImpl: failing.fetchImpl }).getJob("nope"))
+      await expect(createClient({ server: "https://smush.invalid", token: TOKEN, fetchImpl: failing.fetchImpl }).getJob("app-1", "nope"))
         .rejects.toBeInstanceOf(SmushApiError);
       expect(lines.join("\n")).not.toContain(TOKEN);
       expect(spies.every((spy) => spy.mock.calls.length === 0)).toBe(true);
