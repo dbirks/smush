@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/dbirks/smush/internal/build"
 	"github.com/dbirks/smush/internal/httpx"
@@ -31,42 +33,66 @@ func requestData(cmd *cobra.Command, app *App, method, path string, body any) er
 	printData(app, result)
 	return nil
 }
+
+// runChild invokes another registered command's body from inside a command; it
+// is how `dev` reuses `deploy` and `preview start` instead of duplicating them.
+// Cobra stores a context only on the command Execute actually dispatches
+// (v1.10 Context() returns that field and never walks to the parent), so a
+// hand-called RunE sees a nil context and the first cmd.Context() use downstream
+// panics: that nil context was the `smush dev` crash whose top frame was
+// internal/build.bundle (docs/research/agent-workflow-walk-2026-12-04.md
+// step 10). Pass the caller's context down, and report an unavailable command
+// as a Problem instead of dereferencing a nil *cobra.Command.
+func runChild(root, parent *cobra.Command, path string, args ...string) error {
+	child, _, err := root.Find(strings.Fields(path))
+	if err != nil || child == nil || child.RunE == nil {
+		return httpx.Errorf(httpx.CodeInternal, "`dev` needs the `%s` command, which is not available", path)
+	}
+	ctx := parent.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	child.SetContext(ctx)
+	return child.RunE(child, args)
+}
 func addParity(root *cobra.Command, app *App) {
 	var devDir string
-	dev := &cobra.Command{Use: "dev", Short: "Build, upload and start a preview", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		p, err := build.LoadProject(devDir)
-		if err != nil {
-			return err
-		}
-		var output bytes.Buffer
-		oldOut, oldJSON := app.Out, app.JSON
-		app.Out, app.JSON = &output, true
-		defer func() { app.Out, app.JSON = oldOut, oldJSON }()
-		deploy, _, _ := root.Find([]string{"deploy"})
-		if err = deploy.RunE(deploy, []string{devDir}); err != nil {
-			return err
-		}
-		var deployed struct {
-			Data any `json:"data"`
-		}
-		if err = json.Unmarshal(output.Bytes(), &deployed); err != nil {
-			return err
-		}
-		output.Reset()
-		preview, _, _ := root.Find([]string{"preview", "start"})
-		if err = preview.RunE(preview, []string{p.Manifest.ID}); err != nil {
-			return err
-		}
-		var session struct {
-			Data any `json:"data"`
-		}
-		if err = json.Unmarshal(output.Bytes(), &session); err != nil {
-			return err
-		}
-		app.Out, app.JSON = oldOut, oldJSON
-		printData(app, map[string]any{"deploy": deployed.Data, "preview": session.Data})
-		return nil
-	}}
+	dev := &cobra.Command{Use: "dev", Short: "Build, upload and start a preview",
+		Long: "One-command form of `smush deploy <project>` followed by " +
+			"`smush preview start <app-id>`. It builds and uploads one generation and " +
+			"exits: nothing watches the tree, so run it again after each edit.",
+		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+			p, err := build.LoadProject(devDir)
+			if err != nil {
+				return err
+			}
+			var output bytes.Buffer
+			oldOut, oldJSON := app.Out, app.JSON
+			app.Out, app.JSON = &output, true
+			defer func() { app.Out, app.JSON = oldOut, oldJSON }()
+			if err = runChild(root, cmd, "deploy", devDir); err != nil {
+				return err
+			}
+			var deployed struct {
+				Data any `json:"data"`
+			}
+			if err = json.Unmarshal(output.Bytes(), &deployed); err != nil {
+				return err
+			}
+			output.Reset()
+			if err = runChild(root, cmd, "preview start", p.Manifest.ID); err != nil {
+				return err
+			}
+			var session struct {
+				Data any `json:"data"`
+			}
+			if err = json.Unmarshal(output.Bytes(), &session); err != nil {
+				return err
+			}
+			app.Out, app.JSON = oldOut, oldJSON
+			printData(app, map[string]any{"deploy": deployed.Data, "preview": session.Data})
+			return nil
+		}}
 	dev.Flags().StringVar(&devDir, "project", ".", "Project directory")
 	root.AddCommand(dev)
 	var project string

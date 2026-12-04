@@ -86,6 +86,9 @@ func sizeLimit(target string) int {
 
 // Bundle builds the app entry with esbuild exactly as docs/ARCHITECTURE.md §8.
 func Bundle(ctx context.Context, p *Project, o Options) (*Result, error) {
+	if p == nil {
+		return nil, problem(httpx.CodeInternal, "build: nil project", nil)
+	}
 	entryKind := p.Manifest.EntryKind
 	// The wrapper registers the entry and, for a project that depends on
 	// @smush/runtime (every starter and SDK-kit app), installs the runtime
@@ -101,6 +104,9 @@ func Bundle(ctx context.Context, p *Project, o Options) (*Result, error) {
 
 // BundleBackend builds backend/handler.ts the same way with a backend bootstrap.
 func BundleBackend(ctx context.Context, p *Project, o Options) (*Result, error) {
+	if p == nil {
+		return nil, problem(httpx.CodeInternal, "build: nil project", nil)
+	}
 	if p.Manifest.Backend == nil || p.Manifest.Backend.Entry == "" {
 		return nil, problem(httpx.CodeInvalidArgument, "project has no backend entry", map[string]any{"file": "smush.toml", "field": "backend.entry"})
 	}
@@ -147,7 +153,16 @@ var nodeEnvAssignRE = regexp.MustCompile(`process\.env\.NODE_ENV\s*=[^=]`)
 // (§5.2); the check is strict, so exactly 50 % is still quiet.
 const sizeWarnPercent = 50
 
+// Every argument is required: a nil context or project is a caller bug, and it
+// used to surface as `panic: nil pointer dereference` here (`smush dev`,
+// docs/research/agent-workflow-walk-2026-12-04.md step 10). Report it instead.
 func bundle(ctx context.Context, p *Project, o Options, stdin, sourcefile string) (*Result, error) {
+	if ctx == nil {
+		return nil, problem(httpx.CodeInternal, "build: nil context", nil)
+	}
+	if p == nil {
+		return nil, problem(httpx.CodeInternal, "build: nil project", nil)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, problem(httpx.CodeCancelled, fmt.Sprintf("bundle cancelled: %v", err), nil)
 	}
