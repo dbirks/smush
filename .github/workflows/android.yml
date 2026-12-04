@@ -2,7 +2,7 @@ name: Android
 on:
   push:
     branches: [main]
-    paths: ['clients/android/**', 'engines/**', 'protocol/**', 'scripts/testserver/**', 'internal/**', '.github/workflows/android.yml']
+    paths: ['clients/android/**', 'engines/**', 'protocol/**', 'scripts/testserver/**', 'internal/**', 'scripts/conformance-report.mjs', 'fixtures/conformance/**', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +37,24 @@ jobs:
           export SMUSH_TESTSERVER_DESCRIPTOR="$RUNNER_TEMP/smush-testserver.json"
           cd clients/android
           ./gradlew :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :quickjs:assembleDebug
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: always()
+        with:
+          node-version: '26'
+      - name: Generate Android conformance report
+        if: always()
+        run: >-
+          node scripts/conformance-report.mjs --android 'clients/android/**/build/test-results/**/*.xml'
+          --partial --require '' --out conformance-android-build.md
+          --json-out conformance-android-build.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: conformance-android-build
+          path: |
+            conformance-android-build.json
+            conformance-android-build.md
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -65,6 +83,24 @@ jobs:
           api-level: 35
           arch: x86_64
           script: ./clients/android/scripts/ci-emulator-test.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: always()
+        with:
+          node-version: '26'
+      - name: Generate Android conformance report
+        if: always()
+        run: >-
+          node scripts/conformance-report.mjs --android 'clients/android/**/build/outputs/androidTest-results/**/*.xml'
+          --partial --require '' --out conformance-android-emulator.md
+          --json-out conformance-android-emulator.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: conformance-android-emulator
+          path: |
+            conformance-android-emulator.json
+            conformance-android-emulator.md
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

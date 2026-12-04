@@ -7,7 +7,7 @@ evidence only and never stands in for a device or simulator run; the other colum
 
 > Mock column: Vitest JUnit report of `pnpm exec vitest run --reporter=junit` in `packages/testing` (51 tests, all passing; Linux x86_64, Node 26.13.1, shared tree at `b71fc2f`). Mock evidence only: no device or simulator was involved.
 > Go column: `flock ~/.cache/pi-orch/smush/go.lock go test -p 1 -json -count=1 ./internal/backend/wasm/` (ok, 3.8 s, same machine and tree).
-> Android and Apple are `not-run` here: they are filled in CI from artefacts — `--android "clients/android/**/build/{test-results,outputs/androidTest-results}/**/*.xml"` from `android.yml` (the `com.smush.quickjs.*` cases only appear in the instrumentation XML) and `--apple <file>.json` from `xcrun xcresulttool get test-results tests --format json` over the `apple-simulator.yml` `.xcresult` bundles. This host has neither, so no native evidence is claimed.
+> Android and Apple are `not-run` in this historical report. Android CI publishes separate `conformance-android-build` and `conformance-android-emulator` JSON and Markdown artifacts from each job’s JUnit XML. The `--partial` option marks missing tests `not-run`, including cases that require tests from both jobs; a matching failure or skip is retained. Apple results can be supplied as JUnit XML or JSON from `xcrun xcresulttool get test-results tests --format json`.
 > Case list: `fixtures/conformance/cases.json` (21 cases, every identifier grepped from the tree). No test on a runtime is `n/a`; a listed test absent from supplied results is `missing` and fails the report.
 
 ## Results

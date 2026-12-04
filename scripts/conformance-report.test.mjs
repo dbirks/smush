@@ -215,3 +215,26 @@ test('parseArgs accepts the documented flags', () => {
   assert.throws(() => parseArgs(['--nope', 'x']), /unknown argument/);
   assert.throws(() => parseArgs(['--mock']), /needs a value/);
 });
+
+test('partial native results never claim an absent test passed', () => {
+  const results = { android: loadResults('android', path.join(DATA, 'android-app.xml')) };
+  const built = buildMatrix(CASES, results, { partial: true });
+  assert.equal(built.rows.find((r) => r.id === 'envelope-contract').cells.android.status, 'pass');
+  assert.equal(built.rows.find((r) => r.id === 'renamed-away').cells.android.status, 'not-run');
+  const mixed = { ...CASES, cases: [{ id: 'mixed', title: 'mixed', tests: { android: ['com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope', 'com.smush.core.DeletedTest#gone'] } }] };
+  assert.equal(buildMatrix(mixed, results, { partial: true }).rows[0].cells.android.status, 'not-run');
+});
+
+test('JSON output contains the same matrix as markdown', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smush-conformance-'));
+  try {
+    const out = path.join(dir, 'report.json');
+    execFileSync(process.execPath, [path.join(HERE, 'conformance-report.mjs'), '--cases', path.join(DATA, 'cases.json'), '--android', path.join(DATA, 'android-app.xml'), '--partial', '--require', '', '--json-out', out]);
+    const doc = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(doc.rows.find((r) => r.id === 'envelope-contract').cells.android.status, 'pass');
+    assert.ok(doc.rows.some((r) => r.cells.android.status === 'not-run'));
+    assert.equal(doc.exitCode, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

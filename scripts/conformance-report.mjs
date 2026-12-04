@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_ORDER = ['mock', 'android', 'apple', 'go'];
 // Worst first: the cell reports the worst result among a case's identifiers for that runtime.
-const SEVERITY = ['fail', 'missing', 'skip', 'pass', 'not-run', 'n/a'];
+const SEVERITY = ['fail', 'missing', 'skip', 'not-run', 'pass', 'n/a'];
 
 // ------------------------------------------------------------------ argument parsing
 
@@ -45,6 +45,8 @@ function usage() {
   --go <file>           go test -json output (NDJSON)
   --require <list>      comma-separated runtimes that must be present (default: cases.json "required")
   --allow-missing       do not fail on a listed test that is absent from a supplied results file
+  --partial             absent tests in supplied results are not-run (for split CI jobs)
+  --json-out <file>     write the matrix and input metadata as JSON
   --title <text>        report title (default "Cross-platform engine conformance (AC-30)")
   --note <text>         extra line under the header (repeatable)
   --out <file>          write the markdown to this file as well as stdout
@@ -68,6 +70,8 @@ export function parseArgs(argv) {
       case '--go': opts.inputs.go = next(); break;
       case '--require': opts.require = next().split(',').map((s) => s.trim()).filter(Boolean); break;
       case '--allow-missing': opts.allowMissing = true; break;
+      case '--partial': opts.partial = true; break;
+      case '--json-out': opts.jsonOut = next(); break;
       case '--title': opts.title = next(); break;
       case '--note': opts.notes.push(next()); break;
       case '--out': opts.out = next(); break;
@@ -316,7 +320,7 @@ function worst(statuses) {
 }
 
 /** Cross the case list with the parsed results. */
-export function buildMatrix(casesDoc, results) {
+export function buildMatrix(casesDoc, results, { partial = false } = {}) {
   const runtimes = RUNTIME_ORDER.filter((id) => casesDoc.runtimes?.some((r) => r.id === id) || casesDoc.cases.some((c) => c.tests?.[id]));
   const rows = [];
   const unmatched = new Map(runtimes.map((id) => [id, new Set()]));
@@ -341,7 +345,7 @@ export function buildMatrix(casesDoc, results) {
       for (const identifier of identifiers) {
         const hits = available.cases.filter((entry) => matches(identifier, entry));
         if (hits.length === 0) {
-          statuses.push('missing');
+          statuses.push(partial ? 'not-run' : 'missing');
           details.push(`${identifier}: not in the ${runtime} results`);
           continue;
         }
@@ -392,7 +396,7 @@ export function render(casesDoc, matrix, meta) {
   lines.push('');
   lines.push('Legend: `pass` a listed test ran and passed · `fail` a listed test failed · `skip` it was skipped ·');
   lines.push('`missing` the case lists a test that is absent from the supplied results (renamed or deleted) ·');
-  lines.push('`not-run` no results file for that runtime · `n/a` the case has no test on that runtime.');
+  lines.push('`not-run` no results file for that runtime, or a test absent from partial results · `n/a` the case has no test on that runtime.');
   lines.push('');
   lines.push('## Inputs');
   lines.push('');
@@ -452,7 +456,7 @@ export function report(opts) {
       counts[runtime] = results[runtime].cases.length;
     }
   }
-  const matrix = buildMatrix(casesDoc, results);
+  const matrix = buildMatrix(casesDoc, results, { partial: opts.partial });
   const require = (opts.require ?? casesDoc.required ?? []).filter((id) => RUNTIME_ORDER.includes(id));
   const missingRequired = require.filter((runtime) => !results[runtime]);
   const markdown = render(casesDoc, matrix, {
@@ -473,7 +477,7 @@ export function report(opts) {
     }
   }
   if (missingRequired.length) failed = true;
-  return { markdown, exitCode: failed ? 1 : 0, matrix, missingRequired };
+  return { markdown, exitCode: failed ? 1 : 0, matrix, missingRequired, sources, counts };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -493,6 +497,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const out = path.isAbsolute(opts.out) ? opts.out : path.join(REPO_ROOT, opts.out);
       fs.mkdirSync(path.dirname(out), { recursive: true });
       fs.writeFileSync(out, result.markdown);
+    }
+    if (opts.jsonOut) {
+      const out = path.isAbsolute(opts.jsonOut) ? opts.jsonOut : path.join(REPO_ROOT, opts.jsonOut);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, `${JSON.stringify({ runtimes: result.matrix.runtimes, rows: result.matrix.rows, sources: result.sources, counts: result.counts, missingRequired: result.missingRequired, exitCode: result.exitCode }, null, 2)}\n`);
     }
     process.stdout.write(result.markdown);
     process.exit(result.exitCode);
