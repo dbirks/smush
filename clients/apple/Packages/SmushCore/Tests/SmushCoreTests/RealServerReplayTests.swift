@@ -255,7 +255,8 @@ final class RealServerReplayTests: XCTestCase {
         // Without the Idempotency-Key the device route would answer 400, so delivery proves the
         // key was sent; the upstream gained exactly one hit across both attempts, so the
         // lost-response retry was answered from the idempotency receipt, not re-executed.
-        XCTAssertEqual(try await env.counter("POST /api/echo"), before + 1)
+        let after = try await env.counter("POST /api/echo")
+        XCTAssertEqual(after, before + 1)
     }
 
     func testAiChatReplaysWithAppQuery() async throws {
