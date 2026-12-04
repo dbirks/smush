@@ -608,7 +608,8 @@ final class ReleaseCacheCrashTests: XCTestCase {
                 if preBootState.bootAttempt?.status == .pending {
                     // Fault occurred inside markCommitSucceeded after beginBoot persisted `.pending`,
                     // so reopening enforces the boot-attempt watchdog on gen 1 while gen 2 is quarantined.
-                    XCTAssertNil(try await fresh.beginBoot(appId: self.appId, trustedKeys: keys, expectedTarget: "watchos"))
+                    let boot = try await fresh.beginBoot(appId: self.appId, trustedKeys: keys, expectedTarget: "watchos")
+                    XCTAssertNil(boot)
                     let state = try await fresh.state(for: self.appId)
                     XCTAssertNotNil(state.failedGenerations[1])
                     XCTAssertNotNil(state.failedGenerations[2])

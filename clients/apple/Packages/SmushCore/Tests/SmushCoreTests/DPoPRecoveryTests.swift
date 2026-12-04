@@ -227,7 +227,8 @@ final class DPoPRecoveryTests: XCTestCase {
         XCTAssertEqual(report1.attempted, 1)
         XCTAssertEqual(report1.delivered, 1)
         XCTAssertEqual(report1.failed, 0)
-        XCTAssertEqual(try await box.status(appId: appId, id: item1.id).items.first?.status, .sent)
+        let item1Status = try await box.status(appId: appId, id: item1.id).items.first?.status
+        XCTAssertEqual(item1Status, .sent)
 
         // Enqueue a second item: cached nonce must be sent on the first attempt without another 401.
         _ = try await box.enqueue(
@@ -431,7 +432,8 @@ final class DPoPRecoveryTests: XCTestCase {
             )
 
             XCTAssertEqual(report.delivered, 1)
-            XCTAssertEqual(try await box.status(appId: appId, id: item.id).items.first?.status, .sent)
+            let itemStatus = try await box.status(appId: appId, id: item.id).items.first?.status
+            XCTAssertEqual(itemStatus, .sent)
             XCTAssertEqual(apiClient.currentClockOffsetSeconds, -skewSeconds, accuracy: 1.0)
 
             let recorded = attempts.snapshot()
