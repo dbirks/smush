@@ -191,9 +191,11 @@ class MainActivity : ComponentActivity() {
     @Composable private fun HealthCandidateSurface(pending: HealthCandidateSlot.Pending) {
         Box(
             Modifier
+                // Offset first: a modifier only sees the placement of modifiers before it, so with
+                // the tag ahead of the offset the tagged node (and its bounds) stayed on screen.
+                .offset(y = -CandidateOffScreen)
                 .fillMaxSize()
                 .testTag(MainActivity.HEALTH_CANDIDATE_TAG)
-                .offset(y = -CandidateOffScreen)
         ) {
             Box(
                 Modifier
