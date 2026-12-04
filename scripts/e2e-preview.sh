@@ -5,7 +5,8 @@
 #
 # Everything runs in a throwaway directory; the cleanup trap kills only the server PID it
 # started. Screenshots land in .work-e2e-preview/ (gitignored). Never prints the bootstrap
-# token: all captured output goes through redact().
+# token: all captured output goes through redact(), including the browser driver's own
+# stdout/stderr (RR15-005), which it also scrubs itself — see scripts/e2e-redact.mjs.
 #
 # Usage: scripts/e2e-preview.sh          (or: make e2e-preview)
 #   E2E_INBOX_CAPTURE=0  skip the idea-inbox capture flow (simulated dictation transcript
@@ -23,6 +24,9 @@ INBOX_CAPTURE=${E2E_INBOX_CAPTURE:-1}
 # JSON credential values first: the header rule below is line-greedy like the old
 # [Tt]oken: rule, and session cookie / CSRF values are unprefixed base64url, so the
 # smush_ pattern alone could never catch them (review M-02).
+# KEEP IN SYNC: scripts/e2e-redact.mjs is the JS mirror the browser driver uses for the text
+# it prints itself (screenshots cannot be filtered); scripts/test-e2e-redact.sh feeds fake
+# sentinels through both implementations.
 REDACT_SED='s/"(csrf[Tt]oken|cookie|authorization)"[[:space:]]*:[[:space:]]*"[^"]*"/"\1":"[redacted]"/g; s/(Set-Cookie|Cookie|Authorization)[[:space:]]*[:=][[:space:]]*.*/\1: [redacted]/Ig; s/smush_[A-Za-z0-9_-]*/[redacted]/g; s/[Tt]oken:.*/Token: [redacted]/g'
 
 T=$(mktemp -d)
@@ -33,12 +37,18 @@ PW=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-20)
 redact() { sed -E -e "$REDACT_SED"; }
 say() { printf 'e2e-preview: %s\n' "$*"; }
 die() {
+  die_as 1 "$@"
+}
+# die_as <exit code> <message> — same evidence, but keeps a child's own status (RR15-005).
+die_as() {
+  local code=$1
+  shift
   printf 'e2e-preview: FAILED: %s\n' "$*" >&2
   if [ -n "$LOG" ] && [ -f "$LOG" ]; then
     printf -- '--- last 40 server log lines (redacted) ---\n' >&2
     tail -n 40 "$LOG" | redact >&2
   fi
-  exit 1
+  exit "$code"
 }
 # Anything printed from captured output is redacted (M9-002 discipline).
 dump() { redact; }
@@ -204,8 +214,16 @@ done
 printf ']' >>"$SESSIONS"
 
 say "drive the console in a browser"
+# The driver prints Playwright errors, page text, URLs and console lines, so its stdout AND
+# stderr go through redact() too (RR15-005): a raw Authorization header, CSRF value or the
+# generated password must never reach the console log or the CI log. pipefail is on, so read
+# PIPESTATUS[0] to keep the driver's own exit status instead of sed's. Failure screenshots
+# stay unredacted artifacts by nature — the driver scrubs what it prints, and the example
+# apps must never show a credential on screen.
+rc=0
 E2E_OUT=$OUT E2E_USER=admin E2E_PASS=$PW E2E_INBOX_CAPTURE=$INBOX_CAPTURE \
-  node scripts/e2e-preview.mjs "$SESSIONS"
+  node scripts/e2e-preview.mjs "$SESSIONS" 2>&1 | redact || rc=${PIPESTATUS[0]}
+[ "$rc" -eq 0 ] || die_as "$rc" "browser driver exited $rc (output above is redacted)"
 
 say "assert the server never spawned Node"
 kids=$(pgrep -P "$PID" || true)

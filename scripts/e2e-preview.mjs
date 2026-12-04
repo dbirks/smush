@@ -9,9 +9,20 @@
  *
  * argv[2]: sessions JSON file path, or the JSON array itself.
  * env: E2E_OUT (screenshot dir), E2E_USER, E2E_PASS, E2E_INBOX_CAPTURE.
+ *
+ * Diagnostics (RR15-005): every Playwright error, page text, URL and console line printed
+ * here goes through redact() first, because a failure message can carry the value just typed
+ * into the password box or a credential echoed by the server. redact() lives in
+ * scripts/e2e-redact.mjs and mirrors REDACT_SED in scripts/e2e-preview.sh, which also pipes
+ * this process's stdout+stderr through `sed` as a second layer. Screenshots cannot be
+ * filtered after the fact: they are unredacted artifacts, so the deployed example apps and
+ * the login page must never render a credential on screen (the sentinels used by the test
+ * scripts are fake values for that reason).
  */
 import { createRequire } from 'node:module';
 import { readFileSync, mkdirSync } from 'node:fs';
+
+import { redact } from './e2e-redact.mjs';
 
 // @playwright/test is a devDependency of packages/preview; resolve it from there so this
 // script needs no dependency of its own.
@@ -31,6 +42,11 @@ const timeout = Number(process.env.E2E_TIMEOUT_MS ?? 45_000);
 mkdirSync(outDir, { recursive: true });
 
 const origin = new URL(sessions[0].consoleUrl).origin;
+// Known secret values for this run: the generated admin password is the one credential that
+// appears in browser diagnostics as an entered value, so scrub it by literal match too.
+const knownSecrets = [password];
+/** Redact a diagnostic value before it reaches the console (see the header note). */
+const scrub = (value) => redact(String(value), knownSecrets);
 const results = [];
 let failed = 0;
 async function check(label, run, failShot) {
@@ -40,7 +56,7 @@ async function check(label, run, failShot) {
     console.log(`PASS ${label}`);
   } catch (error) {
     failed += 1;
-    const raw = String(error && error.message ? error.message : error);
+    const raw = scrub(error && error.message ? error.message : error);
     const lines = raw.split('\n').map((line) => line.trim()).filter(Boolean);
     const detail = (lines.find((line) => /^(Expected|Received|Locator|Timeout|Error)/i.test(line)) ?? lines[0] ?? 'failed')
       .slice(0, 300);
@@ -61,10 +77,10 @@ const consoleErrors = [];
 
 /** Console error line tagged with the document that produced it (iframe vs shell, L-07). */
 function consoleLine(text, url) {
-  const body = String(text).slice(0, 300);
+  const body = scrub(text).slice(0, 300);
   let host = '';
   try {
-    if (url) host = ` [${new URL(url).host}]`;
+    if (url) host = ` [${new URL(scrub(url)).host}]`;
   } catch {
     host = '';
   }
@@ -88,9 +104,9 @@ function drainConsoleErrors(limit = 5) {
 async function dumpFailure(file) {
   await page.screenshot({ path: file, fullPage: true, timeout: 10_000 }).catch(() => {});
   const text = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '(no body)');
-  console.error(`  failure shot ${file}; url ${page.url()}`);
-  console.error(`  page text: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
-  for (const line of drainConsoleErrors()) console.error(`  console: ${line}`);
+  console.error(`  failure shot ${scrub(file)}; url ${scrub(page.url())}`);
+  console.error(`  page text: ${scrub(text).replace(/\s+/g, ' ').slice(0, 300)}`);
+  for (const line of drainConsoleErrors()) console.error(`  console: ${scrub(line)}`);
 }
 
 /** Logged-in preview surface for the session: the app renders inside the sandboxed iframe. */
