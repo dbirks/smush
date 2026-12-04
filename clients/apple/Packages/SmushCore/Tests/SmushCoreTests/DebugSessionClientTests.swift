@@ -595,6 +595,219 @@ final class DebugSessionClientTests: XCTestCase {
         XCTAssertEqual(wMiss.payload.error?.code, .TIMEOUT)
     }
 
+    // MARK: - AC-23 Background close
+
+    @MainActor
+    func testBackgroundCloseStopsSessionAndRejectsCommands() async throws {
+        let tempRoot = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = DebugMockServerState()
+        installMockRouter(state: state)
+
+        let controller = try await makeControllerWithSyncedCounterApp(state: state, tempRoot: tempRoot)
+        defer {
+            controller.debugSessionClient.setEnabled(false)
+            controller.activeInstance?.stop()
+        }
+        let client = controller.debugSessionClient
+        let instance = try XCTUnwrap(controller.activeInstance)
+        _ = try await waitForTree(instance: instance, expectedText: "0")
+
+        state.withLock {
+            $0.queuedCommands.append(
+                DebugCommandEnvelope(id: "bg-snap-1", sessionId: "sess-bg-1", kind: "snapshot", args: [:])
+            )
+        }
+        await controller.setRemoteDebuggingEnabled(true)
+        XCTAssertTrue(client.isEnabled)
+        let snap = try await waitForResult(state: state, commandId: "bg-snap-1")
+        XCTAssertTrue(snap.payload.ok)
+
+        client.closeForBackground()
+
+        // (1) The open session receives the close on background.
+        XCTAssertFalse(client.isEnabled)
+        XCTAssertFalse(client.isPolling)
+        XCTAssertTrue(client.isClosedForBackground)
+        // Snapshot refs are invalidated by the close.
+        let tapAfter = await client.execute(
+            command: DebugCommandEnvelope(id: "bg-ref-tap", sessionId: "sess-bg-1", kind: "tap", args: ["ref": .string("e1")])
+        )
+        XCTAssertFalse(tapAfter.ok)
+        XCTAssertEqual(tapAfter.error?.code, .UNAVAILABLE)
+
+        // (2) No further commands are processed after the close: the long poll stops and the
+        // queued command stays on the mock server un-dequeued. The allowance of one poll covers
+        // the request that was already in flight when the session was closed.
+        try await Task.sleep(for: .milliseconds(150))
+        let pollsAtClose = state.withLock { $0.nextPollCount }
+        state.withLock {
+            $0.queuedCommands.append(
+                DebugCommandEnvelope(id: "bg-after-close", sessionId: "sess-bg-1", kind: "snapshot", args: [:])
+            )
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let pollsNow = state.withLock { $0.nextPollCount }
+        XCTAssertLessThanOrEqual(pollsNow - pollsAtClose, 1, "long poll stops after background close")
+        let stillQueued = state.withLock { server in !server.queuedCommands.isEmpty }
+        XCTAssertTrue(stillQueued, "queued command must not be dequeued after background close")
+        let postedAfterClose = state.withLock { server in
+            server.postedResults.contains { entry in entry.payload.commandId == "bg-after-close" }
+        }
+        XCTAssertFalse(postedAfterClose)
+
+        let closedExec = await client.execute(
+            command: DebugCommandEnvelope(id: "bg-exec-after", sessionId: "sess-bg-1", kind: "snapshot", args: [:])
+        )
+        XCTAssertFalse(closedExec.ok)
+        XCTAssertEqual(closedExec.error?.code, .UNAVAILABLE)
+
+        // (3) A later foreground does not restore the session silently.
+        await controller.restoreRemoteDebuggingPreference()
+        XCTAssertFalse(client.isEnabled)
+        XCTAssertFalse(client.isPolling)
+        XCTAssertTrue(client.isClosedForBackground)
+        XCTAssertFalse(client.startSession(explicit: false))
+        XCTAssertFalse(client.isPolling)
+        let resumed = await client.resumeAfterForeground()
+        XCTAssertFalse(resumed)
+        XCTAssertFalse(client.isPolling)
+    }
+
+    @MainActor
+    func testBackgroundCloseRecoveredByExplicitStart() async throws {
+        let tempRoot = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = DebugMockServerState()
+        installMockRouter(state: state)
+
+        let controller = try await makeControllerWithSyncedCounterApp(state: state, tempRoot: tempRoot)
+        defer {
+            controller.debugSessionClient.setEnabled(false)
+            controller.activeInstance?.stop()
+        }
+        let client = controller.debugSessionClient
+        let instance = try XCTUnwrap(controller.activeInstance)
+        _ = try await waitForTree(instance: instance, expectedText: "0")
+
+        state.withLock {
+            $0.queuedCommands.append(
+                DebugCommandEnvelope(id: "bg-x-snap-1", sessionId: "sess-bg-2", kind: "snapshot", args: [:])
+            )
+        }
+        await controller.setRemoteDebuggingEnabled(true)
+        _ = try await waitForResult(state: state, commandId: "bg-x-snap-1")
+
+        client.closeForBackground()
+        XCTAssertTrue(client.isClosedForBackground)
+
+        // An explicit new start reopens a fresh session and clears the background-close refusal.
+        XCTAssertTrue(client.startSession(explicit: true))
+        XCTAssertFalse(client.isClosedForBackground)
+        XCTAssertTrue(client.isEnabled)
+        XCTAssertTrue(client.isPolling)
+
+        state.withLock {
+            $0.queuedCommands.append(
+                DebugCommandEnvelope(id: "bg-x-snap-2", sessionId: "sess-bg-2", kind: "snapshot", args: [:])
+            )
+        }
+        let snap2 = try await waitForResult(state: state, commandId: "bg-x-snap-2")
+        XCTAssertTrue(snap2.payload.ok)
+    }
+
+    @MainActor
+    func testBackgroundCloseRefusesRestoreUntilExplicitStartOrNewPairing() async throws {
+        let tempRoot = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let suiteName = "dev.smush.tests.remote-debug-bgclose.\(UUID().uuidString)"
+        let store = UserDefaultsRemoteDebuggingStore(suiteName: suiteName)
+        defer {
+            store.clearAll()
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+
+        let state = DebugMockServerState()
+        installMockRouter(state: state)
+
+        let serverStore = ServerStore(inMemoryOnly: true)
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        try await serverStore.save(
+            ServerSession(
+                serverURL: state.baseURL.absoluteString,
+                serverId: "srv-bg-alpha",
+                deviceId: "dev-bg-1",
+                accessToken: state.currentAccessToken,
+                refreshToken: state.currentRefreshToken,
+                trustKeys: [trustKey]
+            )
+        )
+        let controller = makeController(tempRoot: tempRoot, serverStore: serverStore, remoteDebuggingStore: store)
+        defer {
+            controller.debugSessionClient.setEnabled(false)
+            controller.activeInstance?.stop()
+        }
+        let client = controller.debugSessionClient
+
+        await controller.restoreRemoteDebuggingPreference()
+        XCTAssertFalse(controller.remoteDebuggingEnabled)
+        await controller.setRemoteDebuggingEnabled(true)
+        XCTAssertTrue(controller.isRemoteDebuggingActive)
+        // Let the loop complete its first iteration so the background close latches the pairing
+        // key it ran on (otherwise the key was never observed and only an explicit start can open).
+        try await Task.sleep(for: .milliseconds(250))
+
+        client.closeForBackground()
+        XCTAssertTrue(client.isClosedForBackground)
+
+        // (a) A later foreground preference restore for the same pairing does not reopen the session.
+        await controller.restoreRemoteDebuggingPreference()
+        XCTAssertFalse(client.isEnabled)
+        XCTAssertFalse(client.isPolling)
+        XCTAssertTrue(client.isClosedForBackground)
+
+        // (b) An explicit new session start reopens it (the user toggle path in the host).
+        XCTAssertTrue(client.startSession(explicit: true))
+        XCTAssertTrue(client.isPolling)
+        XCTAssertFalse(client.isClosedForBackground)
+
+        client.closeForBackground()
+        XCTAssertTrue(client.isClosedForBackground)
+
+        // (c) The same pairing still cannot resume silently after a foreground restore request.
+        let resumedSamePairing = await client.resumeAfterForeground()
+        XCTAssertFalse(resumedSamePairing)
+        XCTAssertFalse(client.isEnabled)
+        XCTAssertFalse(client.isPolling)
+
+        // (d) A new pairing (different server key) is a new session and may open without an
+        // explicit start.
+        let serverKeyBeta = "serverId:srv-bg-beta"
+        try await serverStore.save(
+            ServerSession(
+                serverURL: state.baseURL.absoluteString,
+                serverId: "srv-bg-beta",
+                deviceId: "dev-bg-1",
+                accessToken: state.currentAccessToken,
+                refreshToken: state.currentRefreshToken,
+                trustKeys: [trustKey]
+            )
+        )
+        store.setEnabled(true, forServerKey: serverKeyBeta)
+        let resumedNewPairing = await client.resumeAfterForeground()
+        XCTAssertTrue(resumedNewPairing)
+        XCTAssertTrue(client.isEnabled)
+        XCTAssertTrue(client.isPolling)
+        XCTAssertFalse(client.isClosedForBackground)
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() -> URL {

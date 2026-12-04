@@ -337,6 +337,9 @@ public final class DebugSessionClient: ObservableObject {
 
     @Published public private(set) var isEnabled: Bool = false
     @Published public private(set) var isPolling: Bool = false
+    /// True after `closeForBackground()` ended the session (AC-23). The session must not be
+    /// restored silently: it stays refused until an explicit start or a changed pairing.
+    @Published public private(set) var isClosedForBackground: Bool = false
     @Published public private(set) var lastError: String?
     @Published public private(set) var lastCommandAt: Date?
 
@@ -357,6 +360,9 @@ public final class DebugSessionClient: ObservableObject {
     private var snapshotInstanceId: String?
     private var snapshotRevision: Int?
     private var refCounter: Int = 1
+    private var closedForBackgroundServerKey: String?
+    /// Server key of the pairing the polling loop last saw; used to latch a background close.
+    private var lastPairedServerKey: String?
 
     public init(
         apiClient: APIClient,
@@ -410,32 +416,101 @@ public final class DebugSessionClient: ObservableObject {
 
     public func setEnabled(_ enabled: Bool) {
         if enabled {
-            let target = targetProvider()
-            guard !target.isSafeMode else {
-                isEnabled = false
-                isPolling = false
-                pollTaskBag.cancel()
-                invalidateRefs()
-                return
-            }
-            if isEnabled && isPolling {
-                return
-            }
-            isEnabled = true
-            isPolling = true
-            lastError = nil
-            let task = Task<Void, Never> { [weak self] in
-                guard let self else { return }
-                await self.runPollingLoop()
-            }
-            pollTaskBag.replace(with: task)
+            _ = startSession(explicit: false)
         } else {
-            isEnabled = false
-            isPolling = false
-            pollTaskBag.cancel()
-            invalidateRefs()
+            closeSession()
         }
     }
+
+    /// Ends the active debug session because the host app left the foreground (AC-23). Synchronous
+    /// on purpose: the host calls it straight from the `scenePhase` transition, before the OS may
+    /// suspend the process.
+    ///
+    /// The long poll is cancelled, command results stop being accepted, snapshot refs are
+    /// invalidated, and the session is latched closed: it is not restored silently by a later
+    /// foreground preference restore. It reopens only via an explicit start
+    /// (`startSession(explicit: true)`, i.e. the user toggle) or after the device pairs with a
+    /// different server (`resumeAfterForeground()`). The latched state is in-memory only, so a new
+    /// app launch may restore a saved preference as a brand-new session.
+    public func closeForBackground() {
+        isClosedForBackground = true
+        // Key of the pairing the session ran on (as observed by the last poll), so a later silent
+        // restore can tell "same session resumed" from "new pairing". Nil when nothing was ever
+        // paired/polled: then only an explicit start reopens.
+        closedForBackgroundServerKey = lastPairedServerKey
+        closeSession()
+    }
+
+    /// Opens a debug session for the currently paired server.
+    ///
+    /// - Parameter explicit: `true` for a user-initiated start (the remote debugging toggle or an
+    ///   explicit new preview/debug session); it always supersedes a prior background close.
+    ///   `false` is the silent preference-restore path (`setEnabled(true)`): it is refused while a
+    ///   background close is latched.
+    /// - Returns: false when the open attempt was refused or suppressed by Safe Mode.
+    @discardableResult
+    public func startSession(explicit: Bool) -> Bool {
+        let target = targetProvider()
+        guard !target.isSafeMode else {
+            closeSession()
+            return false
+        }
+        if isClosedForBackground {
+            guard explicit else {
+                lastError = Self.backgroundClosedMessage
+                return false
+            }
+            closedForBackgroundServerKey = nil
+            isClosedForBackground = false
+        }
+        if isEnabled && isPolling {
+            return true
+        }
+        isEnabled = true
+        isPolling = true
+        lastError = nil
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runPollingLoop()
+        }
+        pollTaskBag.replace(with: task)
+        return true
+    }
+
+    /// Called by the host when the app returns to the foreground: reopens the session only when it
+    /// was never closed for background, or when the device paired with a different server since
+    /// (AC-23 — a backgrounded session must not resume silently).
+    @discardableResult
+    public func resumeAfterForeground() async -> Bool {
+        guard isClosedForBackground else {
+            return startSession(explicit: false)
+        }
+        guard let closedKey = closedForBackgroundServerKey else {
+            lastError = Self.backgroundClosedMessage
+            return false
+        }
+        guard let session = try? await serverStore.load(), session.isPaired else {
+            return false
+        }
+        let serverKey = Self.serverKey(for: session)
+        guard serverKey != closedKey else {
+            lastError = Self.backgroundClosedMessage
+            return false
+        }
+        closedForBackgroundServerKey = nil
+        isClosedForBackground = false
+        return startSession(explicit: false)
+    }
+
+    private func closeSession() {
+        isEnabled = false
+        isPolling = false
+        pollTaskBag.cancel()
+        invalidateRefs()
+    }
+
+    private static let backgroundClosedMessage =
+        "Debug session closed for background; start a new session to resume remote debugging"
 
     public func invalidateRefs() {
         activeRefs.removeAll()
@@ -457,6 +532,16 @@ public final class DebugSessionClient: ObservableObject {
     }
 
     public func execute(command: DebugCommandEnvelope) async -> DebugCommandResultPayload {
+        guard !isClosedForBackground else {
+            return .failure(
+                commandId: command.id,
+                error: SmushError(
+                    code: .UNAVAILABLE,
+                    message: "Debug session closed for background",
+                    retryable: false
+                )
+            )
+        }
         guard Self.allowlistedCommands.contains(command.kind) else {
             return .failure(
                 commandId: command.id,
@@ -519,6 +604,13 @@ public final class DebugSessionClient: ObservableObject {
                 isPolling = false
                 return
             }
+            lastPairedServerKey = Self.serverKey(for: session)
+            // AC-23: never keep polling for a session that was closed on background.
+            if isClosedForBackground {
+                lastError = Self.backgroundClosedMessage
+                closeSession()
+                return
+            }
 
             do {
                 let maybeCommand = try await tokenCoordinator.executeWithRefresh(
@@ -540,10 +632,12 @@ public final class DebugSessionClient: ObservableObject {
                     idleAttempt = 0
                     errorAttempt = 0
                     lastError = nil
+
+                    guard !Task.isCancelled && isEnabled && !isClosedForBackground else { break }
                     lastCommandAt = Date()
 
                     let payload = await execute(command: command)
-                    guard !Task.isCancelled && isEnabled else { break }
+                    guard !Task.isCancelled && isEnabled && !isClosedForBackground else { break }
 
                     await postResult(payload, sessionId: command.sessionId, commandId: command.id, deviceKey: deviceKey)
                 } else {
