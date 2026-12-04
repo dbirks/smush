@@ -128,7 +128,7 @@ export function App() {
 
   let page;
   if (route.startsWith('/preview/')) {
-    page = <Preview id={route.slice('/preview/'.length)} />;
+    page = <Preview key={route} id={route.slice('/preview/'.length)} />;
   } else if (route === '/') {
     page = <Overview />;
   } else if (route === '/apps') {
