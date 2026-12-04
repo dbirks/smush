@@ -601,7 +601,8 @@ class MainActivity : ComponentActivity() {
         val activity = this
         fun fail(message: String) {
             // The debug ring keeps the sanitized text and the UI shows the same string, so no
-            // unsanitized copy of guest-authored failure text survives in either place.
+            // unsanitized copy of guest-authored failure text survives in either place. A guest `fatal`
+            // frame reaches here as message + stack (see fatalDetail), so the stack is sanitized too.
             val detail = recordFailureLog(appId, message)
             latestError.compareAndSet(null, detail)
             activity.runOnUiThread { if (active.get() && error == null) error = detail }
@@ -614,7 +615,7 @@ class MainActivity : ComponentActivity() {
                 val obj = Json.parseToJsonElement(message).jsonObject
                 when (obj["type"]?.jsonPrimitive?.content) {
                     "bridge.request" -> dispatcher.post(message)
-                    "fatal" -> fail(obj["message"]?.jsonPrimitive?.content ?: "App failed")
+                    "fatal" -> fail(fatalDetail(obj))
                     "log" -> recordGuestLog(
                         appId,
                         (obj["level"] as? JsonPrimitive)?.contentOrNull,
@@ -703,6 +704,19 @@ class MainActivity : ComponentActivity() {
             } } ?: ShellColumn { Text("Loading…") }
         }
     }
+}
+
+/**
+ * Flatten a guest `fatal` frame into the failure text [recordFailureLog] records, matching Apple
+ * (`AppInstance.swift`: `stack.map { "\(message)\n\($0)" } ?? message`). The runtime forwards the
+ * thrown `Error` stack alongside the message (packages/runtime/src/messaging.ts), and that stack is
+ * guest-authored text too, so it is appended and the combined string goes through the same sanitizer
+ * and ring clamp as the message. A missing, `null` or non-string `stack` keeps the message alone.
+ */
+internal fun fatalDetail(obj: JsonObject): String {
+    val message = obj["message"]?.jsonPrimitive?.content ?: "App failed"
+    val stack = (obj["stack"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return if (stack == null) message else "$message\n$stack"
 }
 
 /**
