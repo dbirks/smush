@@ -305,24 +305,24 @@ func (d *DB) ApplyIfRevision(ctx context.Context, puts []Entry, deletes []string
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return 0, 0, dbErr("apply begin", err)
 	}
-	if wantRev != "" {
-		got, err := revisionOnConn(ctx, conn)
-		if err != nil {
-			return 0, 0, err
-		}
-		if got != wantRev {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
-			return 0, 0, httpx.Errorf(httpx.CodeConflict,
-				"appdata: the app data changed after the pre-restore backup (revision mismatch); the restore was not applied and no data was lost, re-run the restore")
-		}
-	}
+	// Installed before any early return so no path leaves the IMMEDIATE transaction open on the
+	// pooled connection (a leaked one breaks later writes and VACUUM).
 	committed := false
 	defer func() {
 		if !committed {
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
-
+	if wantRev != "" {
+		got, err := revisionOnConn(ctx, conn)
+		if err != nil {
+			return 0, 0, err
+		}
+		if got != wantRev {
+			return 0, 0, httpx.Errorf(httpx.CodeConflict,
+				"appdata: the app data changed after the pre-restore backup (revision mismatch); the restore was not applied and no data was lost, re-run the restore")
+		}
+	}
 	var written, deleted int64
 	for _, e := range puts {
 		at := e.UpdatedAt
