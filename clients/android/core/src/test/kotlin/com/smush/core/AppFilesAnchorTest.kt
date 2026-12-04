@@ -37,4 +37,32 @@ class AppFilesAnchorTest {
             Files.walk(tmp).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
         }
     }
+    @Test
+    fun finalAndTemporarySymlinksAreRefused() {
+        val tmp = Files.createTempDirectory("smush-links")
+        try {
+            val storage = JvmFileStorage(tmp, "app-a")
+            storage.call("files.write", buildJsonObject {
+                put("path", JsonPrimitive("seed")); put("data", JsonPrimitive("seed"))
+            })
+            val files = Files.list(tmp.resolve("apps")).use { it.findFirst().get() }.resolve("files")
+            val outside = tmp.resolve("outside")
+            Files.write(outside, "safe".toByteArray())
+            val link = Files.createSymbolicLink(files.resolve("link"), outside)
+            for (method in listOf("files.read", "files.write")) {
+                val error = assertThrows(CapabilityException::class.java) {
+                    storage.call(method, buildJsonObject {
+                        put("path", JsonPrimitive("link")); if (method == "files.write") put("data", JsonPrimitive("bad"))
+                    })
+                }
+                assertEquals("DENIED", error.code)
+            }
+            assertThrows(Exception::class.java) { writeNewAppFile(link, "bad".toByteArray()) }
+            assertEquals("safe", String(Files.readAllBytes(outside)))
+            assertEquals(true, Files.isSymbolicLink(link))
+        } finally {
+            Files.walk(tmp).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+        }
+    }
+
 }

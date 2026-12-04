@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Per-app sandboxed filesystem under `apps/<appId>/files/` (K-01, K-03, AC-07, AC-09).
 /// All operations validate relative paths, refuse symbolic links at any path component,
@@ -110,26 +111,32 @@ struct AppFileSandbox: Sendable {
         try rejectSymbolicComponents(for: validated.segments)
 
         let targetURL = url(for: validated.segments)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir) else {
-            throw SmushError(code: .NOT_FOUND, message: "File not found: \(validated.normalized)")
+        let fd = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw SmushError(code: .DENIED, message: "App storage path is a symbolic link") }
+            if errno == ENOENT { throw SmushError(code: .NOT_FOUND, message: "File not found: \(validated.normalized)") }
+            throw SmushError(code: .INTERNAL, message: "Unable to open file")
         }
-        guard !isDir.boolValue else {
-            throw SmushError(code: .INVALID_ARGUMENT, message: "Cannot read a directory: \(validated.normalized)")
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw SmushError(code: .INTERNAL, message: "Unable to inspect file")
         }
-
-        let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
-        if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-            throw SmushError(code: .DENIED, message: "App storage path is a symbolic link", retryable: false)
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Path is not a regular file")
         }
-        let attrSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
-        guard attrSize <= maxFileBytes else {
+        guard Int64(info.st_size) <= Int64(maxFileBytes) else {
             throw SmushError(code: .QUOTA, message: "File exceeds \(maxFileBytes) byte limit")
         }
-
-        let data = try Data(contentsOf: targetURL)
-        guard data.count <= maxFileBytes else {
-            throw SmushError(code: .QUOTA, message: "File exceeds \(maxFileBytes) byte limit")
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var data = Data()
+        while true {
+            let chunk = try handle.read(upToCount: min(8192, maxFileBytes - data.count + 1)) ?? Data()
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            guard data.count <= maxFileBytes else {
+                throw SmushError(code: .QUOTA, message: "File exceeds \(maxFileBytes) byte limit")
+            }
         }
 
         let encodedData: String
@@ -142,7 +149,7 @@ struct AppFileSandbox: Sendable {
             encodedData = data.base64EncodedString()
         }
 
-        let modifiedAt = (attrs[.modificationDate] as? Date).map(Self.formatRFC3339)
+        let modifiedAt = Self.formatRFC3339(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000))
         return ReadResult(
             path: validated.normalized,
             encoding: encoding,
@@ -215,29 +222,35 @@ struct AppFileSandbox: Sendable {
         #endif
 
         let tempURL = parentURL.appendingPathComponent("\(Self.tempPrefix)\(UUID().uuidString)", isDirectory: false)
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw SmushError(code: .INTERNAL, message: "Unable to create temporary file")
+        }
+        defer { _ = Darwin.close(fd) }
         do {
-            try payload.write(to: tempURL, options: [])
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw SmushError(code: .DENIED, message: "Temporary path is not a regular file")
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.write(contentsOf: payload)
+            try handle.synchronize()
             #if os(iOS) || os(watchOS)
+            // Keep the data-protection class the path-based writer used (data at rest, K-03).
             try? FileManager.default.setAttributes(
                 [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                 ofItemAtPath: tempURL.path
             )
             #endif
-            if created {
-                try FileManager.default.moveItem(at: tempURL, to: targetURL)
-            } else {
-                _ = try FileManager.default.replaceItemAt(
-                    targetURL,
-                    withItemAt: tempURL,
-                    backupItemName: nil,
-                    options: .usingNewMetadataOnly
-                )
+            // A hostile writer can still swap a parent between this check and rename.
+            try rejectSymbolicComponents(for: Array(validated.segments.dropLast()))
+            try rejectSymbolicComponents(for: validated.segments)
+            guard Darwin.rename(tempURL.path, targetURL.path) == 0 else {
+                throw SmushError(code: .INTERNAL, message: "Unable to replace file")
             }
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
-            if let smushError = error as? SmushError {
-                throw smushError
-            }
+            if let smushError = error as? SmushError { throw smushError }
             throw SmushError(code: .INTERNAL, message: "Unable to write file: \(error.localizedDescription)")
         }
 

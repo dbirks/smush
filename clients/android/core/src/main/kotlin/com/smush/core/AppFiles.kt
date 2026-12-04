@@ -1,11 +1,32 @@
 package com.smush.core
 
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.file.StandardOpenOption.*
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.json.*
+
+internal fun writeNewAppFile(path: Path, bytes: ByteArray) {
+    val channel = Files.newByteChannel(path, CREATE_NEW, WRITE, NOFOLLOW_LINKS)
+    try {
+        channel.use {
+            if (!Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isRegularFile)
+                throw CapabilityException("DENIED", "not a regular file")
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) it.write(buffer)
+            if (it is java.nio.channels.FileChannel) it.force(true)
+        }
+    } catch (e: Exception) {
+        Files.deleteIfExists(path)
+        throw e
+    }
+}
 
 interface AppFileStorage {
     fun call(method: String, args: JsonObject): JsonElement
@@ -79,15 +100,29 @@ class JvmFileStorage(
         return when (method) {
             "files.read" -> {
                 if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw CapabilityException("NOT_FOUND")
-                if (Files.size(path) > maxFileBytes) throw CapabilityException("QUOTA")
-                val bytes = Files.readAllBytes(path)
+                lateinit var attrs: BasicFileAttributes
+                val bytes = Files.newByteChannel(path, READ, NOFOLLOW_LINKS).use { channel ->
+                    attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                    if (!attrs.isRegularFile) throw CapabilityException("DENIED")
+                    if (attrs.size() > maxFileBytes) throw CapabilityException("QUOTA")
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    val input = Channels.newInputStream(channel)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (output.size().toLong() + count > maxFileBytes) throw CapabilityException("QUOTA")
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray()
+                }
                 val encoding = string("encoding") ?: "utf8"
                 val data = when (encoding) {
                     "utf8" -> try { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString() } catch (_: Exception) { throw CapabilityException("INVALID_ARGUMENT") }
                     "base64" -> Base64.getEncoder().encodeToString(bytes)
                     else -> throw CapabilityException("INVALID_ARGUMENT")
                 }
-                buildJsonObject { put("path", name); put("encoding", encoding); put("data", data); put("sizeBytes", bytes.size); put("modifiedAt", Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toInstant().toString()) }
+                buildJsonObject { put("path", name); put("encoding", encoding); put("data", data); put("sizeBytes", bytes.size); put("modifiedAt", attrs.lastModifiedTime().toInstant().toString()) }
             }
             "files.write" -> {
                 val data = string("data") ?: throw CapabilityException("INVALID_ARGUMENT")
@@ -103,8 +138,16 @@ class JvmFileStorage(
                 if (usedBytes() - old + bytes.size + otherBytes() > maxAppBytes) throw CapabilityException("QUOTA")
                 io.directories(path.parent)
                 checked(path.parent)
-                val temp = io.tempFile(path.parent, ".smush-")
-                try { io.write(temp, bytes); io.sync(temp); io.move(temp, path, true) } finally { io.delete(temp) }
+                val temp = path.parent.resolve(".smush-${UUID.randomUUID()}.tmp")
+                var createdTemp = false
+                try {
+                    writeNewAppFile(temp, bytes)
+                    createdTemp = true
+                    // A parent swap between this check and move still requires openat-style APIs,
+                    // unavailable here; an attacker must already write inside the private container.
+                    checked(path.parent)
+                    io.move(temp, path, true)
+                } finally { if (createdTemp) io.delete(temp) }
                 buildJsonObject { put("path", name); put("sizeBytes", bytes.size); put("created", !exists) }
             }
             "files.list" -> {
