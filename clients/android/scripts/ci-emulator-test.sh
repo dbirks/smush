@@ -38,6 +38,10 @@ elif run_phase write; then
 else
   test_status=1
 fi
+# RR12-003: scheduled notification must be delivered after the host process dies (two phases).
+if ! scripts/ci-scheduled-notification-test.sh; then
+  test_status=1
+fi
 rm -rf build/screenshots
 if ! adb pull /sdcard/Android/data/com.smush.app/files/screenshots build/screenshots; then
   rm -rf build/screenshots
