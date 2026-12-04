@@ -16,6 +16,7 @@ playwright-report/
 .DS_Store
 # native
 clients/android/.gradle/
+clients/android/.kotlin/
 clients/android/build/
 clients/android/**/build/
 clients/android/local.properties
