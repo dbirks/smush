@@ -593,4 +593,46 @@ class ServerCapabilityMethodsTest {
             server.shutdown()
         }
     }
+
+    @Test fun apiServerCapabilityClientTranscribeMultipartRequestAndErrors() {
+        val (server, clientTls, _) = startTlsServer()
+        try {
+            val key = newKeyPair()
+            val okClient = OkHttpClient.Builder()
+                .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
+                .build()
+            val api = ApiClient("https://localhost:${server.port}", key, okClient) { System.currentTimeMillis() / 1000 }
+            val client = ApiServerCapabilityClient(api) { "fake-access-token" }
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"hello","durationMs":23}"""))
+            val result = runSuspend {
+                client.transcribe("fake-audio".toByteArray(Charsets.UTF_8), "default", appUuid)
+            }.jsonObject
+            assertEquals("hello", result["text"]?.jsonPrimitive?.content)
+            assertEquals(23L, result["durationMs"]?.jsonPrimitive?.long)
+            assertNull(result["language"])
+
+            val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("POST", req.method)
+            assertEquals("/api/v1/providers/default/transcribe", req.requestUrl!!.encodedPath)
+            assertEquals(appUuid, req.requestUrl!!.queryParameter("app"))
+            assertEquals("DPoP fake-access-token", req.getHeader("Authorization"))
+            assertFalse(req.getHeader("DPoP").isNullOrEmpty())
+            val contentType = req.getHeader("Content-Type")!!
+            assertTrue(contentType.startsWith("multipart/form-data; boundary="))
+            val body = req.body.readUtf8()
+            assertTrue(body.contains("""name="file"; filename="recording.m4a""""))
+            assertTrue(body.contains("Content-Type: audio/mp4"))
+            assertTrue(body.contains("fake-audio"))
+
+            assertEquals("INVALID_ARGUMENT", codeOf { runSuspend { client.transcribe(byteArrayOf(1), "BAD", appUuid) } })
+            assertEquals("INVALID_ARGUMENT", codeOf { runSuspend { client.transcribe(byteArrayOf(1), "default", "not-a-uuid") } })
+            assertEquals("QUOTA", codeOf { runSuspend { client.transcribe(ByteArray(10_485_761), "default", appUuid) } })
+
+            server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"code":"QUOTA","message":"rate limited"}}"""))
+            assertEquals("QUOTA", codeOf { runSuspend { client.transcribe(byteArrayOf(1, 2), "default", appUuid) } })
+        } finally {
+            server.shutdown()
+        }
+    }
 }

@@ -17,6 +17,7 @@ import com.smush.core.DeviceConfig
 import com.smush.core.KeyValueStorage
 import com.smush.core.OutboxBridge
 import com.smush.core.ServerCapabilityClient
+import java.nio.file.Path
 import java.util.Locale
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -66,6 +67,7 @@ internal class HostBridge(
     appId: String? = HostRepository.installScope(outbox),
     serverClient: ServerCapabilityClient? = sinks.context?.let(::pairedServerCapabilityClient),
     hostUI: CapabilityHostUI? = sinks.hostUI,
+    voiceRoot: Path? = (sinks.context ?: (storage as? HostContextSource)?.context)?.noBackupFilesDir?.toPath(),
     deliver: (String) -> Unit,
 ) : AutoCloseable {
     private val notificationTimes = mutableListOf<Long>()
@@ -94,6 +96,7 @@ internal class HostBridge(
             hostUI = hostUI,
             notificationTimes = notificationTimes,
             toastTimes = toastTimes,
+            voiceRoot = voiceRoot,
         )
     }, deliver)
 

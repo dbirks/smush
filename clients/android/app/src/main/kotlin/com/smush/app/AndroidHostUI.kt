@@ -2,12 +2,21 @@ package com.smush.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaRecorder
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.core.app.ActivityCompat
@@ -20,11 +29,15 @@ import com.smush.core.CapabilityHostUI
 import com.smush.core.InstalledAppSummary
 import com.smush.core.NavigationAction
 import com.smush.core.NavigationRoute
+import com.smush.core.RecordResult
 import java.lang.ref.WeakReference
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -56,6 +69,12 @@ internal data class HostAlertState(
     val buttons: List<String>,
 )
 
+internal data class HostRecordingState(
+    val id: Long,
+    val appId: String,
+    val maxSeconds: Int,
+)
+
 internal data class NavigationHostCallbacks(
     val isSafeMode: () -> Boolean,
     val openApp: (targetAppId: String, screen: String?, params: JsonObject?) -> Unit,
@@ -74,6 +93,7 @@ internal class AndroidHostUI(
     context: Context,
     activity: ComponentActivity? = null,
     permissionLauncher: ActivityResultLauncher<String>? = null,
+    speechLauncher: ActivityResultLauncher<Intent>? = null,
     private val appDisplayName: (String) -> String = { appId ->
         defaultDisplayName(context.applicationContext, appId)
     },
@@ -87,29 +107,45 @@ internal class AndroidHostUI(
         val deferred: CompletableDeferred<Int?>,
     )
 
+    private data class PendingRecording(
+        val id: Long,
+        val deferred: CompletableDeferred<Boolean>,
+    )
+
+    private class FallbackToIntentException : Exception()
+
     private val appContext: Context = context.applicationContext
     private val activityRef = AtomicReference<WeakReference<ComponentActivity>?>(activity?.let(::WeakReference))
     private val launcherRef = AtomicReference<WeakReference<ActivityResultLauncher<String>>?>(permissionLauncher?.let(::WeakReference))
+    private val speechLauncherRef = AtomicReference<WeakReference<ActivityResultLauncher<Intent>>?>(speechLauncher?.let(::WeakReference))
     private val pendingPermission = AtomicReference<CompletableDeferred<Boolean?>?>(null)
+    private val pendingSpeechActivity = AtomicReference<CompletableDeferred<String?>?>(null)
+    private val activeSpeechCancel = AtomicReference<(() -> Unit)?>(null)
     private val pendingAlert = AtomicReference<PendingAlert?>(null)
+    private val pendingRecording = AtomicReference<PendingRecording?>(null)
     private val navigationCallbacksRef = AtomicReference<NavigationHostCallbacks?>(null)
     private val activeAppIdRef = AtomicReference<String?>(null)
     private val promptMutex = Mutex()
     private val alertMutex = Mutex()
+    private val voiceMutex = Mutex()
     private val navLock = Any()
     private val navigationStacks = mutableMapOf<String, MutableList<NavigationRoute>>()
     private val nextNotificationId = AtomicInteger(1000)
     private val nextToastId = AtomicLong(0)
     private val nextAlertId = AtomicLong(0)
+    private val nextRecordingId = AtomicLong(0)
     private val _toastState = MutableStateFlow<HostToastState?>(null)
     private val _alertState = MutableStateFlow<HostAlertState?>(null)
+    private val _recordingState = MutableStateFlow<HostRecordingState?>(null)
     private val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "smush-notifications").apply { isDaemon = true }
     }
 
     val toastState: StateFlow<HostToastState?> = _toastState.asStateFlow()
     val alertState: StateFlow<HostAlertState?> = _alertState.asStateFlow()
+    val recordingState: StateFlow<HostRecordingState?> = _recordingState.asStateFlow()
     val activeNavigationRoute: StateFlow<NavigationRoute?> = _activeNavigationRoute.asStateFlow()
 
     override val supportsNavigation: Boolean
@@ -168,16 +204,40 @@ internal class AndroidHostUI(
         current.deferred.complete(validIndex)
     }
 
+    /** Deliver the result from [ActivityResultContracts.StartActivityForResult] for [RecognizerIntent]. */
+    fun onSpeechActivityResult(resultCode: Int, data: Intent?) {
+        val text = if (resultCode == Activity.RESULT_OK) {
+            data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        pendingSpeechActivity.getAndSet(null)?.complete(text)
+    }
+
+    /** Complete or cancel the active audio recording from the host recording overlay. */
+    fun resolvePendingRecording(cancelled: Boolean) {
+        val current = pendingRecording.getAndSet(null) ?: return
+        _recordingState.value = null
+        current.deferred.complete(cancelled)
+    }
+
     /** Detach the destroyed [activity] and cancel any pending prompt or alert waiting on it. */
     fun clearActivity(activity: ComponentActivity) {
         val current = activityRef.get()?.get()
         if (current === activity || current == null) {
             activityRef.set(null)
             launcherRef.set(null)
+            speechLauncherRef.set(null)
             pendingPermission.getAndSet(null)?.complete(null)
+            pendingSpeechActivity.getAndSet(null)?.cancel(CancellationException("Host activity destroyed"))
+            activeSpeechCancel.getAndSet(null)?.invoke()
             _toastState.value = null
             _alertState.value = null
+            _recordingState.value = null
             pendingAlert.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
+            pendingRecording.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
             clearNavigationHost()
         }
     }
@@ -406,6 +466,258 @@ internal class AndroidHostUI(
     override suspend fun listInstalledApps(): List<InstalledAppSummary> =
         installedAppsProvider().take(CapabilityBroker.MAX_INSTALLED_APPS)
 
+    override suspend fun dictate(appId: String, prompt: String?, maxSeconds: Int): String? {
+        activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
+        ensureMicrophonePermission()
+        return voiceMutex.withLock {
+            activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
+            val boundedSeconds = maxSeconds.coerceIn(1, CapabilityBroker.MAX_VOICE_SECONDS)
+            if (SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                try {
+                    dictateWithSpeechRecognizer(prompt, boundedSeconds)
+                } catch (_: FallbackToIntentException) {
+                    dictateWithRecognizerIntent(prompt)
+                }
+            } else {
+                dictateWithRecognizerIntent(prompt)
+            }
+        }
+    }
+
+    override suspend fun record(appId: String, destination: Path, maxSeconds: Int, maxBytes: Long): RecordResult {
+        activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
+        ensureMicrophonePermission()
+        return voiceMutex.withLock {
+            activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
+            val boundedSeconds = maxSeconds.coerceIn(1, CapabilityBroker.MAX_VOICE_SECONDS)
+            val boundedBytes = maxBytes.coerceIn(1L, CapabilityBroker.MAX_VOICE_BYTES)
+            destination.parent?.let { Files.createDirectories(it) }
+            val recorder = createMediaRecorder()
+            val id = nextRecordingId.incrementAndGet()
+            val deferred = CompletableDeferred<Boolean>()
+            val pending = PendingRecording(id, deferred)
+            var timeoutFuture: ScheduledFuture<*>? = null
+            var startedAtMs = System.currentTimeMillis()
+            var started = false
+            try {
+                recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioSamplingRate(RECORD_SAMPLE_RATE_HZ)
+                recorder.setAudioChannels(1)
+                recorder.setAudioEncodingBitRate(RECORD_BIT_RATE)
+                recorder.setMaxDuration(boundedSeconds * 1000)
+                recorder.setMaxFileSize(boundedBytes)
+                recorder.setOutputFile(destination.toAbsolutePath().toString())
+                recorder.setOnInfoListener { _, what, _ ->
+                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
+                        what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
+                    ) {
+                        resolvePendingRecording(cancelled = false)
+                    }
+                }
+                recorder.setOnErrorListener { _, what, _ ->
+                    pendingRecording.getAndSet(null)?.let {
+                        _recordingState.value = null
+                        it.deferred.completeExceptionally(CapabilityException("INTERNAL", "Audio recording failed ($what)"))
+                    }
+                }
+                recorder.prepare()
+                recorder.start()
+                started = true
+                startedAtMs = System.currentTimeMillis()
+                pendingRecording.getAndSet(pending)?.deferred?.cancel(CancellationException("Superseded by another recording"))
+                _recordingState.value = HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds)
+                timeoutFuture = scheduler.schedule(
+                    { resolvePendingRecording(cancelled = false) },
+                    boundedSeconds * 1000L + 500L,
+                    TimeUnit.MILLISECONDS,
+                )
+                val cancelled = deferred.await()
+                val durationMs = (System.currentTimeMillis() - startedAtMs)
+                    .coerceIn(0L, CapabilityBroker.MAX_VOICE_DURATION_MS.toLong())
+                    .toInt()
+                runCatching { recorder.stop() }
+                if (cancelled) {
+                    runCatching { Files.deleteIfExists(destination) }
+                    return@withLock RecordResult(cancelled = true)
+                }
+                val bytes = if (Files.isRegularFile(destination)) Files.size(destination) else 0L
+                RecordResult(cancelled = false, durationMs = durationMs, bytes = bytes)
+            } catch (e: CapabilityException) {
+                runCatching { Files.deleteIfExists(destination) }
+                throw e
+            } catch (e: CancellationException) {
+                runCatching { Files.deleteIfExists(destination) }
+                throw e
+            } catch (_: SecurityException) {
+                runCatching { Files.deleteIfExists(destination) }
+                throw CapabilityException("DENIED", "Microphone permission denied")
+            } catch (_: Exception) {
+                runCatching { Files.deleteIfExists(destination) }
+                throw CapabilityException(
+                    if (started) "INTERNAL" else "UNAVAILABLE",
+                    "Audio recording failed",
+                )
+            } finally {
+                timeoutFuture?.cancel(false)
+                val current = pendingRecording.get()
+                if (current?.id == id) {
+                    pendingRecording.compareAndSet(current, null)
+                    _recordingState.value = null
+                }
+                if (started) runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
+        }
+    }
+
+    private suspend fun ensureMicrophonePermission() {
+        val current = permissionStatus("microphone")
+        val resolved = if (current == "prompt") requestPermission("microphone") else current
+        when (resolved) {
+            "granted" -> Unit
+            "denied" -> throw CapabilityException("DENIED", "Microphone permission denied")
+            else -> throw CapabilityException("UNAVAILABLE", "Microphone is unavailable")
+        }
+    }
+
+    private fun buildSpeechIntent(prompt: String?): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        if (!prompt.isNullOrBlank()) putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+    }
+
+    private fun canFallbackToRecognizerIntent(): Boolean =
+        speechLauncherRef.get()?.get() != null &&
+            buildSpeechIntent(null).resolveActivity(appContext.packageManager) != null
+
+    private suspend fun dictateWithSpeechRecognizer(prompt: String?, maxSeconds: Int): String? {
+        val deferred = CompletableDeferred<String?>()
+        val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
+        val speechStarted = AtomicBoolean(false)
+        val latestPartial = AtomicReference<String?>(null)
+        var stopFuture: ScheduledFuture<*>? = null
+        var graceFuture: ScheduledFuture<*>? = null
+
+        val cancelAction: () -> Unit = {
+            mainHandler.post {
+                runCatching { recognizerRef.get()?.cancel() }
+                deferred.cancel(CancellationException("Host activity destroyed"))
+            }
+        }
+        activeSpeechCancel.getAndSet(cancelAction)?.invoke()
+
+        mainHandler.post {
+            try {
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
+                recognizerRef.set(recognizer)
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) = Unit
+                    override fun onBeginningOfSpeech() {
+                        speechStarted.set(true)
+                    }
+                    override fun onRmsChanged(rmsdB: Float) = Unit
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { latestPartial.set(it) }
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: latestPartial.get()
+                        deferred.complete(text)
+                    }
+                    override fun onError(error: Int) {
+                        when (error) {
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                                deferred.completeExceptionally(CapabilityException("DENIED", "Microphone permission denied"))
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                                deferred.complete(latestPartial.get())
+                            else -> if (!speechStarted.get() && canFallbackToRecognizerIntent()) {
+                                deferred.completeExceptionally(FallbackToIntentException())
+                            } else {
+                                deferred.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition failed ($error)"))
+                            }
+                        }
+                    }
+                })
+                recognizer.startListening(buildSpeechIntent(prompt))
+            } catch (_: SecurityException) {
+                deferred.completeExceptionally(CapabilityException("DENIED", "Microphone permission denied"))
+            } catch (_: Exception) {
+                if (canFallbackToRecognizerIntent()) {
+                    deferred.completeExceptionally(FallbackToIntentException())
+                } else {
+                    deferred.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
+                }
+            }
+        }
+
+        stopFuture = scheduler.schedule(
+            { mainHandler.post { runCatching { recognizerRef.get()?.stopListening() } } },
+            maxSeconds * 1000L,
+            TimeUnit.MILLISECONDS,
+        )
+        graceFuture = scheduler.schedule(
+            {
+                mainHandler.post {
+                    runCatching { recognizerRef.get()?.cancel() }
+                    deferred.complete(latestPartial.get())
+                }
+            },
+            maxSeconds * 1000L + 1500L,
+            TimeUnit.MILLISECONDS,
+        )
+
+        return try {
+            deferred.await()
+        } finally {
+            stopFuture.cancel(false)
+            graceFuture.cancel(false)
+            activeSpeechCancel.compareAndSet(cancelAction, null)
+            mainHandler.post {
+                runCatching { recognizerRef.getAndSet(null)?.destroy() }
+            }
+        }
+    }
+
+    private suspend fun dictateWithRecognizerIntent(prompt: String?): String? {
+        val activity = activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
+        val launcher = speechLauncherRef.get()?.get()
+            ?: throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
+        val intent = buildSpeechIntent(prompt)
+        if (intent.resolveActivity(appContext.packageManager) == null) {
+            throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
+        }
+        val deferred = CompletableDeferred<String?>()
+        pendingSpeechActivity.getAndSet(deferred)?.cancel(CancellationException("Superseded by another dictation"))
+        activity.runOnUiThread {
+            runCatching { launcher.launch(intent) }
+                .onFailure {
+                    pendingSpeechActivity.getAndSet(null)
+                        ?.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
+                }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            pendingSpeechActivity.compareAndSet(deferred, null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createMediaRecorder(): MediaRecorder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(appContext) else MediaRecorder()
+
     @SuppressLint("MissingPermission")
     private fun notifySafely(notificationId: Int, notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -430,6 +742,8 @@ internal class AndroidHostUI(
     companion object {
         private const val PREFS_NAME = "smush-os-permissions"
         private const val TOAST_DURATION_MS = 2500L
+        private const val RECORD_SAMPLE_RATE_HZ = 22_050
+        private const val RECORD_BIT_RATE = 64_000
         private fun askedKey(permission: String): String = "asked:$permission"
 
         private fun defaultDisplayName(context: Context, appId: String): String {

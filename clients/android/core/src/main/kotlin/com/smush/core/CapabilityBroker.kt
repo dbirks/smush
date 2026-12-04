@@ -1,5 +1,14 @@
 package com.smush.core
 
+import java.io.ByteArrayOutputStream
+import java.nio.channels.Channels
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CancellationException
@@ -84,6 +93,7 @@ class CapabilityBroker(
     private val nowProvider: () -> Long = System::currentTimeMillis,
     private val notificationTimes: MutableList<Long> = mutableListOf(),
     private val toastTimes: MutableList<Long> = mutableListOf(),
+    private val voiceRoot: Path? = null,
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -114,6 +124,9 @@ class CapabilityBroker(
             method == "navigation.pop" -> navigationPopResult(args)
             method == "navigation.openApp" -> navigationOpenAppResult(args)
             method == "apps.listInstalled" -> appsListInstalledResult(args)
+            method == "voice.dictate" -> voiceDictateResult(args)
+            method == "voice.record" -> voiceRecordResult(args)
+            method == "voice.transcribe" -> voiceTranscribeResult(args)
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
             method == "device.capabilities" -> deviceCapabilitiesResult()
@@ -264,6 +277,7 @@ class CapabilityBroker(
             method.startsWith("db.") -> collections != null
             method.startsWith("files.") -> files != null
             method.startsWith("outbox.") -> outbox != null
+            method == "voice.transcribe" -> serverClient != null && resolveAppUuid() != null && hostUI != null
             method in ServerCapabilityProtocol.METHODS -> serverClient != null && resolveAppUuid() != null
             method.startsWith("navigation.") -> hostUI != null && hostUI.supportsNavigation
             method in HOST_UI_BACKED_METHODS -> hostUI != null
@@ -620,6 +634,193 @@ class CapabilityBroker(
         return buildJsonObject { put("opened", true) }
     }
 
+    // ---- voice (V-01) ----
+
+    private fun voiceDictateResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("mode", "prompt", "maxSeconds"))
+        if ("mode" in args) {
+            val mode = args.stringValue("mode")
+            if (mode == null || mode !in VOICE_MODES) {
+                throw CapabilityException("INVALID_ARGUMENT", "Invalid dictation mode")
+            }
+        }
+        val prompt = if ("prompt" in args) {
+            args.stringValue("prompt")
+                ?.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= MAX_DICTATE_PROMPT_CHARS }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Dictation prompt must be 1..$MAX_DICTATE_PROMPT_CHARS characters")
+        } else {
+            null
+        }
+        val maxSeconds = parseVoiceMaxSeconds(args, "Dictation duration must be 1..$MAX_VOICE_SECONDS seconds")
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
+        val dictated = runHostUiCall("Unable to dictate") { ui.dictate(appId, prompt, maxSeconds) }
+            ?: return buildJsonObject {
+                put("cancelled", true)
+                put("source", "native")
+            }
+        val bounded = truncateCodePoints(dictated, MAX_DICTATE_TEXT_CHARS)
+        return buildJsonObject {
+            put("cancelled", false)
+            put("text", bounded)
+            put("source", "native")
+        }
+    }
+
+    private fun voiceRecordResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("maxSeconds"))
+        val maxSeconds = parseVoiceMaxSeconds(args, "Invalid recording duration")
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
+        val (anchor, dir) = voiceDirectory("voice.record")
+        try {
+            Files.createDirectories(dir)
+            rejectSymbolicComponents(anchor, dir)
+        } catch (e: CapabilityException) {
+            throw e
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to prepare voice storage")
+        }
+        val handle = generateVoiceHandle()
+        val destination = dir.resolve("$handle.m4a")
+        rejectSymbolicComponents(anchor, destination)
+        val result = try {
+            runHostUiCall("Unable to record audio") { ui.record(appId, destination, maxSeconds, MAX_VOICE_BYTES) }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(destination) }
+            throw t
+        }
+        if (result.cancelled) {
+            runCatching { Files.deleteIfExists(destination) }
+            return buildJsonObject { put("cancelled", true) }
+        }
+        rejectSymbolicComponents(anchor, destination)
+        if (!Files.isRegularFile(destination, LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { Files.deleteIfExists(destination) }
+            throw CapabilityException("INTERNAL", "Recording file was not created")
+        }
+        val bytes = Files.size(destination)
+        if (bytes > MAX_VOICE_BYTES) {
+            runCatching { Files.deleteIfExists(destination) }
+            throw CapabilityException("QUOTA", "Recording exceeds size limit")
+        }
+        val durationMs = result.durationMs.coerceIn(0, MAX_VOICE_DURATION_MS)
+        return buildJsonObject {
+            put("cancelled", false)
+            put("handle", handle)
+            put("durationMs", durationMs)
+            put("bytes", bytes)
+        }
+    }
+
+    private fun voiceTranscribeResult(args: JsonObject): JsonElement {
+        rejectUnexpected(args, setOf("handle", "provider"))
+        val handle = args.stringValue("handle")?.takeIf { matchesFullRegex(it, VOICE_HANDLE_PATTERN) }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid recording handle")
+        val provider = if ("provider" in args) {
+            args.stringValue("provider")?.takeIf { matchesFullRegex(it, VOICE_PROVIDER_PATTERN) }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid provider")
+        } else {
+            "default"
+        }
+        val client = serverClient
+            ?: throw CapabilityException("UNAVAILABLE", "Server capability client is unavailable for voice.transcribe")
+        if (hostUI == null) {
+            throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.transcribe")
+        }
+        val resolvedUuid = resolveAppUuid()
+            ?: throw CapabilityException("UNAVAILABLE", "App server UUID is unavailable for voice.transcribe")
+        val (anchor, dir) = voiceDirectory("voice.transcribe")
+        val file = dir.resolve("$handle.m4a")
+        val audio = readVoiceFile(anchor, file)
+        return try {
+            runSuspend { client.transcribe(audio, provider, resolvedUuid) }
+        } catch (t: Throwable) {
+            throw ServerCapabilityProtocol.mapError(t)
+        }
+    }
+
+    private fun parseVoiceMaxSeconds(args: JsonObject, errorMessage: String): Int {
+        if ("maxSeconds" !in args) return MAX_VOICE_SECONDS
+        val raw = args["maxSeconds"] as? JsonPrimitive ?: throw CapabilityException("INVALID_ARGUMENT", errorMessage)
+        if (raw.isString) throw CapabilityException("INVALID_ARGUMENT", errorMessage)
+        val seconds = raw.intOrNull ?: throw CapabilityException("INVALID_ARGUMENT", errorMessage)
+        if (seconds !in 1..MAX_VOICE_SECONDS) throw CapabilityException("INVALID_ARGUMENT", errorMessage)
+        return seconds
+    }
+
+    private fun voiceDirectory(method: String): Pair<Path, Path> {
+        if (appId.isBlank()) {
+            throw CapabilityException("UNAVAILABLE", "App identity is unavailable for $method")
+        }
+        val root = voiceRoot ?: throw CapabilityException("UNAVAILABLE", "Voice storage is unavailable for $method")
+        val anchor = root.toAbsolutePath().normalize()
+        val hashedAppId = MessageDigest.getInstance("SHA-256")
+            .digest(appId.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val dir = anchor.resolve("apps").resolve(hashedAppId).resolve("voice")
+        rejectSymbolicComponents(anchor, dir)
+        return anchor to dir
+    }
+
+    private fun rejectSymbolicComponents(anchor: Path, target: Path) {
+        val absolute = target.toAbsolutePath().normalize()
+        if (!absolute.startsWith(anchor)) {
+            throw CapabilityException("DENIED", "Voice path outside sandbox")
+        }
+        var current = anchor
+        for (part in anchor.relativize(absolute)) {
+            if (part.toString().isEmpty()) continue
+            current = current.resolve(part)
+            if (Files.isSymbolicLink(current)) {
+                throw CapabilityException("DENIED", "Symbolic link in voice path")
+            }
+        }
+    }
+
+    private fun readVoiceFile(anchor: Path, file: Path): ByteArray {
+        rejectSymbolicComponents(anchor, file)
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw CapabilityException("NOT_FOUND", "Recording not found")
+        }
+        val attrs = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile) {
+            throw CapabilityException("NOT_FOUND", "Recording not found")
+        }
+        if (attrs.size() > MAX_VOICE_BYTES) {
+            throw CapabilityException("QUOTA", "Recording exceeds size limit")
+        }
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+            rejectSymbolicComponents(anchor, file)
+            val input = Channels.newInputStream(channel)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (output.size().toLong() + count > MAX_VOICE_BYTES) {
+                    throw CapabilityException("QUOTA", "Recording exceeds size limit")
+                }
+                output.write(buffer, 0, count)
+            }
+        }
+        return output.toByteArray()
+    }
+
+    private fun generateVoiceHandle(): String = buildString(VOICE_HANDLE_LENGTH) {
+        repeat(VOICE_HANDLE_LENGTH) {
+            append(HANDLE_ALPHABET[voiceRandom.nextInt(HANDLE_ALPHABET.length)])
+        }
+    }
+
+    private fun matchesFullRegex(value: String, pattern: Regex): Boolean {
+        if (value.contains('\n') || value.contains('\r') || value.contains('\u0000')) return false
+        return pattern.matches(value)
+    }
+
+    private fun truncateCodePoints(value: String, maxCodePoints: Int): String {
+        if (value.codePointCount(0, value.length) <= maxCodePoints) return value
+        return value.substring(0, value.offsetByCodePoints(0, maxCodePoints))
+    }
+
     private fun appsListInstalledResult(args: JsonObject): JsonArray {
         if (args.isNotEmpty()) {
             throw CapabilityException("INVALID_ARGUMENT", "apps.listInstalled takes no arguments")
@@ -865,12 +1066,23 @@ class CapabilityBroker(
         const val MAX_APP_NAME_CHARS = 128
         const val MAX_APP_ICON_CHARS = 255
         const val MAX_INSTALLED_APPS = 256
+        const val MAX_VOICE_SECONDS = 120
+        const val MAX_VOICE_DURATION_MS = 120_000
+        const val MAX_VOICE_BYTES = 10_485_760L
+        const val MAX_DICTATE_PROMPT_CHARS = 256
+        const val MAX_DICTATE_TEXT_CHARS = 32_768
+        private const val VOICE_HANDLE_LENGTH = 16
+        private const val HANDLE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+        private val voiceRandom = SecureRandom()
 
         val STORAGE_KEY: Regex = Regex("^[A-Za-z0-9_.:-]{1,256}$")
         val STORAGE_PREFIX: Regex = Regex("^[A-Za-z0-9_.:-]{0,256}$")
         val HAPTIC_PATTERNS = setOf("success", "failure", "warning", "click", "start", "stop")
         val DEVICE_INFO_FIELDS = listOf("platform", "screenClass", "runtimeVersion", "sdkVersion", "locale")
         private val TOAST_KINDS = setOf("info", "success", "warning", "failure")
+        private val VOICE_MODES = setOf("capture", "short")
+        private val VOICE_HANDLE_PATTERN = Regex("^[A-Za-z0-9_-]{8,64}$")
+        private val VOICE_PROVIDER_PATTERN = Regex("^[a-z][a-z0-9-]{0,63}$")
         private val NAVIGATION_SCREEN_PATTERN = Regex("^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$")
         private val APP_ID_PATTERN = Regex("^[a-z0-9]+(\\.[a-z0-9-]+)+$")
         private val APP_ICON_PATTERN = Regex("^[A-Za-z0-9_./-]{1,255}$")
@@ -886,6 +1098,8 @@ class CapabilityBroker(
             "notifications.request",
             "ui.toast",
             "ui.alert",
+            "voice.dictate",
+            "voice.record",
             "navigation.push",
             "navigation.pop",
             "navigation.replace",
@@ -902,6 +1116,7 @@ class CapabilityBroker(
             "permissions.status", "permissions.request",
             "notifications.permission", "notifications.request",
             "ui.toast", "ui.alert",
+            "voice.dictate", "voice.record", "voice.transcribe",
             "navigation.push", "navigation.pop", "navigation.replace", "navigation.openApp",
             "apps.listInstalled",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",

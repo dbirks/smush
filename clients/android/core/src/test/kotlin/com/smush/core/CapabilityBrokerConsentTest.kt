@@ -61,6 +61,9 @@ class CapabilityBrokerConsentTest {
         override suspend fun navigate(appId: String, action: NavigationAction): JsonObject = JsonObject(emptyMap())
         override suspend fun openApp(appId: String, targetAppId: String, screen: String?, params: JsonObject?) = Unit
         override suspend fun listInstalledApps(): List<InstalledAppSummary> = emptyList()
+        override suspend fun dictate(appId: String, prompt: String?, maxSeconds: Int): String? = null
+        override suspend fun record(appId: String, destination: java.nio.file.Path, maxSeconds: Int, maxBytes: Long): RecordResult =
+            RecordResult(cancelled = true)
     }
 
     private fun androidInfo() = buildJsonObject {

@@ -21,14 +21,5 @@
   },
   "notifications.permission": {
     "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "voice.dictate": {
-    "android": "Needs on-device consent UX (native-consent-ux)"
-  },
-  "voice.record": {
-    "android": "Needs on-device consent UX (native-consent-ux)"
-  },
-  "voice.transcribe": {
-    "android": "Needs on-device consent UX (native-consent-ux)"
   }
 }

@@ -21,11 +21,15 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Direct (online) server-backed capability client for methods whose source of truth lives on the
- * paired control plane (`ai.chat`, `backend.request`, `connections.*`, `jobs.*`).
+ * paired control plane (`ai.chat`, `backend.request`, `connections.*`, `jobs.*`, `voice.transcribe`).
  */
 interface ServerCapabilityClient {
     suspend fun call(
@@ -35,6 +39,14 @@ interface ServerCapabilityClient {
         appUuid: String,
         idempotencyKey: String?,
     ): JsonElement
+
+    suspend fun transcribe(
+        audio: ByteArray,
+        provider: String,
+        appUuid: String,
+    ): JsonElement {
+        throw CapabilityException("UNAVAILABLE", "Transcription is unavailable")
+    }
 }
 
 /** Authenticated DPoP HTTP implementation of [ServerCapabilityClient] backed by [ApiClient]. */
@@ -94,26 +106,60 @@ class ApiServerCapabilityClient private constructor(
             } else {
                 emptyMap()
             }
-            val rawResponse = sendWithAuth(spec, headers)
+            val rawResponse = sendAuthenticated { api, token ->
+                api.requestJson(
+                    path = spec.pathWithQuery,
+                    body = spec.body,
+                    token = token,
+                    method = spec.method,
+                    headers = headers,
+                )
+            }
             ServerCapabilityProtocol.mapResponse(method, rawResponse)
         } catch (t: Throwable) {
             throw ServerCapabilityProtocol.mapError(t)
         }
     }
 
-    private fun sendWithAuth(spec: ServerCapabilityProtocol.RequestSpec, headers: Map<String, String>): JsonElement {
+    override suspend fun transcribe(
+        audio: ByteArray,
+        provider: String,
+        appUuid: String,
+    ): JsonElement {
+        return try {
+            val normalizedUuid = ServerCapabilityProtocol.normalizeUuid(appUuid)
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid app UUID")
+            if (!ServerCapabilityProtocol.isValidProviderAlias(provider)) {
+                throw CapabilityException("INVALID_ARGUMENT", "Invalid provider")
+            }
+            if (audio.size > MAX_TRANSCRIBE_AUDIO_BYTES) {
+                throw CapabilityException("QUOTA", "Audio exceeds transcription limit")
+            }
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "file",
+                    "recording.m4a",
+                    audio.toRequestBody("audio/mp4".toMediaType()),
+                )
+                .build()
+            val path = "/providers/$provider/transcribe?app=$normalizedUuid"
+            val rawResponse = sendAuthenticated { api, token ->
+                api.requestMultipartJson(path = path, body = multipart, token = token)
+            }
+            ServerCapabilityProtocol.mapTranscribeResponse(rawResponse)
+        } catch (t: Throwable) {
+            throw ServerCapabilityProtocol.mapError(t)
+        }
+    }
+
+    private inline fun sendAuthenticated(crossinline block: (ApiClient, String) -> JsonElement): JsonElement {
         val direct = directClient
         val tokenProvider = directTokenProvider
         if (direct != null && tokenProvider != null) {
             val token = tokenProvider()
             if (token.isBlank()) throw CapabilityException("DENIED", "Access token is unavailable")
-            return direct.requestJson(
-                path = spec.pathWithQuery,
-                body = spec.body,
-                token = token,
-                method = spec.method,
-                headers = headers,
-            )
+            return block(direct, token)
         }
 
         val store = sessionStore ?: throw CapabilityException("UNAVAILABLE", "Server session is unavailable")
@@ -124,24 +170,16 @@ class ApiServerCapabilityClient private constructor(
         val api = clientFor(session, key)
 
         return try {
-            api.requestJson(
-                path = spec.pathWithQuery,
-                body = spec.body,
-                token = session.accessToken,
-                method = spec.method,
-                headers = headers,
-            )
+            block(api, session.accessToken)
         } catch (e: ApiException) {
             if (e.status != 401) throw e
             val freshToken = refreshAccessToken(store, api, session.accessToken, session.refreshToken) ?: throw e
-            api.requestJson(
-                path = spec.pathWithQuery,
-                body = spec.body,
-                token = freshToken,
-                method = spec.method,
-                headers = headers,
-            )
+            block(api, freshToken)
         }
+    }
+
+    companion object {
+        const val MAX_TRANSCRIBE_AUDIO_BYTES = 10_485_760
     }
 
     private fun refreshAccessToken(
@@ -229,6 +267,24 @@ internal object ServerCapabilityProtocol {
         "INVALID_ARGUMENT", "INCOMPATIBLE", "DENIED", "UNAVAILABLE", "OFFLINE",
         "QUOTA", "TIMEOUT", "NOT_FOUND", "CONFLICT", "CANCELLED", "INTERNAL",
     )
+
+    fun isValidProviderAlias(value: String?): Boolean =
+        value != null && matchesFullRegex(value, ALIAS_PATTERN)
+
+    fun mapTranscribeResponse(raw: JsonElement): JsonObject {
+        val obj = raw as? JsonObject
+            ?: throw CapabilityException("INTERNAL", "Malformed server response for voice.transcribe")
+        val text = obj.stringValue("text")?.takeIf { it.length <= 262_144 }
+            ?: throw CapabilityException("INTERNAL", "Malformed server response for voice.transcribe")
+        val durationMs = (obj["durationMs"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+            ?.takeIf { it >= 0L }
+        val language = obj.stringValue("language")?.takeIf { it.length <= 35 }
+        return buildJsonObject {
+            put("text", text)
+            if (durationMs != null) put("durationMs", durationMs)
+            if (language != null) put("language", language)
+        }
+    }
 
     fun normalizeUuid(value: String?): String? {
         if (value.isNullOrEmpty()) return null

@@ -75,6 +75,10 @@ class CapabilityBrokerHostUITest {
             listInstalledCalls++
             return installedApps
         }
+
+        override suspend fun dictate(appId: String, prompt: String?, maxSeconds: Int): String? = null
+        override suspend fun record(appId: String, destination: java.nio.file.Path, maxSeconds: Int, maxBytes: Long): RecordResult =
+            RecordResult(cancelled = true)
     }
 
     private fun androidInfo() = buildJsonObject {

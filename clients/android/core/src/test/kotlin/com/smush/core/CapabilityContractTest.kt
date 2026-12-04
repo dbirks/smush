@@ -120,6 +120,10 @@ class CapabilityContractTest {
             error("contract tests never open apps")
         override suspend fun listInstalledApps(): List<InstalledAppSummary> =
             error("contract tests never list apps")
+        override suspend fun dictate(appId: String, prompt: String?, maxSeconds: Int): String? =
+            error("contract tests never dictate")
+        override suspend fun record(appId: String, destination: java.nio.file.Path, maxSeconds: Int, maxBytes: Long): RecordResult =
+            error("contract tests never record")
     }
 
     /** Every registry grant held and every host port wired. */
@@ -221,6 +225,7 @@ class CapabilityContractTest {
         "permissions.request", "permissions.status",
         "storage.delete", "storage.get", "storage.keys", "storage.set", "storage.transaction",
         "ui.alert", "ui.toast",
+        "voice.dictate", "voice.record", "voice.transcribe",
     )
 
     // ---- capabilities.status (Apple cases cs-1 .. cs-8) ----
@@ -249,7 +254,7 @@ class CapabilityContractTest {
 
     /** cs-3: no support on this host -> `not_supported` (Apple agrees). */
     @Test fun statusUnsupportedMethodReportsNotSupported() {
-        val result = status(broker(emptySet()), "voice.dictate")
+        val result = status(broker(emptySet()), "ai.models")
         assertEquals(false, result.flag("supported"))
         assertEquals(false, result.flag("granted"))
         assertEquals(false, result.flag("available"))
@@ -258,7 +263,7 @@ class CapabilityContractTest {
 
     /** cs-4: holding the grant does not make an unimplemented method supported. */
     @Test fun statusUnsupportedMethodWithGrantIsStillNotSupported() {
-        val result = status(broker(setOf("voice")), "voice.dictate")
+        val result = status(broker(setOf("ai.chat")), "ai.models")
         assertEquals(false, result.flag("supported"))
         assertEquals(true, result.flag("granted"))
         assertEquals(false, result.flag("available"))
@@ -314,7 +319,7 @@ class CapabilityContractTest {
 
     /** Apple forces `configured: false` for any method this host does not implement. */
     @Test fun statusUnsupportedMethodIsNotConfigured() {
-        assertEquals(false, status(broker(emptySet()), "voice.dictate").flag("configured"))
+        assertEquals(false, status(broker(emptySet()), "ai.models").flag("configured"))
     }
 
     /**
@@ -465,7 +470,7 @@ class CapabilityContractTest {
         val required = setOf("supported", "configured", "granted", "online", "available")
         val reasons = setOf("not_supported", "not_configured", "not_granted", "offline", "user_denied",
             "os_denied", "rate_limited", "platform_unavailable")
-        for (id in (androidSupported + setOf("voice.dictate", "ai.chat", "jobs.submit", "ui.alert")).sorted()) {
+        for (id in (androidSupported + setOf("ai.models", "ai.chat", "jobs.submit", "ui.alert")).sorted()) {
             val result = status(subject, id)
             val expected = if (result["reason"] == null) required else required + setOf("reason")
             assertEquals("$id status fields", expected, result.keys)

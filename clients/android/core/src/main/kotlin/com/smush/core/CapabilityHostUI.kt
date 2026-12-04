@@ -1,6 +1,14 @@
 package com.smush.core
 
+import java.nio.file.Path
 import kotlinx.serialization.json.JsonObject
+
+/** Result of a host-mediated voice recording session ([CapabilityHostUI.record]). */
+data class RecordResult(
+    val cancelled: Boolean,
+    val durationMs: Int = 0,
+    val bytes: Long = 0L,
+)
 
 /** In-app navigation stack mutation dispatched through [CapabilityHostUI.navigate]. */
 sealed interface NavigationAction {
@@ -72,4 +80,16 @@ interface CapabilityHostUI {
 
     /** List installed apps for the launcher inventory. */
     suspend fun listInstalledApps(): List<InstalledAppSummary>
+
+    /**
+     * Present the platform dictation UI for [appId] with optional [prompt] and [maxSeconds] cap.
+     * Returns the recognized transcript, or null when the user cancels.
+     */
+    suspend fun dictate(appId: String, prompt: String?, maxSeconds: Int): String?
+
+    /**
+     * Record microphone audio for [appId] into [destination] (.m4a), bounded by [maxSeconds] and
+     * [maxBytes].
+     */
+    suspend fun record(appId: String, destination: Path, maxSeconds: Int, maxBytes: Long): RecordResult
 }

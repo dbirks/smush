@@ -83,6 +83,12 @@ class MainActivity : ComponentActivity() {
         if (::hostUI.isInitialized) hostUI.onPermissionResult(granted)
     }
 
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (::hostUI.isInitialized) hostUI.onSpeechActivityResult(result.resultCode, result.data)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (recovered.compareAndSet(false, true)) HostRepository(this).recoverOnStartup()
@@ -95,6 +101,7 @@ class MainActivity : ComponentActivity() {
             context = applicationContext,
             activity = this,
             permissionLauncher = permissionLauncher,
+            speechLauncher = speechLauncher,
         )
         remoteDebuggingStore = SharedPrefsRemoteDebuggingStore(this)
         debugSessionStore = CredentialDebugSessionStore(this)
@@ -190,6 +197,7 @@ class MainActivity : ComponentActivity() {
         }
         val activeToast by hostUI.toastState.collectAsState()
         val pendingAlert by hostUI.alertState.collectAsState()
+        val activeRecording by hostUI.recordingState.collectAsState()
         val launcher = apps.firstOrNull { it.isLauncher }
         fun openLauncherOrApps() {
             hostUI.clearOverlays()
@@ -400,6 +408,27 @@ class MainActivity : ComponentActivity() {
                     },
                     modifier = Modifier.testTag("smush-host-alert"),
                 )
+            }
+            activeRecording?.let {
+                Snackbar(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("smush-host-recording"),
+                    action = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = true) }) {
+                                Text("Cancel")
+                            }
+                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = false) }) {
+                                Text("Stop")
+                            }
+                        }
+                    },
+                ) {
+                    Text("Recording audio…")
+                }
             }
         }
     }

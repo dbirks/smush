@@ -18,8 +18,10 @@ import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.CertificatePinner
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class ApiException(val status: Int, val code: String, val state: String?, message: String) : Exception(message)
@@ -168,15 +170,40 @@ class ApiClient internal constructor(private val base: String, private val key: 
         activeCall: AtomicReference<Call?>? = null,
         strictJson: Boolean = false,
     ): JsonElement? {
-        val url = base.trimEnd('/') + "/api/v1" + path
         val upperMethod = method.uppercase()
-        val builder = Request.Builder().url(url)
         val reqBody = when {
             upperMethod == "GET" -> null
             body != null -> body.toString().toRequestBody("application/json".toMediaType())
             upperMethod == "DELETE" -> null
             else -> "".toRequestBody("application/json".toMediaType())
         }
+        return executeRequestJson(
+            path = path,
+            reqBody = reqBody,
+            token = token,
+            proof = proof,
+            method = upperMethod,
+            headers = headers,
+            httpClient = httpClient,
+            activeCall = activeCall,
+            strictJson = strictJson,
+        )
+    }
+
+    private fun executeRequestJson(
+        path: String,
+        reqBody: RequestBody?,
+        token: String?,
+        proof: Boolean,
+        method: String,
+        headers: Map<String, String> = emptyMap(),
+        httpClient: OkHttpClient = client,
+        activeCall: AtomicReference<Call?>? = null,
+        strictJson: Boolean = false,
+    ): JsonElement? {
+        val url = base.trimEnd('/') + "/api/v1" + path
+        val upperMethod = method.uppercase()
+        val builder = Request.Builder().url(url)
         builder.method(upperMethod, reqBody)
         if (token != null) builder.header("Authorization", "DPoP $token")
         headers.forEach { (k, v) -> builder.header(k, v) }
@@ -224,6 +251,23 @@ class ApiClient internal constructor(private val base: String, private val key: 
         headers: Map<String, String> = emptyMap(),
     ): JsonElement = executeJson(path, body, token, proof = true, method = method, headers = headers, strictJson = true)
         ?: JsonObject(emptyMap())
+
+    /** Send an authenticated DPoP multipart/form-data POST request and return the parsed JSON response. */
+    @JvmOverloads
+    fun requestMultipartJson(
+        path: String,
+        body: MultipartBody,
+        token: String,
+        headers: Map<String, String> = emptyMap(),
+    ): JsonElement = executeRequestJson(
+        path = path,
+        reqBody = body,
+        token = token,
+        proof = true,
+        method = "POST",
+        headers = headers,
+        strictJson = true,
+    ) ?: JsonObject(emptyMap())
     fun enroll(label: String, nonce: String): JsonObject = request("/enrollments", buildJsonObject {
         put("publicJwk", Dpop.jwk(key.public as ECPublicKey)); put("label", label); put("platform", "android"); put("runtimeVersion", "0.1"); put("nonce", nonce)
     }, proof = false)
