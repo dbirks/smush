@@ -222,3 +222,14 @@ Commit state at this refresh (19:42Z reads): the newest head green across every 
     screenshots, read by the orchestrator, are in `docs/reviews/node-free-check-2026-12-04-qjs018/`.
   - CI: Linux core, Android, OCI and Security are green on `8cf4332`. Apple Simulator lanes green on `412aa84`
     (run 47427722789). New `apple-core-macos.yml` lane green (run 47434857011, 230 tests, 2 skipped).
+- **Update (orchestrator, 2026-12-04, origin/main `492760b`):**
+  - Preview Medium fixes landed (`874325a`); PV-08 (comparator-less sort not interruptible) stays Low.
+  - Fresh-clone `make verify` at `492760b`: `verify: all steps passed` (local, includes the new `actionlint` step).
+  - All five lanes green on `942f35e` (Linux core, Android, Security, Apple core macOS, Apple Simulator);
+    Linux core, Android, Security and Apple core green on `39d6255`.
+  - Node-free browser check at `39d6255` + console tour: 84/84 checks, no Node child; all 10 console pages and
+    Hello/Counter/Idea Inbox in watch/iPhone/Android read by the orchestrator (`docs/reviews/node-free-check-2026-12-04-qjs018/`).
+  - Coverage passes found and fixed four product bugs: preview create mapped lookup errors to 404 (`1981c70`),
+    appdata `ApplyIfRevision` leaked an open transaction (`39d6255`), CLI checkout detection and ui label (`492760b`).
+  - CI now runs sha256-pinned actionlint v1.7.12 (`c8dc196`).
+  - wazero stays 1.11.0: 1.12.0 fails module instantiation ("signature mismatch"); upstream fix 236c2458 is unreleased.
