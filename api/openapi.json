@@ -3152,6 +3152,7 @@
       "get": {
         "operationId": "listDebugSessions",
         "summary": "List debug sessions.",
+        "description": "Sessions the caller's app scope may see, newest first. A session whose approval window has passed is recorded, and listed, as expired.",
         "tags": [
           "admin"
         ],
@@ -3223,6 +3224,7 @@
       "post": {
         "operationId": "closeDebugSession",
         "summary": "Close (revoke) a debug session.",
+        "description": "Succeeds for a session inside its window and for one whose window has passed; either way the session ends revoked, and a lapsed session's still-queued commands are expired with it. An unknown id and a session an operator already revoked answer 404.",
         "tags": [
           "admin"
         ],
@@ -3295,6 +3297,7 @@
       "post": {
         "operationId": "queueDebugCommand",
         "summary": "Queue an inspector command for the device behind a debug session.",
+        "description": "A session holds at most 32 commands its device has not answered (429 QUOTA beyond that). A command the device never picked up is expired 30 s after it was queued, and everything still queued is expired once the session's window passes, so neither state keeps holding a slot.",
         "tags": [
           "admin"
         ],
@@ -3526,7 +3529,7 @@
             "deviceDPoP": []
           }
         ],
-        "description": "Device actor must own the session's device; 404 otherwise.",
+        "description": "Device actor must own the session's device; 404 otherwise. The envelope must carry a boolean \"ok\": a body without one, or with a non-boolean, is 400 INVALID_ARGUMENT and writes nothing.",
         "parameters": [
           {
             "name": "id",
@@ -8679,6 +8682,7 @@
           },
           "status": {
             "type": "string",
+            "description": "'expired' is written down once the approval window has passed; 'revoked' means an operator closed it.",
             "enum": [
               "active",
               "revoked",
@@ -8819,7 +8823,8 @@
             "type": "string"
           },
           "ok": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Required. A missing or non-boolean value is refused with 400 INVALID_ARGUMENT and never stored as a failure."
           },
           "result": {
             "description": "Payload when ok (max 2 MiB)."

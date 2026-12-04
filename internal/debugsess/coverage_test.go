@@ -575,9 +575,9 @@ func TestCommandAllowlistAndConfinement(t *testing.T) {
 	}
 }
 
-// TestQueueIsDrainedOneCommandAtATime bounds the relay from the device side: nothing in the server
-// caps how many commands a session holds (see NOTES), but a device can never observe or consume
-// more than one pending command per poll, and never one that is not its own.
+// TestQueueIsDrainedOneCommandAtATime bounds the relay from the device side: a device can never
+// observe or consume more than one pending command per poll, and never one that is not its own. How
+// many commands a session may hold at all is the queue bound in bounds_test.go.
 func TestQueueIsDrainedOneCommandAtATime(t *testing.T) {
 	f := newFixture(t)
 	f.session(t, "s-q", "app1", "dev-a", "active", time.Hour)
@@ -989,7 +989,8 @@ func TestResultRejectsForeignAndOversizedMessages(t *testing.T) {
 		t.Fatalf("undelivered command became %q", row.Status.String)
 	}
 
-	// Malformed envelopes never reach the database.
+	// Malformed envelopes never reach the database. The ok cases live in bounds_test.go, where the
+	// reason each one is refused is pinned; these are the shapes that were already refused.
 	for _, b := range []string{`[]`, `"r3"`, `{"commandId":"r3","extra":1}`, `{"commandId":"r3","ok":true,"result":{},"junk":1}`, `{bad`} {
 		_, err = do(t, f.sv.result, "POST", "/", req{actor: device("dev-b"), sid: "rb", body: b})
 		assertCode(t, err, httpx.CodeInvalidArgument)
@@ -1025,7 +1026,7 @@ func TestResultRejectsForeignAndOversizedMessages(t *testing.T) {
 	}
 }
 
-// ---------- close: revocation is total and a second close is a 404 ----------
+// ---------- close: revocation is total, a second close is a 404, a lapsed session is closeable ----------
 
 func TestCloseIsTotalAndIdempotent(t *testing.T) {
 	f := newFixture(t)
@@ -1054,8 +1055,9 @@ func TestCloseIsTotalAndIdempotent(t *testing.T) {
 	if f.sessionStatus(t, "ca") != "revoked" {
 		t.Fatalf("status after close = %q", f.sessionStatus(t, "ca"))
 	}
-	// Closing twice is not a handle on whatever else uses that id, and a revoked session is inert:
-	// no new commands, no status reads, no delivery, no results.
+	// Revocation is total but not destructive: no new commands, no status reads, no delivery, no
+	// results, and whatever was queued when the operator closed the session keeps the state it had
+	// (only a passed window retires a queue - see bounds_test.go).
 	_, err = do(t, f.sv.close, "POST", "/", req{actor: adminAll(), sid: "ca"})
 	assertCode(t, err, httpx.CodeNotFound)
 	_, err = do(t, f.sv.command, "POST", "/", req{actor: adminAll(), sid: "ca", body: `{"kind":"tap"}`})
@@ -1067,6 +1069,8 @@ func TestCloseIsTotalAndIdempotent(t *testing.T) {
 	if row, _ := f.command(t, "cq"); row.Status.String != "pending" {
 		t.Fatalf("queued command became %q after close", row.Status.String)
 	}
+	// Closing a session whose window merely lapsed is a different case, and closing it again after
+	// that is not: TestLapsedWindowIsRecordedAndClosesAsRevoked pins both.
 	// Another app's session is untouched.
 	if f.sessionStatus(t, "cb") != "active" {
 		t.Fatal("close leaked across sessions")
