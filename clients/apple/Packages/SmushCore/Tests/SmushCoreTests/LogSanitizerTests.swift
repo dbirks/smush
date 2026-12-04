@@ -67,6 +67,38 @@ final class LogSanitizerTests: XCTestCase {
         XCTAssertEqual(once, LogSanitizer.sanitize(once))
     }
 
+    func testBoundariesAndCrossingCredentials() {
+        let embedded = "x\(access) xBearer fake xeyJabcdef.abcdefgh"
+        XCTAssertEqual(embedded, LogSanitizer.sanitize(embedded))
+        let prefix = String(repeating: "y", count: LogSanitizer.maxMessageBytes - 15) + " "
+        for credential in [access, "Bearer " + String(repeating: "a", count: 43), jwt] {
+            let out = LogSanitizer.truncateUtf8(
+                LogSanitizer.sanitize(prefix + credential), maxBytes: LogSanitizer.maxMessageBytes
+            )
+            XCTAssertFalse(out.contains("aaaa"))
+            XCTAssertFalse(out.contains("eyJ"))
+            XCTAssertFalse(out.contains("Bearer"))
+        }
+    }
+
+    func testAdversarialInputsAreBounded() {
+        _ = LogSanitizer.sanitize("warmup")
+        let size = 1024 * 1024
+        let limit = LogSanitizer.maxMessageBytes + 1024
+        let jwtInput = String(String(repeating: "eyJ", count: (size + 2) / 3).prefix(size))
+        let tokenInput = String(String(repeating: "smush_dat_", count: (size + 9) / 10).prefix(size))
+        // A header longer than the bounding window has no dot inside it; the dotless branch still
+        // redacts it (fail closed).
+        let cutHeader = "eyJ" + String(repeating: "a", count: limit) + ".sig"
+        for (input, output) in [
+            (jwtInput, "[redacted]"), (cutHeader, "[redacted]"), (tokenInput, "smush_dat_[redacted]"),
+        ] {
+            let start = Date()
+            XCTAssertEqual(output, LogSanitizer.sanitize(input))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 0.2)
+        }
+    }
+
     // MARK: - truncation (Android: lineOfKeepsProtocolSizeLimits)
 
     func testTruncateUtf8KeepsProtocolSizeLimits() {

@@ -256,17 +256,25 @@ internal class AndroidLogSink(
         // Client mirror of the server rules (internal/obs/log.go secretValue): platform token
         // prefixes (smush_adm_, smush_dat_, smush_drt_; any smush_<word>_<43-char body) plus
         // Authorization schemes, and a JWT-shaped header.payload.signature run.
-        private val SECRET_TOKEN = Regex("(?i)(smush_[a-z]+_)[A-Za-z0-9_-]{16,}")
-        private val SECRET_SCHEME = Regex("(?i)(Bearer|DPoP)\\s+\\S+")
-        private val JWT = Regex("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9._+/=-]{4,}")
+        private val SECRET_TOKEN = Regex("(?i)(?<![A-Za-z0-9_-])(smush_[a-z]++_)[A-Za-z0-9_-]{16,}+")
+        private val SECRET_SCHEME = Regex("(?i)(?<![A-Za-z0-9_-])(Bearer|DPoP)\\s++\\S++")
+        // Second branch: a dotless eyJ run of 16+ chars (real JWT headers are longer) is redacted
+        // too, so a header cut by the bounding window below fails closed. Possessive runs plus the
+        // lookbehind keep every branch linear (RR29-001).
+        private val JWT = Regex("(?<![A-Za-z0-9_-])(?:eyJ[A-Za-z0-9_-]{4,}+\\.[A-Za-z0-9._+/=-]{4,}+|eyJ[A-Za-z0-9_-]{13,}+)")
 
         /**
          * Redacts platform tokens, Bearer/DPoP credentials and JWT-shaped strings in guest text,
          * keeping the token prefix so a reader can tell which kind was hidden (as the server's
          * internal/obs does).
          */
-        fun sanitize(text: String): String =
-            JWT.replace(SECRET_SCHEME.replace(SECRET_TOKEN.replace(text, "$1$REDACTED"), REDACTED), REDACTED)
+        fun sanitize(text: String): String {
+            // Only the first ring limit bytes can survive the final cut. The extra 1024 bytes
+            // let patterns recognize ordinary credentials crossing that cut before truncation.
+            // A JWT header cut by this window is still redacted by the dotless JWT branch.
+            val bounded = truncateUtf8(text, MAX_MESSAGE_BYTES + 1024)
+            return JWT.replace(SECRET_SCHEME.replace(SECRET_TOKEN.replace(bounded, "$1$REDACTED"), REDACTED), REDACTED)
+        }
 
         /** The one line a `log.*` call produces: bounded message plus optional bounded data. */
         fun lineOf(
@@ -275,8 +283,8 @@ internal class AndroidLogSink(
             maxMessageBytes: Int = MAX_MESSAGE_BYTES,
             maxDataBytes: Int = MAX_DATA_BYTES,
         ): String {
-            val line = StringBuilder(truncateUtf8(message, maxMessageBytes))
-            if (data != null) line.append(' ').append(truncateUtf8(data.toString(), maxDataBytes))
+            val line = StringBuilder(truncateUtf8(sanitize(message), maxMessageBytes))
+            if (data != null) line.append(' ').append(truncateUtf8(sanitize(data.toString()), maxDataBytes))
             return line.toString()
         }
 

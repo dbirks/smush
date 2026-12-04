@@ -44,7 +44,11 @@ enum LogSanitizer {
         // Even so the control fails closed: the line becomes the marker instead of passing through
         // unredacted.
         guard let patterns = LogPatterns.shared else { return redacted }
-        let tokens = text.redacting(patterns.token, withTemplate: "$1\(redacted)")
+        // Only the first ring limit bytes can survive the final cut. The extra 1024 bytes
+        // let patterns recognize ordinary credentials crossing that cut before truncation.
+        // A JWT header cut by this window is still redacted by the dotless JWT branch.
+        let bounded = truncateUtf8(text, maxBytes: maxMessageBytes + 1024)
+        let tokens = bounded.redacting(patterns.token, withTemplate: "$1\(redacted)")
         let schemes = tokens.redacting(patterns.scheme, withTemplate: redacted)
         return schemes.redacting(patterns.jwt, withTemplate: redacted)
     }
@@ -54,7 +58,6 @@ enum LogSanitizer {
     /// function's outcome: the longest whole-scalar prefix that fits, or the empty string.
     static func truncateUtf8(_ value: String, maxBytes: Int) -> String {
         if value.isEmpty || maxBytes <= 0 { return "" }
-        if value.utf8.count <= maxBytes { return value }
         var bytes = 0
         // `utf8` yields continuation bytes too; only a leading byte starts a scalar, so skip the rest
         // to keep the cut on a scalar boundary.
@@ -89,9 +92,11 @@ enum LogSanitizer {
 /// serves every host actor; `@unchecked Sendable` makes that assertion the way this package does
 /// elsewhere (`Engine`, `DeviceKey`, `AppStorageReservations`).
 private final class LogPatterns: @unchecked Sendable {
-    static let tokenPattern = "(smush_[a-z]+_)[A-Za-z0-9_-]{16,}"
-    static let schemePattern = "(Bearer|DPoP)\\s+\\S+"
-    static let jwtPattern = "eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9._+/=-]{4,}"
+    static let tokenPattern = "(?<![A-Za-z0-9_-])(smush_[a-z]++_)[A-Za-z0-9_-]{16,}+"
+    static let schemePattern = "(?<![A-Za-z0-9_-])(Bearer|DPoP)\\s++\\S++"
+    // Second branch: a dotless eyJ run of 16+ chars is redacted too, so a header cut by the
+    // bounding window fails closed. Possessive runs plus the lookbehind keep it linear (RR29-001).
+    static let jwtPattern = "(?<![A-Za-z0-9_-])(?:eyJ[A-Za-z0-9_-]{4,}+\\.[A-Za-z0-9._+/=-]{4,}+|eyJ[A-Za-z0-9_-]{13,}+)"
 
     let token: NSRegularExpression
     let scheme: NSRegularExpression

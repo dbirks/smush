@@ -91,6 +91,36 @@ class AndroidLogSinkTest {
         assertEquals("assertion [redacted] accepted", out)
     }
 
+    @Test fun boundariesAndCrossingCredentials() {
+        val embedded = "x${access} xBearer fake xeyJabcdef.abcdefgh"
+        assertEquals(embedded, AndroidLogSink.sanitize(embedded))
+        val prefix = "y".repeat(AndroidLogSink.MAX_MESSAGE_BYTES - 15) + " "
+        for (credential in listOf(access, "Bearer " + "a".repeat(43), jwt)) {
+            val out = AndroidLogSink.lineOf(prefix + credential, null)
+            assertFalse(out, out.contains("aaaa"))
+            assertFalse(out, out.contains("eyJ"))
+            assertFalse(out, out.contains("Bearer"))
+        }
+    }
+
+    @Test fun adversarialInputsAreBounded() {
+        AndroidLogSink.sanitize("warmup")
+        val limit = AndroidLogSink.MAX_MESSAGE_BYTES + 1024
+        val cases = listOf(
+            "eyJ".repeat((1024 * 1024 + 2) / 3).take(1024 * 1024) to "[redacted]",
+            "eyJ" + "a".repeat(limit) + ".sig" to "[redacted]",
+            "smush_dat_".repeat((1024 * 1024 + 9) / 10).take(1024 * 1024) to
+                "smush_dat_[redacted]",
+        )
+        for ((input, expected) in cases) {
+            val start = System.nanoTime()
+            val out = AndroidLogSink.sanitize(input)
+            val elapsed = System.nanoTime() - start
+            assertEquals(expected, out)
+            assertTrue("elapsed: $elapsed ns", elapsed < 200_000_000L)
+        }
+    }
+
     @Test fun lineOfKeepsProtocolSizeLimits() {
         val long = "x".repeat(5000)
         val line = AndroidLogSink.lineOf(long, Json.parseToJsonElement("\"$long\""))
