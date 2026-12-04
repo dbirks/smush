@@ -85,6 +85,7 @@ public actor CapabilityBroker {
     private var currentPairing: OutboxPairing?
     private var releaseCache: ReleaseCache?
     private var serverClient: (any ServerCapabilityClient)?
+    private weak var hostUI: (any CapabilityHostUI)?
     private let nowProvider: @Sendable () -> Date
 
     public init(
@@ -93,6 +94,7 @@ public actor CapabilityBroker {
         maxStorageBytes: Int? = nil,
         outbox: Outbox? = nil,
         serverClient: (any ServerCapabilityClient)? = nil,
+        hostUI: (any CapabilityHostUI)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         if let baseDirectory {
@@ -105,11 +107,16 @@ public actor CapabilityBroker {
         self.maxStorageBytes = maxStorageBytes ?? profile.maxAppStorageBytes
         self.outboxInstance = outbox
         self.serverClient = serverClient
+        self.hostUI = hostUI
         self.nowProvider = nowProvider
     }
 
     public func setServerClient(_ client: (any ServerCapabilityClient)?) {
         serverClient = client
+    }
+
+    public func setHostUI(_ hostUI: (any CapabilityHostUI)?) {
+        self.hostUI = hostUI
     }
 
     public func setReleaseCache(_ cache: ReleaseCache) {
@@ -330,6 +337,16 @@ public actor CapabilityBroker {
             }
             return await handleServerCapability(request, context: context)
 
+        case "ui.toast", "ui.alert",
+             "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
+             "apps.listInstalled":
+            if let requiredGrant = Self.registryGrants[request.method] ?? nil {
+                guard grants.contains(request.method) || grants.contains(requiredGrant) else {
+                    return denied(request.requestId, grant: requiredGrant)
+                }
+            }
+            return await handleHostUICapability(request, context: context)
+
         default:
             // AC-27 refusal order: unregistered -> UNAVAILABLE; registered without required grant -> DENIED;
             // registered and permitted (or grant-free) but unimplemented on Apple -> UNAVAILABLE.
@@ -392,6 +409,12 @@ public actor CapabilityBroker {
         "ai.chat", "backend.request"
     ]
 
+    private static let hostUIBackedMethods: Set<String> = [
+        "ui.toast", "ui.alert",
+        "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
+        "apps.listInstalled"
+    ]
+
     private static let implementedMethods: Set<String> = [
         "log.debug", "log.info", "log.warn", "log.error",
         "device.info", "device.capabilities",
@@ -405,7 +428,10 @@ public actor CapabilityBroker {
         "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
         "jobs.submit", "jobs.get", "jobs.list", "jobs.cancel",
         "connections.request", "connections.list",
-        "ai.chat", "backend.request"
+        "ai.chat", "backend.request",
+        "ui.toast", "ui.alert",
+        "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
+        "apps.listInstalled"
     ]
 
     private static let registryMetadata: [CapabilityMetadata] = [
@@ -850,6 +876,8 @@ public actor CapabilityBroker {
             } else if Self.serverBackedMethods.contains(method) {
                 let resolvedUuid = await resolveAppUuid(for: context)
                 configured = serverClient != nil && resolvedUuid != nil
+            } else if Self.hostUIBackedMethods.contains(method) {
+                configured = hostUI != nil
             } else {
                 configured = true
             }
@@ -1244,6 +1272,215 @@ public actor CapabilityBroker {
             return false
         }
         return range == value.startIndex..<value.endIndex
+    }
+
+    private static let allowedToastKinds: Set<String> = ["info", "success", "warning", "failure"]
+    private static let navigationScreenPattern = "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$"
+    private static let appIdPattern = "^[a-z0-9]+(\\.[a-z0-9-]+)+$"
+
+    private func handleHostUICapability(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {
+        guard let hostUI else {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(
+                    code: .UNAVAILABLE,
+                    message: "Host UI is unavailable for \(request.method)",
+                    retryable: false
+                )
+            )
+        }
+
+        do {
+            switch request.method {
+            case "ui.toast":
+                let allowedKeys: Set<String> = ["message", "kind"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in ui.toast")
+                }
+                guard let message = request.args["message"]?.stringValue,
+                      !message.isEmpty,
+                      message.count <= 512,
+                      message.utf8.count <= 512 else {
+                    return invalidArg(request.requestId, "ui.toast requires a message of 1..512 bytes")
+                }
+                if let rawKind = request.args["kind"] {
+                    guard let kind = rawKind.stringValue, Self.allowedToastKinds.contains(kind) else {
+                        return invalidArg(request.requestId, "Invalid toast kind")
+                    }
+                }
+                await hostUI.showToast(appId: context.appId, text: message, durationMs: nil)
+                return .success(requestId: request.requestId, result: .object(["shown": .bool(true)]))
+
+            case "ui.alert":
+                let allowedKeys: Set<String> = ["title", "message", "buttons"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in ui.alert")
+                }
+                guard let title = request.args["title"]?.stringValue,
+                      !title.isEmpty,
+                      title.count <= 256 else {
+                    return invalidArg(request.requestId, "ui.alert requires a title of 1..256 characters")
+                }
+                let message: String?
+                if let rawMessage = request.args["message"] {
+                    guard let msg = rawMessage.stringValue, msg.count <= 4096 else {
+                        return invalidArg(request.requestId, "ui.alert message must be a string up to 4096 characters")
+                    }
+                    message = msg
+                } else {
+                    message = nil
+                }
+                let buttons: [String]
+                if let rawButtons = request.args["buttons"] {
+                    guard let items = rawButtons.arrayValue, (1...3).contains(items.count) else {
+                        return invalidArg(request.requestId, "ui.alert buttons must contain 1..3 labels")
+                    }
+                    var parsed: [String] = []
+                    parsed.reserveCapacity(items.count)
+                    for item in items {
+                        guard let label = item.stringValue, !label.isEmpty, label.count <= 64 else {
+                            return invalidArg(request.requestId, "Each ui.alert button label must be 1..64 characters")
+                        }
+                        parsed.append(label)
+                    }
+                    buttons = parsed
+                } else {
+                    buttons = ["OK"]
+                }
+
+                let chosenIndex = await hostUI.showAlert(
+                    appId: context.appId,
+                    title: title,
+                    message: message,
+                    buttons: buttons
+                )
+                if let idx = chosenIndex {
+                    if idx == -1 {
+                        return .success(
+                            requestId: request.requestId,
+                            result: .object(["index": .number(-1), "dismissed": .bool(true)])
+                        )
+                    }
+                    guard (0..<buttons.count).contains(idx) else {
+                        return .failure(
+                            requestId: request.requestId,
+                            error: SmushError(code: .INTERNAL, message: "Invalid alert button index \(idx)")
+                        )
+                    }
+                    return .success(
+                        requestId: request.requestId,
+                        result: .object([
+                            "index": .number(Double(idx)),
+                            "label": .string(buttons[idx]),
+                            "dismissed": .bool(false)
+                        ])
+                    )
+                }
+                return .success(
+                    requestId: request.requestId,
+                    result: .object(["index": .number(-1), "dismissed": .bool(true)])
+                )
+
+            case "navigation.push", "navigation.replace":
+                let allowedKeys: Set<String> = ["screen", "params"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in \(request.method)")
+                }
+                guard let screen = request.args["screen"]?.stringValue,
+                      !screen.isEmpty,
+                      screen.count <= 128,
+                      matchesFullRegex(screen, pattern: Self.navigationScreenPattern) else {
+                    return invalidArg(request.requestId, "Invalid or missing navigation screen")
+                }
+                let params = try parseNavigationParams(request.args["params"])
+                let action: NavigationAction = request.method == "navigation.push"
+                    ? .push(screen: screen, params: params)
+                    : .replace(screen: screen, params: params)
+                let result = try await hostUI.navigate(appId: context.appId, action: action)
+                return .success(requestId: request.requestId, result: result)
+
+            case "navigation.pop":
+                guard request.args.isEmpty else {
+                    return invalidArg(request.requestId, "navigation.pop takes no arguments")
+                }
+                let result = try await hostUI.navigate(appId: context.appId, action: .pop)
+                return .success(requestId: request.requestId, result: result)
+
+            case "navigation.openApp":
+                let allowedKeys: Set<String> = ["appId", "screen", "params"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in navigation.openApp")
+                }
+                guard let targetAppId = request.args["appId"]?.stringValue,
+                      !targetAppId.isEmpty,
+                      targetAppId.count <= 128,
+                      matchesFullRegex(targetAppId, pattern: Self.appIdPattern) else {
+                    return invalidArg(request.requestId, "Invalid or missing target appId")
+                }
+                if let rawScreen = request.args["screen"] {
+                    guard let screen = rawScreen.stringValue,
+                          !screen.isEmpty,
+                          screen.count <= 128,
+                          matchesFullRegex(screen, pattern: Self.navigationScreenPattern) else {
+                        return invalidArg(request.requestId, "Invalid navigation screen")
+                    }
+                }
+                _ = try parseNavigationParams(request.args["params"])
+                try await hostUI.openApp(appId: context.appId, targetAppId: targetAppId)
+                return .success(requestId: request.requestId, result: .object(["opened": .bool(true)]))
+
+            case "apps.listInstalled":
+                guard request.args.isEmpty else {
+                    return invalidArg(request.requestId, "apps.listInstalled takes no arguments")
+                }
+                let apps = await hostUI.listInstalledApps()
+                return .success(requestId: request.requestId, result: .array(Array(apps.prefix(256))))
+
+            default:
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(code: .UNAVAILABLE, message: "Unsupported host UI method: \(request.method)")
+                )
+            }
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(code: .INTERNAL, message: "Host UI error: \(error.localizedDescription)")
+            )
+        }
+    }
+
+    private func parseNavigationParams(_ raw: JSONValue?) throws -> [String: JSONValue]? {
+        guard let raw else { return nil }
+        guard let obj = raw.objectValue, obj.count <= 64 else {
+            throw SmushError(code: .INVALID_ARGUMENT, message: "Navigation params must be an object with at most 64 keys")
+        }
+        for (key, value) in obj {
+            guard key.count <= 64, isValidNavigationJSONValue(value) else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid navigation param '\(key)'")
+            }
+        }
+        return obj
+    }
+
+    private func isValidNavigationJSONValue(_ value: JSONValue, depth: Int = 0) -> Bool {
+        guard depth <= 32 else { return false }
+        switch value {
+        case .null, .bool:
+            return true
+        case .number(let num):
+            return num.isFinite
+        case .string(let str):
+            return str.count <= 262_144
+        case .array(let items):
+            return items.count <= 1024 && items.allSatisfy { isValidNavigationJSONValue($0, depth: depth + 1) }
+        case .object(let obj):
+            return obj.count <= 1024 && obj.allSatisfy {
+                $0.key.count <= 256 && isValidNavigationJSONValue($0.value, depth: depth + 1)
+            }
+        }
     }
 
     private func handleServerCapability(_ request: BridgeRequest, context: AppContext) async -> BridgeResponse {

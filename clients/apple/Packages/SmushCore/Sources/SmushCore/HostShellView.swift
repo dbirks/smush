@@ -87,8 +87,42 @@ public enum HostSheet: Identifiable, Sendable, Equatable {
     }
 }
 
+private final class AlertResumeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Int??
+    private var continuation: CheckedContinuation<Int?, Never>?
+
+    func attach(_ cont: CheckedContinuation<Int?, Never>) {
+        lock.lock()
+        if let existing = result {
+            lock.unlock()
+            cont.resume(returning: existing)
+            return
+        }
+        continuation = cont
+        lock.unlock()
+    }
+
+    func resolve(_ value: Int?) {
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return
+        }
+        result = .some(value)
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+
+    deinit {
+        resolve(nil)
+    }
+}
+
 @MainActor
-public final class SmushHostController: ObservableObject {
+public final class SmushHostController: ObservableObject, CapabilityHostUI {
     @Published public var isSafeMode: Bool = false
     @Published public var activeAppId: String?
     @Published public private(set) var activeInstance: AppInstance?
@@ -117,6 +151,9 @@ public final class SmushHostController: ObservableObject {
     @Published public var pairedServerURL: String?
     @Published public private(set) var deviceKeyError: String?
     @Published public private(set) var remoteDebuggingEnabled: Bool = false
+    @Published public private(set) var activeToast: HostToastState?
+    @Published public private(set) var pendingAlert: HostAlertState?
+    @Published public private(set) var activeNavigationRoute: NavigationRoute?
 
     public var isRemoteDebuggingActive: Bool {
         remoteDebuggingEnabled && !isSafeMode && pairedServerURL != nil
@@ -137,6 +174,9 @@ public final class SmushHostController: ObservableObject {
     /// is fully initialized before the escaping `[weak self]` capture below.
     private var outboxSuspendFlusher: OutboxSuspendFlusher = OutboxSuspendFlusher(flush: { OutboxFlushReport() })
     private var instances: [String: AppInstance] = [:]
+    private var navigationStacks: [String: [NavigationRoute]] = [:]
+    private var toastDismissTask: Task<Void, Never>?
+    private var pendingAlertBox: AlertResumeBox?
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var didBootstrap = false
@@ -215,6 +255,10 @@ public final class SmushHostController: ObservableObject {
             },
             acquireBackgroundTime: OutboxSuspendFlusher.platformBackgroundTimeProvider
         )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.broker.setHostUI(self)
+        }
     }
 
     public func instance(for appId: String) -> AppInstance {
@@ -343,6 +387,8 @@ public final class SmushHostController: ObservableObject {
         }
         activeAppId = nil
         activeInstance = nil
+        activeNavigationRoute = nil
+        clearHostUIOverlays()
         isSafeMode = true
         activeSheet = nil
         Task {
@@ -362,6 +408,8 @@ public final class SmushHostController: ObservableObject {
         activeInstance?.sendLifecycle(.suspend)
         activeAppId = nil
         activeInstance = nil
+        activeNavigationRoute = nil
+        clearHostUIOverlays()
         activeSheet = nil
     }
 
@@ -675,6 +723,9 @@ public final class SmushHostController: ObservableObject {
         activeAppId = appId
         activeInstance = targetInstance
         activeSheet = nil
+        navigationStacks[appId] = [NavigationRoute(screen: "root")]
+        activeNavigationRoute = navigationStacks[appId]?.last
+        clearHostUIOverlays()
 
         let context = CapabilityBroker.AppContext(
             appId: appId,
@@ -701,6 +752,7 @@ public final class SmushHostController: ObservableObject {
         activeAppId = appId
         activeInstance = targetInstance
         activeSheet = nil
+        clearHostUIOverlays()
 
         let session: ServerSession?
         let trustedKeys: [String: Curve25519.Signing.PublicKey]?
@@ -735,10 +787,17 @@ public final class SmushHostController: ObservableObject {
                     deviceId: session?.deviceId,
                     appUuid: appState?.appUuid
                 )
+                if navigationStacks[appId]?.isEmpty ?? true {
+                    navigationStacks[appId] = [NavigationRoute(screen: "root")]
+                }
+                activeNavigationRoute = navigationStacks[appId]?.last
                 targetInstance.sendLifecycle(.resume)
                 return
             }
         }
+
+        navigationStacks[appId] = [NavigationRoute(screen: "root")]
+        activeNavigationRoute = navigationStacks[appId]?.last
 
         let deviceId = session?.deviceId ?? "local-device"
         do {
@@ -1056,9 +1115,19 @@ public final class SmushHostController: ObservableObject {
     public func wipeStorage(for appId: String) async {
         instances[appId]?.stop()
         instances.removeValue(forKey: appId)
+        navigationStacks.removeValue(forKey: appId)
+        if activeToast?.appId == appId {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+            activeToast = nil
+        }
+        if pendingAlert?.appId == appId {
+            resolvePendingAlert(index: nil)
+        }
         if activeAppId == appId {
             activeAppId = nil
             activeInstance = nil
+            activeNavigationRoute = nil
         }
         do {
             try await broker.wipeStorage(appId: appId)
@@ -1078,8 +1147,11 @@ public final class SmushHostController: ObservableObject {
             instance.stop()
         }
         instances.removeAll()
+        navigationStacks.removeAll()
         activeAppId = nil
         activeInstance = nil
+        activeNavigationRoute = nil
+        clearHostUIOverlays()
         pairedServerURL = nil
         pairingPhrase = nil
         pairingHint = nil
@@ -1106,6 +1178,161 @@ public final class SmushHostController: ObservableObject {
             await broker.setServerClient(nil)
         }
     }
+
+    // MARK: - CapabilityHostUI
+
+    public func navigationStack(for appId: String) -> [NavigationRoute] {
+        navigationStacks[appId] ?? []
+    }
+
+    public func showToast(appId: String, text: String, durationMs: Int?) {
+        toastDismissTask?.cancel()
+        let toast = HostToastState(appId: appId, text: text)
+        activeToast = toast
+        let clampedMs = max(500, min(durationMs ?? 2500, 10_000))
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(clampedMs))
+            guard !Task.isCancelled else { return }
+            if self?.activeToast?.id == toast.id {
+                self?.activeToast = nil
+            }
+        }
+    }
+
+    public func showAlert(appId: String, title: String, message: String?, buttons: [String]) async -> Int? {
+        if pendingAlertBox != nil {
+            resolvePendingAlert(index: nil)
+        }
+        let effectiveButtons = buttons.isEmpty ? ["OK"] : Array(buttons.prefix(3))
+        let box = AlertResumeBox()
+        pendingAlertBox = box
+        pendingAlert = HostAlertState(
+            appId: appId,
+            title: title,
+            message: message,
+            buttons: effectiveButtons
+        )
+        return await withCheckedContinuation { continuation in
+            box.attach(continuation)
+        }
+    }
+
+    public func resolvePendingAlert(index: Int?) {
+        let validIndex: Int?
+        if let index, let count = pendingAlert?.buttons.count, (0..<count).contains(index) {
+            validIndex = index
+        } else {
+            validIndex = nil
+        }
+        let box = pendingAlertBox
+        pendingAlert = nil
+        pendingAlertBox = nil
+        box?.resolve(validIndex)
+    }
+
+    public func navigate(appId: String, action: NavigationAction) async throws -> JSONValue {
+        var stack = navigationStacks[appId] ?? [NavigationRoute(screen: "root")]
+        if stack.isEmpty {
+            stack = [NavigationRoute(screen: "root")]
+        }
+
+        switch action {
+        case .push(let screen, let params):
+            guard stack.count < 16 else {
+                throw SmushError(code: .INVALID_ARGUMENT, message: "Navigation stack depth cannot exceed 16")
+            }
+            let route = NavigationRoute(screen: screen, params: params)
+            stack.append(route)
+            navigationStacks[appId] = stack
+            if activeAppId == appId {
+                activeNavigationRoute = route
+            }
+            return .object([
+                "screen": .string(screen),
+                "depth": .number(Double(stack.count))
+            ])
+
+        case .replace(let screen, let params):
+            let route = NavigationRoute(screen: screen, params: params)
+            stack[stack.count - 1] = route
+            navigationStacks[appId] = stack
+            if activeAppId == appId {
+                activeNavigationRoute = route
+            }
+            return .object([
+                "screen": .string(screen),
+                "depth": .number(Double(stack.count))
+            ])
+
+        case .pop:
+            if stack.count > 1 {
+                stack.removeLast()
+                navigationStacks[appId] = stack
+                let top = stack[stack.count - 1]
+                if activeAppId == appId {
+                    activeNavigationRoute = top
+                }
+                return .object([
+                    "canPop": .bool(true),
+                    "screen": .string(top.screen)
+                ])
+            }
+            navigationStacks[appId] = stack
+            let top = stack[0]
+            if activeAppId == appId {
+                activeNavigationRoute = top
+            }
+            return .object([
+                "canPop": .bool(false),
+                "screen": .string(top.screen)
+            ])
+        }
+    }
+
+    public func openApp(appId: String, targetAppId: String) async throws {
+        _ = appId
+        guard !isSafeMode else {
+            throw SmushError(code: .UNAVAILABLE, message: "Cannot open apps in Safe Mode")
+        }
+        if !installedApps.contains(where: { $0.appId == targetAppId }) {
+            await refreshCachedApps()
+        }
+        guard installedApps.contains(where: { $0.appId == targetAppId }) else {
+            throw SmushError(code: .NOT_FOUND, message: "App not installed: \(targetAppId)")
+        }
+        await launchCachedApp(appId: targetAppId)
+        guard activeAppId == targetAppId else {
+            throw SmushError(code: .UNAVAILABLE, message: syncStatus)
+        }
+    }
+
+    public func listInstalledApps() -> [JSONValue] {
+        var result: [JSONValue] = []
+        result.reserveCapacity(min(installedApps.count, 256))
+        for summary in installedApps {
+            guard let generation = summary.currentGeneration, generation >= 1 else {
+                continue
+            }
+            let trimmedName = summary.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = String((trimmedName.isEmpty ? summary.appId : trimmedName).prefix(128))
+            result.append(.object([
+                "appId": .string(summary.appId),
+                "name": .string(name),
+                "generation": .number(Double(generation))
+            ]))
+            if result.count >= 256 {
+                break
+            }
+        }
+        return result
+    }
+
+    private func clearHostUIOverlays() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        activeToast = nil
+        resolvePendingAlert(index: nil)
+    }
 }
 
 @MainActor
@@ -1124,6 +1351,17 @@ public struct TrustedHostRootView: View {
         #endif
     }
 
+    private var alertIsPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { controller.pendingAlert != nil },
+            set: { isPresented in
+                if !isPresented {
+                    controller.resolvePendingAlert(index: nil)
+                }
+            }
+        )
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -1132,6 +1370,22 @@ public struct TrustedHostRootView: View {
                 }
                 mainContent
             }
+            .overlay(alignment: .bottom) {
+                if let toast = controller.activeToast {
+                    Text(toast.text)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.8), in: Capsule())
+                        .padding(.bottom, 12)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("smush-host-toast")
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: controller.activeToast)
             .toolbar {
                     ToolbarItem(placement: toolbarPlacement) {
                         Button {
@@ -1144,6 +1398,21 @@ public struct TrustedHostRootView: View {
                         .accessibilityIdentifier("smush-trusted-menu-button")
                     }
                 }
+        }
+        .alert(
+            controller.pendingAlert?.title ?? "",
+            isPresented: alertIsPresentedBinding,
+            presenting: controller.pendingAlert
+        ) { alertState in
+            ForEach(Array(alertState.buttons.enumerated()), id: \.offset) { index, label in
+                Button(label) {
+                    controller.resolvePendingAlert(index: index)
+                }
+            }
+        } message: { alertState in
+            if let message = alertState.message, !message.isEmpty {
+                Text(message)
+            }
         }
         .sheet(item: $controller.activeSheet) { sheet in
             NavigationStack {

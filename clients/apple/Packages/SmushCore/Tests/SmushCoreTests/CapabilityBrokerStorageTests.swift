@@ -266,6 +266,11 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "connections.request", "connections.list",
             "ai.chat", "backend.request"
         ]
+        let hostUIBackedOnApple: Set<String> = [
+            "ui.toast", "ui.alert",
+            "navigation.push", "navigation.replace", "navigation.pop", "navigation.openApp",
+            "apps.listInstalled"
+        ]
         let implementedOnApple: Set<String> = Set([
             "log.debug", "log.info", "log.warn", "log.error",
             "device.info", "device.capabilities",
@@ -276,7 +281,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
             "haptics.play", "notifications.permission", "permissions.status",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
-        ]).union(serverBackedOnApple)
+        ]).union(serverBackedOnApple).union(hostUIBackedOnApple)
         let allGrants = Set(catalog.compactMap(\.grant))
         let ungranted = CapabilityBroker.AppContext(appId: "dev.smush.parity")
         let fullyGranted = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: allGrants)
@@ -309,6 +314,14 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                 validArgs = ["messages": [.object(["role": "user", "content": "hi"])]]
             } else if entry.id == "backend.request" {
                 validArgs = ["method": "GET", "path": "/v1/ping"]
+            } else if entry.id == "ui.toast" {
+                validArgs = ["message": "parity"]
+            } else if entry.id == "ui.alert" {
+                validArgs = ["title": "Parity"]
+            } else if entry.id == "navigation.push" || entry.id == "navigation.replace" {
+                validArgs = ["screen": "detail"]
+            } else if entry.id == "navigation.openApp" {
+                validArgs = ["appId": "dev.smush.parity-target"]
             } else {
                 validArgs = [:]
             }
@@ -337,8 +350,8 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                         context: ownCtx
                     )
                     XCTAssertNotEqual(withGrant.error?.code, .DENIED, entry.id)
-                    if serverBackedOnApple.contains(entry.id) {
-                        // With no ServerCapabilityClient injected, server-backed methods fail with UNAVAILABLE.
+                    if serverBackedOnApple.contains(entry.id) || hostUIBackedOnApple.contains(entry.id) {
+                        // With no ServerCapabilityClient or CapabilityHostUI injected, these methods fail with UNAVAILABLE.
                         XCTAssertFalse(withGrant.ok, entry.id)
                         XCTAssertEqual(withGrant.error?.code, .UNAVAILABLE, entry.id)
                     } else if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status"
@@ -351,7 +364,13 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                         BridgeRequest(requestId: "f-\(entry.id)", method: entry.id, args: validArgs),
                         context: ungranted
                     )
-                    XCTAssertTrue(response.ok, entry.id)
+                    if hostUIBackedOnApple.contains(entry.id) {
+                        // With no CapabilityHostUI injected, host-UI methods fail with UNAVAILABLE.
+                        XCTAssertFalse(response.ok, entry.id)
+                        XCTAssertEqual(response.error?.code, .UNAVAILABLE, entry.id)
+                    } else {
+                        XCTAssertTrue(response.ok, entry.id)
+                    }
                 }
             } else {
                 if let grant = entry.grant {
