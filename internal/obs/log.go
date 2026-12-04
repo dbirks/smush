@@ -21,11 +21,63 @@ var secretKey = regexp.MustCompile(`(?i)(token|secret|password|authorization|coo
 var secretValue = regexp.MustCompile(`(?i)(smush_[a-z]+_[A-Za-z0-9_-]{16,}|Bearer\s+\S+|DPoP\s+\S+)`)
 
 func redact(s string) string { return secretValue.ReplaceAllString(s, "[redacted]") }
+
+// errorText renders an error as its message. Typed-nil errors (a non-nil interface holding a nil
+// pointer) can panic in Error(); they report not-an-error so the caller falls back to JSON.
+func errorText(v any) (text string, ok bool) {
+	err, isErr := v.(error)
+	if !isErr || err == nil {
+		return "", false
+	}
+	defer func() {
+		if recover() != nil {
+			text, ok = "", false
+		}
+	}()
+	return err.Error(), true
+}
+
+// normErrors replaces error values nested in maps/slices with their message before JSON marshalling,
+// which would otherwise emit "{}" for error types with only unexported fields. Containers are copied
+// rather than mutated so the caller's data (and any concurrent reader) is untouched.
+func normErrors(v any, depth int) any {
+	if text, ok := errorText(v); ok {
+		return text
+	}
+	if depth > 8 {
+		return v
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, ev := range x {
+			out[k] = normErrors(ev, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, ev := range x {
+			out[i] = normErrors(ev, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(x))
+		for i, ev := range x {
+			out[i] = normErrors(ev, depth+1)
+		}
+		return out
+	}
+	return v
+}
+
 func clean(a slog.Attr) slog.Attr {
 	if secretKey.MatchString(a.Key) {
 		return slog.String(a.Key, "[redacted]")
 	}
 	a.Value = a.Value.Resolve()
+	if text, ok := errorText(a.Value.Any()); ok {
+		return slog.String(a.Key, redact(text))
+	}
 	switch a.Value.Kind() {
 	case slog.KindString:
 		a.Value = slog.StringValue(redact(a.Value.String()))
@@ -36,7 +88,7 @@ func clean(a slog.Attr) slog.Attr {
 		}
 		a.Value = slog.GroupValue(g...)
 	case slog.KindAny:
-		b, e := json.Marshal(a.Value.Any())
+		b, e := json.Marshal(normErrors(a.Value.Any(), 0))
 		if e != nil {
 			a.Value = slog.StringValue("[redacted]")
 			break
