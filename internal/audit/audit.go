@@ -241,13 +241,30 @@ var secretKeyRe = regexp.MustCompile(`(?i)(secret|token|password|authorization|c
 var (
 	bearerRe = regexp.MustCompile(`(?i)^\s*bearer\s+\S`)
 	pemRe    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*-----`)
-	blobRe   = regexp.MustCompile(`^[A-Za-z0-9_\-]{32,}={0,3}$`)
-	hexRe    = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	// blobRe is the whole-string rule for an unbroken standard-or-url-safe base64
+	// run (32+ characters, optional "=" padding). '+' and '/' are in the class so a
+	// standard-base64 blob is caught as well as a base64url one.
+	blobRe = regexp.MustCompile(`^[A-Za-z0-9_\-+/]{32,}={0,3}$`)
+	hexRe  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+
+	// credentialShapeRe finds credential-shaped substrings anywhere inside a string,
+	// so a token embedded in prose or a bare JWT under an innocent key cannot slip
+	// through. The smush_/Bearer/DPoP alternatives mirror the platform token shapes of
+	// internal/obs secretValue; Bearer and DPoP stay case-sensitive (scheme spelling)
+	// so ordinary prose such as "retry-after bearer x" is not blanked, while the
+	// anchored bearerRe still blanks a lowercase scheme at the start of a value.
+	// Go's regexp is linear-time, so unanchored alternation carries no ReDoS risk.
+	credentialShapeRe = regexp.MustCompile(`(?i:smush_[a-z]+_[A-Za-z0-9_-]{16,})` +
+		`|Bearer\s+\S+` +
+		`|DPoP\s+\S+` +
+		// three base64url segments, header starting like a JSON object (eyJ)
+		`|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 )
 
 // Redact returns a deep copy of m with credential-looking values replaced by
-// RedactedValue: values under a secret-ish key, and bare strings that look like a
-// bearer token, a smush_adm_ token, a PEM block or a long base64url/hex blob.
+// RedactedValue: values under a secret-ish key, and strings that look like or
+// contain a bearer/DPoP token, a smush_* platform token, a bare JWT, a PEM block
+// or a long base64url/base64/hex blob.
 //
 // Best-effort by design (spec §O-01): callers must not put raw secrets in Context in
 // the first place, and values that are neither JSON containers nor strings are
@@ -341,15 +358,15 @@ func redactString(s string) string {
 	if s == "" {
 		return s
 	}
-	if strings.Contains(s, "smush_adm_") {
+	if strings.Contains(s, "smush_adm_") || credentialShapeRe.MatchString(s) {
 		return RedactedValue
 	}
 	if bearerRe.MatchString(s) || pemRe.MatchString(s) {
 		return RedactedValue
 	}
 	if len(s) >= 32 && blobRe.MatchString(s) {
-		// long unbroken run of base64url characters: keys, digests, JWEs
-		if hexRe.MatchString(s) || strings.ContainsAny(s, "-_=") || hasDigit(s) {
+		// long unbroken run of base64 characters: keys, digests, JWEs
+		if hexRe.MatchString(s) || strings.ContainsAny(s, "-_=+/") || hasDigit(s) {
 			return RedactedValue
 		}
 	}
