@@ -47,7 +47,9 @@ class OutboxDiskFullTest {
      */
     private fun setPageLimit(db: SQLiteDatabase, pageCount: Long) {
         db.beginTransaction()
-        db.execSQL("PRAGMA max_page_count=$pageCount")
+        // The pragma returns the new limit as a row, which execSQL refuses; run it as a query on the
+        // transaction's (writer) connection and step it.
+        db.rawQuery("PRAGMA max_page_count=$pageCount", null).use { it.moveToFirst() }
         assertEquals(pageCount.toString(), scalar(db, "PRAGMA max_page_count"))
         db.setTransactionSuccessful()
         db.endTransaction()
@@ -139,7 +141,7 @@ class OutboxDiskFullTest {
             try {
                 val db = store.writableDatabase
                 db.beginTransaction()
-                db.execSQL("PRAGMA max_page_count=$RESTORED_PAGE_COUNT")
+                db.rawQuery("PRAGMA max_page_count=$RESTORED_PAGE_COUNT", null).use { it.moveToFirst() }
                 db.setTransactionSuccessful()
                 db.endTransaction()
             } catch (_: Throwable) {
