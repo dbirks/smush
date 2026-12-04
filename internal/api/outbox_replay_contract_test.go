@@ -30,7 +30,7 @@ func uploadReplayGeneration(t *testing.T, client *http.Client, base, token, app,
 	t.Helper()
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	draft, _ := json.Marshal(map[string]any{"appId": appKey, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"watchos"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "connections.request", "ai.chat"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": kind, "safeToRetry": true}}}})
+	draft, _ := json.Marshal(map[string]any{"appId": appKey, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"watchos"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "connections.request", "ai.chat", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": kind, "safeToRetry": true}}}})
 	if err := w.WriteField("manifestDraft", string(draft)); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestOutboxReplayContract(t *testing.T) {
 	s.providers.HTTP = func(providers.Provider) *http.Client { return upstream.Client() }
 	call("POST", "/admin/providers", map[string]any{"alias": "fake-provider", "kind": "llm", "driver": "openai", "baseUrl": upstream.URL, "model": "test", "options": map[string]any{"allowPrivate": true}}, admin, 200)
 	call("POST", "/admin/connections", map[string]any{"alias": "echo-svc", "origin": upstream.URL, "pathPrefixes": []string{"/api"}, "methods": []string{"POST"}, "allowPrivate": true, "allowedCidrs": []string{"127.0.0.0/8"}, "maxBytes": 4096, "timeoutMs": 5000, "appIds": []string{app.ID}}, admin, 200)
-	for _, cap := range []string{"connections", "ai.chat"} {
+	for _, cap := range []string{"connections", "ai.chat", "jobs.submit"} {
 		call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": cap, "decision": "allow", "confirm": true}, admin, 201)
 	}
 	files, err := filepath.Glob("../../protocol/fixtures/outbox-replay/*.json")

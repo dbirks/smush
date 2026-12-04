@@ -153,7 +153,7 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker, connections.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "appconfig", routes: appconfig.Routes(s.appConfig, s.lookupAppSchema)},
-		{owner: "jobs", routes: jobs.Routes(s.jobsQueue, jobs.RouteDeps{Resolve: resolveJobs})},
+		{owner: "jobs", routes: jobs.Routes(s.jobsQueue, jobs.RouteDeps{Resolve: resolveJobs, Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
 		{owner: "snapshots", routes: s.snapshots.Routes()},
 		{owner: "pairing", routes: pairingSvc.Routes()},

@@ -571,7 +571,7 @@ func (q *Queue) safeToRetry(j *Job) bool {
 	if j.SafeToRetry {
 		return true
 	}
-	if p, ok := q.Policy(j.Type); ok {
+	if p, ok := q.Policy(j.Type); j.Generation == 0 && ok {
 		return p.SafeToRetry
 	}
 	return false

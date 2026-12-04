@@ -24,7 +24,7 @@ func uploadJobsGeneration(t *testing.T, client *http.Client, base, token, app, a
 	t.Helper()
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	draft, _ := json.Marshal(map[string]any{"appId": appKey, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"watchos"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": kind, "safeToRetry": true}}}})
+	draft, _ := json.Marshal(map[string]any{"appId": appKey, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"watchos"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": kind, "safeToRetry": true}}}})
 	if err := w.WriteField("manifestDraft", string(draft)); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +139,45 @@ func TestJobsRuntimeWiredDevice(t *testing.T) {
 		device("POST", "/device/ack", body, 200)
 	}
 	call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": "backend", "decision": "allow", "confirm": true}, admin, 201)
+	checkDenied := func() {
+		for _, c := range []struct {
+			method, path string
+			body         any
+		}{
+			{"POST", "/apps/" + app.ID + "/jobs", map[string]any{"type": "research", "idempotencyKey": "denied", "payload": map[string]any{}}},
+			{"GET", "/apps/" + app.ID + "/jobs", nil}, {"GET", "/jobs/fake?app=" + app.ID, nil}, {"POST", "/jobs/fake/cancel?app=" + app.ID, nil},
+		} {
+			raw := device(c.method, c.path, c.body, 403)
+			var envelope struct {
+				Error struct {
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					Retryable bool   `json:"retryable"`
+				} `json:"error"`
+				RequestID string `json:"requestId"`
+			}
+			if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Error.Code != "DENIED" || envelope.Error.Message == "" || envelope.Error.Retryable || envelope.RequestID == "" {
+				t.Fatalf("denial: %s (%v)", raw, err)
+			}
+		}
+	}
+	grant := func(decision string) string {
+		var g struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": "jobs.submit", "decision": decision, "confirm": true}, admin, 201), &g); err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+	checkDenied() // missing
+	denied := grant("deny")
+	checkDenied()
+	call("POST", "/admin/grants/"+denied+"/revoke", nil, admin, 200)
+	allowed := grant("allow")
+	call("POST", "/admin/grants/"+allowed+"/revoke", nil, admin, 200)
+	checkDenied()
+	grant("allow")
 	bad := device("POST", "/apps/"+app.ID+"/jobs", map[string]any{"type": "nope", "idempotencyKey": "bad", "payload": map[string]any{}}, 400)
 	if !strings.Contains(string(bad), "INVALID_ARGUMENT") {
 		t.Fatalf("bad kind: %s", bad)
@@ -161,7 +200,7 @@ func TestJobsRuntimeWiredDevice(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(60 * time.Second) // wazero compiles QuickJS slowly under -race
 	for {
 		if err := json.Unmarshal(device("GET", "/jobs/"+job.ID+"?app="+app.ID, nil, 200), &job); err != nil {
 			t.Fatal(err)

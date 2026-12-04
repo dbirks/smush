@@ -104,7 +104,7 @@ func safeTypeGuard(safe []string) (string, []any) {
 	for i, t := range safe {
 		args[i] = t
 	}
-	return "(safe_to_retry = 1 OR type IN (" + ph + "))", args
+	return "(safe_to_retry = 1 OR ((generation IS NULL OR generation = 0) AND type IN (" + ph + ")))", args
 }
 
 // expiredWhere matches attempts whose lease ran out.

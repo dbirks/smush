@@ -10,12 +10,24 @@ import (
 	"testing"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/permissions"
 )
+
+type allowJobs struct{}
+
+func (allowJobs) Authorize(context.Context, string, string, string, []string, string, int) (permissions.Decision, error) {
+	return permissions.Decision{Allowed: true}, nil
+}
+func testRouteDeps() RouteDeps {
+	return RouteDeps{Authorizer: allowJobs{}, Requested: func(context.Context, string) ([]string, string, error) {
+		return []string{"jobs.submit"}, "watchos", nil
+	}, Deployments: func(context.Context, string, string) (bool, error) { return true, nil }}
+}
 
 // newHandler mounts Routes exactly like the api mux does (minus auth middleware).
 func newHandler(q *Queue) http.Handler {
 	mux := http.NewServeMux()
-	for _, rt := range Routes(q, RouteDeps{}) {
+	for _, rt := range Routes(q, testRouteDeps()) {
 		handler := rt.Handler
 		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
 			if rt.MaxBody > 0 && r.Body != nil {
@@ -198,7 +210,7 @@ func TestRoutesAuthAndValidation(t *testing.T) {
 		t.Fatalf("unknown app cancel status=%d", code)
 	}
 	// Routes carry the expected auth and scope metadata.
-	for _, rt := range Routes(q, RouteDeps{}) {
+	for _, rt := range Routes(q, testRouteDeps()) {
 		if rt.Auth != httpx.AuthAny || rt.Scope != "dev" {
 			t.Errorf("route %s %s: auth=%v scope=%q", rt.Method, rt.Pattern, rt.Auth, rt.Scope)
 		}

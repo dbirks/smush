@@ -200,9 +200,11 @@ func freeSlot(slots chan struct{}) {
 func (r *Runner) execute(runCtx context.Context, job *Job, lease time.Duration) {
 	log := r.logger().With("job", job.ID, "type", job.Type, "app", job.AppID, "attempt", job.Attempt)
 
-	h, ok := r.lookup(job.Type)
-	if !ok {
-		h = r.Fallback
+	h := r.Fallback
+	if job.Generation == 0 {
+		if registered, ok := r.lookup(job.Type); ok {
+			h = registered
+		}
 	}
 	if h == nil {
 		p := &httpx.Problem{

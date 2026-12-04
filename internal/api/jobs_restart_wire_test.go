@@ -80,12 +80,12 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 	started := make(chan struct{})
 	var startOnce sync.Once
 	var s1Attempts atomic.Int32
-	s1.jobRunner.Register("restart.safe", func(jobCtx context.Context, _ *jobs.Job) (json.RawMessage, error) {
+	s1.jobRunner.Fallback = func(jobCtx context.Context, _ *jobs.Job) (json.RawMessage, error) {
 		s1Attempts.Add(1)
 		startOnce.Do(func() { close(started) })
 		<-jobCtx.Done()
 		return nil, jobCtx.Err()
-	})
+	}
 
 	errCh1 := make(chan error, 1)
 	go func() { errCh1 <- s1.Run(ctx1) }()
@@ -196,7 +196,7 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 
 	var upload bytes.Buffer
 	mw := multipart.NewWriter(&upload)
-	if err := mw.WriteField("manifestDraft", `{"appId":"com.example.jobsrestart","runtimeRange":">=1.0.0","sdkVersion":"1.0.0","targets":["watchos"],"entryKind":"script","storageSchemaVersion":1,"backend":{"kind":"wasm-js","jobs":[{"type":"restart.safe","safeToRetry":true}]}}`); err != nil {
+	if err := mw.WriteField("manifestDraft", `{"appId":"com.example.jobsrestart","runtimeRange":">=1.0.0","sdkVersion":"1.0.0","targets":["watchos"],"entryKind":"script","storageSchemaVersion":1,"requestedCapabilities":["jobs.submit"],"backend":{"kind":"wasm-js","jobs":[{"type":"restart.safe","safeToRetry":true}]}}`); err != nil {
 		t.Fatal(err)
 	}
 	part, err := mw.CreateFormFile("bundle", "entry.js")
@@ -314,6 +314,8 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 		deviceCall(adminURL1, http.MethodPost, "/device/ack", body, http.StatusOK)
 	}
 
+	adminCall(adminURL1, http.MethodPost, "/admin/grants", map[string]any{"appId": app.ID, "capability": "jobs.submit", "decision": "allow", "confirm": true}, http.StatusCreated)
+
 	// Device submits a job with a stable idempotencyKey.
 	const idemKey = "ac11-outbox-key-1"
 	submitPayload := map[string]any{
@@ -372,13 +374,13 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 	s2.jobRunner.Poll = 15 * time.Millisecond
 
 	var completions atomic.Int32
-	s2.jobRunner.Register("restart.safe", func(_ context.Context, j *jobs.Job) (json.RawMessage, error) {
+	s2.jobRunner.Fallback = func(_ context.Context, j *jobs.Job) (json.RawMessage, error) {
 		completions.Add(1)
 		if j.ID != submitted.ID || j.Attempt != 2 {
 			t.Errorf("reclaimed job = %+v, want id=%s attempt=2", j, submitted.ID)
 		}
 		return json.RawMessage(`{"ok":true,"worker":"s2"}`), nil
-	})
+	}
 
 	errCh2 := make(chan error, 1)
 	go func() { errCh2 <- s2.Run(ctx2) }()

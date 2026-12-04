@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -15,9 +16,11 @@ func TestDeclaredJobSubmitAndReplay(t *testing.T) {
 	kinds := map[string]bool{"research": true}
 	generation := int64(9)
 	mux := http.NewServeMux()
-	for _, rt := range Routes(q, RouteDeps{Resolve: func(context.Context, string, *httpx.Actor) (int64, map[string]bool, error) {
+	deps := testRouteDeps()
+	deps.Resolve = func(context.Context, string, *httpx.Actor) (int64, map[string]bool, error) {
 		return generation, kinds, nil
-	}}) {
+	}
+	for _, rt := range Routes(q, deps) {
 		handler := rt.Handler
 		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
 			if err := handler(w, r); err != nil {
@@ -88,5 +91,45 @@ func TestRowRetryPolicy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAppKindIgnoresRegisteredHandlerAndPolicy(t *testing.T) {
+	ctx := context.Background()
+	q, clock := newQueue(t)
+	insertApp(t, q.db, "app-a")
+	q.RegisterKind("research", KindPolicy{SafeToRetry: true})
+	r := newRunner(q, "worker", time.Second)
+	registered := false
+	fallback := false
+	r.Register("research", func(context.Context, *Job) (json.RawMessage, error) {
+		registered = true
+		return nil, nil
+	})
+	r.Fallback = func(context.Context, *Job) (json.RawMessage, error) {
+		fallback = true
+		return nil, &httpx.Problem{Code: httpx.CodeInternal, Retryable: true}
+	}
+	makeJob := func(key string) *Job {
+		return mustSubmit(t, q, "app-a", "dev-1", "research", key, `{}`, func(req *SubmitRequest) { req.Generation = 1 })
+	}
+	failed := makeJob("failed")
+	claimed, err := q.Claim(ctx, "worker", 1, time.Second)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	r.execute(ctx, &claimed[0], time.Second)
+	if registered || !fallback || get(t, q, "app-a", failed.ID).State != StateUnknownOutcome {
+		t.Fatal("app dispatch or failure policy used registered kind")
+	}
+	expired := makeJob("expired")
+	claimed, err = q.Claim(ctx, "worker", 1, time.Second)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	clock.Advance(2 * time.Second)
+	claimed, err = q.Claim(ctx, "other", 1, time.Second)
+	if err != nil || len(claimed) != 0 || get(t, q, "app-a", expired.ID).State != StateUnknownOutcome {
+		t.Fatalf("expired claim: %v %v", claimed, err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/permissions"
 )
 
 // submitBody is the POST /apps/{id}/jobs request envelope.
@@ -64,15 +65,22 @@ func viewJobs(js []Job) []jobView {
 }
 
 // RouteDeps resolves the deployed generation and its declared job policies.
+type Authorizer interface {
+	Authorize(context.Context, string, string, string, []string, string, int) (permissions.Decision, error)
+}
+
 type RouteDeps struct {
-	Resolve func(context.Context, string, *httpx.Actor) (int64, map[string]bool, error)
+	Authorizer  Authorizer
+	Requested   func(context.Context, string) ([]string, string, error)
+	Deployments func(context.Context, string, string) (bool, error)
+	Resolve     func(context.Context, string, *httpx.Actor) (int64, map[string]bool, error)
 }
 
 // Routes returns the job endpoints, mounted under /api/v1.
 func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 	submit := func(w http.ResponseWriter, r *http.Request) error {
 		appID := r.PathValue("id")
-		actor, err := authorize(r, appID)
+		actor, err := deps.authorize(r, appID, "jobs.submit")
 		if err != nil {
 			return err
 		}
@@ -149,7 +157,7 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 		if err != nil {
 			return err
 		}
-		if _, err := authorize(r, appID); err != nil {
+		if _, err := deps.authorize(r, appID, "jobs.get"); err != nil {
 			return err
 		}
 		job, err := q.Get(r.Context(), appID, r.PathValue("id"))
@@ -164,7 +172,7 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 		if err != nil {
 			return err
 		}
-		if _, err := authorize(r, appID); err != nil {
+		if _, err := deps.authorize(r, appID, "jobs.cancel"); err != nil {
 			return err
 		}
 		job, err := q.Cancel(r.Context(), appID, r.PathValue("id"))
@@ -176,7 +184,7 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 
 	list := func(w http.ResponseWriter, r *http.Request) error {
 		appID := r.PathValue("id")
-		if _, err := authorize(r, appID); err != nil {
+		if _, err := deps.authorize(r, appID, "jobs.list"); err != nil {
 			return err
 		}
 		state := State(strings.TrimSpace(r.URL.Query().Get("state")))
@@ -200,7 +208,7 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 }
 
 // authorize checks the actor kind and its app restriction.
-func authorize(r *http.Request, appID string) (*httpx.Actor, error) {
+func (d RouteDeps) authorize(r *http.Request, appID, method string) (*httpx.Actor, error) {
 	actor := httpx.ActorFrom(r.Context())
 	if appID == "" {
 		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "appId is required")
@@ -210,6 +218,32 @@ func authorize(r *http.Request, appID string) (*httpx.Actor, error) {
 	}
 	if !actor.AllowsApp(appID) {
 		return nil, httpx.Errorf(httpx.CodeForbidden, "not allowed for app %q", appID)
+	}
+	if actor.Kind == httpx.ActorDevice {
+		if d.Deployments == nil || d.Authorizer == nil || d.Requested == nil {
+			return nil, httpx.Errorf(httpx.CodeDenied, "capability authorization unavailable")
+		}
+		ok, err := d.Deployments(r.Context(), actor.ID, appID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, httpx.Errorf(httpx.CodeDenied, "device deployment unavailable")
+		}
+		requested, platform, err := d.Requested(r.Context(), appID)
+		if err != nil {
+			return nil, err
+		}
+		if platform == "" {
+			return nil, httpx.Errorf(httpx.CodeDenied, "device platform unavailable")
+		}
+		decision, err := d.Authorizer.Authorize(r.Context(), appID, actor.ID, platform, requested, method, 1)
+		if err != nil {
+			return nil, err
+		}
+		if !decision.Allowed {
+			return nil, httpx.Errorf(httpx.CodeDenied, "job capability denied")
+		}
 	}
 	return actor, nil
 }
