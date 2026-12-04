@@ -1422,30 +1422,38 @@ public final class APIClient: @unchecked Sendable {
             state.setNonce(challengeNonce, for: url)
         }
 
-        if http.statusCode == 401 {
-            let isNonceChallenge = isDPoPNonceChallenge(http: http, data: data)
-                && challengeNonce != nil
-                && !(challengeNonce?.isEmpty ?? true)
-            if isNonceChallenge || clockAdjusted {
-                let retryCtx = state.dpopContext(for: url)
-                let retryProof = try DPoP.makeProof(
-                    key: key,
-                    method: method,
-                    url: url,
-                    accessToken: accessToken,
-                    nonce: challengeNonce ?? retryCtx.nonce,
-                    issuedAt: nowProvider().addingTimeInterval(retryCtx.clockOffset)
-                )
-                let retryReq = try buildRequest(retryProof)
-                let (retryData, retryHttp) = try await performRequest(retryReq)
-                _ = try updateClockOffset(from: retryHttp)
-                if let nextNonce = retryHttp.value(forHTTPHeaderField: "DPoP-Nonce")?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   !nextNonce.isEmpty {
-                    state.setNonce(nextNonce, for: url)
-                }
-                return (retryData, retryHttp)
+        // internal/devices/dpop.go returns 401 use_dpop_nonce (with DPoP-Nonce + WWW-Authenticate)
+        // for missing/stale nonces, and either 401 "invalid DPoP proof" (AuthenticateRequest) or
+        // 400 INVALID_ARGUMENT "DPoP proof iat outside allowed skew" (VerifyRequest / verifyProofCore)
+        // for iat skew. Retry once (without looping) when a nonce challenge or bounded Date skew
+        // adjustment applies.
+        let isNonceChallenge = http.statusCode == 401
+            && isDPoPNonceChallenge(http: http, data: data)
+            && challengeNonce != nil
+            && !(challengeNonce?.isEmpty ?? true)
+        let isClockSkewChallenge = clockAdjusted && (
+            http.statusCode == 401
+                || (http.statusCode == 400 && isDPoPIatSkewError(data: data))
+        )
+        if isNonceChallenge || isClockSkewChallenge {
+            let retryCtx = state.dpopContext(for: url)
+            let retryProof = try DPoP.makeProof(
+                key: key,
+                method: method,
+                url: url,
+                accessToken: accessToken,
+                nonce: challengeNonce ?? retryCtx.nonce,
+                issuedAt: nowProvider().addingTimeInterval(retryCtx.clockOffset)
+            )
+            let retryReq = try buildRequest(retryProof)
+            let (retryData, retryHttp) = try await performRequest(retryReq)
+            _ = try updateClockOffset(from: retryHttp)
+            if let nextNonce = retryHttp.value(forHTTPHeaderField: "DPoP-Nonce")?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !nextNonce.isEmpty {
+                state.setNonce(nextNonce, for: url)
             }
+            return (retryData, retryHttp)
         }
 
         return (data, http)
@@ -1538,13 +1546,26 @@ public final class APIClient: @unchecked Sendable {
                code.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
                 return true
             }
-            if let details = err["details"] as? [String: Any],
-               let reason = details["reason"] as? String,
-               reason.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
-                return true
+            if let details = err["details"] as? [String: Any] {
+                if let subError = details["error"] as? String,
+                   subError.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
+                    return true
+                }
+                if let reason = details["reason"] as? String,
+                   reason.caseInsensitiveCompare("use_dpop_nonce") == .orderedSame {
+                    return true
+                }
             }
         }
         return false
+    }
+
+    private func isDPoPIatSkewError(data: Data) -> Bool {
+        guard let problem = decodeProblem(from: data) else {
+            return false
+        }
+        return problem.code == .INVALID_ARGUMENT
+            && problem.message.localizedCaseInsensitiveContains("iat outside allowed skew")
     }
 
     private func decodeProblem(from data: Data) -> SmushError? {
