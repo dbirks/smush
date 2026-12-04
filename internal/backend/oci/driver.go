@@ -38,11 +38,17 @@ type Driver struct {
 
 var _ backend.Driver = (*Driver)(nil)
 
+// New creates an OCI driver. Zero-valued Limits fields get the BE-02 defaults
+// and values exceeding BE-02 hard maxima are clamped field by field, so a
+// caller that sets only some fields keeps the rest of its configuration.
 func New(cfg Config) *Driver {
-	if cfg.Limits.MemoryBytes <= 0 {
-		cfg.Limits = backend.DefaultLimits()
-	}
 	defaults := backend.DefaultLimits()
+	if cfg.Limits.MemoryBytes <= 0 || cfg.Limits.MemoryBytes > defaults.MemoryBytes {
+		cfg.Limits.MemoryBytes = defaults.MemoryBytes
+	}
+	if cfg.Limits.CPUTime <= 0 || cfg.Limits.CPUTime > defaults.CPUTime {
+		cfg.Limits.CPUTime = defaults.CPUTime
+	}
 	if cfg.Limits.WallTime <= 0 || cfg.Limits.WallTime > defaults.WallTime {
 		cfg.Limits.WallTime = defaults.WallTime
 	}
