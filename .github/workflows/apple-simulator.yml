@@ -268,6 +268,43 @@ jobs:
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO  # package tests have no host app; SwiftPM resource bundles cannot be ad-hoc signed (CI 47269650407)
 
+      # The real-server phases avoid URLProtocol mocks. The regular watch suite
+      # skips RealServerReplayTests and does not supply its server descriptor;
+      # OutboxLostResponseTests uses mocks that watchOS does not route.
+      - name: Verify outbox recovery after process kill on Phone and Watch
+        working-directory: clients/apple
+        env:
+          TEST_RUNNER_SMUSH_TESTSERVER_DESCRIPTOR: ${{ env.SMUSH_TESTSERVER_DESCRIPTOR }}
+        run: |
+          set -euo pipefail
+          for target in phone watch; do
+            kill_dir="$(mktemp -d /tmp/smush-kill-${target}.XXXXXX)"
+            trap 'rm -rf "$kill_dir"' EXIT
+            export TEST_RUNNER_SMUSH_PROCESS_KILL_DIR="$kill_dir"
+            if [ "$target" = phone ]; then
+              args=(-project Smush.xcodeproj -scheme SmushPhone
+                -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}"
+                CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+            else
+              args=(-scheme SmushCore -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}"
+                CODE_SIGNING_ALLOWED=NO)
+              cd Packages/SmushCore
+            fi
+            if TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
+              -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase1EnqueueSendThenDie \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600; then
+              echo "Phase 1 unexpectedly succeeded" >&2
+              exit 1
+            fi
+            test -s "$kill_dir/killed.marker" || { echo "Phase 1 did not reach SIGKILL" >&2; exit 1; }
+            TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=2 xcodebuild test "${args[@]}" \
+              -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase2RecoverAfterKill \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600
+            if [ "$target" = watch ]; then cd "$GITHUB_WORKSPACE/clients/apple"; fi
+            rm -rf "$kill_dir"
+            trap - EXIT
+          done
+
       - name: Stop real replay test server
         if: always()
         run: |
