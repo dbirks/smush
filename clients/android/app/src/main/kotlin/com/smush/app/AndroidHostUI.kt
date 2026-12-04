@@ -3,9 +3,10 @@ package com.smush.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -20,7 +21,6 @@ import android.speech.SpeechRecognizer
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.smush.core.CapabilityBroker
@@ -35,10 +35,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
@@ -130,7 +130,6 @@ internal class AndroidHostUI(
     private val voiceMutex = Mutex()
     private val navLock = Any()
     private val navigationStacks = mutableMapOf<String, MutableList<NavigationRoute>>()
-    private val nextNotificationId = AtomicInteger(1000)
     private val nextToastId = AtomicLong(0)
     private val nextAlertId = AtomicLong(0)
     private val nextRecordingId = AtomicLong(0)
@@ -313,38 +312,73 @@ internal class AndroidHostUI(
         "granted"
     }
 
+    /**
+     * Post an immediate notification or schedule a future one via [AlarmManager] and
+     * [ScheduledNotificationReceiver] so it survives process death (RR12-003).
+     *
+     * Limitation: [AlarmManager] alarms do not survive device reboot; re-arming on `BOOT_COMPLETED`
+     * is intentionally not implemented.
+     */
     override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) {
         val status = permissionStatus("notifications")
         if (status == "denied") throw CapabilityException("DENIED", "Notification permission denied")
         if (status != "granted") throw CapabilityException("UNAVAILABLE", "Notifications are unavailable")
 
         val displayName = appDisplayName(appId).takeIf { it.isNotBlank() } ?: appId.ifBlank { "Smush" }
-        val channelId = "smush.app.${appId.ifBlank { "default" }}"
         val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: throw CapabilityException("UNAVAILABLE", "Notification service unavailable")
-        manager.createNotificationChannel(
-            NotificationChannel(channelId, displayName, NotificationManager.IMPORTANCE_DEFAULT),
+        val store = ScheduledNotificationStore(appContext)
+        val notificationId = try {
+            store.allocateId()
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to allocate notification id")
+        }
+
+        if (atMillis == null || atMillis <= System.currentTimeMillis()) {
+            val notification = buildAppNotification(appContext, manager, appId, displayName, title, body)
+            notifyNow(notificationId, notification)
+            return
+        }
+
+        val record = ScheduledNotificationRecord(
+            requestId = notificationId,
+            appId = appId,
+            displayName = displayName,
+            title = title,
+            body = body,
+            atMillis = atMillis,
         )
+        try {
+            store.save(record)
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to persist scheduled notification")
+        }
 
-        val notification = NotificationCompat.Builder(appContext, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("$displayName: $title")
-            .setContentText(body ?: "")
-            .setGroup(channelId)
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .build()
-
-        val notificationId = nextNotificationId.incrementAndGet()
-        val delayMs = if (atMillis == null) 0L else (atMillis - System.currentTimeMillis()).coerceAtLeast(0L)
-        if (delayMs == 0L) {
-            notifySafely(notificationId, notification)
-        } else {
-            scheduler.schedule(
-                { runCatching { notifySafely(notificationId, notification) } },
-                delayMs,
-                TimeUnit.MILLISECONDS,
+        val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        if (alarmManager == null) {
+            runCatching { store.remove(notificationId) }
+            throw CapabilityException("UNAVAILABLE", "Alarm service unavailable")
+        }
+        val intent = Intent(appContext, ScheduledNotificationReceiver::class.java).apply {
+            putExtra(ScheduledNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val pendingIntent = try {
+            PendingIntent.getBroadcast(
+                appContext,
+                notificationId,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        } catch (_: Exception) {
+            runCatching { store.remove(notificationId) }
+            throw CapabilityException("INTERNAL", "Unable to schedule notification")
+        }
+        try {
+            alarmManager.set(AlarmManager.RTC_WAKEUP, atMillis, pendingIntent)
+        } catch (_: Exception) {
+            runCatching { pendingIntent.cancel() }
+            runCatching { store.remove(notificationId) }
+            throw CapabilityException("INTERNAL", "Unable to schedule notification")
         }
     }
 
@@ -476,10 +510,10 @@ internal class AndroidHostUI(
                 try {
                     dictateWithSpeechRecognizer(prompt, boundedSeconds)
                 } catch (_: FallbackToIntentException) {
-                    dictateWithRecognizerIntent(prompt)
+                    dictateWithRecognizerIntent(prompt, boundedSeconds)
                 }
             } else {
-                dictateWithRecognizerIntent(prompt)
+                dictateWithRecognizerIntent(prompt, boundedSeconds)
             }
         }
     }
@@ -690,7 +724,7 @@ internal class AndroidHostUI(
         }
     }
 
-    private suspend fun dictateWithRecognizerIntent(prompt: String?): String? {
+    private suspend fun dictateWithRecognizerIntent(prompt: String?, maxSeconds: Int): String? {
         val activity = activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
         val launcher = speechLauncherRef.get()?.get()
             ?: throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
@@ -699,18 +733,19 @@ internal class AndroidHostUI(
             throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
         }
         val deferred = CompletableDeferred<String?>()
-        pendingSpeechActivity.getAndSet(deferred)?.cancel(CancellationException("Superseded by another dictation"))
-        activity.runOnUiThread {
-            runCatching { launcher.launch(intent) }
-                .onFailure {
-                    pendingSpeechActivity.getAndSet(null)
-                        ?.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
-                }
-        }
-        return try {
-            deferred.await()
-        } finally {
-            pendingSpeechActivity.compareAndSet(deferred, null)
+        return awaitSpeechActivityResult(
+            pending = pendingSpeechActivity,
+            deferred = deferred,
+            scheduler = scheduler,
+            timeoutMs = maxSeconds * 1000L,
+        ) {
+            activity.runOnUiThread {
+                runCatching { launcher.launch(intent) }
+                    .onFailure {
+                        pendingSpeechActivity.getAndSet(null)
+                            ?.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
+                    }
+            }
         }
     }
 
@@ -719,13 +754,19 @@ internal class AndroidHostUI(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(appContext) else MediaRecorder()
 
     @SuppressLint("MissingPermission")
-    private fun notifySafely(notificationId: Int, notification: Notification) {
+    private fun notifyNow(notificationId: Int, notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            throw CapabilityException("DENIED", "Notification permission denied")
         }
-        NotificationManagerCompat.from(appContext).notify(notificationId, notification)
+        try {
+            NotificationManagerCompat.from(appContext).notify(notificationId, notification)
+        } catch (_: SecurityException) {
+            throw CapabilityException("DENIED", "Notification permission denied")
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to post notification")
+        }
     }
 
     private fun checkPromptOrDenied(permission: String): String {
@@ -745,6 +786,36 @@ internal class AndroidHostUI(
         private const val RECORD_SAMPLE_RATE_HZ = 22_050
         private const val RECORD_BIT_RATE = 64_000
         private fun askedKey(permission: String): String = "asked:$permission"
+
+        /**
+         * Await a launched `RecognizerIntent` result bounded by [timeoutMs]; expiry completes the
+         * pending slot with `null` so [CapabilityBroker] returns the registry cancel result.
+         */
+        internal suspend fun awaitSpeechActivityResult(
+            pending: AtomicReference<CompletableDeferred<String?>?>,
+            deferred: CompletableDeferred<String?>,
+            scheduler: ScheduledExecutorService,
+            timeoutMs: Long,
+            launch: () -> Unit,
+        ): String? {
+            pending.getAndSet(deferred)?.cancel(CancellationException("Superseded by another dictation"))
+            val timeoutFuture = scheduler.schedule(
+                {
+                    if (pending.compareAndSet(deferred, null)) {
+                        deferred.complete(null)
+                    }
+                },
+                timeoutMs.coerceAtLeast(1L),
+                TimeUnit.MILLISECONDS,
+            )
+            launch()
+            return try {
+                deferred.await()
+            } finally {
+                timeoutFuture.cancel(false)
+                pending.compareAndSet(deferred, null)
+            }
+        }
 
         private fun defaultDisplayName(context: Context, appId: String): String {
             if (appId.isBlank()) return "Smush"

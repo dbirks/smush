@@ -20,16 +20,22 @@ class CredentialStore(context: Context) {
             init(KeyGenParameterSpec.Builder("smush.credentials", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()); generateKey()
         }
     }
-    fun write(value: String) {
+    fun write(value: String) = synchronized(storeLock) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val data = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
         check(prefs.edit().putString("data", Base64.encodeToString(data, Base64.NO_WRAP)).commit())
     }
-    fun read(): String? = prefs.getString("data", null)?.let {
-        val bytes = Base64.decode(it, Base64.NO_WRAP)
-        require(bytes.size > 12)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12))) }
-        cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+    fun read(): String? = synchronized(storeLock) {
+        prefs.getString("data", null)?.let {
+            val bytes = Base64.decode(it, Base64.NO_WRAP)
+            require(bytes.size > 12)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12))) }
+            cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+        }
     }
-    fun wipe() { prefs.edit().clear().commit() }
+    fun wipe() = synchronized(storeLock) { prefs.edit().clear().commit() }
+
+    companion object {
+        private val storeLock = Any()
+    }
 }

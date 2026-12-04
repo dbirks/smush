@@ -424,15 +424,21 @@ class DebugSessionClient(
         activeCall: AtomicReference<Call?>,
         block: (String) -> T,
     ): T {
+        val usedToken = session.accessToken
         return try {
-            block(session.accessToken)
+            block(usedToken)
         } catch (e: ApiException) {
             if (e.status != 401) throw e
-            val rotated = api.refresh(session.refreshToken, activeCall)
-            val newAccess = rotated["accessToken"]?.jsonPrimitive?.contentOrNull ?: throw e
-            val newRefresh = rotated["refreshToken"]?.jsonPrimitive?.contentOrNull
-            sessionStore.updateTokens(newAccess, newRefresh)
-            block(newAccess)
+            val freshToken = RefreshCoordinator.refresh(
+                sessionStore = sessionStore,
+                failedAccessToken = usedToken,
+                fallbackServerUrl = session.serverUrl,
+                fallbackDeviceId = session.deviceId,
+                fallbackRefreshToken = session.refreshToken,
+            ) { refreshToken ->
+                api.refresh(refreshToken, activeCall)
+            } ?: throw e
+            block(freshToken)
         }
     }
 

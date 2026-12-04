@@ -4,7 +4,9 @@ import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.file.StandardOpenOption.*
 import java.nio.file.attribute.BasicFileAttributes
+import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -152,6 +154,120 @@ interface AppFileStorage {
 }
 
 /**
+ * Shared accounting and retention tracker for retained and in-progress voice recordings under
+ * `apps/<hash>/voice` (RR12-002).
+ *
+ * Links are never followed and count as zero bytes, matching [JvmFileStorage.usedBytes]. Active
+ * recording reservations are tracked per normalized voice directory so concurrent KV, DB, file,
+ * and voice writes observe the reserved budget without holding a storage lock across user input.
+ */
+internal object VoiceStorageTracker {
+    private val locks = ConcurrentHashMap<Path, Any>()
+    private val reservationsLock = Any()
+    private val reservations = HashMap<Path, MutableMap<Path, Long>>()
+
+    fun lockFor(voiceDir: Path): Any =
+        locks.computeIfAbsent(voiceDir.toAbsolutePath().normalize()) { Any() }
+
+    fun reserve(voiceDir: Path, destination: Path, maxBytes: Long) {
+        val dirKey = voiceDir.toAbsolutePath().normalize()
+        val destKey = destination.toAbsolutePath().normalize()
+        synchronized(reservationsLock) {
+            reservations.getOrPut(dirKey) { HashMap() }[destKey] = maxBytes.coerceAtLeast(0L)
+        }
+    }
+
+    fun release(voiceDir: Path, destination: Path) {
+        val dirKey = voiceDir.toAbsolutePath().normalize()
+        val destKey = destination.toAbsolutePath().normalize()
+        synchronized(reservationsLock) {
+            val map = reservations[dirKey] ?: return
+            map.remove(destKey)
+            if (map.isEmpty()) reservations.remove(dirKey)
+        }
+    }
+
+    /** Total bytes used by retained regular files and active reservations in [voiceDir]. */
+    fun usedBytes(voiceDir: Path): Long {
+        val dirKey = voiceDir.toAbsolutePath().normalize()
+        val reservedMap = synchronized(reservationsLock) {
+            reservations[dirKey]?.toMap().orEmpty()
+        }
+        var total = 0L
+        val seen = HashSet<Path>()
+        if (Files.isDirectory(dirKey, NOFOLLOW_LINKS)) {
+            Files.walk(dirKey).use { paths ->
+                paths.forEach { path ->
+                    if (Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+                        val size = runCatching { Files.size(path) }.getOrDefault(0L)
+                        val norm = path.toAbsolutePath().normalize()
+                        seen.add(norm)
+                        val reserved = reservedMap[norm] ?: 0L
+                        total += maxOf(size, reserved)
+                    }
+                }
+            }
+        }
+        for ((path, reserved) in reservedMap) {
+            if (path !in seen) {
+                total += reserved
+            }
+        }
+        return total
+    }
+
+    private data class RetainedRecording(
+        val path: Path,
+        val modifiedAt: Instant,
+        val name: String,
+    )
+
+    /**
+     * Prune completed `.m4a` recordings in [voiceDir]: delete any older than [maxAgeMs] relative
+     * to [nowMs], and keep at most [maxKeep] newest among the remainder. Active recordings and
+     * non-regular entries (including symbolic links) are untouched.
+     */
+    fun pruneRetention(voiceDir: Path, nowMs: Long, maxKeep: Int, maxAgeMs: Long) {
+        val dirKey = voiceDir.toAbsolutePath().normalize()
+        if (!Files.isDirectory(dirKey, NOFOLLOW_LINKS)) return
+        val activePaths = synchronized(reservationsLock) {
+            reservations[dirKey]?.keys?.toSet().orEmpty()
+        }
+        val survivors = ArrayList<RetainedRecording>()
+        Files.list(dirKey).use { stream ->
+            val iterator = stream.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val norm = entry.toAbsolutePath().normalize()
+                if (norm in activePaths) continue
+                val attrs = runCatching {
+                    Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                }.getOrNull() ?: continue
+                if (!attrs.isRegularFile) continue
+                val fileName = entry.fileName?.toString() ?: continue
+                if (!fileName.endsWith(".m4a")) continue
+                val mtime = attrs.lastModifiedTime().toInstant()
+                if (nowMs - mtime.toEpochMilli() >= maxAgeMs) {
+                    runCatching { Files.deleteIfExists(entry) }
+                } else {
+                    survivors.add(RetainedRecording(entry, mtime, fileName))
+                }
+            }
+        }
+        val limit = maxKeep.coerceAtLeast(0)
+        if (survivors.size > limit) {
+            survivors.sortWith(
+                compareByDescending<RetainedRecording> { it.modifiedAt }
+                    .thenByDescending { it.name },
+            )
+            for (index in limit until survivors.size) {
+                runCatching { Files.deleteIfExists(survivors[index].path) }
+            }
+        }
+    }
+}
+
+/**
  * File storage rooted in a hashed install directory. All operations refuse symbolic links.
  *
  * Symlink-swap TOCTOU hardening (RR9-003). Every path is first walked component-by-component from the
@@ -180,9 +296,16 @@ class JvmFileStorage(
     /** Trusted anchor: the host-owned directory (e.g. noBackupFilesDir). Its ancestors may be system symlinks
      *  (Android's /data/user/0 -> /data/data), so only components below it are checked for links. */
     private val anchor = root.toAbsolutePath().normalize()
-    private val base = anchor.resolve("apps").resolve(
+    private val appDir = anchor.resolve("apps").resolve(
         MessageDigest.getInstance("SHA-256").digest(appId.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) },
-    ).resolve("files")
+    )
+    private val base = appDir.resolve("files")
+    internal val voiceDir: Path = appDir.resolve("voice")
+    internal val quotaLock: Any get() = lock
+    internal val quotaMaxBytes: Long get() = maxAppBytes
+
+    internal fun matchesVoiceDir(dir: Path): Boolean =
+        dir.toAbsolutePath().normalize() == voiceDir
 
     private fun validate(value: String, empty: Boolean = false): String {
         if (empty && value.isEmpty()) return value
@@ -252,6 +375,16 @@ class JvmFileStorage(
         }
     }
 
+    /** Bytes occupied by retained and in-progress recordings in this app's voice directory; links count zero. */
+    fun voiceBytes(): Long = synchronized(lock) {
+        VoiceStorageTracker.usedBytes(voiceDir)
+    }
+
+    /** Total bytes counted against this app's shared 100 MiB budget (files + voice + DB/KV). */
+    fun appUsedBytes(): Long = synchronized(lock) {
+        usedBytes() + voiceBytes() + otherBytes()
+    }
+
     override fun call(method: String, args: JsonObject): JsonElement = synchronized(lock) {
         try { execute(method, args) } catch (e: CapabilityException) { throw e }
         catch (_: Exception) { throw CapabilityException("INTERNAL", "file operation failed") }
@@ -311,7 +444,7 @@ class JvmFileStorage(
                 val exists = Files.exists(path, NOFOLLOW_LINKS)
                 if (exists && !Files.isRegularFile(path, NOFOLLOW_LINKS)) throw CapabilityException("CONFLICT")
                 val old = if (exists) Files.size(path) else 0L
-                if (usedBytes() - old + bytes.size + otherBytes() > maxAppBytes) throw CapabilityException("QUOTA")
+                if (appUsedBytes() - old + bytes.size > maxAppBytes) throw CapabilityException("QUOTA")
                 io.directories(path.parent)
                 checked(path.parent)
                 val tempName = ".smush-${UUID.randomUUID()}.tmp"

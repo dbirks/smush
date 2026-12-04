@@ -7,6 +7,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
@@ -94,8 +95,8 @@ class CapabilityBroker(
     private val notificationTimes: MutableList<Long> = mutableListOf(),
     private val toastTimes: MutableList<Long> = mutableListOf(),
     private val voiceRoot: Path? = null,
+    private val notificationLimiter: NotificationRateLimiter = InMemoryNotificationRateLimiter(notificationTimes),
 ) {
-    @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
         // AC-27 refusal order: (a) no registry record -> UNAVAILABLE, (b) registered but the grant is
         // not held -> DENIED, (c) registered and permitted but not implemented on this host ->
@@ -459,21 +460,20 @@ class CapabilityBroker(
         }
 
         val currentMs = nowProvider()
-        synchronized(notificationTimes) {
-            notificationTimes.removeAll { currentMs - it >= NOTIFICATION_RATE_WINDOW_MS }
-            if (notificationTimes.size >= MAX_NOTIFICATIONS_PER_HOUR) {
-                throw CapabilityException("QUOTA", "Notification rate limit exceeded")
-            }
-        }
+        val rateToken = notificationLimiter.tryAcquire(
+            appId = appId,
+            nowMs = currentMs,
+            windowMs = NOTIFICATION_RATE_WINDOW_MS,
+            maxCount = MAX_NOTIFICATIONS_PER_HOUR,
+        ) ?: throw CapabilityException("QUOTA", "Notification rate limit exceeded")
         try {
             runSuspend { ui.postNotification(appId, title, body, scheduledAtArg) }
         } catch (e: CapabilityException) {
+            notificationLimiter.release(appId, rateToken)
             throw e
         } catch (_: Exception) {
+            notificationLimiter.release(appId, rateToken)
             throw CapabilityException("INTERNAL", "Unable to schedule notification")
-        }
-        synchronized(notificationTimes) {
-            notificationTimes.add(currentMs)
         }
         val id = UUID.randomUUID().toString().lowercase()
         val scheduledAt = Instant.ofEpochMilli(scheduledMs).toString()
@@ -679,35 +679,81 @@ class CapabilityBroker(
         } catch (_: Exception) {
             throw CapabilityException("INTERNAL", "Unable to prepare voice storage")
         }
-        val handle = generateVoiceHandle()
-        val destination = dir.resolve("$handle.m4a")
-        rejectSymbolicComponents(anchor, destination)
-        val result = try {
-            runHostUiCall("Unable to record audio") { ui.record(appId, destination, maxSeconds, MAX_VOICE_BYTES) }
-        } catch (t: Throwable) {
-            runCatching { Files.deleteIfExists(destination) }
-            throw t
+
+        val jvmFiles = (files as? JvmFileStorage)?.takeIf { it.matchesVoiceDir(dir) }
+        val budgetLock = jvmFiles?.quotaLock ?: VoiceStorageTracker.lockFor(dir)
+        val appQuotaBytes = jvmFiles?.quotaMaxBytes ?: DEFAULT_APP_QUOTA_BYTES
+        val appUsedBytes: () -> Long = if (jvmFiles != null) {
+            { jvmFiles.appUsedBytes() }
+        } else {
+            { VoiceStorageTracker.usedBytes(dir) }
         }
-        if (result.cancelled) {
-            runCatching { Files.deleteIfExists(destination) }
-            return buildJsonObject { put("cancelled", true) }
+
+        val handle: String
+        val destination: Path
+        val allowedMaxBytes: Long
+        synchronized(budgetLock) {
+            rejectSymbolicComponents(anchor, dir)
+            VoiceStorageTracker.pruneRetention(
+                voiceDir = dir,
+                nowMs = nowProvider(),
+                maxKeep = MAX_VOICE_RECORDINGS_PER_APP - 1,
+                maxAgeMs = MAX_VOICE_AGE_MS,
+            )
+            val remaining = appQuotaBytes - appUsedBytes()
+            if (remaining < MIN_VOICE_RECORDING_BYTES) {
+                throw CapabilityException("QUOTA", "App storage quota exceeded")
+            }
+            allowedMaxBytes = minOf(MAX_VOICE_BYTES, remaining)
+            handle = generateVoiceHandle()
+            destination = dir.resolve("$handle.m4a")
+            rejectSymbolicComponents(anchor, destination)
+            VoiceStorageTracker.reserve(dir, destination, allowedMaxBytes)
         }
-        rejectSymbolicComponents(anchor, destination)
-        if (!Files.isRegularFile(destination, LinkOption.NOFOLLOW_LINKS)) {
-            runCatching { Files.deleteIfExists(destination) }
-            throw CapabilityException("INTERNAL", "Recording file was not created")
-        }
-        val bytes = Files.size(destination)
-        if (bytes > MAX_VOICE_BYTES) {
-            runCatching { Files.deleteIfExists(destination) }
-            throw CapabilityException("QUOTA", "Recording exceeds size limit")
-        }
-        val durationMs = result.durationMs.coerceIn(0, MAX_VOICE_DURATION_MS)
-        return buildJsonObject {
-            put("cancelled", false)
-            put("handle", handle)
-            put("durationMs", durationMs)
-            put("bytes", bytes)
+
+        var committed = false
+        try {
+            val result = runHostUiCall("Unable to record audio") {
+                ui.record(appId, destination, maxSeconds, allowedMaxBytes)
+            }
+            if (result.cancelled) {
+                return buildJsonObject { put("cancelled", true) }
+            }
+            rejectSymbolicComponents(anchor, destination)
+            if (!Files.isRegularFile(destination, LinkOption.NOFOLLOW_LINKS)) {
+                throw CapabilityException("INTERNAL", "Recording file was not created")
+            }
+            val bytes = Files.size(destination)
+            if (bytes > allowedMaxBytes || bytes > MAX_VOICE_BYTES) {
+                throw CapabilityException("QUOTA", "Recording exceeds size limit")
+            }
+            val recordedAtMs = nowProvider()
+            val osMtimeMs = Files.getLastModifiedTime(destination, LinkOption.NOFOLLOW_LINKS).toMillis()
+            if (kotlin.math.abs(osMtimeMs - recordedAtMs) > 1000L) {
+                Files.setLastModifiedTime(destination, FileTime.fromMillis(recordedAtMs))
+            }
+            synchronized(budgetLock) {
+                VoiceStorageTracker.release(dir, destination)
+                if (appUsedBytes() > appQuotaBytes) {
+                    runCatching { Files.deleteIfExists(destination) }
+                    throw CapabilityException("QUOTA", "App storage quota exceeded")
+                }
+            }
+            committed = true
+            val durationMs = result.durationMs.coerceIn(0, MAX_VOICE_DURATION_MS)
+            return buildJsonObject {
+                put("cancelled", false)
+                put("handle", handle)
+                put("durationMs", durationMs)
+                put("bytes", bytes)
+            }
+        } finally {
+            if (!committed) {
+                synchronized(budgetLock) {
+                    VoiceStorageTracker.release(dir, destination)
+                    runCatching { Files.deleteIfExists(destination) }
+                }
+            }
         }
     }
 
@@ -1069,6 +1115,10 @@ class CapabilityBroker(
         const val MAX_VOICE_SECONDS = 120
         const val MAX_VOICE_DURATION_MS = 120_000
         const val MAX_VOICE_BYTES = 10_485_760L
+        const val MIN_VOICE_RECORDING_BYTES = 4096L
+        const val MAX_VOICE_RECORDINGS_PER_APP = 20
+        const val MAX_VOICE_AGE_MS = 7L * 24 * 60 * 60 * 1000
+        const val DEFAULT_APP_QUOTA_BYTES = 100L * 1024 * 1024
         const val MAX_DICTATE_PROMPT_CHARS = 256
         const val MAX_DICTATE_TEXT_CHARS = 32_768
         private const val VOICE_HANDLE_LENGTH = 16

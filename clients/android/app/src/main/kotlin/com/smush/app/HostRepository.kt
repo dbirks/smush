@@ -488,21 +488,82 @@ class HostRepository internal constructor(
     }.getOrNull()?.takeIf { it.isNotEmpty() }
     fun wipe(id: String) { deps.storageFactory(id).use { it.wipe() } }
 
+    private fun sessionStoreAdapter(): DebugSessionStore = object : DebugSessionStore {
+        override fun load(): DebugServerSession? {
+            val raw = credentials.read() ?: return null
+            val saved = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+            val server = (saved["server"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            val spkiPin = pinOf(saved)
+            val creds = saved["credentials"] as? JsonObject ?: return null
+            val accessToken = (creds["accessToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            val refreshToken = (creds["refreshToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            val deviceId = (creds["deviceId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val serverId = ((creds["serverId"] ?: creds["pairingServerId"] ?: saved["serverId"]) as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content
+            return DebugServerSession(
+                serverUrl = server,
+                serverId = serverId,
+                deviceId = deviceId,
+                spkiPin = spkiPin,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+            )
+        }
+
+        override fun updateTokens(accessToken: String, refreshToken: String?) {
+            val raw = credentials.read() ?: return
+            val saved = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+            val creds = saved["credentials"] as? JsonObject ?: return
+            val updatedCreds = buildMap {
+                putAll(creds)
+                put("accessToken", JsonPrimitive(accessToken))
+                if (refreshToken != null) {
+                    put("refreshToken", JsonPrimitive(refreshToken))
+                }
+            }
+            val updatedSaved = JsonObject(saved + ("credentials" to JsonObject(updatedCreds)))
+            credentials.write(updatedSaved.toString())
+        }
+    }
+
     @Synchronized fun sync() {
         requireNotNull(renderCandidate) { "Sync requires a candidate renderer" }
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read()) { "Pair a server first" }).jsonObject
         val initial = saved.getValue("credentials").jsonObject
-        var tokens = initial
+        val serverUrl = saved.getValue("server").jsonPrimitive.content
+        val deviceId = (initial["deviceId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val refreshKey = RefreshCoordinator.keyFor(serverUrl, deviceId)
+        val sessionStore = sessionStoreAdapter()
         // The pin the device was paired with, read from the same record as the server URL, so every
         // client this repository builds is bound to the paired certificate (NATIVE-002).
-        val api = deps.apiFactory(saved.getValue("server").jsonPrimitive.content, pinOf(saved))
-        fun access() = tokens.getValue("accessToken").jsonPrimitive.content
-        fun <T> authorized(call: (String) -> T): T = try { call(access()) } catch (e: ApiException) {
-            if (e.status != 401) throw e
-            val rotated = api.refresh(tokens.getValue("refreshToken").jsonPrimitive.content)
-            tokens = JsonObject(tokens + rotated)
-            credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
-            call(access())
+        val api = deps.apiFactory(serverUrl, pinOf(saved))
+        fun currentTokens(): JsonObject =
+            runCatching { Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject.getValue("credentials").jsonObject }
+                .getOrDefault(initial)
+        fun access() = currentTokens().getValue("accessToken").jsonPrimitive.content
+        fun <T> authorized(call: (String) -> T): T {
+            val usedToken = access()
+            return try {
+                call(usedToken)
+            } catch (e: ApiException) {
+                if (e.status != 401) throw e
+                val freshToken = RefreshCoordinator.refresh(
+                    sessionStore = sessionStore,
+                    failedAccessToken = usedToken,
+                    fallbackServerUrl = serverUrl,
+                    fallbackDeviceId = deviceId,
+                    fallbackRefreshToken = currentTokens().getValue("refreshToken").jsonPrimitive.content,
+                ) { rt -> api.refresh(rt) } ?: throw e
+                call(freshToken)
+            }
+        }
+        fun mergeCredentials(updates: Map<String, JsonElement>) {
+            synchronized(RefreshCoordinator.lockFor(refreshKey)) {
+                val latestSaved = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
+                val latestCreds = latestSaved.getValue("credentials").jsonObject
+                val merged = JsonObject(latestCreds + updates)
+                credentials.write(JsonObject(latestSaved + ("credentials" to merged)).toString())
+            }
         }
         val keys = initial.getValue("trustRoot").jsonArray.associate { item ->
             val key = item.jsonObject
@@ -515,8 +576,7 @@ class HostRepository internal constructor(
         val storedServerId = initial["serverId"] ?: saved["serverId"]
         require(storedServerId == null || serverId == storedServerId) { "Server identity changed" }
         val pairingServerId = initial["pairingServerId"] ?: initial["serverId"] ?: saved["serverId"] ?: saved.getValue("server")
-        tokens = JsonObject(tokens + mapOf("serverId" to serverId, "pairingServerId" to pairingServerId))
-        credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
+        mergeCredentials(mapOf("serverId" to serverId, "pairingServerId" to pairingServerId))
         val rotatedKeys = TrustRotations.verify(keys, response["trustRotations"]?.jsonArray ?: JsonArray(emptyList()))
         val retired = response["trustRotations"]?.jsonArray.orEmpty().map {
                 Json.parseToJsonElement(it.jsonObject.getValue("statement").jsonPrimitive.content).jsonObject.getValue("previousKeyId").jsonPrimitive.content
@@ -532,8 +592,7 @@ class HostRepository internal constructor(
             val roots = JsonArray(rotatedKeys.map { (id, key) -> buildJsonObject {
                 put("keyId", id); put("publicKey", Base64.getEncoder().encodeToString(key)); put("status", if (id in retired) "retired" else "active")
             } })
-            tokens = JsonObject(tokens + ("trustRoot" to roots))
-            credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
+            mergeCredentials(mapOf("trustRoot" to roots))
         }
         val verifier = ReleaseVerifier(rotatedKeys)
         val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()), deviceId(), deps.clock())

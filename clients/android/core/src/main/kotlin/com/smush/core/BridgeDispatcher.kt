@@ -5,9 +5,17 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.*
 
-/** One dispatcher belongs to one trusted host instance and its app-scoped broker. */
+/**
+ * One dispatcher belongs to one trusted host instance and its app-scoped broker.
+ *
+ * Interactive methods that await user input (`ui.alert`, `voice.dictate`, `voice.record`,
+ * `permissions.request`, `notifications.permission`) run on a separate bounded executor so an
+ * unanswered prompt never blocks unrelated requests; all other methods preserve strict FIFO
+ * ordering on the primary single-thread executor (RR12-004).
+ */
 class BridgeDispatcher(private val broker: () -> CapabilityBroker, private val deliver: (String) -> Unit) : AutoCloseable {
     private val executor = Executors.newSingleThreadExecutor()
+    private val interactiveExecutor = Executors.newFixedThreadPool(INTERACTIVE_THREADS)
     private val slots = Semaphore(256)
     private val closed = AtomicBoolean(false)
     private fun response(id: String, result: JsonElement?, error: String?, message: String = error ?: "") {
@@ -31,8 +39,9 @@ class BridgeDispatcher(private val broker: () -> CapabilityBroker, private val d
             Json.decodeFromJsonElement<BridgeRequest>(obj.getValue("request"))
         }.getOrNull() ?: return
         if (!slots.tryAcquire()) { response(request.requestId, null, "QUOTA"); return }
+        val targetExecutor = if (request.method in INTERACTIVE_METHODS) interactiveExecutor else executor
         try {
-            executor.execute {
+            targetExecutor.execute {
                 try {
                     if (closed.get()) return@execute
                     require(request.v == 1 && request.methodVersion == 1 && request.requestId.isNotEmpty())
@@ -44,5 +53,20 @@ class BridgeDispatcher(private val broker: () -> CapabilityBroker, private val d
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) { slots.release() }
     }
-    override fun close() { closed.set(true); executor.shutdownNow() }
+    override fun close() {
+        closed.set(true)
+        executor.shutdownNow()
+        interactiveExecutor.shutdownNow()
+    }
+
+    companion object {
+        private const val INTERACTIVE_THREADS = 2
+        internal val INTERACTIVE_METHODS = setOf(
+            "ui.alert",
+            "voice.dictate",
+            "voice.record",
+            "permissions.request",
+            "notifications.permission",
+        )
+    }
 }

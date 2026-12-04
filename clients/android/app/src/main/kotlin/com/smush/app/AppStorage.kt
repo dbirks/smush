@@ -44,7 +44,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override fun set(key: String, value: String) = synchronized(quotaLock) {
         val db = helper.writableDatabase
         db.inTransactionKeepingCause {
-            if (projectedBytes(db, mapOf(key to value)) + collections.collectionsBytes(db) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA")
+            if (projectedBytes(db, mapOf(key to value)) + collections.collectionsBytes(db) + files.usedBytes() + files.voiceBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA")
             db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
         }
     }
@@ -79,7 +79,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
                 "delete" -> staged[op.key] = null
                 else -> throw CapabilityException("INVALID_ARGUMENT", "unsupported storage op '${op.op}'")
             }
-            if (projectedBytes(db, staged) + collections.collectionsBytes(db) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
+            if (projectedBytes(db, staged) + collections.collectionsBytes(db) + files.usedBytes() + files.voiceBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
             for ((key, value) in staged) {
                 if (value == null) db.delete("kv", "key = ?", arrayOf(key))
                 else db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
@@ -103,10 +103,12 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     /**
-     * The install's shared byte budget (K-03): KV rows + collection rows and definitions + files,
-     * enforced by every write surface; a genuinely full disk surfaces as QUOTA, not INTERNAL (AC-09).
+     * The install's shared byte budget (K-03): KV rows + collection rows and definitions + files +
+     * retained/in-progress voice recordings, enforced by every write surface; a genuinely full disk
+     * surfaces as QUOTA, not INTERNAL (AC-09).
      */
-    internal fun storedBytes(db: SQLiteDatabase): Long = kvBytes(db) + collections.collectionsBytes(db) + files.usedBytes()
+    internal fun storedBytes(db: SQLiteDatabase): Long =
+        kvBytes(db) + collections.collectionsBytes(db) + files.usedBytes() + files.voiceBytes()
 
     private fun rowBytes(key: String, value: String?): Long =
         if (value == null) 0L

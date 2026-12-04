@@ -2,6 +2,7 @@ package com.smush.core
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.spec.ECGenParameterSpec
@@ -360,6 +361,196 @@ class CapabilityBrokerVoiceTest {
                 assertEquals("DENIED", codeOf { subject.call("voice.record", args("""{}""")) })
             } finally {
                 outside.toFile().deleteRecursively()
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun voiceRecordCountsAgainstSharedBudgetCapsMaxBytesAndCleansFailures() {
+        val root = createTempDirectory("smush-voice-budget")
+        try {
+            val appId = "dev.smush.budget"
+            var kvDbBytes = 0L
+            val maxAppBytes = 100L * 1024 * 1024
+            val files = JvmFileStorage(
+                root = root,
+                appId = appId,
+                maxFileBytes = maxAppBytes,
+                maxAppBytes = maxAppBytes,
+                otherBytes = { kvDbBytes },
+            )
+            val ui = FakeVoiceHostUI()
+            val subject = CapabilityBroker(
+                storage = MemoryStorage(),
+                grants = setOf("voice", "storage.files"),
+                deviceInfo = { androidInfo() },
+                files = files,
+                appId = appId,
+                hostUI = ui,
+                voiceRoot = root,
+            )
+
+            // Reserve 95 MiB in KV/DB + files (90 MiB KV/DB + 5 MiB file).
+            kvDbBytes = 90L * 1024 * 1024
+            val fiveMiBFile = "a".repeat(5 * 1024 * 1024)
+            subject.call("files.write", args("""{"path":"big.txt","data":"$fiveMiBFile"}"""))
+            assertEquals(5L * 1024 * 1024, files.usedBytes())
+
+            // Remaining budget is 5 MiB -> maxBytes passed to ui.record must be capped to 5 MiB.
+            ui.recordHandler = { call ->
+                assertEquals(5L * 1024 * 1024, call.maxBytes)
+                Files.write(call.destination, ByteArray(3 * 1024 * 1024))
+                RecordResult(cancelled = false, durationMs = 1000, bytes = 3L * 1024 * 1024)
+            }
+            subject.call("voice.record", args("""{}"""))
+            assertEquals(3L * 1024 * 1024, files.voiceBytes())
+            assertEquals(98L * 1024 * 1024, files.appUsedBytes())
+
+            // Retained voice bytes prevent files.write from exceeding the shared 100 MiB budget.
+            val threeMiBFile = "b".repeat(3 * 1024 * 1024)
+            assertEquals("QUOTA", codeOf {
+                subject.call("files.write", args("""{"path":"overflow.txt","data":"$threeMiBFile"}"""))
+            })
+
+            // Partial file written before failure is deleted and reservation is released.
+            ui.recordHandler = { call ->
+                Files.write(call.destination, ByteArray(1024 * 1024))
+                throw RuntimeException("recorder crashed")
+            }
+            assertEquals("INTERNAL", codeOf { subject.call("voice.record", args("""{}""")) })
+            assertFalse(Files.exists(ui.recordCalls.last().destination))
+            assertEquals(3L * 1024 * 1024, files.voiceBytes())
+
+            // Drop remaining budget below MIN_VOICE_RECORDING_BYTES -> QUOTA before calling ui.record.
+            val almostFull = "c".repeat(2 * 1024 * 1024 - 1024)
+            subject.call("files.write", args("""{"path":"fill.txt","data":"$almostFull"}"""))
+            val callsBeforeQuota = ui.recordCalls.size
+            assertEquals("QUOTA", codeOf { subject.call("voice.record", args("""{}""")) })
+            assertEquals(callsBeforeQuota, ui.recordCalls.size)
+
+            // Symlinks inside voice directory count as 0 and are never followed during budget accounting.
+            val outside = Files.createTempFile("smush-voice-outside", ".m4a")
+            try {
+                Files.write(outside, ByteArray(4 * 1024 * 1024))
+                val voiceDir = root.resolve("apps").resolve(sha256Hex(appId)).resolve("voice")
+                val link = voiceDir.resolve("planted.m4a")
+                val linked = runCatching { Files.createSymbolicLink(link, outside) }.isSuccess
+                assumeTrue("symbolic links are not permitted in this test environment", linked)
+                assertEquals(3L * 1024 * 1024, files.voiceBytes())
+            } finally {
+                Files.deleteIfExists(outside)
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun inProgressRecordingReservesBudgetAgainstConcurrentWrites() {
+        val root = createTempDirectory("smush-voice-reserve")
+        try {
+            val appId = "dev.smush.reserve"
+            val kvDbBytes = 92L * 1024 * 1024
+            val maxAppBytes = 100L * 1024 * 1024
+            val files = JvmFileStorage(
+                root = root,
+                appId = appId,
+                maxFileBytes = maxAppBytes,
+                maxAppBytes = maxAppBytes,
+                otherBytes = { kvDbBytes },
+            )
+            val started = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val ui = FakeVoiceHostUI(
+                recordHandler = { call ->
+                    started.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    Files.write(call.destination, ByteArray(1024 * 1024))
+                    RecordResult(cancelled = false, durationMs = 500, bytes = 1024L * 1024)
+                },
+            )
+            val subject = CapabilityBroker(
+                storage = MemoryStorage(),
+                grants = setOf("voice", "storage.files"),
+                deviceInfo = { androidInfo() },
+                files = files,
+                appId = appId,
+                hostUI = ui,
+                voiceRoot = root,
+            )
+            val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+            try {
+                val future = pool.submit<JsonObject> { subject.call("voice.record", args("""{}""")).jsonObject }
+                assertTrue(started.await(2, TimeUnit.SECONDS))
+
+                // 8 MiB remaining was reserved for the in-progress recording, so a 1 MiB file write fails with QUOTA.
+                val oneMiB = "d".repeat(1024 * 1024)
+                assertEquals("QUOTA", codeOf {
+                    subject.call("files.write", args("""{"path":"concurrent.txt","data":"$oneMiB"}"""))
+                })
+
+                release.countDown()
+                val recorded = future.get(5, TimeUnit.SECONDS)
+                assertEquals(false, recorded["cancelled"]?.jsonPrimitive?.boolean)
+                assertEquals(1024L * 1024, files.voiceBytes())
+
+                // Once finished (only 1 MiB actually used), 7 MiB remain and the 1 MiB file write succeeds.
+                subject.call("files.write", args("""{"path":"concurrent.txt","data":"$oneMiB"}"""))
+            } finally {
+                release.countDown()
+                pool.shutdownNow()
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun voiceRetentionPrunesMax20AndOlderThan7DaysBeforeNewRecording() {
+        val root = createTempDirectory("smush-voice-retention")
+        try {
+            var clockMs = 1_770_000_000_000L
+            val ui = FakeVoiceHostUI()
+            val subject = CapabilityBroker(
+                storage = MemoryStorage(),
+                grants = setOf("voice"),
+                deviceInfo = { androidInfo() },
+                appId = "dev.smush.retention",
+                hostUI = ui,
+                nowProvider = { clockMs },
+                voiceRoot = root,
+            )
+            val voiceDir = root.resolve("apps").resolve(sha256Hex("dev.smush.retention")).resolve("voice")
+            val handles = mutableListOf<String>()
+            repeat(22) { idx ->
+                clockMs += 1_000L
+                val res = subject.call("voice.record", args("""{}""")).jsonObject
+                handles += res.getValue("handle").jsonPrimitive.content
+                // Verify count never exceeds 20 after each recording.
+                val count = Files.list(voiceDir).use { it.count() }.toInt()
+                assertEquals((idx + 1).coerceAtMost(20), count)
+            }
+            // Oldest 2 were pruned, newest 20 remain.
+            assertFalse(Files.exists(voiceDir.resolve("${handles[0]}.m4a")))
+            assertFalse(Files.exists(voiceDir.resolve("${handles[1]}.m4a")))
+            for (i in 2 until 22) {
+                assertTrue("expected ${handles[i]} to remain", Files.exists(voiceDir.resolve("${handles[i]}.m4a")))
+            }
+
+            // Advance 6 days: still kept; mark first 5 survivors > 7 days old and record 1 more.
+            val sevenDaysMs = 7L * 24 * 60 * 60 * 1000
+            clockMs += sevenDaysMs + 1_000L
+            // Touch only the last 5 handles so they are recent (1 hour old); the earlier 15 are > 7 days old.
+            for (i in 17 until 22) {
+                Files.setLastModifiedTime(voiceDir.resolve("${handles[i]}.m4a"), FileTime.fromMillis(clockMs - 3_600_000L))
+            }
+            subject.call("voice.record", args("""{}"""))
+            // 5 recent + 1 new = 6 files remain; all 15 aged > 7 days were pruned.
+            assertEquals(6L, Files.list(voiceDir).use { it.count() })
+            for (i in 2 until 17) {
+                assertFalse("expected aged ${handles[i]} to be pruned", Files.exists(voiceDir.resolve("${handles[i]}.m4a")))
+            }
+            for (i in 17 until 22) {
+                assertTrue("expected recent ${handles[i]} to remain", Files.exists(voiceDir.resolve("${handles[i]}.m4a")))
             }
         } finally {
             root.toFile().deleteRecursively()

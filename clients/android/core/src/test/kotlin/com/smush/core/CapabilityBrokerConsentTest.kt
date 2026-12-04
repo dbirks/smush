@@ -302,4 +302,58 @@ class CapabilityBrokerConsentTest {
         assertEquals("OK", codeOf { subject.call("notifications.request", args("""{"title":"After","body":"Body"}""")) })
         assertEquals(11, ui.posted.size)
     }
+
+    @Test fun persistentNotificationRateLimitSurvivesBrokerRestartsAndScopesPerApp() {
+        val prefsData = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val prefs = object : NotificationRateLimitPrefs {
+            override fun getString(key: String): String? = prefsData[key]
+            override fun putString(key: String, value: String): Boolean {
+                prefsData[key] = value
+                return true
+            }
+            override fun remove(key: String): Boolean {
+                prefsData.remove(key)
+                return true
+            }
+        }
+        fun newBroker(appId: String, ui: FakeHostUI) = CapabilityBroker(
+            storage = MemoryStorage(),
+            grants = setOf("notifications"),
+            deviceInfo = { androidInfo() },
+            appId = appId,
+            hostUI = ui,
+            nowProvider = { clockMs },
+            notificationLimiter = PersistentNotificationRateLimiter(prefs),
+        )
+
+        val ui = FakeHostUI(notificationStatus = "granted")
+        val broker1 = newBroker("dev.smush.alpha", ui)
+        repeat(6) { idx ->
+            assertEquals("OK", codeOf { broker1.call("notifications.request", args("""{"title":"A$idx","body":"B"}""")) })
+        }
+
+        // Simulate bridge / process restart with a brand-new broker and limiter over the same prefs.
+        clockMs += 60_000L
+        val broker2 = newBroker("dev.smush.alpha", ui)
+        repeat(4) { idx ->
+            assertEquals("OK", codeOf { broker2.call("notifications.request", args("""{"title":"B$idx","body":"B"}""")) })
+        }
+        assertEquals("QUOTA", codeOf { broker2.call("notifications.request", args("""{"title":"Over","body":"B"}""")) })
+        assertEquals(10, ui.posted.size)
+
+        // Different app has an independent rolling quota.
+        val otherApp = newBroker("dev.smush.beta", ui)
+        assertEquals("OK", codeOf { otherApp.call("notifications.request", args("""{"title":"Other","body":"B"}""")) })
+        assertEquals(11, ui.posted.size)
+
+        // Failed postNotification does not consume a slot.
+        clockMs += 3_600_000L
+        ui.postError = CapabilityException("INTERNAL", "alarm failure")
+        assertEquals("INTERNAL", codeOf { broker2.call("notifications.request", args("""{"title":"Fail","body":"B"}""")) })
+        ui.postError = null
+        repeat(10) { idx ->
+            assertEquals("OK", codeOf { broker2.call("notifications.request", args("""{"title":"C$idx","body":"B"}""")) })
+        }
+        assertEquals("QUOTA", codeOf { broker2.call("notifications.request", args("""{"title":"C11","body":"B"}""")) })
+    }
 }

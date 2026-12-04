@@ -83,7 +83,6 @@ class ApiServerCapabilityClient private constructor(
     )
 
     private val clientLock = Any()
-    private val refreshLock = Any()
     private var cachedKey: Triple<String, String?, KeyPair>? = null
     private var cachedApiClient: ApiClient? = null
 
@@ -173,32 +172,21 @@ class ApiServerCapabilityClient private constructor(
             block(api, session.accessToken)
         } catch (e: ApiException) {
             if (e.status != 401) throw e
-            val freshToken = refreshAccessToken(store, api, session.accessToken, session.refreshToken) ?: throw e
+            val freshToken = RefreshCoordinator.refresh(
+                sessionStore = store,
+                failedAccessToken = session.accessToken,
+                fallbackServerUrl = session.serverUrl,
+                fallbackDeviceId = session.deviceId,
+                fallbackRefreshToken = session.refreshToken,
+            ) { refreshToken ->
+                api.refresh(refreshToken)
+            } ?: throw e
             block(api, freshToken)
         }
     }
 
     companion object {
         const val MAX_TRANSCRIBE_AUDIO_BYTES = 10_485_760
-    }
-
-    private fun refreshAccessToken(
-        store: DebugSessionStore,
-        api: ApiClient,
-        failedToken: String,
-        fallbackRefreshToken: String,
-    ): String? = synchronized(refreshLock) {
-        val latest = store.load()
-        if (latest != null && latest.isPaired && latest.accessToken != failedToken) {
-            return latest.accessToken
-        }
-        val refreshToken = latest?.refreshToken?.takeIf { it.isNotBlank() } ?: fallbackRefreshToken
-        if (refreshToken.isBlank()) return null
-        val rotated = api.refresh(refreshToken)
-        val newAccess = (rotated["accessToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
-        val newRefresh = (rotated["refreshToken"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        store.updateTokens(newAccess, newRefresh)
-        return newAccess
     }
 
     private fun clientFor(session: DebugServerSession, key: KeyPair): ApiClient = synchronized(clientLock) {

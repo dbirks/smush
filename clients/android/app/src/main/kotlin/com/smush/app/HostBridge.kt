@@ -14,8 +14,12 @@ import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
 import com.smush.core.CapabilityHostUI
 import com.smush.core.DeviceConfig
+import com.smush.core.InMemoryNotificationRateLimiter
 import com.smush.core.KeyValueStorage
+import com.smush.core.NotificationRateLimitPrefs
+import com.smush.core.NotificationRateLimiter
 import com.smush.core.OutboxBridge
+import com.smush.core.PersistentNotificationRateLimiter
 import com.smush.core.ServerCapabilityClient
 import java.nio.file.Path
 import java.util.Locale
@@ -68,9 +72,10 @@ internal class HostBridge(
     serverClient: ServerCapabilityClient? = sinks.context?.let(::pairedServerCapabilityClient),
     hostUI: CapabilityHostUI? = sinks.hostUI,
     voiceRoot: Path? = (sinks.context ?: (storage as? HostContextSource)?.context)?.noBackupFilesDir?.toPath(),
+    notificationLimiter: NotificationRateLimiter = defaultNotificationLimiter(sinks.context ?: (storage as? HostContextSource)?.context),
+    nowProvider: () -> Long = System::currentTimeMillis,
     deliver: (String) -> Unit,
 ) : AutoCloseable {
-    private val notificationTimes = mutableListOf<Long>()
     private val toastTimes = mutableListOf<Long>()
     /**
      * The sink the broker is given: the platform sink first, then the same line in this install's
@@ -94,15 +99,32 @@ internal class HostBridge(
             serverClient = serverClient,
             appId = appId ?: "",
             hostUI = hostUI,
-            notificationTimes = notificationTimes,
+            nowProvider = nowProvider,
             toastTimes = toastTimes,
             voiceRoot = voiceRoot,
+            notificationLimiter = notificationLimiter,
         )
     }, deliver)
 
     fun post(message: String) = dispatcher.post(message)
     override fun close() = dispatcher.close()
 }
+
+private class SharedPrefsNotificationRateLimitPrefs(context: Context) : NotificationRateLimitPrefs {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun putString(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
+    override fun remove(key: String): Boolean = prefs.edit().remove(key).commit()
+
+    companion object {
+        const val PREFS_NAME = "smush-notification-rate-limits"
+    }
+}
+
+private fun defaultNotificationLimiter(context: Context?): NotificationRateLimiter =
+    if (context != null) PersistentNotificationRateLimiter(SharedPrefsNotificationRateLimitPrefs(context))
+    else InMemoryNotificationRateLimiter()
 
 internal fun pairedServerCapabilityClient(context: Context): ServerCapabilityClient? {
     val store = CredentialDebugSessionStore(context)
