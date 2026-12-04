@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,5 +58,145 @@ func TestFixture(t *testing.T) {
 		if !found {
 			t.Errorf("manifest missing target %q: %v", target, generation.Manifest.Targets)
 		}
+	}
+}
+
+// keyed issues an API request with the admin bearer and an optional Idempotency-Key header.
+func (f *fixture) keyed(t *testing.T, method, path string, body any, key string) (int, string) {
+	t.Helper()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(method, f.http.URL+"/api/v1"+path, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+f.desc.AdminToken)
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	resp, err := f.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw bytes.Buffer
+	if _, err := raw.ReadFrom(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, raw.String()
+}
+
+func (f *fixture) counter(t *testing.T, key string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, f.http.URL+"/__testserver/counters", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := f.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Total int            `json:"total"`
+		Paths map[string]int `json:"paths"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Paths[key]
+}
+
+// TestSeededReplayRoutes verifies the seeds the native replay tests depend on: the mock provider
+// alias, the connection alias against the loopback upstream, and the counting backend route, each
+// honoring Idempotency-Key so a lost-response retry cannot duplicate the effect.
+func TestSeededReplayRoutes(t *testing.T) {
+	f, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+
+	var providersRaw struct {
+		Items []struct {
+			Alias string `json:"alias"`
+		} `json:"items"`
+	}
+	var connectionsRaw struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := f.call("GET", "/admin/providers", nil, f.desc.AdminToken, &providersRaw); err != nil {
+		t.Fatal(err)
+	}
+	foundProvider := false
+	for _, p := range providersRaw.Items {
+		if p.Alias == f.desc.ProviderAlias {
+			foundProvider = true
+		}
+	}
+	if !foundProvider {
+		t.Fatalf("provider %q not seeded: %+v", f.desc.ProviderAlias, providersRaw.Items)
+	}
+	if err := f.call("GET", "/admin/connections", nil, f.desc.AdminToken, &connectionsRaw); err != nil {
+		t.Fatal(err)
+	}
+	foundConnection := false
+	for _, c := range connectionsRaw.Items {
+		if c["alias"] == f.desc.ConnectionAlias {
+			foundConnection = true
+		}
+	}
+	if !foundConnection {
+		t.Fatalf("connection %q not seeded: %+v", f.desc.ConnectionAlias, connectionsRaw.Items)
+	}
+
+	chatPath := "/providers/" + f.desc.ProviderAlias + "/chat?app=" + f.desc.AppUUID
+	connPath := "/apps/" + f.desc.AppUUID + "/connections/" + f.desc.ConnectionAlias + "/request"
+	backendPath := "/apps/" + f.desc.AppUUID + "/backend/echo"
+	checks := []struct {
+		name  string
+		path  string
+		body  any
+		hit   string
+		first string
+	}{
+		{"ai.chat", chatPath, map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hello"}}}, "", `echo: hello`},
+		{"connections.request", connPath, map[string]any{"method": "POST", "path": "/api/echo", "body": map[string]any{"text": "hello"}}, "POST /api/echo", "ok"},
+		{"backend.request", backendPath, map[string]any{"text": "hello"}, "", `"count":1`},
+	}
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "fixture-key-" + tc.name
+			status, first := f.keyed(t, http.MethodPost, tc.path, tc.body, key)
+			if status != http.StatusOK {
+				t.Fatalf("first: %d %s", status, first)
+			}
+			if !strings.Contains(first, tc.first) {
+				t.Fatalf("first response missing %q: %s", tc.first, first)
+			}
+			if tc.hit != "" {
+				if got := f.counter(t, tc.hit); got != 1 {
+					t.Fatalf("upstream hits after first = %d, want 1", got)
+				}
+			}
+			status, second := f.keyed(t, http.MethodPost, tc.path, tc.body, key)
+			if status != http.StatusOK || second != first {
+				t.Fatalf("replay: %d first=%s second=%s", status, first, second)
+			}
+			if tc.hit != "" {
+				if got := f.counter(t, tc.hit); got != 1 {
+					t.Fatalf("upstream hits after replay = %d, want 1", got)
+				}
+			}
+			if tc.name == "backend.request" {
+				status, probe := f.keyed(t, http.MethodPost, tc.path, tc.body, key+"-probe")
+				if status != http.StatusOK || !strings.Contains(probe, `"count":2`) {
+					t.Fatalf("fresh-key probe: %d %s", status, probe)
+				}
+			}
+		})
 	}
 }

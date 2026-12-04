@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/dbirks/smush/internal/api"
@@ -24,22 +26,62 @@ import (
 )
 
 type descriptor struct {
-	BaseURL     string `json:"baseURL"`
-	PairingCode string `json:"pairingCode"`
-	AppID       string `json:"appId"`
-	AppUUID     string `json:"appUuid"`
-	AdminToken  string `json:"adminToken"`
-	Certificate string `json:"certificate"`
+	BaseURL         string `json:"baseURL"`
+	PairingCode     string `json:"pairingCode"`
+	AppID           string `json:"appId"`
+	AppUUID         string `json:"appUuid"`
+	AdminToken      string `json:"adminToken"`
+	Certificate     string `json:"certificate"`
+	ProviderAlias   string `json:"providerAlias"`
+	ConnectionAlias string `json:"connectionAlias"`
+}
+
+// upstreamCounters tallies hits on the loopback mock upstream so replay tests can assert
+// server-side effects (one hit per logical operation, not one per delivery attempt).
+type upstreamCounters struct {
+	mu    sync.Mutex
+	total int
+	paths map[string]int
+}
+
+func newUpstreamCounters() *upstreamCounters {
+	return &upstreamCounters{paths: map[string]int{}}
+}
+
+func (c *upstreamCounters) record(r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.total++
+	c.paths[r.Method+" "+r.URL.Path]++
+}
+
+func (c *upstreamCounters) snapshot() map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	paths := map[string]int{}
+	for k, v := range c.paths {
+		paths[k] = v
+	}
+	return map[string]any{"total": c.total, "paths": paths}
 }
 
 type fixture struct {
-	server *api.Server
-	http   *httptest.Server
-	dir    string
-	desc   descriptor
+	server   *api.Server
+	http     *httptest.Server
+	upstream *httptest.Server
+	counters *upstreamCounters
+	dir      string
+	desc     descriptor
 }
 
-func (f *fixture) close() { f.http.Close(); _ = f.server.Close(); _ = os.RemoveAll(f.dir) }
+func (f *fixture) close() {
+	f.http.Close()
+	if f.upstream != nil {
+		f.upstream.Close()
+	}
+	_ = f.server.Close()
+	_ = os.RemoveAll(f.dir)
+}
 
 func start() (_ *fixture, err error) {
 	dir, err := os.MkdirTemp("", "smush-testserver-")
@@ -51,6 +93,9 @@ func start() (_ *fixture, err error) {
 		if err != nil {
 			if f.http != nil {
 				f.http.Close()
+			}
+			if f.upstream != nil {
+				f.upstream.Close()
 			}
 			if f.server != nil {
 				_ = f.server.Close()
@@ -70,7 +115,29 @@ func start() (_ *fixture, err error) {
 	if err != nil {
 		return nil, err
 	}
-	f.http = httptest.NewUnstartedServer(f.server.Handler())
+	// Local mock upstream (loopback, no external egress) standing in for the connection target,
+	// with a hit counter exposed at /__testserver/counters on the API TLS listener so native
+	// replay tests can verify server-side effect counts. The AI alias uses the server's built-in
+	// fake driver (internal/providers), which needs no network at all.
+	f.counters = newUpstreamCounters()
+	f.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.counters.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "chat/completions") {
+			io.WriteString(w, `{"model":"test","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+		} else {
+			io.WriteString(w, `{"ok":true}`)
+		}
+	}))
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/__testserver/counters" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(f.counters.snapshot())
+			return
+		}
+		f.server.Handler().ServeHTTP(w, r)
+	})
+	f.http = httptest.NewUnstartedServer(mux)
 	f.http.StartTLS()
 	f.desc.BaseURL = f.http.URL
 	cert := f.http.Certificate()
@@ -80,6 +147,8 @@ func start() (_ *fixture, err error) {
 		return nil, err
 	}
 	f.desc.AppID = "com.example.replay"
+	f.desc.ProviderAlias = "mock-llm"
+	f.desc.ConnectionAlias = "echo-svc"
 	var redeemed struct {
 		Token string `json:"token"`
 	}
@@ -96,11 +165,14 @@ func start() (_ *fixture, err error) {
 	f.desc.AppUUID = app.ID
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	draft, _ := json.Marshal(map[string]any{"appId": f.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android", "ios"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
+	draft, _ := json.Marshal(map[string]any{"appId": f.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android", "ios"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "connections.request", "ai.chat", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
 	if err = w.WriteField("manifestDraft", string(draft)); err != nil {
 		return nil, err
 	}
-	for name, data := range map[string]string{"bundle": "export default function main(){return null}", "backend": `globalThis.__smushBackend = {jobs:{research: async (input) => input}};`} {
+	// The handle route counts invocations in the app DB so replay tests can prove a lost-response
+	// retry did not re-run the backend (mirrors internal/api/outbox_replay_contract_test.go).
+	backend := `globalThis.__smushBackend = {jobs:{research: async (input) => input}, handle: async (req, ctx) => { const n = ((await ctx.db.get("replayCount")) || 0) + 1; await ctx.db.set("replayCount", n); return { status: 200, body: { count: n } }; }};`
+	for name, data := range map[string]string{"bundle": "export default function main(){return null}", "backend": backend} {
 		var p io.Writer
 		p, err = w.CreateFormFile(name, name+".js")
 		if err != nil {
@@ -131,7 +203,13 @@ func start() (_ *fixture, err error) {
 	if resp.StatusCode != 201 {
 		return nil, fmt.Errorf("generation: %d %s", resp.StatusCode, raw)
 	}
-	for _, cap := range []string{"backend", "jobs.submit"} {
+	if err = f.call("POST", "/admin/providers", map[string]any{"alias": f.desc.ProviderAlias, "kind": "llm", "driver": "fake", "model": "test"}, redeemed.Token, nil); err != nil {
+		return nil, err
+	}
+	if err = f.call("POST", "/admin/connections", map[string]any{"alias": f.desc.ConnectionAlias, "origin": f.upstream.URL, "pathPrefixes": []string{"/api"}, "methods": []string{"POST"}, "allowPrivate": true, "allowedCidrs": []string{"127.0.0.0/8"}, "maxBytes": 4096, "timeoutMs": 5000, "appIds": []string{app.ID}}, redeemed.Token, nil); err != nil {
+		return nil, err
+	}
+	for _, cap := range []string{"backend", "connections", "ai.chat", "jobs.submit"} {
 		if err = f.call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": cap, "decision": "allow", "confirm": true}, redeemed.Token, nil); err != nil {
 			return nil, err
 		}
