@@ -126,7 +126,7 @@ final class SmushWatchUITests: XCTestCase {
         XCTAssertTrue(scrollUntilVisible(rowA, in: app), "App A row should be reachable in the launcher")
         rowA.tap()
         let incrementA = app.buttons["increment"]
-        XCTAssertTrue(incrementA.waitForExistence(timeout: 20), "App A should render its own tree (testId increment)")
+        XCTAssertTrue(incrementA.waitForExistence(timeout: 20), "App A should render its own tree (testId increment); launcher status: \(launcherStatus(app))")
         let countA = app.staticTexts["count-value"].firstMatch
         XCTAssertTrue(countA.waitForExistence(timeout: 10), "App A should render its count")
         XCTAssertTrue(waitForLabel("0", on: countA, timeout: 10), "App A starts at 0")
@@ -139,7 +139,7 @@ final class SmushWatchUITests: XCTestCase {
         XCTAssertTrue(scrollUntilVisible(rowB, in: app), "App B row should be reachable in the launcher")
         rowB.tap()
         let incrementB = app.buttons["increment"]
-        XCTAssertTrue(incrementB.waitForExistence(timeout: 20), "App B should render its own tree (testId increment)")
+        XCTAssertTrue(incrementB.waitForExistence(timeout: 20), "App B should render its own tree (testId increment); launcher status: \(launcherStatus(app))")
         let countB = app.staticTexts["count-value"].firstMatch
         XCTAssertTrue(waitForLabel("0", on: countB, timeout: 10), "App B keeps its own counter, independent of app A")
         attachScreenshot(named: "watch-launcher-app-b")
@@ -167,7 +167,7 @@ final class SmushWatchUITests: XCTestCase {
         let crashRow = app.buttons["Crashing App"].firstMatch
         let rowB = app.buttons["Test App B"].firstMatch
         XCTAssertTrue(crashRow.waitForExistence(timeout: 20), "Launcher must still list the app that crashes at boot")
-        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "Launcher must still list the healthy app")
+        XCTAssertTrue(scrollUntilVisible(rowB, in: app), "Launcher must still list the healthy app; launcher status: \(launcherStatus(app))")
         XCTAssertTrue(scrollUntilVisible(crashRow, in: app), "Crashing app row should be reachable")
         crashRow.tap()
 
@@ -199,6 +199,13 @@ final class SmushWatchUITests: XCTestCase {
         XCTAssertTrue(launcherHome.waitForExistence(timeout: 5),
                       "Trusted menu should offer Launcher Home while an app is open")
         launcherHome.tap()
+    }
+
+    /// The launcher's own failure line (`launcher-status`), so a failed tap reports why the app did not open.
+    @MainActor
+    private func launcherStatus(_ app: XCUIApplication) -> String {
+        let status = app.staticTexts["launcher-status"]
+        return status.exists ? status.label : "no launcher status"
     }
 
     @MainActor

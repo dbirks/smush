@@ -133,6 +133,9 @@ public final class SmushHostController: ObservableObject {
     public let debugSessionClient: DebugSessionClient
 
     private let remoteDebuggingStore: any RemoteDebuggingStore
+    /// Replaced at the end of `init` with the real flusher; the placeholder exists so `self`
+    /// is fully initialized before the escaping `[weak self]` capture below.
+    private var outboxSuspendFlusher: OutboxSuspendFlusher = OutboxSuspendFlusher(flush: { OutboxFlushReport() })
     private var instances: [String: AppInstance] = [:]
     private var pairingTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
@@ -205,6 +208,13 @@ public final class SmushHostController: ObservableObject {
             self.pairingStatus = "Device key error: \(resolvedKeyError)"
             self.syncStatus = "Device key error: \(resolvedKeyError)"
         }
+        self.outboxSuspendFlusher = OutboxSuspendFlusher(
+            flush: { [weak self] in
+                guard let self else { return OutboxFlushReport() }
+                return await self.suspendFlushOutboxes()
+            },
+            acquireBackgroundTime: OutboxSuspendFlusher.platformBackgroundTimeProvider
+        )
     }
 
     public func instance(for appId: String) -> AppInstance {
@@ -309,6 +319,9 @@ public final class SmushHostController: ObservableObject {
             }
         case .inactive, .background:
             activeInstance?.sendLifecycle(.suspend)
+            if phase == .background {
+                Task { await outboxSuspendFlusher.handleBackground() }
+            }
         @unknown default:
             break
         }
@@ -897,6 +910,58 @@ public final class SmushHostController: ObservableObject {
         }
     }
 
+    /// Bounded suspend-time flush of pending durable outbox items (NATIVE-011, AC-11). Invoked
+    /// only from the `OutboxSuspendFlusher` background cycle: it suspends on the main actor
+    /// (never blocks it); outbox bookkeeping and network I/O run on the outbox actor and
+    /// URLSession queues. Skips entirely when not paired, in safe mode, or without a device key.
+    func suspendFlushOutboxes() async -> OutboxFlushReport {
+        if isSafeMode { return OutboxFlushReport() }
+        guard let deviceKey else { return OutboxFlushReport() }
+        guard let session = try? await serverStore.load(), session.isPaired,
+              let serverId = session.serverId, !serverId.isEmpty else {
+            return OutboxFlushReport()
+        }
+        let deviceId = session.deviceId ?? "local-device"
+        let pairing = OutboxPairing(serverId: serverId, deviceId: deviceId)
+
+        // All app instances share the host broker, hence one outbox (`outbox.sqlite`).
+        guard let box = try? await broker.configuredOutbox() else {
+            return OutboxFlushReport()
+        }
+
+        let report = try? await box.flush(
+            pairing: pairing,
+            generation: { [releaseCache] appId in
+                (try? await releaseCache.state(for: appId))?.currentGeneration
+            },
+            allowed: { [releaseCache] appId, operation in
+                let grants = (try? await releaseCache.policyGrants(
+                    for: appId, deviceId: deviceId, now: Date()
+                )) ?? []
+                return Outbox.isOperationAllowed(operation: operation, grants: grants)
+            },
+            send: { [apiClient, serverStore, tokenCoordinator, releaseCache, deviceKey] item in
+                let resolvedAppUuid = item.appUuid
+                    ?? (try? await releaseCache.state(for: item.appId))?.appUuid
+                try await tokenCoordinator.executeWithRefresh(
+                    apiClient: apiClient,
+                    serverStore: serverStore,
+                    key: deviceKey
+                ) { baseURL, accessToken in
+                    try await OutboxReplayHTTP.send(
+                        item: item,
+                        appUuid: resolvedAppUuid,
+                        baseURL: baseURL,
+                        accessToken: accessToken,
+                        deviceKey: deviceKey,
+                        apiClient: apiClient
+                    )
+                }
+            }
+        )
+        return report ?? OutboxFlushReport()
+    }
+
     @discardableResult
     public func performSync(bootTimeout: Duration? = nil) async -> SyncReport? {
         guard !isSafeMode else {
@@ -1313,6 +1378,11 @@ private struct SafeModeAppsListView: View {
 private struct NativeAppsListView: View {
     @ObservedObject var controller: SmushHostController
 
+    static func isLauncherFailure(_ status: String) -> Bool {
+        status.hasPrefix("Failed to launch") || status.hasPrefix("No healthy release")
+            || status.hasPrefix("Fixture seeding failed") || status.hasPrefix("Failed to load trust root")
+    }
+
     var body: some View {
         List {
             if let keyErr = controller.deviceKeyError {
@@ -1321,6 +1391,17 @@ private struct NativeAppsListView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                         .accessibilityIdentifier("device-key-error-banner")
+                }
+            }
+
+            if Self.isLauncherFailure(controller.syncStatus) {
+                // A launch or seeding failure must be visible on the launcher itself, not only on the
+                // trusted menu's status page (otherwise a tap that fails looks like a tap that did nothing).
+                Section("Status") {
+                    Text(controller.syncStatus)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("launcher-status")
                 }
             }
 
