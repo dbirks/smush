@@ -820,7 +820,7 @@ public actor SyncService {
                 loadedPendingAckAppIds.insert(appId)
             }
             setInMemoryPendingAcks(finalQueue, forAppId: appId)
-            try? await releaseCache.setPendingAcks(finalQueue, forAppId: appId)
+            try? await releaseCache.setPendingAcks(finalQueue, for: appId)
         } catch {
             // Disk is still unreadable; keep in-memory updates without overwriting disk.
             setInMemoryPendingAcks(normalized, forAppId: appId)
