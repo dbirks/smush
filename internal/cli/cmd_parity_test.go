@@ -120,8 +120,11 @@ func TestDoctorFlags(t *testing.T) {
 	app := &App{Out: &out, Err: &out, input: strings.NewReader("")}
 	root := newRoot(app)
 	root.SetArgs([]string{"doctor", "--dev", "--deep", "--json", "--home", t.TempDir()})
-	if err := root.Execute(); err != nil {
-		t.Fatal(err)
+	// A doctor run against an empty home reports a failed health check, which since M1-R-012 is a
+	// command failure (exit 7) carrying the report, not a usage error: the flag parsing this test
+	// pins must not change that.
+	if code := app.run(root); code == 2 {
+		t.Fatalf("doctor was classified as a usage error (exit 2): %s", out.String())
 	}
 	if !strings.Contains(out.String(), `"ci-prereqs"`) {
 		t.Fatalf("dev check missing: %s", out.String())

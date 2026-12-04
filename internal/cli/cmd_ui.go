@@ -78,7 +78,7 @@ func addUI(root *cobra.Command, app *App) {
 				if err != nil {
 					return err
 				}
-				if err = os.WriteFile(output, data, 0600); err != nil {
+				if err = writeOwnerOnly(output, data); err != nil {
 					return err
 				}
 				app.Print(map[string]any{"output": output}, func(w io.Writer) { fmt.Fprintln(w, output) })

@@ -2,12 +2,15 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -112,23 +115,29 @@ func addDebug(root *cobra.Command, app *App) {
 		if e != nil {
 			return e
 		}
-		ctx := cmd.Context()
+		// RR10-002: --wait bounds the whole exchange, so it becomes the deadline of the POST
+		// that enqueues the command and of every status poll. A stalled request is cut off at
+		// the promised wait, not at the client's per-request timeout.
+		ctx, cancel := context.WithTimeout(cmd.Context(), wait)
+		defer cancel()
 		var posted struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
 		}
 		if e = c.Do(ctx, "POST", "/debug/sessions/"+sid+"/commands", map[string]any{"kind": kind, "args": payloadArgs}, &posted); e != nil {
-			return e
+			return debugWaitError(ctx, "command submission", wait, e)
 		}
 		if e := checkDebugID("command", posted.ID); e != nil {
 			return e
 		}
 		path := "/debug/sessions/" + sid + "/commands/" + posted.ID
-		deadline := time.Now().Add(wait)
+		// The loop's own budget is the same deadline the requests carry, so the total wait can
+		// never drift past what --wait promised even when the POST itself took time.
+		deadline, _ := ctx.Deadline()
 		for {
 			var result map[string]any
 			if e = c.Do(ctx, "GET", path, nil, &result); e != nil {
-				return e
+				return debugWaitError(ctx, posted.ID, wait, e)
 			}
 			status, _ := result["status"].(string)
 			if status == "done" || status == "failed" {
@@ -146,16 +155,29 @@ func addDebug(root *cobra.Command, app *App) {
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return httpx.Errorf(httpx.CodeTimeout, "waiting for command %s cancelled: %v", posted.ID, ctx.Err())
+				if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+					return httpx.Errorf(httpx.CodeTimeout, "command %s did not finish within --wait %s (last status %q)", posted.ID, wait, status)
+				}
+				return httpx.Errorf(httpx.CodeTimeout, "waiting for command %s cancelled: %v", posted.ID, context.Cause(ctx))
 			case <-t.C:
 			}
 		}
 	}}
 	command.Flags().StringVar(&argsJSON, "args-json", "", "Command arguments as a JSON object")
-	command.Flags().DurationVar(&wait, "wait", 30*time.Second, "Maximum time to wait for the device result")
+	command.Flags().DurationVar(&wait, "wait", 30*time.Second, "Deadline for the whole exchange: the submission POST, every status poll and the gaps between them")
 	command.Flags().StringVar(&output, "output", "", "Write the screenshot PNG to this file")
 	group.AddCommand(start, stop, list, command)
 	root.AddCommand(group)
+}
+
+// debugWaitError rewrites a request failure that happened because the --wait deadline expired
+// into the TIMEOUT problem the flag promises (RR10-002). Any other failure is reported exactly
+// as the client returned it.
+func debugWaitError(ctx context.Context, what string, wait time.Duration, err error) error {
+	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		return httpx.Errorf(httpx.CodeTimeout, "%s did not finish within --wait %s: %v", what, wait, err)
+	}
+	return err
 }
 
 // checkDebugID rejects the path/URL metacharacters in an id used in a request path, the
@@ -238,10 +260,58 @@ func writeDebugScreenshot(path string, v any) (string, error) {
 	if err != nil {
 		return "", httpx.Errorf(httpx.CodeInternal, "cannot read screenshot PNG header: %v", err)
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := writeOwnerOnly(path, data); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("screenshot %s %d bytes %dx%d", path, len(data), cfg.Width, cfg.Height), nil
+}
+
+// writeOwnerOnly replaces path with data by renaming a freshly created 0600 file over it
+// (RR10-001).
+//
+// os.WriteFile applies its mode argument only when it creates the file, so writing over an
+// existing 0644 destination kept the old world-readable mode, and a symlink destination was
+// followed. Renaming a new file in place fixes both: whatever the destination was, the bytes
+// that land there are owner-only. A symlink destination is refused rather than followed,
+// because following it would put screen contents wherever the link points and replacing it
+// would silently discard the link the operator made.
+func writeOwnerOnly(path string, data []byte) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return httpx.Errorf(httpx.CodeInvalidArgument,
+				"refusing to write %s: the destination is a symlink; remove it and choose a regular file", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return httpx.Errorf(httpx.CodeInternal, "cannot inspect the destination %s: %v", path, err)
+	}
+	// os.CreateTemp substitutes a '*' in the pattern, so a destination name that itself
+	// contains one is neutralised first; the random suffix always ends up at the end.
+	prefix := strings.ReplaceAll(filepath.Base(path), "*", "_")
+	tmp, err := os.CreateTemp(filepath.Dir(path), prefix+".tmp-*")
+	if err != nil {
+		return httpx.Errorf(httpx.CodeInternal, "cannot create a temporary file next to %s: %v", path, err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name) // no-op once the rename succeeded
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return httpx.Errorf(httpx.CodeInternal, "cannot make %s owner-only: %v", path, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return httpx.Errorf(httpx.CodeInternal, "cannot write %s: %v", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return httpx.Errorf(httpx.CodeInternal, "cannot flush %s: %v", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return httpx.Errorf(httpx.CodeInternal, "cannot close %s: %v", path, err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return httpx.Errorf(httpx.CodeInternal, "cannot replace %s: %v", path, err)
+	}
+	return nil
 }
 
 // debugResultView is the human view of a command result: the whole envelope, with a screenshot's
