@@ -118,8 +118,13 @@
           "packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures",
           "packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a method that is not in the registry with UNAVAILABLE"
         ],
-        "android": ["com.smush.core.CapabilityDenialTest#everyGrantMethodWithoutItsGrantReturnsDenied", "com.smush.core.CapabilityDenialTest#unknownMethodFailsClosedAsUnavailable"],
-        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity"],
+        "android": [
+          "com.smush.core.CapabilityDenialTest#everyGrantMethodWithoutItsGrantReturnsDenied",
+          "com.smush.core.CapabilityDenialTest#unknownMethodFailsClosedAsUnavailable",
+          "com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull",
+          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly"
+        ],
+        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity", "ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck", "HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks"],
         "go": ["internal/backend/wasm.TestLifecycleAndLogs"]
       }
     },
@@ -128,8 +133,17 @@
       "title": "Argument validation rejects bad args before the handler or the fake runs",
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > validates arguments against the registry input schema before the fake runs"],
-        "android": ["com.smush.core.CapabilityBrokerTest#storageKeysDeniedWithoutGrantAndValidatesArgs"],
-        "apple": ["DebugSessionClientTests/testUnknownKindAndEvalReturnErrorResult"],
+        "android": [
+          "com.smush.core.CapabilityBrokerTest#storageKeysDeniedWithoutGrantAndValidatesArgs",
+          "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
+          "com.smush.core.ServerCapabilityMethodsTest#invalidArgumentsAreRejectedBeforeCallingServerClient",
+          "com.smush.core.CapabilityContractTest#statusRejectsInvalidArguments"
+        ],
+        "apple": [
+          "DebugSessionClientTests/testUnknownKindAndEvalReturnErrorResult",
+          "ServerCapabilityMethodTests/testArgValidationRejectsMalformedInputsBeforeCallingServerClient",
+          "CapabilityBrokerNotificationTests/testRequestValidatesBeforeUnavailable"
+        ],
         "go": ["internal/backend/wasm.TestRequestLimits"]
       }
     },
@@ -138,7 +152,11 @@
       "title": "A handler result that breaks the response contract is an error, never a partial response",
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > reports a fake result that violates the registry output schema as INTERNAL"],
-        "android": ["com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope"],
+        "android": [
+          "com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope",
+          "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
+          "com.smush.core.CapabilityBrokerTest#deviceInfoRejectsContractViolations"
+        ],
         "apple": ["TreeValidatorTests/testRejectsUnknownNodeTypeAndHandlerInjection"],
         "go": ["internal/backend/wasm.TestResponseContractViolations"]
       }
@@ -160,6 +178,7 @@
           "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > commits no partial keys when a storage transaction breaches the shared budget",
           "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > keeps each provider's own QUOTA code and message at the shared limit"
         ],
+        "android": ["com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"],
         "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
       }
     },
@@ -242,7 +261,7 @@
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > applies db.transaction atomically and accepts the declared 1..200 ops",
           "packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"
         ],
-        "android": ["com.smush.core.CapabilityBrokerTest#storageTransactionRollsBackEveryOpWhenOneFails", "com.smush.app.HostBridgeMethodsTest#transactionAppliesAtomicallyAndRollsBackThroughTheBridge"],
+        "android": ["com.smush.core.CapabilityBrokerTest#storageTransactionRollsBackEveryOpWhenOneFails", "com.smush.app.HostBridgeMethodsTest#transactionAppliesAtomicallyAndRollsBackThroughTheBridge", "com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"],
         "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe", "AppCollectionsTests/testTransactionAtomicCommitAndRollback"]
       }
     },
@@ -397,6 +416,7 @@
       "title": "db.createCollection replays an identical declaration (created:false) and answers CONFLICT for a different one",
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > db fakes > declares collections, describes them and refuses duplicates"],
+        "android": ["com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"],
         "preview": [
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > createCollection reports created once and replays an identical declaration",
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > treats a different definition as CONFLICT and never alters the collection"
@@ -416,6 +436,10 @@
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > reports NOT_FOUND for unknown collections and unknown records",
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > inserts, updates, queries and deletes with registry-shaped results"
         ],
+        "android": [
+          "com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall",
+          "com.smush.core.AppDataIsolationTest#collectionsAreIsolatedAndSurviveHostRestart"
+        ],
         "apple": ["AppCollectionsTests/testAllFieldTypesWhereOperatorsOrderingAndPagination"]
       }
     },
@@ -434,9 +458,19 @@
         "android": [
           "com.smush.core.CapabilityBrokerTest#unsupportedMethodsAndMissingOutboxFailClosed",
           "com.smush.core.CapabilityBrokerTest#grantIsPerMethodFamilyAndDefaultDenyHolds",
-          "com.smush.core.CapabilityDenialTest#unrelatedGrantDoesNotUnlockAGrantMethod"
+          "com.smush.core.CapabilityDenialTest#unrelatedGrantDoesNotUnlockAGrantMethod",
+          "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
+          "com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull",
+          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly",
+          "com.smush.core.CapabilityBrokerConsentTest#notificationsPermissionRequiresGrantAndPromptsOnlyWhenUndetermined"
         ],
-        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity", "AppDataIsolationTests/testUngrantedAppsCannotReadAnyStorage"]
+        "apple": [
+          "CapabilityBrokerStorageTests/testRegistryGrantParity",
+          "AppDataIsolationTests/testUngrantedAppsCannotReadAnyStorage",
+          "ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck",
+          "HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks",
+          "CapabilityBrokerNotificationTests/testPermissionRequiresGrantAndReportsAuthorizationState"
+        ]
       }
     },
     {
@@ -448,8 +482,23 @@
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > refuses every method without storage.db and only flips status with that grant",
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > gates on the storage.files permission and reports status honestly"
         ],
-        "android": ["com.smush.core.CapabilityRegistryParityTest#storageAndOutboxFamiliesKeepTheirGrants", "com.smush.core.CapabilityRegistryParityTest#grantFreeRowsAreNeverDeniable"],
-        "apple": ["CapabilityBrokerPermissionStatusTests/testStatusUsesEffectiveMethodAndRegistryGrants", "CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract"]
+        "android": [
+          "com.smush.core.CapabilityRegistryParityTest#storageAndOutboxFamiliesKeepTheirGrants",
+          "com.smush.core.CapabilityRegistryParityTest#grantFreeRowsAreNeverDeniable",
+          "com.smush.core.CapabilityBrokerTest#capabilitiesDescribeAndStatusEvaluateGrantAndConfiguration",
+          "com.smush.core.CapabilityContractTest#statusDbQueryWithoutGrantIsSupportedButNotGranted",
+          "com.smush.core.CapabilityContractTest#statusDbQueryWithGrantIsAvailable",
+          "com.smush.core.CapabilityContractTest#statusReportsEverySupportedMethodAvailableWhenWiredAndGranted",
+          "com.smush.core.CapabilityBrokerConsentTest#capabilitiesStatusReportsNotConfiguredWhenHostUiIsNull",
+          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly",
+          "com.smush.core.CapabilityBrokerVoiceTest#voiceStatusRequiresHostUiAndServerClientAppropriately",
+          "com.smush.core.ServerCapabilityMethodsTest#capabilitiesStatusReflectsServerClientAndAppUuid"
+        ],
+        "apple": [
+          "CapabilityBrokerPermissionStatusTests/testStatusUsesEffectiveMethodAndRegistryGrants",
+          "CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract",
+          "ServerCapabilityMethodTests/testCapabilitiesStatusReflectsServerClientAndAppUuid"
+        ]
       }
     },
     {

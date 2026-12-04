@@ -560,3 +560,60 @@ test('parseXcresulttool reads Xcode testNodes JSON, retries, and multiple Apple 
     assert.equal(byId['stale-generation-rejected'].status, 'n/a');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ------------------------------------------------------------------ the shipped case list vs the source tree
+
+/** Every file under `dir` with one of `suffixes`, skipping build output. */
+function sourceFiles(dir, suffixes, skip = new Set(['build', '.gradle', 'node_modules', 'DerivedData'])) {
+  const found = [];
+  const walk = (at) => {
+    for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+      if (skip.has(entry.name)) continue;
+      const full = path.join(at, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (suffixes.some((suffix) => entry.name.endsWith(suffix))) found.push(full);
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir);
+  return found;
+}
+
+/** Test method names declared per class/suite name in a set of source files. */
+function methodsByClass(files, newMethodRegex) {
+  const byClass = new Map();
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8');
+    for (const classMatch of text.matchAll(/class\s+([A-Za-z0-9_]+)/g)) {
+      const methods = byClass.get(classMatch[1]) ?? new Set();
+      byClass.set(classMatch[1], methods);
+      for (const method of text.matchAll(newMethodRegex())) methods.add(method[1]);
+    }
+  }
+  return byClass;
+}
+
+test('the shipped case list names android/apple tests that exist in the tree (no stale native ids)', () => {
+  const casesDoc = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'fixtures', 'conformance', 'cases.json'), 'utf8'));
+  const kotlin = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'android'), ['.kt']), () => /fun\s+`?([A-Za-z0-9_]+)`?\s*\(/g);
+  const swift = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'apple'), ['.swift']), () => /func\s+(test[A-Za-z0-9_]+)\s*\(/g);
+  const problems = [];
+  let checked = 0;
+  for (const testCase of casesDoc.cases) {
+    for (const identifier of testCase.tests.android ?? []) {
+      checked += 1;
+      const [className, method] = identifier.split('#');
+      const methods = kotlin.get(className.split('.').pop());
+      if (!methods) problems.push(`${testCase.id}: android class ${className} has no source file`);
+      else if (!methods.has(method)) problems.push(`${testCase.id}: android ${className}#${method} is not declared`);
+    }
+    for (const identifier of testCase.tests.apple ?? []) {
+      checked += 1;
+      const [suite, method] = identifier.split('/');
+      const methods = swift.get(suite);
+      if (!methods) problems.push(`${testCase.id}: apple suite ${suite} has no source file`);
+      else if (!methods.has(method)) problems.push(`${testCase.id}: apple ${suite}/${method} is not declared`);
+    }
+  }
+  assert.ok(checked > 100, `expected the native columns to carry identifiers, found ${checked}`);
+  assert.deepEqual(problems, []);
+});
