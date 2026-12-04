@@ -160,3 +160,9 @@ Each row evaluates the mapping present at the start of the follow-up. Removed ma
 | capabilities-status-reflects-grants | `CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract` | keep | checks supported, granted and available across grant states. |
 | capabilities-status-reflects-grants | `ServerCapabilityMethodTests/testCapabilitiesStatusReflectsServerClientAndAppUuid` | remove | checks configuration changes but not grant changes. |
 | instance-teardown-refuses-work | `DebugSessionClientTests/testBackgroundCloseStopsSessionAndRejectsCommands` | remove | closes debug session, not the app instance or its engine. |
+
+---
+
+## Corrections (2026-12-04, from milestone-review-audit.md)
+
+- **"Dispositions" section (including the RR13-004 native mapping audit table) is a self-review, not an independent verdict.** Dispositions below were written by the fixing commits `2aa42e3` (`git show --stat 2aa42e3` → `docs/reviews/rereview-13.md | 23 +++`) and `09d0fa5` (`git show --stat 09d0fa5` → `docs/reviews/rereview-13.md | 137 ++++`), i.e. self-review per `T-03` ("no independent reviewer available → separate self-review labeled as such", `SMUSH_IMPLEMENTATION_SPEC.md:573`); they were not labelled as such when written. (`milestone-review-audit.md` §6 also names `18d23b9`; `git show --stat 18d23b9` touches only `packages/preview/**`, so its RR13-001..003 rows were written by the commits above, not by `18d23b9` itself.) Independent re-check: `rereview-14.md`. The RR13-001..007 findings and the "Verified / assessed" section above are the independent reviewer's work and are unchanged.
