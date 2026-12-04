@@ -328,7 +328,7 @@ func TestAuditRedactsStructsAndLongBlobs(t *testing.T) {
 			{dat, true},
 			{drt, true},
 			{"Bearer " + strings.Repeat("y", 40), true},
-			{"retry-after " + strings.ToLower(bearer), false}, // the bearer rule is anchored
+			{"retry-after " + strings.ToLower(bearer), true}, // RR31-002: the scheme matches in any case
 			{pem, true},
 			{longBlob, true},
 			{hexDigest, true},

@@ -257,7 +257,13 @@ internal class AndroidLogSink(
         // prefixes (smush_adm_, smush_dat_, smush_drt_; any smush_<word>_<43-char body) plus
         // Authorization schemes, and a JWT-shaped header.payload.signature run.
         private val SECRET_TOKEN = Regex("(?i)(?<![A-Za-z0-9_-])(smush_[a-z]++_)[A-Za-z0-9_-]{16,}+")
-        private val SECRET_SCHEME = Regex("(?i)(?<![A-Za-z0-9_-])(Bearer|DPoP)[ \\t\\n\\x0B\\f\\r\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{202F}\\x{205F}\\x{3000}]++[^ \\t\\n\\x0B\\f\\r\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{202F}\\x{205F}\\x{3000}]++")
+        // Separator class = the scalars ICU counts as `\s` (ASCII whitespace plus U+0085, U+00A0,
+        // U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), so a credential behind a
+        // Unicode space redacts here, on the Go server and on Apple alike (RR31-001: U+0085/U+2028/
+        // U+2029 were the three this class used to drop, which left `Bearer\u2028<token>` readable in
+        // the debug ring while the Apple host redacted it). Byte-identical with the server's
+        // internal/obs and internal/audit sepClass.
+        private val SECRET_SCHEME = Regex("(?i)(?<![A-Za-z0-9_-])(Bearer|DPoP)[ \\t\\n\\x0B\\f\\r\\x{0085}\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}]++[^ \\t\\n\\x0B\\f\\r\\x{0085}\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}]++")
         // Second branch: a dotless eyJ run of 16+ chars (real JWT headers are longer) is redacted
         // too, so a header cut by the bounding window below fails closed. Possessive runs plus the
         // lookbehind keep every branch linear (RR29-001).

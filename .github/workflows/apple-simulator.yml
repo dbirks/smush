@@ -9,15 +9,23 @@ on:
       - 'engines/**'
       - 'protocol/**'
       - 'scripts/testserver/**'
+      - 'scripts/livetls/**'
       - 'internal/**'
       # The replay server (scripts/testserver) and the live TLS server (scripts/livetls) are
       # built from the Go module: a go.mod/go.sum change can change the server binary the
-      # simulator tests talk to (docs/research/apple-ci-speed.md P7 hole). The wasm engine
-      # sources come from third_party (fastschema-qjs / qjs-wasm).
+      # simulator tests talk to (docs/research/apple-ci-speed.md P7 hole), and so does a change
+      # to either package's own source, which is why both directories are listed above.
+      # The wasm engine sources come from third_party (fastschema-qjs / qjs-wasm).
       - 'go.mod'
       - 'go.sum'
       - 'third_party/fastschema-qjs/**'
       - 'third_party/qjs-wasm/**'
+      # The composite action (.github/actions/apple-setup) runs ./scripts/fetch-quickjs.sh as
+      # its engine-provenance step: it reads the tag/url/sha256 pins in engines/quickjs/VERSION
+      # (covered by 'engines/**') and verifies the extraction against engines/quickjs/files.sha256.
+      # Without this line a commit that only weakens that verification never retriggers the Apple
+      # lanes (RR31-006).
+      - 'scripts/fetch-quickjs.sh'
       - 'scripts/conformance-report.mjs'
       - 'fixtures/conformance/**'
       - '.github/actions/**'

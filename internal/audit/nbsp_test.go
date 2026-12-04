@@ -17,15 +17,20 @@ const (
 	thin        = "\u2009" // thin space
 	medMath     = "\u205F" // medium mathematical space
 	zwsp        = "\u200B" // zero width space: not whitespace in any engine
-	nl          = "\u0085" // next line: an ICU `\s` member the portable class drops
+	nl          = "\u0085" // next line: an ICU `\s` member
+	lineSep     = "\u2028" // line separator: another ICU `\s` member
+	paraSep     = "\u2029" // paragraph separator: the third one
 )
 
 // TestCredentialShapeUnicodeSeparators is the audit half of F-1 in
 // docs/research/sanitizer-regex-portability.md: Apple's ICU `\s` matches Unicode spaces while
 // Go's RE2 `\s` is ASCII-only, so `Bearer`+U+00A0+`secret` was redacted on Apple and left
 // readable in an audit row. credentialShapeRe now spells the separator class out exactly like
-// internal/obs secretValue and clients/android HostBridge.kt SECRET_SCHEME: ASCII whitespace plus
-// U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F and U+3000, with that class negated for the value.
+// internal/obs secretValue and clients/android HostBridge.kt SECRET_SCHEME: the scalars ICU counts
+// as `\s`, i.e. ASCII whitespace plus U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029,
+// U+202F, U+205F and U+3000, with that class negated for the value. U+0085/U+2028/U+2029 joined
+// the class with RR31-001: keeping them out only ever aligned Go with Android, never with Apple,
+// which redacts them through `\s++`.
 func TestCredentialShapeUnicodeSeparators(t *testing.T) {
 	const material = "secretmaterial"
 	for _, tc := range []struct{ name, input string }{
@@ -40,7 +45,15 @@ func TestCredentialShapeUnicodeSeparators(t *testing.T) {
 		{"medium mathematical space", "Bearer" + medMath + material},
 		{"vertical tab", "Bearer\x0B" + material},
 		{"tab", "Bearer\t" + material},
+		{"next line U+0085", "Bearer" + nl + material},
+		{"line separator U+2028", "Bearer" + lineSep + material},
+		{"paragraph separator U+2029", "DPoP" + paraSep + material},
 		{"mention inside prose", "rotated DPoP" + nbsp + material + " during enrolment"},
+		// RR31-002: the scheme words match in any case now, like internal/obs, Android and
+		// Apple, so a lowercase scheme mid-value is redacted instead of stored verbatim.
+		{"lowercase scheme in prose", "retry-after bearer " + material},
+		{"lowercase scheme with nbsp", "bearer" + nbsp + material},
+		{"uppercase scheme", "BEARER " + material},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Redact(map[string]any{"details": tc.input})["details"]; got != RedactedValue {
@@ -49,14 +62,9 @@ func TestCredentialShapeUnicodeSeparators(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct{ name, input string }{
-		// The scheme word stays case-sensitive in this regex, mirroring redact_test.go's
-		// "retry-after bearer …" pin: only the separator set widened.
-		{"lowercase scheme in prose", "retry-after bearer " + material},
-		{"lowercase scheme with nbsp", "bearer" + nbsp + material},
-		// Separators deliberately outside the class: U+200B is not whitespace anywhere, and
-		// U+0085 is given up to keep all three platforms answering the same way.
+		// U+200B is not whitespace in any engine, so a scheme behind it is not a separator run
+		// and stays visible on every platform.
 		{"zero width space", "Bearer" + zwsp + material},
-		{"next line", "Bearer" + nl + material},
 		// The value half is the negation of the class, so separators alone are not a credential.
 		{"separators only after the scheme", "Bearer" + nbsp + ideographic},
 		{"benign prose", "deployed to 3 devices"},
@@ -103,7 +111,10 @@ func TestUnicodeSeparatorRunsStayBounded(t *testing.T) {
 		{"Bearer" + strings.Repeat(nbsp, 256*1024), "Bearer" + strings.Repeat(nbsp, 256*1024)},
 		{"DPoP" + strings.Repeat(ideographic, 256*1024) + "x", RedactedValue},
 		{"DPoP" + strings.Repeat(thin, 256*1024) + "x", RedactedValue},
-		{"Bearer" + strings.Repeat(nl, 256*1024) + "x", "Bearer" + strings.Repeat(nl, 256*1024) + "x"},
+		// U+0085 is in the class since RR31-001, so this run is a separator run followed by a
+		// value: the whole thing redacts, and it still costs one linear pass.
+		{"Bearer" + strings.Repeat(nl, 256*1024) + "x", RedactedValue},
+		{"Bearer" + strings.Repeat(lineSep, 256*1024), "Bearer" + strings.Repeat(lineSep, 256*1024)},
 	} {
 		s, ok := Redact(map[string]any{"details": tc.input})["details"].(string)
 		if !ok || s != tc.want {

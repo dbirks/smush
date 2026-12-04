@@ -235,15 +235,113 @@ func unmarshalContext(s string) map[string]any {
 	return m
 }
 
-// secretKeyRe matches context keys whose value must never be stored.
-var secretKeyRe = regexp.MustCompile(`(?i)(secret|token|password|authorization|cookie|key|phrase|code|audio|prompt|dpop)`)
+// sepClass is the Bearer/DPoP separator class, spelled out as a character class body: the
+// scalars ICU counts as `\s` (the engine family behind the Apple hosts' NSRegularExpression),
+// i.e. ASCII whitespace plus U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F,
+// U+205F and U+3000. Go's and Java's `\s` are ASCII-only, so spelling the class out is what
+// makes `Bearer`+a Unicode space+`token` redact the same way on every platform (F-1 of
+// docs/research/sanitizer-regex-portability.md, RR31-001). Keep byte-identical with
+// internal/obs sepClass and clients/android HostBridge.kt SECRET_SCHEME.
+const sepClass = `\t\n\x0B\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}`
+
+// secretKeyWords are the key words whose value must never be stored (RR31-005). They are
+// matched as whole key tokens, never as substrings: the previous substring rule blanked the
+// value of `keyboard`, `monkey` and `codepage` because those merely *contain* the letters of
+// `key` / `code`. isSecretKey splits camelCase, snake_case, kebab-case and dotted keys, so
+// `apiKey`, `api_key`, `privateKey`, `tokenType`, `dpopNonce` and `authorization` still redact.
+// Plurals are covered by a trailing 's' (max_tokens, signing_keys, secrets).
+var secretKeyWords = map[string]bool{
+	"secret": true, "token": true, "password": true, "authorization": true, "cookie": true,
+	"key": true, "phrase": true, "code": true, "audio": true, "prompt": true, "dpop": true,
+}
+
+// isSecretKey reports whether key names a secret: any whole word token of the key is a secret
+// word (or one plus a trailing 's'), or the key with its separators removed is such a word -
+// the glued form is what keeps the acronym key `DPoP`, which camelCase splitting would tear into
+// `D`+`Po`+`P`, redacting.
+func isSecretKey(key string) bool {
+	for _, tok := range keyTokens(key) {
+		if secretWord(tok) {
+			return true
+		}
+	}
+	return secretWord(gluedKey(key))
+}
+
+// secretWord reports whether tok is a secret word, tolerating a plural 's'.
+func secretWord(tok string) bool {
+	if secretKeyWords[tok] {
+		return true
+	}
+	return strings.HasSuffix(tok, "s") && secretKeyWords[strings.TrimSuffix(tok, "s")]
+}
+
+// keyTokens splits key into lower-cased word tokens: runs of ASCII letters, cut at every other
+// byte (digits, '_', '-', '.', ':', spaces) and at camelCase boundaries - before an uppercase
+// letter that follows a lowercase one (apiKey -> api, key) and before the closing letter of an
+// acronym run that is followed by a lowercase letter (APIKey -> api, key).
+func keyTokens(key string) []string {
+	var out []string
+	start := -1
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if !letter {
+			if start >= 0 {
+				out = append(out, strings.ToLower(key[start:i]))
+				start = -1
+			}
+			continue
+		}
+		if start >= 0 && c >= 'A' && c <= 'Z' && camelBoundary(key, i) {
+			out = append(out, strings.ToLower(key[start:i]))
+			start = i
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		out = append(out, strings.ToLower(key[start:]))
+	}
+	return out
+}
+
+// camelBoundary reports whether the letter at i starts a new word. key[i] is uppercase and
+// key[i-1] is a letter (any other byte ended the token), so the two splits are a lower-to-upper
+// transition and the end of an uppercase run that is followed by a lowercase letter.
+func camelBoundary(key string, i int) bool {
+	if key[i-1] >= 'a' && key[i-1] <= 'z' {
+		return true
+	}
+	return key[i-1] >= 'A' && key[i-1] <= 'Z' && i+1 < len(key) && key[i+1] >= 'a' && key[i+1] <= 'z'
+}
+
+// gluedKey lower-cases key with only its ASCII letters kept; it is what makes a separator-free
+// or acronym key such as `DPoP` match a secret word.
+func gluedKey(key string) string {
+	var b strings.Builder
+	for i := 0; i < len(key); i++ {
+		if c := key[i]; c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			b.WriteByte(c)
+		}
+	}
+	return strings.ToLower(b.String())
+}
 
 var (
-	bearerRe = regexp.MustCompile(`(?i)^\s*bearer\s+\S`)
+	// bearerRe is the value-initial scheme rule. The separator class is spelled out (sepClass)
+	// instead of \s, because Go's RE2 \s is ASCII-only while the Apple host's ICU \s is not.
+	// Since RR31-002 the scheme half of credentialShapeRe is case-insensitive too, so this
+	// anchored rule is belt-and-braces for a value that *begins* with a scheme word.
+	bearerRe = regexp.MustCompile(`(?i)^[` + sepClass + `]*bearer[` + sepClass + `]+[^` + sepClass + `]`)
 	pemRe    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*-----`)
 	// blobRe is the whole-string rule for an unbroken standard-or-url-safe base64
 	// run (32+ characters, optional "=" padding). '+' and '/' are in the class so a
-	// standard-base64 blob is caught as well as a base64url one.
+	// standard-base64 blob is caught as well as a base64url one. redactString still keeps
+	// a run that is pure letters *and* single case (mixedCaseLetters): that is what a long
+	// word or identifier looks like.
 	blobRe = regexp.MustCompile(`^[A-Za-z0-9_\-+/]{32,}={0,3}$`)
 	hexRe  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
 
@@ -259,28 +357,35 @@ var (
 	// credentialShapeRe finds credential-shaped substrings anywhere inside a string,
 	// so a token embedded in prose or a bare JWT under an innocent key cannot slip
 	// through. The smush_/Bearer/DPoP alternatives mirror the platform token shapes of
-	// internal/obs secretValue; Bearer and DPoP stay case-sensitive (scheme spelling)
-	// so ordinary prose such as "retry-after bearer x" is not blanked, while the
-	// anchored bearerRe still blanks a lowercase scheme at the start of a value.
-	// The separator class is spelled out (ASCII whitespace plus U+00A0, U+1680,
-	// U+2000-U+200A, U+202F, U+205F, U+3000) instead of \s, because Go's RE2 \s is
-	// ASCII-only while the Apple host's ICU \s is not: `Bearer`+U+00A0+`secret` used to
-	// be redacted on Apple and left visible here. The value half is the negation of the
-	// same class, so a run of separators alone never counts as a credential.
+	// internal/obs secretValue, and since RR31-002 the scheme words are case-insensitive
+	// there too: a lowercase scheme mid-value ("retry-after bearer x") is a credential
+	// shape on every other surface, so audit context values no longer keep it verbatim.
+	// The separator class is sepClass - the scalars ICU counts as \s - because Go's RE2 \s
+	// is ASCII-only while the Apple host's ICU \s is not: `Bearer`+U+00A0+`secret` used to
+	// be redacted on Apple and left visible here (RR31-001 added U+0085/U+2028/U+2029, the
+	// three members this class used to drop). The value half is the negation of the same
+	// class, so a run of separators alone never counts as a credential.
+	// The JWT alternatives match the Apple/Kotlin shape (RR31-003): a dotted run whose
+	// header starts like a JSON object (`eyJ` + 4+ base64url chars, so two-segment JWSs
+	// count) and a dotless `eyJ` run of 16+ chars, which is what a truncated header looks
+	// like. Go RE2 has no lookbehind, so a JWT glued to a word character redacts here while
+	// the Apple/Kotlin lookbehind lets it through: the extra redaction is fail-closed.
 	// Go's regexp is linear-time, so unanchored alternation carries no ReDoS risk.
 	credentialShapeRe = regexp.MustCompile(`(?i:smush_[a-z]+_[A-Za-z0-9_-]{16,})` +
-		`|Bearer[ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+[^ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+` +
-		`|DPoP[ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+[^ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+` +
-		// three base64url segments, header starting like a JSON object (eyJ)
-		`|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+		`|(?i:Bearer)[` + sepClass + `]+[^` + sepClass + `]+` +
+		`|(?i:DPoP)[` + sepClass + `]+[^` + sepClass + `]+` +
+		`|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9._+/=-]{4,}` +
+		`|eyJ[A-Za-z0-9_-]{13,}`)
 )
 
 // Redact returns a deep copy of m with credential-looking values replaced by
-// RedactedValue: values under a secret-ish key, and strings that look like or
-// contain a bearer/DPoP token, a smush_* platform token, a bare JWT, a PEM block
-// or a long base64url/base64/hex blob. A value that is exactly a canonical UUID is
-// kept: it is an identifier (session, app, device), not a credential, and the blob
-// rule alone is what exempts it.
+// RedactedValue: values under a secret-named key (isSecretKey: a key word such as
+// token, secret, password, authorization, cookie, key, phrase, code, audio, prompt
+// or dpop appears as a whole token of the key), and strings that look like or
+// contain a bearer/DPoP token (in any case), a smush_* platform token, a bare JWT,
+// a PEM block or a long base64url/base64/hex blob. A value that is exactly a
+// canonical UUID is kept: it is an identifier (session, app, device), not a
+// credential, and the blob rule alone is what exempts it.
 //
 // Best-effort by design (spec §O-01): callers must not put raw secrets in Context in
 // the first place, and values that are neither JSON containers nor strings are
@@ -297,7 +402,7 @@ func Redact(m map[string]any) map[string]any {
 }
 
 func redactValue(v any, key string) any {
-	if secretKeyRe.MatchString(key) {
+	if key != "" && isSecretKey(key) {
 		return RedactedValue
 	}
 	switch t := v.(type) {
@@ -310,7 +415,7 @@ func redactValue(v any, key string) any {
 	case map[string]string:
 		out := make(map[string]string, len(t))
 		for k, val := range t {
-			if secretKeyRe.MatchString(k) {
+			if isSecretKey(k) {
 				out[k] = RedactedValue
 				continue
 			}
@@ -382,7 +487,7 @@ func redactString(s string) string {
 	}
 	if len(s) >= 32 && blobRe.MatchString(s) && !isCanonicalUUID(s) {
 		// long unbroken run of base64 characters: keys, digests, JWEs
-		if hexRe.MatchString(s) || strings.ContainsAny(s, "-_=+/") || hasDigit(s) {
+		if hexRe.MatchString(s) || strings.ContainsAny(s, "-_=+/") || hasDigit(s) || mixedCaseLetters(s) {
 			return RedactedValue
 		}
 	}
@@ -402,4 +507,29 @@ func isCanonicalUUID(s string) bool {
 
 func hasDigit(s string) bool {
 	return strings.ContainsAny(s, "0123456789")
+}
+
+// mixedCaseLetters reports whether s holds both a lowercase and an uppercase ASCII letter.
+// It is the RR31-004 half of the blob rule: every other test (a hex run, a base64 punctuation
+// character, a digit) fails for a run of *pure* letters, which used to survive unredacted - a
+// 40-letter base64 blob such as "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ" was stored verbatim.
+// A random base64 run of that length is mixed case with probability 1 - 2^-31, because each of
+// its 32+ letters is upper or lower with equal odds, so a single-case run is the shape of a word
+// or an identifier and the audit trail must keep it readable. A generator that emits 32+ letters
+// in one case is the residual this exemption leaves open: the same best-effort direction the spec
+// allows (O-01), and such a value is still judged by every other rule.
+func mixedCaseLetters(s string) bool {
+	var lower, upper bool
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		}
+		if lower && upper {
+			return true
+		}
+	}
+	return false
 }

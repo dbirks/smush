@@ -133,6 +133,26 @@ func TestGapStandardBase64Blob(t *testing.T) {
 	}
 }
 
+// TestGapSchemeWordInProseIsRedactedInAnyCase pins the RR31-002 side of the trade-off: an
+// audit context value that mentions a scheme word, in any case, is credential-shaped, so prose
+// like a lowercase "bearer" mid-value is blanked rather than stored verbatim as it was while
+// credentialShapeRe insisted on the exact `Bearer`/`DPoP` spelling. internal/obs, the Android host
+// and the Apple hosts all redacted this already; audit was the outlier.
+func TestGapSchemeWordInProseIsRedactedInAnyCase(t *testing.T) {
+	for _, s := range []string{
+		"retry-after bearer 20, queued for the next window", // the scheme word in prose
+		"Retry-After: 20; bearer 20 queued again",
+		"rotated dpop for app.example",
+	} {
+		if got := redactString(s); got != RedactedValue {
+			t.Fatalf("redactString(%q) = %q, want %q", s, got, RedactedValue)
+		}
+		if got := Redact(map[string]any{"details": s})["details"]; got != RedactedValue {
+			t.Fatalf("Redact(details=%q) = %#v, want %q", s, got, RedactedValue)
+		}
+	}
+}
+
 // TestGapNegativeBenignTextUntouched pins the other side of the widened rules: ordinary
 // sentences and object digests stay readable, so the audit log remains usable.
 func TestGapNegativeBenignTextUntouched(t *testing.T) {
@@ -142,7 +162,6 @@ func TestGapNegativeBenignTextUntouched(t *testing.T) {
 		"sha256:" + strings.Repeat("0", 64),
 		"app.example/deployments/12",
 		"203.0.113.9",
-		"retry-after bearer 20, queued for the next window", // the scheme word in prose
 		"rotation scheduled, nothing to report",
 		strings.Repeat("Q", 32), // long run of letters only: plausible prose
 	} {

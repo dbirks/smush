@@ -204,10 +204,14 @@ class AndroidLogSinkTest {
 
     /**
      * F-1 of docs/research/sanitizer-regex-portability.md: `java.util.regex` `\s` is ASCII-only while
-     * Apple's ICU `\s` matches Unicode spaces, so SECRET_SCHEME now spells the separator class out (the
+     * Apple's ICU `\s` matches Unicode spaces, so SECRET_SCHEME spells the separator class out (the
      * same literal the server's internal/obs secretValue uses). A credential behind a Unicode space is
      * redacted here as it is on Apple; one behind a non-separator such as U+200B stays visible on every
      * platform, and the value half still stops at the next separator, so no secret material survives.
+     *
+     * U+0085, U+2028 and U+2029 are RR31-001: the class used to drop exactly the three ICU-`\s` members
+     * that Apple redacted, so `console.log("Bearer\u2028" + token)` round-tripped the token through this
+     * ring. They are members now, so all three hosts answer the same way.
      */
     @Test fun sanitizeRedactsUnicodeSeparatedSchemeCredentials() {
         val nbsp = "\u00A0"
@@ -216,6 +220,9 @@ class AndroidLogSinkTest {
         assertEquals("[redacted]", AndroidLogSink.sanitize("DPoP" + nbsp + "x-nbsp-secret"))
         assertEquals("[redacted]", AndroidLogSink.sanitize("DPoP" + ideographic + "x-ideo-secret"))
         assertEquals("[redacted]", AndroidLogSink.sanitize("bearer\u2000x-enquad-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("Bearer\u0085x-nextline-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("Bearer\u2028x-linesep-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("DPoP\u2029x-parasep-secret"))
         assertEquals("[redacted]" + nbsp + "def tail", AndroidLogSink.sanitize("Bearer abc" + nbsp + "def tail"))
         val visible = "DPoP\u200Bx-visible"
         assertEquals(visible, AndroidLogSink.sanitize(visible))

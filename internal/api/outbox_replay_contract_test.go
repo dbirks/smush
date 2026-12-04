@@ -221,6 +221,7 @@ func TestOutboxReplayContract(t *testing.T) {
 			if status < 200 || status >= 300 {
 				t.Fatalf("first: %d %s", status, first)
 			}
+			firstStatus := status
 			after := hits.Load()
 			if strings.Contains(file, "connections") || strings.Contains(file, "ai.chat") {
 				if after != before+1 {
@@ -231,13 +232,21 @@ func TestOutboxReplayContract(t *testing.T) {
 			if strings.Contains(file, "jobs.submit") {
 				// ARCHITECTURE §Submit step 1: a replay returns the existing job, whose
 				// state may have advanced (the runner can claim it between the two
-				// calls), so the identity is stable, not the bytes.
+				// calls), so the identity is stable, not the bytes. RR31-007 pins the
+				// status pair too: internal/jobs/routes.go answers a fresh submit with 201
+				// and a replay of the same key with 200 (the existing row is returned, nothing
+				// was created), so "some 2xx" was the only thing the old assertion required and
+				// any other code pair would have passed. The exact pair is the contract; equality
+				// would contradict routes.go:123, where the replay branch deliberately says 200.
 				var a, b struct{ ID, AppID, Type string }
+				if firstStatus != http.StatusCreated || status != http.StatusOK {
+					t.Fatalf("replay status: first %d, replay %d, want 201 then 200", firstStatus, status)
+				}
 				if status < 200 || status >= 300 || json.Unmarshal(first, &a) != nil || json.Unmarshal(second, &b) != nil ||
 					a.ID == "" || a != b {
 					t.Fatalf("replay: %d first=%s second=%s", status, first, second)
 				}
-			} else if status < 200 || status >= 300 || !bytes.Equal(first, second) {
+			} else if status != firstStatus || status < 200 || status >= 300 || !bytes.Equal(first, second) {
 				t.Fatalf("replay: %d first=%s second=%s", status, first, second)
 			}
 			if hits.Load() != after {

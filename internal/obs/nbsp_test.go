@@ -17,16 +17,20 @@ const (
 	thin        = "\u2009" // thin space
 	medMath     = "\u205F" // medium mathematical space
 	zwsp        = "\u200B" // zero width space: not whitespace in any engine
-	nl          = "\u0085" // next line: an ICU `\s` member the portable class drops
+	nl          = "\u0085" // next line: an ICU `\s` member
 	lineSep     = "\u2028" // line separator: another
+	paraSep     = "\u2029" // paragraph separator: the third one
 )
 
 // TestSecretValueUnicodeSeparators is the server half of F-1 in
 // docs/research/sanitizer-regex-portability.md: Apple's ICU `\s` matches Unicode spaces while Go's RE2
 // `\s` and `java.util.regex` `\s` are ASCII-only, so `Bearer`+U+00A0+`secret` was redacted on Apple and
 // left visible here and on Android. secretValue and HostBridge.kt SECRET_SCHEME now spell the
-// separator class out the same way: ASCII whitespace plus U+00A0, U+1680, U+2000-U+200A, U+202F,
-// U+205F and U+3000.
+// separator class out the same way: the scalars ICU counts as `\s`, i.e. ASCII whitespace plus U+0085,
+// U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. U+0085, U+2028 and
+// U+2029 joined the class with RR31-001: leaving them out aligned Go with Android but never with
+// Apple, which redacts them through `\s++`, so a guest `console.log("Bearer\u2028"+token)` used to
+// round-trip the token through the Android debug ring and these logs.
 func TestSecretValueUnicodeSeparators(t *testing.T) {
 	for _, tc := range []struct{ name, input, want string }{
 		{"ascii space", "Bearer fakefakefakefake x", "[redacted] x"},
@@ -39,6 +43,9 @@ func TestSecretValueUnicodeSeparators(t *testing.T) {
 		{"medium mathematical space", "Bearer" + medMath + "secretmaterial x", "[redacted] x"},
 		{"vertical tab", "Bearer\x0Bsecretmaterial x", "[redacted] x"},
 		{"tab", "Bearer\tsecretmaterial x", "[redacted] x"},
+		{"next line U+0085", "Bearer" + nl + "secretmaterial x", "[redacted] x"},
+		{"line separator U+2028", "Bearer" + lineSep + "secretmaterial x", "[redacted] x"},
+		{"paragraph separator U+2029", "DPoP" + paraSep + "secretmaterial x", "[redacted] x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := redact(tc.input); got != tc.want {
@@ -47,9 +54,12 @@ func TestSecretValueUnicodeSeparators(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct{ name, sep string }{
-		// Deliberately outside the class: U+200B is not whitespace in any engine, and U+0085/U+2028 are
-		// the two ICU-`\s` members given up to keep all three platforms answering the same way.
-		{"next line", nl}, {"line separator", lineSep}, {"zero width space", zwsp},
+		// Deliberately outside the class: U+200B is not whitespace in any engine, so it stays
+		// visible on every platform. U+0085/U+2028/U+2029 used to be listed here as "given up to
+		// keep all three platforms answering the same way"; that premise was wrong - Apple never
+		// gave them up, because its `\s++` is Unicode White_Space - so RR31-001 moved all three
+		// into the class and Go, Android and Apple now do answer the same way.
+		{"zero width space", zwsp},
 	} {
 		t.Run("outside the class: "+tc.name, func(t *testing.T) {
 			in := "Bearer" + tc.sep + "secretmaterial x"
@@ -91,7 +101,10 @@ func TestUnicodeSeparatorRunsStayBounded(t *testing.T) {
 		{"Bearer" + strings.Repeat(nbsp, 256*1024), "Bearer" + strings.Repeat(nbsp, 256*1024)},
 		{"DPoP" + strings.Repeat(ideographic, 256*1024) + "x", "[redacted]"},
 		{"DPoP" + strings.Repeat(thin, 256*1024) + "x", "[redacted]"},
-		{"Bearer" + strings.Repeat(lineSep, 256*1024) + "x", "Bearer" + strings.Repeat(lineSep, 256*1024) + "x"},
+		// U+2028 is a class member since RR31-001, so this run is separators plus a value and
+		// redacts; one linear pass either way.
+		{"Bearer" + strings.Repeat(lineSep, 256*1024) + "x", "[redacted]"},
+		{"Bearer" + strings.Repeat(nl, 256*1024), "Bearer" + strings.Repeat(nl, 256*1024)},
 	} {
 		start := time.Now()
 		if got := redact(tc.input); got != tc.want {
