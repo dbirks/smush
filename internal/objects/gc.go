@@ -222,14 +222,38 @@ func (s *Store) deleteObject(ctx context.Context, r staleRow) (bool, error) {
 	if _, err := conn.ExecContext(ctx, `DELETE FROM objects WHERE hash = ? AND refcount = 0`, r.hash); err != nil {
 		return false, fmt.Errorf("objects: gc delete row: %w", err)
 	}
+	if err := crashHook(gcBeforeFileDelete); err != nil {
+		return false, fmt.Errorf("objects: gc crash hook: %w", err)
+	}
 	if err := os.Remove(s.Path(r.hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, fmt.Errorf("objects: gc delete file: %w", err)
+	}
+	if err := crashHook(gcBeforeCommit); err != nil {
+		return false, fmt.Errorf("objects: gc crash hook: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return false, fmt.Errorf("objects: gc commit: %w", err)
 	}
 	committed = true
 	return true, nil
+}
+
+// gcBeforeFileDelete and gcBeforeCommit are test-only crash hooks (M4-008): tests replace
+// them to simulate a process death at those points inside deleteObject by returning an
+// error. The then-rolled-back open transaction leaves the same on-disk state as an
+// abrupt process exit (uncommitted writes discarded); the file unlink, already a plain
+// filesystem operation, is not rolled back. Production code leaves them nil.
+var (
+	gcBeforeFileDelete func() error
+	gcBeforeCommit     func() error
+)
+
+// crashHook runs a test-only crash hook (nil-safe).
+func crashHook(f func() error) error {
+	if f == nil {
+		return nil
+	}
+	return f()
 }
 
 // beginImmediate opens a write transaction, retrying a few times while the database is
