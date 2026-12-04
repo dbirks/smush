@@ -188,9 +188,8 @@ class MainActivity : ComponentActivity() {
      * It is still emitted as the first child of the shell `Box` (below the live UI in draw and
      * hit-test order) and laid out at full screen size rather than collapsed, so the health check sees
      * the same constraints the release would get if it were promoted. Nothing in the subtree requests
-     * focus, so composing a candidate cannot steal the keyboard either. Caveat: a release whose tree
-     * opens a `Modal` escapes this container, because `RenderTree` shows modals in their own window;
-     * that belongs to the renderer (`Renderer.kt`, not owned here) and is reported as a follow-up.
+     * focus, so composing a candidate cannot steal the keyboard either. An open `Modal` stays inside too:
+     * `LocalIsolatedRender` makes the renderer compose it inline instead of in a dialog window.
      */
     @Composable private fun HealthCandidateSurface(pending: HealthCandidateSlot.Pending) {
         Box(
@@ -215,7 +214,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
             ) {
-                RenderTree(pending.tree) { _, _, _, _ -> }
+                CompositionLocalProvider(LocalIsolatedRender provides true) {
+                    // NATIVE-003: the renderer keeps an open `Modal` inside this surface (inline content,
+                    // no dialog window) while this is provided.
+                    RenderTree(pending.tree) { _, _, _, _ -> }
+                }
                 SideEffect { candidateSlot.complete(pending.id) }
             }
         }

@@ -44,6 +44,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 private val RootHorizontalPadding = 16.dp
 private val DefaultStackSpacing = 8.dp
 
+/** Default of [LocalIsolatedRender]: an ordinary host shows modals in their own window. */
+internal const val DefaultIsolatedRender = false
+
+/**
+ * NATIVE-003: hosts that compose a tree in an isolated, off-screen surface (the boot-health candidate in
+ * `MainActivity.HealthCandidateSurface`) provide `true`. Isolation only holds for what stays inside that
+ * surface, and `Dialog` opens its own window: it would ignore the container's offset, its `alpha(0f)`, its
+ * cleared semantics and its input blocker, turning an open `Modal` in a candidate into a real, touchable
+ * dialog over the running app. While this is `true` the renderer composes an open `Modal`'s content inline,
+ * so the four guards keep covering it (this supersedes the `Modal` caveat in that surface's doc comment).
+ */
+val LocalIsolatedRender = compositionLocalOf { DefaultIsolatedRender }
+
+/** How a `Modal` node must present itself (NATIVE-003). */
+internal enum class ModalRender { Hidden, Inline, Dialog }
+
+/** Pure decision behind the `Modal` branch, so it is unit-testable without Compose. */
+internal fun modalRender(open: Boolean, isolated: Boolean): ModalRender = when {
+    !open -> ModalRender.Hidden
+    isolated -> ModalRender.Inline
+    else -> ModalRender.Dialog
+}
+
+/** [modalRender] for a node: reads the schema `open` prop and combines it with the host's isolation. */
+internal fun modalRenderOf(node: UiNode, isolated: Boolean): ModalRender =
+    modalRender(RenderMaps.bool(node, "open"), isolated)
+
 /** Resolve a schema Color token (or #RRGGBB[AA] literal) against the active theme. */
 @Composable
 fun uiColor(token: String?): Color? {
@@ -459,16 +486,16 @@ private fun RenderNode(
             text("label")?.takeIf { it.isNotEmpty() || node.children.isEmpty() }?.let { Text(it) }
             RowChildren(node, asset, event, inVerticalScroll = false)
         }
-        "Modal" -> if (RenderMaps.bool(node, "open")) Dialog(onDismissRequest = { send("onDismiss", "dismiss") }) {
-            Surface {
-                Column(
-                    modifier = Modifier.padding(RootHorizontalPadding),
-                    verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing)
-                ) {
-                    text("title")?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                    PlainChildren(node, asset, event, inVerticalScroll = false)
-                }
+        "Modal" -> when (modalRenderOf(node, LocalIsolatedRender.current)) {
+            ModalRender.Hidden -> Unit
+            // Normal host: the modal is a real dialog in its own window.
+            ModalRender.Dialog -> Dialog(onDismissRequest = { send("onDismiss", "dismiss") }) {
+                Surface { ModalBody(node, asset, event) }
             }
+            // Isolated host (NATIVE-003): same content, no Dialog and no window, so it stays inside the
+            // off-screen, alpha-0, semantics-cleared, input-consuming container. Nothing can tap it, so
+            // there is no dismiss affordance to wire to `onDismiss`.
+            ModalRender.Inline -> Box(styled) { ModalBody(node, asset, event) }
         }
         "Picker" -> {
             var expanded by remember(node.id) { mutableStateOf(false) }
@@ -570,6 +597,22 @@ private fun RenderNode(
             }
         }
         else -> Text("Unsupported: ${node.type}", styled)
+    }
+}
+
+/** The body shared by both presentations of a `Modal` node: optional title, then the children. */
+@Composable
+private fun ModalBody(
+    node: UiNode,
+    asset: (String) -> ByteArray?,
+    event: (UiNode, String, String, JsonObject?) -> Unit
+) {
+    Column(
+        modifier = Modifier.padding(RootHorizontalPadding),
+        verticalArrangement = Arrangement.spacedBy(DefaultStackSpacing)
+    ) {
+        RenderMaps.stringProp(node.props, "title")?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+        PlainChildren(node, asset, event, inVerticalScroll = false)
     }
 }
 

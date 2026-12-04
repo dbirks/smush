@@ -117,6 +117,74 @@ class HealthCandidateIsolationTest {
     }
 
     /**
+     * NATIVE-003: the same candidate with an open `Modal`. `Dialog` opens its own window, so rendering it
+     * that way here would put a real, touchable dialog over the running app, outside the off-screen,
+     * alpha-0, semantics-cleared, input-consuming container. The renderer must compose it inline instead.
+     */
+    private fun modalCandidateTree() = UiTree(1, "candidate-modal-instance", 7,
+        UiNode("scr", "Screen", buildJsonObject { put("title", "Candidate headline") }, listOf(
+            UiNode("stack", "VStack", buildJsonObject { put("spacing", 8) }, listOf(
+                UiNode("probe", "Text", buildJsonObject { put("text", CANDIDATE_TEXT); put("testId", CANDIDATE_TAG) }, emptyList()),
+                UiNode("modal", "Modal", buildJsonObject {
+                    put("open", true); put("title", MODAL_TITLE); put("onDismiss", "h1")
+                }, listOf(
+                    UiNode("body", "Text", buildJsonObject { put("text", MODAL_BODY) }, emptyList()),
+                    UiNode("cta", "Button", buildJsonObject {
+                        put("label", MODAL_BODY); put("onPress", "h2")
+                    }, emptyList())
+                ))
+            ))
+        )))
+
+    @Test fun openModalInCandidateNeverOpensAWindowsOverTheActiveApp() {
+        val tree = modalCandidateTree()
+        assertTrue("candidate must be a tree BootHealth would accept", TreeValidator.validate(tree))
+        val composed = AtomicInteger(0)
+        ActivityScenario.launch<MainActivity>(Intent(fixture.context, MainActivity::class.java)).use { scenario ->
+            compose.waitUntil(10000) { compose.onAllNodesWithText("Test App A").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Test App A").performClick()
+            compose.waitUntil(10000) { compose.onAllNodesWithTag("increment").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("0").assertIsDisplayed()
+
+            compose.waitForIdle()
+            SystemClock.sleep(500)
+            assertTrue("candidate with a modal must compose", publishUntilComposed(scenario, tree, composed))
+            assertEquals("the host must learn about composition exactly once", 1, composed.get())
+
+            // No dialog window anywhere: `onAllNodesWithText(useUnmergedTree = true)` reports nodes of every
+            // root the rule can see, dialog windows included, so an escaped Modal would surface its title,
+            // its body and its button label here. Poll across idle cycles in case a window is added late.
+            repeat(5) {
+                compose.waitForIdle()
+                SystemClock.sleep(100)
+                for (text in listOf(MODAL_TITLE, MODAL_BODY)) {
+                    val nodes = compose.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes()
+                    assertTrue("an open modal in a candidate must not reach any window root, found ${nodes.size} for '$text'",
+                        nodes.isEmpty())
+                }
+                compose.onNodeWithText(MODAL_TITLE).assertDoesNotExist()
+                compose.onNodeWithText(MODAL_BODY).assertDoesNotExist()
+                compose.onNodeWithTag(CANDIDATE_TAG).assertDoesNotExist()
+                assertEquals("candidate content must stay out of the semantics tree",
+                    0, compose.onAllNodesWithText(CANDIDATE_TEXT).fetchSemanticsNodes().size)
+            }
+
+            // The candidate still composed inside the isolated container, and that container is still off screen.
+            val surface = compose.onNodeWithTag(MainActivity.HEALTH_CANDIDATE_TAG).fetchSemanticsNode()
+            assertTrue("candidate surface must be off screen, was ${surface.boundsInWindow}",
+                surface.boundsInWindow.bottom <= 0f)
+
+            // The active app is neither covered nor blocked: it is drawn and still takes input.
+            compose.onNodeWithText("0").assertIsDisplayed()
+            compose.onNodeWithText("Counter").assertIsDisplayed()
+            compose.onNodeWithTag("increment").performClick()
+            compose.waitUntil(5000) { compose.onAllNodesWithText("1").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("1").assertIsDisplayed()
+            assertEquals(1, composed.get())
+        }
+    }
+
+    /**
      * Publishes through the production sink until one candidate has composed. Publishing is retried
      * because the resume sync clears the slot when it finishes, and that background failure can land
      * between publishing and composition; a publish that is cleared before composing never fires the
@@ -135,5 +203,7 @@ class HealthCandidateIsolationTest {
     private companion object {
         const val CANDIDATE_TEXT = "CANDIDATE MUST NOT BE VISIBLE"
         const val CANDIDATE_TAG = "candidate-must-not-be-tappable"
+        const val MODAL_TITLE = "CANDIDATE MODAL TITLE"
+        const val MODAL_BODY = "CANDIDATE MODAL MUST NOT BE TOUCHABLE"
     }
 }
