@@ -1,0 +1,83 @@
+# Dependabot configuration — adopted per docs/research/dependabot-2026-12.md §6.
+#
+# Scope notes:
+#   * github-actions: actions stay pinned by full 40-hex commit SHA with a `# vX.Y.Z`
+#     comment; Dependabot rewrites the SHA and keeps the version comment in sync
+#     (research doc §1.2). Every action PR must be manually reviewed and verified
+#     before merge — no auto-merge (§3.5 of the research doc).
+#   * gomod: `github.com/fastschema/qjs` is a vendored engine pin replaced to
+#     ./third_party/fastschema-qjs (go.mod `replace`); its version moves only via
+#     ADR-0033 engine builds, so Dependabot must not open PRs for it.
+#   * npm (pnpm workspace, declared once at the root): the vendored preview engine
+#     tarball is a `file:` dependency (packages/preview) and the engine pins move
+#     only via ADR-0033 builds — both are ignored.
+#   * gradle: version catalog at clients/android/gradle/libs.versions.toml.
+#   * engines/quickjs/VERSION is a plain file, not a manifest; Dependabot does not
+#     manage it. The vendored preview tarball is covered by the npm ignore above.
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      gomod-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Vendored via `replace github.com/fastschema/qjs => ./third_party/fastschema-qjs`;
+      # engine pins move only via ADR-0033 builds.
+      - dependency-name: "github.com/fastschema/qjs"
+
+  - package-ecosystem: "npm"
+    # pnpm workspace: declared once at the workspace root; resolution is
+    # workspace-wide (research doc §4).
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Vendored preview engine tarball (file: dependency in packages/preview).
+      - dependency-name: "@jitl/quickjs-ng-wasmfile-release-sync"
+      # Engine core pin; moves only via ADR-0033 builds.
+      - dependency-name: "quickjs-emscripten-core"
+
+  - package-ecosystem: "gradle"
+    directory: "clients/android"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      gradle-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    # `directory: "/"` is what makes Dependabot scan .github/workflows.
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Actions only support the flat default-days cooldown (no semver-specific
+    # days for this ecosystem). Security updates ignore cooldown (research
+    # doc §1.4).
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    rebase-strategy: "auto"
+    commit-message:
+      prefix: "ci"
+    groups:
+      # One PR for all minor/patch action bumps. Note dependabot-core #15825:
+      # SHA-pinned lines may still be split into separate PRs.
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      # Majors stay individual so each is a named, deliberate decision.
+      actions-major:
+        patterns: ["*"]
+        update-types: ["major"]

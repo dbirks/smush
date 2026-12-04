@@ -1,5 +1,10 @@
 # Should Smush add `.github/dependabot.yml`? — research, 2026-12-04
 
+**Proposed, not enabled.** The config is in `docs/research/dependabot.yml.proposed`. Enabling it would make Dependabot open weekly PRs on the public repo, so it waits on the owner; to adopt it, move it to `.github/dependabot.yml`. Compared with
+the recommendation in §6 — the task also enabled `gomod`, `npm` (pnpm workspace at `/`) and
+`gradle` (`clients/android`), with ignores for the engine pins (`@jitl/quickjs-ng-wasmfile-release-sync`,
+`quickjs-emscripten-core`) and `github.com/fastschema/qjs`. `versioning-api` remains omitted per §1.1.
+
 Question posed by `docs/research/action-pins-2026-12-04.md` §"Recommended bumps" item 3: add
 `package-ecosystem: github-actions` with `versioning-api: git-tags` so action bumps arrive as PRs instead of
 as manual audits. Research only: **no file under `.github/` was created or modified** (repo remote is
