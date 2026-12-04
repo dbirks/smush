@@ -33,7 +33,7 @@ mkdirSync(outDir, { recursive: true });
 const origin = new URL(sessions[0].consoleUrl).origin;
 const results = [];
 let failed = 0;
-async function check(label, run) {
+async function check(label, run, failShot) {
   try {
     await run();
     results.push(`PASS ${label}`);
@@ -47,6 +47,8 @@ async function check(label, run) {
     results.push(`FAIL ${label}: ${detail}`);
     console.error(`FAIL ${label}: ${detail}`);
     console.error(lines.slice(0, 10).join('\n'));
+    // Login used to fail evidence-blind (L-01): any check given a shot path dumps too.
+    if (failShot) await dumpFailure(failShot);
   }
 }
 
@@ -56,10 +58,40 @@ const page = await context.newPage();
 page.setDefaultTimeout(timeout);
 // Kept for failure diagnostics only (a flaky iframe load in CI run 47315236912 left no evidence).
 const consoleErrors = [];
+
+/** Console error line tagged with the document that produced it (iframe vs shell, L-07). */
+function consoleLine(text, url) {
+  const body = String(text).slice(0, 300);
+  let host = '';
+  try {
+    if (url) host = ` [${new URL(url).host}]`;
+  } catch {
+    host = '';
+  }
+  return `${body}${host}`;
+}
+
 page.on('console', (message) => {
-  if (message.type() === 'error') consoleErrors.push(message.text().slice(0, 300));
+  if (message.type() === 'error') consoleErrors.push(consoleLine(message.text(), message.location()?.url));
 });
-page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${String(error.message).slice(0, 300)}`));
+page.on('pageerror', (error) => consoleErrors.push(consoleLine(`pageerror: ${error.message}`)));
+
+/** Drain and return the most recent console errors (the array is cleared per session). */
+function drainConsoleErrors(limit = 5) {
+  return consoleErrors.splice(0).slice(-limit);
+}
+
+/**
+ * Failure evidence for a check: full-page shot, page text and recent console errors.
+ * Every step is guarded so diagnostics can never mask or hang the real failure.
+ */
+async function dumpFailure(file) {
+  await page.screenshot({ path: file, fullPage: true, timeout: 10_000 }).catch(() => {});
+  const text = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '(no body)');
+  console.error(`  failure shot ${file}; url ${page.url()}`);
+  console.error(`  page text: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
+  for (const line of drainConsoleErrors()) console.error(`  console: ${line}`);
+}
 
 /** Logged-in preview surface for the session: the app renders inside the sandboxed iframe. */
 function appFrame() {
@@ -110,58 +142,53 @@ async function shot(session) {
   return file;
 }
 
-await check('console login (username admin)', () => login());
+await check('console login (username admin)', () => login(), `${outDir}/login-FAIL.png`);
 
 for (const session of sessions) {
   const label = `${session.app}/${session.profile}`;
+  const failShot = `${outDir}/${session.app}-${session.profile}-FAIL.png`;
+  // Attribute console errors to this session, not to an earlier passing one (L-07).
+  consoleErrors.length = 0;
   let frame;
   await check(`${label}: preview iframe loads`, async () => {
     frame = await openSession(session);
-  });
-  if (!frame) {
-    const file = `${outDir}/${session.app}-${session.profile}-FAIL.png`;
-    await page.screenshot({ path: file, fullPage: true, timeout: 10_000 }).catch(() => {});
-    const text = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '(no body)');
-    console.error(`  failure shot ${file}; url ${page.url()}`);
-    console.error(`  page text: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
-    for (const line of consoleErrors.splice(0).slice(-5)) console.error(`  console: ${line}`);
-    continue;
-  }
+  }, failShot);
+  if (!frame) continue;
 
   if (session.check === 'hello') {
     await check(`${label}: text "Hello from Smush" visible`, async () => {
       await expect(frame.getByText('Hello from Smush')).toBeVisible();
-    });
+    }, failShot);
   } else if (session.check === 'counter') {
     await check(`${label}: counter starts at 0`, async () => {
       await expect(frame.getByTestId('count')).toHaveText('0');
-    });
+    }, failShot);
     await check(`${label}: click Increment -> 1`, async () => {
       await frame.getByRole('button', { name: 'Increment' }).click();
       await expect(frame.getByTestId('count')).toHaveText('1');
-    });
+    }, failShot);
   } else if (session.check === 'idea-inbox') {
     await check(`${label}: button "Capture idea" visible`, async () => {
       await expect(frame.getByRole('button', { name: 'Capture idea' })).toBeVisible();
-    });
+    }, failShot);
     // Guarded: needs the preview outbox simulation (preview-sim-outbox) to be landed.
     if (inboxCapture) {
       await check(`${label}: simulated dictation appears as an idea`, async () => {
         await simulate(session, { dictationText: 'buy oat milk' });
         await frame.getByRole('button', { name: 'Capture idea' }).click();
         await expect(frame.getByTestId('idea-0')).toContainText('buy oat milk');
-      });
+      }, failShot);
     }
   } else {
     await check(`${label}: unknown check "${session.check}"`, async () => {
       throw new Error('unknown check');
-    });
+    }, failShot);
   }
 
   await check(`${label}: screenshot`, async () => {
     const file = await shot(session);
     console.log(`  shot ${file}`);
-  });
+  }, failShot);
 }
 
 await browser.close();

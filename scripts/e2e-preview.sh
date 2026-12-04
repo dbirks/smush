@@ -20,7 +20,10 @@ OUT=${E2E_OUT:-$REPO/.work-e2e-preview}
 APPS=(hello counter idea-inbox)
 PROFILES=(watch iphone android)
 INBOX_CAPTURE=${E2E_INBOX_CAPTURE:-1}
-REDACT_SED='s/smush_[A-Za-z0-9_-]*/[redacted]/g; s/[Tt]oken:.*/Token: [redacted]/g'
+# JSON credential values first: the header rule below is line-greedy like the old
+# [Tt]oken: rule, and session cookie / CSRF values are unprefixed base64url, so the
+# smush_ pattern alone could never catch them (review M-02).
+REDACT_SED='s/"(csrf[Tt]oken|cookie|authorization)"[[:space:]]*:[[:space:]]*"[^"]*"/"\1":"[redacted]"/g; s/(Set-Cookie|Cookie|Authorization)[[:space:]]*[:=][[:space:]]*.*/\1: [redacted]/Ig; s/smush_[A-Za-z0-9_-]*/[redacted]/g; s/[Tt]oken:.*/Token: [redacted]/g'
 
 T=$(mktemp -d)
 PID=""
@@ -42,15 +45,26 @@ dump() { redact; }
 
 cleanup() {
   local rc=$?
-  if [ "$rc" -ne 0 ] && [ -d "$OUT" ]; then
-    # Keep redacted server logs for the CI artifact when a check fails.
-    for f in "$T"/serve*.log; do [ -f "$f" ] && redact <"$f" >>"$OUT/server.log"; done
-  fi
+  # Stop the server before copying, so shutdown records reach the artifact (L-06), and
+  # make every step non-fatal: an aborted EXIT trap would orphan the server and leave the
+  # unredacted temp dir behind (M-03).
   if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
     kill "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
   fi
-  rm -rf "$T"
+  PID=""
+  if [ "$rc" -ne 0 ] && [ -d "$OUT" ]; then
+    # Keep redacted server logs for the CI artifact when a check fails. Truncate once, on
+    # the first log copied, so artifacts from two failing runs never mix (L-05) and a build
+    # failure leaves no empty artifact behind.
+    copied=0
+    for f in "$T"/serve*.log; do
+      [ -f "$f" ] || continue
+      [ "$copied" = 1 ] || { : >"$OUT/server.log" || true; copied=1; }
+      redact <"$f" >>"$OUT/server.log" || true
+    done || true
+  fi
+  rm -rf "$T" || true
   exit $rc
 }
 trap cleanup EXIT
