@@ -10,11 +10,17 @@ final class AppStorageDB {
 
     private let dbURL: URL
     private let maxStorageBytes: Int
+    private let externalUsedBytes: @Sendable () throws -> Int
     private var db: OpaquePointer?
 
-    init(dbURL: URL, maxStorageBytes: Int) throws {
+    init(
+        dbURL: URL,
+        maxStorageBytes: Int,
+        externalUsedBytes: @escaping @Sendable () throws -> Int = { 0 }
+    ) throws {
         self.dbURL = dbURL
         self.maxStorageBytes = maxStorageBytes
+        self.externalUsedBytes = externalUsedBytes
         try openAndInitialize()
     }
 
@@ -234,7 +240,8 @@ final class AppStorageDB {
         let newBytes = encoded.utf8.count
         let existingBytes = try existingSizeBytes(key: key)
         let currentTotal = try totalStoredBytes()
-        let projectedTotal = currentTotal - existingBytes + newBytes
+        let externalTotal = try externalUsedBytes()
+        let projectedTotal = currentTotal + externalTotal - existingBytes + newBytes
         guard projectedTotal <= maxStorageBytes else {
             throw SmushError(
                 code: .QUOTA,

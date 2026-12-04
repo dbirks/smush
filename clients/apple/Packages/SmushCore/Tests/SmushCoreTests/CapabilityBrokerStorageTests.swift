@@ -223,6 +223,14 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         for (id, expectedGrant) in canonicalGrants {
             XCTAssertEqual(actualGrants[id], expectedGrant, "grant drift for \(id)")
         }
+        XCTAssertEqual(CapabilityBroker.registryGrants.count, actualGrants.count)
+        for (id, expectedGrant) in actualGrants {
+            guard let registeredGrant = CapabilityBroker.registryGrants[id] else {
+                XCTFail("CapabilityBroker.registryGrants missing \(id)")
+                continue
+            }
+            XCTAssertEqual(registeredGrant, expectedGrant, "broker registry drift for \(id)")
+        }
 
         let storageRows = catalog.filter { $0.id.hasPrefix("storage.") }
         XCTAssertFalse(storageRows.isEmpty)
@@ -258,6 +266,7 @@ final class CapabilityBrokerStorageTests: XCTestCase {
             "device.info", "device.capabilities",
             "config.get",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
+            "files.read", "files.write", "files.list", "files.remove",
             "haptics.play",
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry"
         ]
@@ -273,6 +282,10 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                 validArgs = ["pattern": "success"]
             } else if entry.id == "storage.get" {
                 validArgs = ["key": "parity"]
+            } else if entry.id == "files.read" || entry.id == "files.remove" {
+                validArgs = ["path": "parity.txt"]
+            } else if entry.id == "files.write" {
+                validArgs = ["path": "parity.txt", "data": "parity"]
             } else {
                 validArgs = [:]
             }
@@ -301,7 +314,8 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                         context: ownCtx
                     )
                     XCTAssertNotEqual(withGrant.error?.code, .DENIED, entry.id)
-                    if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status" {
+                    if entry.id == "storage.get" || entry.id == "storage.keys" || entry.id == "outbox.status"
+                        || entry.id == "files.list" || entry.id == "files.write" || entry.id == "files.remove" {
                         XCTAssertTrue(withGrant.ok, entry.id)
                     }
                 } else {
@@ -312,12 +326,30 @@ final class CapabilityBrokerStorageTests: XCTestCase {
                     XCTAssertTrue(response.ok, entry.id)
                 }
             } else {
-                let ungrantedResponse = await broker.handle(
-                    BridgeRequest(requestId: "nu-\(entry.id)", method: entry.id),
-                    context: ungranted
-                )
-                XCTAssertFalse(ungrantedResponse.ok, entry.id)
-                XCTAssertEqual(ungrantedResponse.error?.code, .UNAVAILABLE, entry.id)
+                if let grant = entry.grant {
+                    let ungrantedResponse = await broker.handle(
+                        BridgeRequest(requestId: "nu-\(entry.id)", method: entry.id),
+                        context: ungranted
+                    )
+                    XCTAssertFalse(ungrantedResponse.ok, entry.id)
+                    XCTAssertEqual(ungrantedResponse.error?.code, .DENIED, entry.id)
+
+                    let wrongGrant = grant == "storage.local" ? "storage" : "storage.local"
+                    let wrongCtx = CapabilityBroker.AppContext(appId: "dev.smush.parity", grantedCapabilities: [wrongGrant])
+                    let wrongResponse = await broker.handle(
+                        BridgeRequest(requestId: "nw-\(entry.id)", method: entry.id),
+                        context: wrongCtx
+                    )
+                    XCTAssertFalse(wrongResponse.ok, entry.id)
+                    XCTAssertEqual(wrongResponse.error?.code, .DENIED, entry.id)
+                } else {
+                    let ungrantedResponse = await broker.handle(
+                        BridgeRequest(requestId: "nu-\(entry.id)", method: entry.id),
+                        context: ungranted
+                    )
+                    XCTAssertFalse(ungrantedResponse.ok, entry.id)
+                    XCTAssertEqual(ungrantedResponse.error?.code, .UNAVAILABLE, entry.id)
+                }
 
                 let grantedResponse = await broker.handle(
                     BridgeRequest(requestId: "ng-\(entry.id)", method: entry.id),
@@ -329,6 +361,13 @@ final class CapabilityBrokerStorageTests: XCTestCase {
         }
 
         for unknown in ["nope.missing", "storage.getMethod", "storage.getx", "camera.takePhoto", "Storage.Get", "storage"] {
+            let ungrantedUnknown = await broker.handle(
+                BridgeRequest(requestId: "unku-\(unknown)", method: unknown),
+                context: ungranted
+            )
+            XCTAssertFalse(ungrantedUnknown.ok, unknown)
+            XCTAssertEqual(ungrantedUnknown.error?.code, .UNAVAILABLE, unknown)
+
             let response = await broker.handle(
                 BridgeRequest(requestId: "unk-\(unknown)", method: unknown),
                 context: fullyGranted

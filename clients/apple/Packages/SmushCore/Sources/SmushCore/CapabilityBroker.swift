@@ -133,8 +133,10 @@ public actor CapabilityBroker {
         guard isSafeAppId(appId) else {
             throw SmushError(code: .INVALID_ARGUMENT, message: "Invalid appId for storage")
         }
-        let db = try openDatabase(for: appId)
-        return try db.totalStoredBytes()
+        try rejectSymbolicStoragePath(appId: appId)
+        let dbBytes = try existingDatabaseStoredBytes(for: appId)
+        let filesBytes = try fileSandbox(for: appId).totalStoredBytes()
+        return dbBytes + filesBytes
     }
 
     public func setGrants(_ capabilities: Set<String>, for appId: String) {
@@ -247,6 +249,12 @@ public actor CapabilityBroker {
             }
             return handleStorage(request, context: context)
 
+        case "files.read", "files.write", "files.list", "files.remove":
+            guard grants.contains(request.method) || grants.contains("storage.files") else {
+                return denied(request.requestId, grant: "storage.files")
+            }
+            return handleFiles(request, context: context)
+
         case "haptics.play":
             return await handleHaptics(request)
 
@@ -257,6 +265,13 @@ public actor CapabilityBroker {
             return await handleOutbox(request, context: context)
 
         default:
+            // AC-27 refusal order: unregistered -> UNAVAILABLE; registered without required grant -> DENIED;
+            // registered and permitted (or grant-free) but unimplemented on Apple -> UNAVAILABLE.
+            if let requiredGrant = Self.registryGrants[request.method] ?? nil {
+                guard grants.contains(request.method) || grants.contains(requiredGrant) else {
+                    return denied(request.requestId, grant: requiredGrant)
+                }
+            }
             return .failure(
                 requestId: request.requestId,
                 error: SmushError(
@@ -267,6 +282,64 @@ public actor CapabilityBroker {
             )
         }
     }
+
+    /// Canonical method id -> grant table mirroring `protocol/capabilities/catalog.json` (checked by
+    /// `CapabilityBrokerStorageTests.testRegistryGrantParity`).
+    static let registryGrants: [String: String?] = [
+        "ai.chat": "ai.chat",
+        "ai.models": "ai.chat",
+        "apps.listInstalled": "launcher",
+        "backend.request": "backend",
+        "capabilities.describe": nil,
+        "capabilities.status": nil,
+        "config.get": nil,
+        "connections.list": "connections",
+        "connections.request": "connections",
+        "db.collections": "storage.db",
+        "db.createCollection": "storage.db",
+        "db.delete": "storage.db",
+        "db.insert": "storage.db",
+        "db.query": "storage.db",
+        "db.transaction": "storage.db",
+        "db.update": "storage.db",
+        "device.capabilities": nil,
+        "device.info": nil,
+        "files.list": "storage.files",
+        "files.read": "storage.files",
+        "files.remove": "storage.files",
+        "files.write": "storage.files",
+        "haptics.play": nil,
+        "jobs.cancel": "jobs.submit",
+        "jobs.get": "jobs.submit",
+        "jobs.list": "jobs.submit",
+        "jobs.submit": "jobs.submit",
+        "log.debug": nil,
+        "log.error": nil,
+        "log.info": nil,
+        "log.warn": nil,
+        "navigation.openApp": "launcher",
+        "navigation.pop": nil,
+        "navigation.push": nil,
+        "navigation.replace": nil,
+        "notifications.permission": "notifications",
+        "notifications.request": "notifications",
+        "outbox.cancel": "outbox",
+        "outbox.enqueue": "outbox",
+        "outbox.retry": "outbox",
+        "outbox.status": "outbox",
+        "permissions.request": nil,
+        "permissions.status": nil,
+        "storage.delete": "storage.local",
+        "storage.get": "storage.local",
+        "storage.keys": "storage.local",
+        "storage.set": "storage.local",
+        "storage.transaction": "storage.local",
+        "ui.alert": nil,
+        "ui.toast": nil,
+        "voice.dictate": "voice",
+        "voice.record": "voice",
+        "voice.transcribe": "voice"
+    ]
 
     private func effectiveGrants(for context: AppContext) -> Set<String> {
         liveGrants[context.appId] ?? context.grantedCapabilities
@@ -437,6 +510,151 @@ public actor CapabilityBroker {
         }
     }
 
+    private func handleFiles(_ request: BridgeRequest, context: AppContext) -> BridgeResponse {
+        guard isSafeAppId(context.appId) else {
+            return invalidArg(request.requestId, "Invalid appId for files")
+        }
+
+        do {
+            try rejectSymbolicStoragePath(appId: context.appId)
+            let sandbox = fileSandbox(for: context.appId)
+
+            switch request.method {
+            case "files.read":
+                let allowedKeys: Set<String> = ["path", "encoding"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in files.read")
+                }
+                guard let path = request.args["path"]?.stringValue else {
+                    return invalidArg(request.requestId, "Missing or invalid path")
+                }
+                let encoding: String
+                if let rawEncoding = request.args["encoding"] {
+                    guard let enc = rawEncoding.stringValue else {
+                        return invalidArg(request.requestId, "encoding must be a string")
+                    }
+                    encoding = enc
+                } else {
+                    encoding = "utf8"
+                }
+                let res = try sandbox.read(path: path, encoding: encoding)
+                var obj: [String: JSONValue] = [
+                    "path": .string(res.path),
+                    "encoding": .string(res.encoding),
+                    "data": .string(res.data),
+                    "sizeBytes": .number(Double(res.sizeBytes))
+                ]
+                if let modifiedAt = res.modifiedAt {
+                    obj["modifiedAt"] = .string(modifiedAt)
+                }
+                return .success(requestId: request.requestId, result: .object(obj))
+
+            case "files.write":
+                let allowedKeys: Set<String> = ["path", "data", "encoding"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in files.write")
+                }
+                guard let path = request.args["path"]?.stringValue,
+                      let data = request.args["data"]?.stringValue else {
+                    return invalidArg(request.requestId, "Missing or invalid path or data")
+                }
+                let encoding: String
+                if let rawEncoding = request.args["encoding"] {
+                    guard let enc = rawEncoding.stringValue else {
+                        return invalidArg(request.requestId, "encoding must be a string")
+                    }
+                    encoding = enc
+                } else {
+                    encoding = "utf8"
+                }
+                let dbBytes = try existingDatabaseStoredBytes(for: context.appId)
+                let res = try sandbox.write(
+                    path: path,
+                    data: data,
+                    encoding: encoding,
+                    otherUsedBytes: dbBytes
+                )
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "path": .string(res.path),
+                        "sizeBytes": .number(Double(res.sizeBytes)),
+                        "created": .bool(res.created)
+                    ])
+                )
+
+            case "files.list":
+                let allowedKeys: Set<String> = ["dir", "limit"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in files.list")
+                }
+                let dir: String?
+                if let rawDir = request.args["dir"] {
+                    guard let dirStr = rawDir.stringValue else {
+                        return invalidArg(request.requestId, "dir must be a string")
+                    }
+                    dir = dirStr
+                } else {
+                    dir = nil
+                }
+                let limit: Int
+                if let rawLimit = request.args["limit"] {
+                    guard let intLimit = rawLimit.intValue else {
+                        return invalidArg(request.requestId, "limit must be an integer")
+                    }
+                    limit = intLimit
+                } else {
+                    limit = AppFileSandbox.maxListEntries
+                }
+                let entries = try sandbox.list(dir: dir, limit: limit)
+                let encoded: [JSONValue] = entries.map { entry in
+                    var obj: [String: JSONValue] = [
+                        "path": .string(entry.path),
+                        "kind": .string(entry.kind)
+                    ]
+                    if let sizeBytes = entry.sizeBytes {
+                        obj["sizeBytes"] = .number(Double(sizeBytes))
+                    }
+                    if let modifiedAt = entry.modifiedAt {
+                        obj["modifiedAt"] = .string(modifiedAt)
+                    }
+                    return .object(obj)
+                }
+                return .success(requestId: request.requestId, result: .array(encoded))
+
+            case "files.remove":
+                let allowedKeys: Set<String> = ["path"]
+                guard Set(request.args.keys).isSubset(of: allowedKeys) else {
+                    return invalidArg(request.requestId, "Unexpected argument in files.remove")
+                }
+                guard let path = request.args["path"]?.stringValue else {
+                    return invalidArg(request.requestId, "Missing or invalid path")
+                }
+                let res = try sandbox.remove(path: path)
+                return .success(
+                    requestId: request.requestId,
+                    result: .object([
+                        "path": .string(res.path),
+                        "deleted": .bool(res.deleted)
+                    ])
+                )
+
+            default:
+                return .failure(
+                    requestId: request.requestId,
+                    error: SmushError(code: .UNAVAILABLE, message: "Unknown files method")
+                )
+            }
+        } catch let err as SmushError {
+            return .failure(requestId: request.requestId, error: err)
+        } catch {
+            return .failure(
+                requestId: request.requestId,
+                error: SmushError(code: .INTERNAL, message: "Files error: \(error.localizedDescription)")
+            )
+        }
+    }
+
     private func resolveOutbox() throws -> Outbox {
         if let existing = outboxInstance {
             return existing
@@ -603,33 +821,52 @@ public actor CapabilityBroker {
         }
         try rejectSymbolicStoragePath(appId: appId)
         let dbURL = appDirectory(for: appId).appendingPathComponent("storage.sqlite", isDirectory: false)
-        let db = try AppStorageDB(dbURL: dbURL, maxStorageBytes: maxStorageBytes)
+        let filesDir = filesDirectory(for: appId)
+        let db = try AppStorageDB(
+            dbURL: dbURL,
+            maxStorageBytes: maxStorageBytes,
+            externalUsedBytes: { try AppFileSandbox.totalStoredBytes(in: filesDir) }
+        )
         databases[appId] = db
         return db
     }
 
+    private func existingDatabaseStoredBytes(for appId: String) throws -> Int {
+        if let db = databases[appId] {
+            return try db.totalStoredBytes()
+        }
+        let dbURL = appDirectory(for: appId).appendingPathComponent("storage.sqlite", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            return 0
+        }
+        let db = try openDatabase(for: appId)
+        return try db.totalStoredBytes()
+    }
+
+    private func fileSandbox(for appId: String) -> AppFileSandbox {
+        AppFileSandbox(
+            filesDirectory: filesDirectory(for: appId),
+            maxStorageBytes: maxStorageBytes
+        )
+    }
+
+    private func filesDirectory(for appId: String) -> URL {
+        appDirectory(for: appId).appendingPathComponent("files", isDirectory: true)
+    }
+
     /// AC-07: an app's storage path is derived from its appId, so opening or wiping app data
-    /// must refuse whenever any component of that path (the apps root, the app directory, or the
-    /// SQLite file itself) has been replaced by a symbolic link. Without this, a link planted
-    /// inside app A's directory silently redirects A's rows into app B's database.
+    /// must refuse whenever any component of that path (the apps root, the app directory, the
+    /// SQLite file, or the files sandbox root) has been replaced by a symbolic link. Without this,
+    /// a link planted inside app A's directory silently redirects A's data into app B's namespace.
     private func rejectSymbolicStoragePath(appId: String) throws {
         let appsRoot = baseDirectory.appendingPathComponent("apps", isDirectory: true)
         let appDir = appDirectory(for: appId)
-        let candidates = [
+        try AppFileSandbox.rejectSymbolicPathComponents([
             appsRoot.path,
             appDir.path,
-            appDir.appendingPathComponent("storage.sqlite", isDirectory: false).path
-        ]
-        for path in candidates {
-            if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: path),
-               !destination.isEmpty {
-                throw SmushError(
-                    code: .DENIED,
-                    message: "App storage path is a symbolic link",
-                    retryable: false
-                )
-            }
-        }
+            appDir.appendingPathComponent("storage.sqlite", isDirectory: false).path,
+            filesDirectory(for: appId).path
+        ])
     }
 
     private func appDirectory(for appId: String) -> URL {
