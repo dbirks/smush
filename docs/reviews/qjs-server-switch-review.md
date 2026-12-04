@@ -152,3 +152,44 @@ qjs-wasm-build run 47430179380 rebuilt the server engine with engine patches 01�
 vendored as `internal/backend/wasm/qjs-0.18.0.wasm`. The `catch-loop` probe in `TestRereviewOpenRegressionProbes` no
 longer skips: catching the JS_NULL OOM and looping now ends as non-retryable OOM in 0.27 s, for both Invoke and
 InvokeJob. QJS-SW-03 and QJS-SW-10 are closed at both layers.
+
+---
+
+## Re-review 2 (rereview-qjs-oom-2)
+
+Re-reviewed against `HEAD` (`4f3d7a9`, commits `923d22e`, `e57a503`, `4f3d7a9`) with rebuilt server engine `internal/backend/wasm/qjs-0.18.0.wasm` (SHA-256 `95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753`, `ABI OK: 127 manifest entries`) and new probe suite [rereview2_oom_test.go](file:///home/david/dev/smush/internal/backend/wasm/rereview2_oom_test.go).
+
+### Disposition of `QJS-SW-03`, `QJS-SW-10`..`12`
+
+| ID | Status | Evidence & Notes |
+|---|---|---|
+| QJS-SW-03 | **closed** | Patch 03 (`third_party/qjs-wasm/engine-patches/03-oom-uncatchable.patch`) treats `rt->smush_out_of_memory` as uncatchable in `JS_CallInternal` (`quickjs-amalgam.c:32984`), `js_async_function_resume` (`:33565,:33574`), and `promise_reaction_job` (`:68118`), closing the `JS_NULL` OOM catchability path in `OP_catch`, `finally`, `async`/`await`, and promise reactions. Newly discovered synchronous C catch paths outside those three sites are tracked separately under **QJS-SW-20**. |
+| QJS-SW-10 | **closed** | `Context.TakeOutOfMemory` (`third_party/fastschema-qjs/context.go:285-293`) latches `c.outOfMemory` for the context lifetime (no per-call resets in `eval.go`/`context.go`/`value.go`); `guest.go:236-241,270,282,316,321` blocks `smush.db.*` and `smush.log` after OOM; `driver.go:352-361,438-447` maps any latched OOM to non-retryable `CodeInternal` in both `Invoke` and `InvokeJob`. Verified in `TestRereviewOpenRegressionProbes` and `TestRereview2ClosedFixes` (`/jsnull-log`, `/jsnull-db-delete`, `/db-set-tojson-oom`, `/log-tostring-oom`). |
+| QJS-SW-11 | **closed** | `extractResponse` (`response.go:54-129`) checks `g.takeOOMSafe()` after `GetPropertyStr`, `GetOwnPropertyNames`, and `pv.String()`, recovers `Handle.String()` panics via `g.panicErr`, and `driver.go:392-394` propagates `ErrOutOfMemory`. Verified in `TestRereview2ClosedFixes` (`Proxy` `ownKeys`/`get` traps and getters on `status`, `headers`, `body`, plus `InvokeJob` `proxyOom`/`getterOom`). |
+| QJS-SW-12 | **closed** | `Value.Await()` (`third_party/fastschema-qjs/value.go:525-528`) passes `v.Clone().Raw()` to `js_std_await` so `v.Free()` does not double-free. Verified for both normal settlement (`await-ownership`) and OOM settlement (`await-oom-and-free`). |
+
+### Patch 03 Safety, Interpreter Cleanup, and Host Boundary Audit
+
+- **Stack freeing, iterators, and memory under Patch 03:** In `JS_CallInternal` (`quickjs-amalgam.c:32984-33025`), skipping the `while (sp > stack_buf)` catch loop leaves `sp` at the live stack top, so `done:` (`close_var_refs` + `local_buf..sp` `JS_FreeValue`) still frees every local and stack slot in normal functions, and `done_generator:` (`sf->cur_sp = sp`) preserves the stack top for `async_func_free` (`:33269-33290`) in generators/async functions. `for..of` `JS_IteratorClose(..., true)` (`:32994`) is skipped so `iterator.return()` does not run (`TestRereview2Patch03StackAndMemory/iterator-return-skipped`). Across 100 repeated OOM unwinds in a single guest (`repeated-oom-same-guest-memory`), no UAF or trap occurred and wazero linear memory grew by a single 64 KiB page (`1376256 -> 1441792` bytes).
+- **Engine catch paths checked and confirmed closed (under Patch 02 + Patch 03):**
+  - Generators & `gen.throw()` / `yield*` (`js_generator_next`, `:33361-33446`): `gen-try-catch`, `gen-throw-oom-catch`, `gen-yield-star-oom`.
+  - Async generators (`js_async_generator_resume_next`, `:33972-33977`) and `Promise.prototype.finally`: although `js_async_generator_resume_next`, `js_promise_constructor` (`:68450`), `js_promise_try` (`:68643`), `js_promise_all` (`:68775`), `js_promise_race` (`:68916`), `js_promise_resolve_thenable_job` (`:68220`), and `js_evaluate_module` / `js_dynamic_import` (`:44284,44365,44472,44881`) convert OOM into a rejected intrinsic promise without checking `smush_out_of_memory`, Patch 02's `Smush_HasOutOfMemory` check in `js_std_await` / `js_std_loop` aborts before any queued `promise_reaction_job` runs (`TestRereview2ClosedEnginePaths`: `agen-*`, `*-finally-spin`, `new-promise-catch-spin`, `promise-*-catch-spin`, `dynamic-import-catch-spin`, `job/agenCatchSpin`).
+  - `FinalizationRegistry` (`reset_weak_ref`, `:75926` only enqueues `js_finrec_job`): aborted by Patch 02 before running (`finalization-registry`).
+  - `Array.prototype.sort` comparator (`js_array_cmp_generic`, `:57196-57234`), `Proxy` traps (`:64611-64907`), and `JSON.stringify` getters (`:64219-64355`): all propagate `JS_EXCEPTION` intact (`array-sort-try-catch`, `proxy-get-try-catch`, `json-getter-spin`).
+- **Host functions (`SetFunc` / `SetAsyncFunc`):** Only `guest.go:236` (`attach` for `smush.db.{get,set,delete,list}`) and `guest.go:315` (`smush.log`) exist in production (`internal/cli/ui_cli_wire_test.go:447` is test-only). All side-effecting host functions (`smush.db.set`, `smush.db.delete`, `smush.log`) check `g.takeOOMSafe()` both on entry and after argument marshalling (`strArg` / `jsonArg`), preventing any DB mutation or host log after OOM — even when OOM is triggered inside `toString()` / `toJSON()` or swallowed synchronously (**QJS-SW-20**). Read-only `smush.db.get` and `smush.db.list` lack the post-`strArg` check (**QJS-SW-21**).
+
+### New Findings (`QJS-SW-2x`)
+
+| ID | Severity | Location | Summary |
+|---|---|---|---|
+| QJS-SW-20 | **Medium** | `engines/quickjs/src/quickjs-amalgam.c:19152-19153,22611-22614,28747-28777,31447-31463,67411-67426,68493-68522,68643,68775,68916,89502,89512`, `internal/backend/wasm/{guest.go:130-133,driver.go:357,443}` | **Synchronous C catch/callback paths bypass Patch 03 and turn OOM into `CodeTimeout` (`Retryable: true`).** Six C paths clear/intercept `JS_GetException` or invoke guest callbacks synchronously within the same `QJS_Eval` turn (before Patch 02's `js_std_await` loop check): (1) `console.log`/`print` (`js_print`, not deleted by `lockdownScript`) clears `JS_GetException` on `JS_ToCString` OOM; (2) `Reflect.defineProperty` on TypedArrays (`JS_PROP_REFLECT_DEFINE_PROPERTY`) frees `JS_GetException` and returns `false`; (3) `using` (`OP_using_dispose`) and `DisposableStack.dispose` (`js_dispose_resources`) catch `JS_GetException` and run outer disposers; (4) `JS_IteratorClose(..., true)` outside `JS_CallInternal` (e.g., `Array.from`, `Promise.all`) runs `iter.return()`; (5) `Error.prepareStackTrace` (`build_backtrace`) runs synchronously on `InternalError` OOM; (6) `Promise.{try,all,race}.call(CustomCtor, ...)` synchronously calls a custom `reject` callback. Host DB/log writes remain blocked (`sw20/db-set-still-blocked`), but `while (true) {}` closes wazero on `WallTime` before Go latches `c.outOfMemory`, returning `CodeTimeout` in `Invoke` and **retryable** `CodeTimeout` in `InvokeJob` (verified in `TestRereview2OpenFindings/sw20/*`). |
+| QJS-SW-21 | **Low** | `internal/backend/wasm/guest.go:250-262,292-311` | **`smush.db.get` and `smush.db.list` omit `g.takeOOMSafe()` after `strArg()`.** If `key.toString()` triggers and swallows OOM via a `QJS-SW-20` path, `dbh.Get` / `dbh.List` still runs (read-only; `Invoke` still ends as non-retryable OOM; observed in `sw21/db-get-after-swallow`). |
+| QJS-SW-22 | **Low** | `third_party/fastschema-qjs/{context.go:285-305,handle.go:188-194,proxy.go:128-132}`, `internal/backend/wasm/guest.go:319-323,341-346` | **`Handle.String()` panic during host `strArg()` clears `rt->smush_out_of_memory` in C, letting `try/catch` spin until `WallTime`.** When `strArg()` OOMs inside `smush.log` or `smush.db.*`, `Handle.String()` calls `c.Exception()` -> `Smush_TakeOutOfMemory`, clearing `rt->smush_out_of_memory = false` in C while latching `c.outOfMemory = true` in Go. `proxy.go` throws a catchable JS `Error` back to the guest, so `try/catch` can catch it and burn the full 5 s wall-time budget (observed in `sw22/host-log-strarg-catch-spin`, `sw22/host-dbset-strarg-catch-spin`; `Invoke` still ends as non-retryable OOM). |
+
+### Re-review 2 Checks Run
+
+- `gofmt -l internal/backend/wasm/`: **PASS** (empty output)
+- `go vet ./internal/backend/wasm/`: **PASS**
+- `flock ~/.cache/pi-orch/smush/go.lock go test -race -count=1 ./internal/backend/wasm/`: **PASS**
+- `make test-engine`: **PASS** — `SUMMARY: 17 cases, 0 failed checks`
+- `go run third_party/qjs-wasm/check-exports.go internal/backend/wasm/qjs-0.18.0.wasm third_party/qjs-wasm/exports-target.txt`: **PASS** — `ABI OK: 127 manifest entries; memory min=20 max=none stack=1048576`
