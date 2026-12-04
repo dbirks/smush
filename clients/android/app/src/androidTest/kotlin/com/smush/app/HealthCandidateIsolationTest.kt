@@ -5,6 +5,7 @@ import android.os.SystemClock
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -151,16 +152,20 @@ class HealthCandidateIsolationTest {
             assertTrue("candidate with a modal must compose", publishUntilComposed(scenario, tree, composed))
             assertEquals("the host must learn about composition exactly once", 1, composed.get())
 
-            // No dialog window anywhere: `onAllNodesWithText(useUnmergedTree = true)` reports nodes of every
-            // root the rule can see, dialog windows included, so an escaped Modal would surface its title,
-            // its body and its button label here. Poll across idle cycles in case a window is added late.
+            // No dialog window anywhere: a `Dialog` adds its own compose root, so the rule must still see
+            // exactly one. The unmerged tree keeps nodes below `clearAndSetSemantics` (only the merged tree
+            // drops them), so the inline modal's text may appear there, but only inside the off-screen
+            // candidate surface. Poll across idle cycles in case a window is added late.
             repeat(5) {
                 compose.waitForIdle()
                 SystemClock.sleep(100)
+                val roots = compose.onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes()
+                assertEquals("an open modal in a candidate must not open a window root", 1, roots.size)
                 for (text in listOf(MODAL_TITLE, MODAL_BODY)) {
-                    val nodes = compose.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes()
-                    assertTrue("an open modal in a candidate must not reach any window root, found ${nodes.size} for '$text'",
-                        nodes.isEmpty())
+                    compose.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes().forEach {
+                        assertTrue("'$text' must stay inside the off-screen candidate, was ${it.boundsInWindow}",
+                            it.boundsInWindow.bottom <= 0f)
+                    }
                 }
                 compose.onNodeWithText(MODAL_TITLE).assertDoesNotExist()
                 compose.onNodeWithText(MODAL_BODY).assertDoesNotExist()
