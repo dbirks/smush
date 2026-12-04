@@ -413,19 +413,41 @@ public actor ReleaseCache {
     }
 
     public func pendingAcks(for appId: String) throws -> [DeviceAckRequest] {
+        try pendingAcksForSync(for: appId).acks
+    }
+
+    func pendingAcksForSync(for appId: String) throws -> (acks: [DeviceAckRequest], discarded: Bool) {
         let appDir = try validatedAppDirectory(appId)
         let url = appDir.appendingPathComponent("pending-acks.json")
         guard io.fileExists(atPath: url.path) else {
-            return []
+            return ([], false)
         }
-        let data = try io.read(from: url)
+        let maxBytes = 1_048_576
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        if size > maxBytes {
+            NSLog("Discarding oversized pending acknowledgement queue")
+            return ([], true)
+        }
+        let data: Data
+        if io is FileManagerReleaseCacheIO {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        } else {
+            // Injected I/O is used by tests to simulate read failures.
+            data = try io.read(from: url)
+        }
+        if data.count > maxBytes {
+            NSLog("Discarding oversized pending acknowledgement queue")
+            return ([], true)
+        }
         do {
-            return try JSONDecoder().decode([DeviceAckRequest].self, from: data)
+            return (try JSONDecoder().decode([DeviceAckRequest].self, from: data), false)
         } catch is DecodingError {
             let suffix = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
             let quarantined = appDir.appendingPathComponent("pending-acks.json.corrupt-\(suffix)")
             try io.moveItem(at: url, to: quarantined)
-            return []
+            return ([], false)
         }
     }
 

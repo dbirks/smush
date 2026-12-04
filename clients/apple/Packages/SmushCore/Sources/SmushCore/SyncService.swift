@@ -53,20 +53,20 @@ public actor SyncService {
     private var dirtyPendingAckAppIds: Set<String> = []
     private var busyAckAppIds: Set<String> = []
     private var ackWaitersByAppId: [String: [CheckedContinuation<Void, Never>]] = [:]
-    private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<[DeviceAckRequest], Error>)] = [:]
+    private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<(acks: [DeviceAckRequest], discarded: Bool), Error>)] = [:]
 
     static let maxAckDetailScalars = 512
     private static let maxPendingAckSequences = 64
+    private static let maxPendingAckEntries = 64 * 8
+    private static let maxAckWaiters = 256
 
     private struct AckDedupeKey: Hashable {
         let sequence: Int
         let status: DeviceAckStatus
-        let observedGeneration: Int?
 
         init(_ ack: DeviceAckRequest) {
             self.sequence = ack.sequence
             self.status = ack.status
-            self.observedGeneration = ack.observedGeneration
         }
     }
 
@@ -734,6 +734,10 @@ public actor SyncService {
             result.removeAll { dropped.contains($0.sequence) }
             logger.warning("Dropped \(dropped.count) superseded acknowledgement sequences from queue")
         }
+        while result.count > maxPendingAckEntries, let oldest = result.map(\.sequence).min() {
+            result.removeAll { $0.sequence == oldest }
+            logger.warning("Dropped acknowledgement sequence to enforce entry limit")
+        }
         return result
     }
 
@@ -766,13 +770,13 @@ public actor SyncService {
     }
 
     private func readPendingAcksFromDisk(forAppId appId: String) async throws -> [DeviceAckRequest] {
-        let entry: (id: UUID, task: Task<[DeviceAckRequest], Error>)
+        let entry: (id: UUID, task: Task<(acks: [DeviceAckRequest], discarded: Bool), Error>)
         if let existing = pendingAckLoadTasksByAppId[appId] {
             entry = existing
         } else {
             let cache = self.releaseCache
-            let created = Task<[DeviceAckRequest], Error> {
-                try await cache.pendingAcks(for: appId)
+            let created = Task<(acks: [DeviceAckRequest], discarded: Bool), Error> {
+                try await cache.pendingAcksForSync(for: appId)
             }
             entry = (UUID(), created)
             pendingAckLoadTasksByAppId[appId] = entry
@@ -782,7 +786,11 @@ public actor SyncService {
             if pendingAckLoadTasksByAppId[appId]?.id == entry.id {
                 pendingAckLoadTasksByAppId.removeValue(forKey: appId)
             }
-            return acks
+            if acks.discarded {
+                Self.logger.warning("Discarding oversized pending acknowledgement queue")
+                dirtyPendingAckAppIds.insert(appId)
+            }
+            return acks.acks
         } catch {
             if pendingAckLoadTasksByAppId[appId]?.id == entry.id {
                 pendingAckLoadTasksByAppId.removeValue(forKey: appId)
@@ -863,8 +871,13 @@ public actor SyncService {
         return pendingAcksByAppId[appId] ?? []
     }
 
-    private func acquireAckQueue(forAppId appId: String) async {
+    private func acquireAckQueue(forAppId appId: String) async throws {
         if busyAckAppIds.insert(appId).inserted { return }
+        guard (ackWaitersByAppId[appId]?.count ?? 0) < Self.maxAckWaiters else {
+            throw APIClientError.httpError(statusCode: 503, problem: SmushError(
+                code: .UNAVAILABLE, message: "Acknowledgement queue is busy", retryable: true
+            ))
+        }
         await withCheckedContinuation { continuation in
             ackWaitersByAppId[appId, default: []].append(continuation)
         }
@@ -886,7 +899,7 @@ public actor SyncService {
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
     ) async throws {
-        await acquireAckQueue(forAppId: appId)
+        try await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
         let wasDirty = dirtyPendingAckAppIds.contains(appId)
         var previous = pendingAcksByAppId[appId] ?? []
@@ -896,14 +909,29 @@ public actor SyncService {
             setInMemoryPendingAcks(Self.normalizedPendingAcks(staged), forAppId: appId)
             dirtyPendingAckAppIds.insert(appId)
         }
-        // Retry a previously failed write first (no-op while the disk queue is unread).
-        if wasDirty { try await persistPendingAcks(forAppId: appId) }
+        // Retry only the prior snapshot; newly staged direct sends are not durable yet.
+        if wasDirty && loadedPendingAckAppIds.contains(appId) {
+            do {
+                try await releaseCache.setPendingAcks(previous, for: appId)
+                dirtyPendingAckAppIds.remove(appId)
+            } catch {
+                if !previous.isEmpty { throw error }
+                Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
+            }
+        } else if !wasDirty {
+            dirtyPendingAckAppIds.remove(appId)
+        }
         if !loadedPendingAckAppIds.contains(appId) {
             do {
                 let disk = try await readPendingAcksFromDisk(forAppId: appId)
                 previous = Self.normalizedPendingAcks(disk + previous)
-                mergeLoadedPendingAcks(disk, forAppId: appId)
+                var merged = previous
+                for ack in acks { Self.enqueueAck(ack, into: &merged) }
+                setInMemoryPendingAcks(Self.normalizedPendingAcks(merged), forAppId: appId)
+                loadedPendingAckAppIds.insert(appId)
+                if previous != disk { dirtyPendingAckAppIds.insert(appId) }
             } catch {
+                dirtyPendingAckAppIds.insert(appId)
                 Self.logger.error("Pending acknowledgement queue read failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)")
             }
         }
@@ -951,8 +979,14 @@ public actor SyncService {
             }
         }
 
-        if remaining != (pendingAcksByAppId[appId] ?? []) || dirtyPendingAckAppIds.contains(appId) {
-            try await updatePendingAcks(remaining, forAppId: appId)
+        setInMemoryPendingAcks(Self.normalizedPendingAcks(remaining), forAppId: appId)
+        if remaining != previous || dirtyPendingAckAppIds.contains(appId) {
+            do {
+                try await updatePendingAcks(remaining, forAppId: appId)
+            } catch {
+                if !remaining.isEmpty { throw error }
+                Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
+            }
         }
     }
 
@@ -961,11 +995,17 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async throws {
-        await acquireAckQueue(forAppId: appId)
+        try await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
         await loadPendingAcksIfNeeded(forAppId: appId)
         guard loadedPendingAckAppIds.contains(appId) else { return }
-        try await persistPendingAcks(forAppId: appId)
+        do {
+            try await persistPendingAcks(forAppId: appId)
+        } catch {
+            if !(pendingAcksByAppId[appId] ?? []).isEmpty { throw error }
+            Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
+            return
+        }
         guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
         // Older persisted observations must be attempted before newer deployments.
         let queue = previous
@@ -1004,7 +1044,11 @@ public actor SyncService {
         }
 
         if remaining != previous {
-            try await updatePendingAcks(remaining, forAppId: appId)
+            do {
+                try await updatePendingAcks(remaining, forAppId: appId)
+            } catch {
+                Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
+            }
         }
     }
 

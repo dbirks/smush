@@ -77,6 +77,7 @@ private final class AckBoundsMockState: @unchecked Sendable {
 private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
     private let lock = NSLock()
     private var pendingAckWriteFailures = 0
+    private var pendingAckRemoveFailures = 0
     private var readErrorsBySuffix: [String: (error: Error, remaining: Int)] = [:]
 
     static func eioError() -> NSError {
@@ -148,7 +149,21 @@ private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
         try FileManager.default.moveItem(at: srcURL, to: dstURL)
     }
 
+    func failNextPendingAckRemove() {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingAckRemoveFailures = 1
+    }
+
     func removeItem(at url: URL) throws {
+        let shouldFail: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard url.lastPathComponent == "pending-acks.json", pendingAckRemoveFailures > 0 else { return false }
+            pendingAckRemoveFailures -= 1
+            return true
+        }()
+        if shouldFail { throw Self.eioError() }
         try FileManager.default.removeItem(at: url)
     }
 
@@ -1005,6 +1020,65 @@ final class AckDetailBoundsTests: XCTestCase {
         try await service.flushPendingAcks(forAppId: state.appId, currentSequence: 1, deviceKey: key)
         XCTAssertEqual(state.withLock { $0.acks }, transitions)
         XCTAssertEqual(state.withLock { $0.deploymentStatuses[1] }, .healthy)
+    }
+
+    @MainActor
+    func testDistinctGenerationsCompactByStatus() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-ack-compact-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+                                publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        state.withLock { $0.ackErrorOverride = { _ in (503, "UNAVAILABLE", "offline", true) } }
+        let (service, cache, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey)
+        let acks = (1...1000).map { DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .downloading, observedGeneration: $0) }
+        try await service.deliverOrQueueAcks(acks, forAppId: state.appId, deviceKey: key)
+        let queued = await service.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(queued, [acks[999]])
+        let disk = try await cache.pendingAcks(for: state.appId)
+        XCTAssertEqual(disk, queued)
+    }
+
+    @MainActor
+    func testOversizedQueueDiscardedAndRecoveryDelivers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-ack-oversized-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+                                publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        let (service, cache, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey)
+        let file = root.appendingPathComponent("releases/apps/\(state.appId)/pending-acks.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 32, count: 1_048_577).write(to: file)
+        let ack = DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .downloading, observedGeneration: 1)
+        try await service.deliverOrQueueAcks([ack], forAppId: state.appId, deviceKey: key)
+        XCTAssertEqual(state.withLock { $0.acks }, [ack])
+        let disk = try await cache.pendingAcks(for: state.appId)
+        XCTAssertTrue(disk.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @MainActor
+    func testSuccessfulReplaySurvivesFailedCleanupAndRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-ack-cleanup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+                                publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        let io = AckFaultIO()
+        let (service, cache, key, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey, releaseCacheIO: io)
+        let chain = [DeviceAckStatus.downloading, .activating, .healthy].map {
+            DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: $0, observedGeneration: 1)
+        }
+        try await cache.setPendingAcks(chain, for: state.appId)
+        io.failNextPendingAckRemove()
+        try await service.flushPendingAcks(forAppId: state.appId, currentSequence: 1, deviceKey: key)
+        XCTAssertEqual(state.withLock { $0.deploymentStatuses[1] }, .healthy)
+        let (restarted, _, restartKey, _) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey)
+        try await restarted.flushPendingAcks(forAppId: state.appId, currentSequence: 1, deviceKey: restartKey)
+        XCTAssertEqual(state.withLock { $0.deploymentStatuses[1] }, .healthy)
+        let disk = try await cache.pendingAcks(for: state.appId)
+        XCTAssertTrue(disk.isEmpty)
     }
 
     @MainActor
