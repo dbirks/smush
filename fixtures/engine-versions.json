@@ -1,0 +1,6 @@
+{
+  "native": "0.18.0",
+  "preview": "0.12.1",
+  "wasm": "0.10.1",
+  "acceptedDrift": "Each surface runs the QuickJS-NG build its distributor ships — native builds the v0.18.0 amalgamation we fetch ourselves, the browser preview runs the prebuilt Emscripten module of @jitl/quickjs-ng-wasmfile-release-sync (which vendors 0.12.1), and the server wasm-js backend runs the qjs.wasm embedded in github.com/fastschema/qjs v0.0.6 (0.10.1) — so the two WASM surfaces lag the native pin until upstream catches up; see docs/ENGINE-VERSIONS.md."
+}
