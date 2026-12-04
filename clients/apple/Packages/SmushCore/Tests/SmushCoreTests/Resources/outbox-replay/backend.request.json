@@ -1,0 +1,30 @@
+{
+  "outboxItem": {
+    "id": "fake-item",
+    "appId": "com.example.replay",
+    "serverId": "fake-server",
+    "accountId": "fake-account",
+    "targetGeneration": 1,
+    "operation": "backend.request",
+    "payload": "{\"method\":\"POST\",\"path\":\"/echo\",\"body\":{\"text\":\"hello\"}}",
+    "idempotencyKey": "fake-backend-key",
+    "target": null,
+    "createdAt": 1000,
+    "attempts": 0,
+    "nextAttemptAt": 0,
+    "status": "pending",
+    "lastError": null
+  },
+  "appUuid": "11111111-2222-4333-8444-555555555555",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/apps/{{appUuid}}/backend/echo",
+    "query": {},
+    "headers": {
+      "Idempotency-Key": "fake-backend-key"
+    },
+    "body": {
+      "text": "hello"
+    }
+  }
+}
