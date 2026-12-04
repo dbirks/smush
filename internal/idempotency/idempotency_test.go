@@ -235,9 +235,11 @@ func TestConcurrentReservationAcrossConnections(t *testing.T) {
 	for o := range outs {
 		switch {
 		case o.code == http.StatusCreated && o.body == "{\"value\":\"ok\"}\n" && o.err == nil:
+			// The winner, or a request that ran after it finished and replayed the stored response.
 			sawSuccess = true
-		case o.code == http.StatusConflict && isUnknownOutcome(o.err):
-			// Lost the reservation race: refused, upstream untouched.
+		case isUnknownOutcome(o.err) && o.body == "":
+			// Lost the reservation race while the winner was in flight: Execute returns the 409 problem
+			// for the caller to write (nothing written to w), and the upstream is untouched.
 		default:
 			t.Fatalf("unexpected outcome: %d %q %v", o.code, o.body, o.err)
 		}
