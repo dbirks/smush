@@ -96,7 +96,7 @@ shipped only if a built package imports them.
 | @testing-library/dom | 10.4.2 | MIT | Simple and complete DOM testing utilities that encourage good testing practices. | web/package.json (devDependencies) |
 | @testing-library/react | 16.3.3 | MIT | Simple and complete React DOM testing utilities that encourage good testing practices. | web/package.json (devDependencies) |
 | @types/jsdom | 30.0.0 | MIT | TypeScript definitions for jsdom | packages/preview/package.json (devDependencies) |
-| @types/node | 24.19.4 | MIT | TypeScript definitions for node | package.json (devDependencies) |
+| @types/node | 26.6.11 | MIT | TypeScript definitions for node | package.json (devDependencies) |
 | @types/react | 19.3.3 | MIT | TypeScript definitions for react | examples/counter-react/package.json (devDependencies)<br>examples/idea-inbox/package.json (devDependencies)<br>examples/launcher/package.json (devDependencies)<br>examples/research/package.json (devDependencies)<br>packages/react/package.json (devDependencies)<br>web/package.json (devDependencies) |
 | @types/react-dom | 19.3.0 | MIT | TypeScript definitions for react-dom | web/package.json (devDependencies) |
 | @types/react-reconciler | 0.34.0 | MIT | TypeScript definitions for react-reconciler | packages/react/package.json (devDependencies) |
@@ -281,7 +281,7 @@ shipped only if a built package imports them.
 | ts-api-utils | 2.5.0 | MIT |
 | type-check | 0.4.0 | MIT |
 | undici | 8.14.0 | MIT |
-| undici-types | 7.24.6 | MIT |
+| undici-types | 8.9.0 | MIT |
 | uri-js | 4.4.1 | BSD-2-Clause |
 | w3c-xmlserializer | 6.0.0 | MIT |
 | webidl-conversions | 8.0.1 | BSD-2-Clause |

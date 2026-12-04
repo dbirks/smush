@@ -16,7 +16,7 @@
     "sdk:pack": "pnpm --filter ./tooling run sdk:pack"
   },
   "devDependencies": {
-    "@types/node": "24.19.4",
+    "@types/node": "26.6.11",
     "eslint": "10.16.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.74.0",
