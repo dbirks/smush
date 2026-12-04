@@ -165,7 +165,7 @@ final class SmushPhoneUITests: XCTestCase {
 
         // 2. Kill the real app process.
         app.terminate()
-        XCTAssertFalse(app.isRunning, "App process should be terminated")
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15), "App process should be terminated")
 
         // 3. A fresh process must read the pending item back from disk.
         let relaunch = XCUIApplication()
