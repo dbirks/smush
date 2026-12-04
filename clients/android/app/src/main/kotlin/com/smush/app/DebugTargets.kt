@@ -101,7 +101,8 @@ internal fun recordGuestLog(appId: String?, level: String?, text: String?) {
         "debug", "warn", "error" -> level
         else -> "info"
     }
-    DebugTargets.logRing.append(install, normalised, line)
+    // Guest console text can carry credentials; sanitize like the bridge log.* path (R30-004).
+    DebugTargets.logRing.append(install, normalised, AndroidLogSink.sanitize(line))
 }
 
 class AppDebugTarget(

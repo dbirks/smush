@@ -256,7 +256,8 @@ public final class AppInstance: ObservableObject {
                 recordFailure(detail)
             }
         } catch {
-            let msg = "Protocol/validation error: \(error.localizedDescription)"
+            // The validation message interpolates guest fields; sanitize before every sink (R30-005).
+            let msg = LogSanitizer.sanitize("Protocol/validation error: \(error.localizedDescription)")
             appendLog(appId: currentContext?.appId ?? "unknown", level: "error", message: msg)
             if tree == nil {
                 recordFailure(msg)
