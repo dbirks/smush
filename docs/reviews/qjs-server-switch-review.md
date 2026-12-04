@@ -144,3 +144,11 @@ Re-reviewed against `HEAD` (`a4f9e6e`, commits `7735525`, `25a4527`, `a4f9e6e`) 
 - The Go binding latches a consumed OOM for the context lifetime, and host callbacks reject after OOM before side effects. Response getters and string conversions propagate OOM; `Await` supplies the owned reference consumed by QuickJS.
 - Regression tests cover blocked database writes, response getters and promise ownership. Catch-and-loop tests remain skipped for the embedded module with SHA-256 `d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4`; they must pass once the engine is rebuilt with patch 03. While that old binary is in use, a catch-and-loop can still be classified as a retryable timeout because the closed module cannot expose its flag.
 - Validation: backend race suite, backend and third-party vet, gofmt, engine shim tests, patch application and C syntax check passed locally. The shim tests exercise the native shim, not the rebuilt server WASM.
+
+## Engine rebuild with patch 03 (orchestrator)
+
+qjs-wasm-build run 47430179380 rebuilt the server engine with engine patches 01–03: double build, SHA-256
+`95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753`, `check-exports` ABI OK with 127 entries. It is
+vendored as `internal/backend/wasm/qjs-0.18.0.wasm`. The `catch-loop` probe in `TestRereviewOpenRegressionProbes` no
+longer skips: catching the JS_NULL OOM and looping now ends as non-retryable OOM in 0.27 s, for both Invoke and
+InvokeJob. QJS-SW-03 and QJS-SW-10 are closed at both layers.

@@ -33,7 +33,7 @@ const (
 	enginePinnedVersion = "0.18.0"
 
 	// enginePinnedSHA256 is sha256 of the embedded qjs.wasm of that version.
-	enginePinnedSHA256 = "d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4"
+	enginePinnedSHA256 = "95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753"
 
 	// enginePinHint is the action required whenever the pin assertions fail.
 	enginePinHint = "backend QuickJS engine changed: update " +

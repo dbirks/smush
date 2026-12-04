@@ -2,10 +2,8 @@ package wasm
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -299,10 +297,6 @@ func TestRereviewOpenRegressionProbes(t *testing.T) {
 		})
 	}
 	t.Run("catch-loop", func(t *testing.T) {
-		sum := sha256.Sum256(QuickJSWasmBytes())
-		if fmt.Sprintf("%x", sum) == "d16b885d5f1137d7a567007b73e712972fa8b5a66d1c9ea18e39cb392e5de4c4" {
-			t.Skip("needs engine patch 03 (rebuilt qjs.wasm)")
-		}
 		_, err := d.Invoke(context.Background(), bctx, backend.Request{Method: "GET", Path: "/oom-jsnull-catch-loop"})
 		check(err)
 		_, err = d.InvokeJob(context.Background(), bctx, backend.JobRequest{ID: "j-loop", Type: "jsNullCatchLoop", Attempt: 1, Payload: json.RawMessage(`{}`)})
