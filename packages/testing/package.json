@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./contracts/counter": {
+      "types": "./dist/contracts/counter.d.ts",
+      "import": "./dist/contracts/counter.js"
     }
   },
   "bin": {
