@@ -1382,7 +1382,8 @@ public actor CapabilityBroker {
 
     private func fileSandbox(for appId: String) -> AppFileSandbox {
         AppFileSandbox(
-            filesDirectory: filesDirectory(for: appId),
+            baseDirectory: baseDirectory,
+            rootComponents: ["apps", appId, "files"],
             maxStorageBytes: maxStorageBytes
         )
     }

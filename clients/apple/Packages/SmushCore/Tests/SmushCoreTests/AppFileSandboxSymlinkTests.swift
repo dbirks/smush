@@ -27,6 +27,34 @@ final class AppFileSandboxSymlinkTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("x").path))
     }
 
+    func testPlantedSandboxAncestorSymlinksAreDenied() throws {
+        for linkedComponent in ["apps", "app"] {
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let container = base.appendingPathComponent("container")
+            let outside = base.appendingPathComponent("outside")
+            try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+            let apps = container.appendingPathComponent("apps")
+            if linkedComponent == "app" {
+                try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: false)
+            }
+            let link = linkedComponent == "apps" ? apps : apps.appendingPathComponent("app")
+            XCTAssertEqual(Darwin.symlink(outside.path, link.path), Int32(0))
+            let sandbox = AppFileSandbox(baseDirectory: container, rootComponents: ["apps", "app", "files"], maxStorageBytes: 1_000_000)
+            func denied(_ operation: () throws -> Void) {
+                XCTAssertThrowsError(try operation()) { error in
+                    XCTAssertEqual((error as? SmushError)?.code, .DENIED)
+                }
+            }
+            denied { _ = try sandbox.read(path: "x", encoding: "utf8") }
+            denied { _ = try sandbox.write(path: "x", data: "outside", encoding: "utf8", otherUsedBytes: 0) }
+            denied { _ = try sandbox.list(dir: nil, limit: 10) }
+            denied { _ = try sandbox.remove(path: "x") }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+        }
+    }
+
     func testConcurrentDirectorySymlinkSwapDoesNotWriteOutside() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let root = base.appendingPathComponent("root")

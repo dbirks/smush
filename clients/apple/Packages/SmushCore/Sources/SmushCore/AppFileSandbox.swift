@@ -35,7 +35,8 @@ struct AppFileSandbox: Sendable {
         let deleted: Bool
     }
 
-    let filesDirectory: URL
+    let baseDirectory: URL
+    let rootComponents: [String]
     let maxFileBytes: Int
     let maxStorageBytes: Int
 
@@ -44,7 +45,15 @@ struct AppFileSandbox: Sendable {
         maxFileBytes: Int = AppFileSandbox.defaultMaxFileBytes,
         maxStorageBytes: Int
     ) {
-        self.filesDirectory = filesDirectory
+        self.baseDirectory = filesDirectory.deletingLastPathComponent()
+        self.rootComponents = [filesDirectory.lastPathComponent]
+        self.maxFileBytes = maxFileBytes
+        self.maxStorageBytes = maxStorageBytes
+    }
+
+    init(baseDirectory: URL, rootComponents: [String], maxFileBytes: Int = AppFileSandbox.defaultMaxFileBytes, maxStorageBytes: Int) {
+        self.baseDirectory = baseDirectory
+        self.rootComponents = rootComponents
         self.maxFileBytes = maxFileBytes
         self.maxStorageBytes = maxStorageBytes
     }
@@ -76,20 +85,31 @@ struct AppFileSandbox: Sendable {
         SmushError(code: .DENIED, message: "App storage path is a symbolic link")
     }
 
-    private static func rootFD(_ root: URL) throws -> Int32 {
-        try rejectSymbolicPathComponents([root.path])
-        let fd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        if fd < 0 {
-            if errno == ELOOP { throw denied() }
-            if errno == ENOTDIR { throw SmushError(code: .CONFLICT, message: "App files root is not a directory") }
+    private func rootFD(create: Bool) throws -> (fd: Int32, base: String) {
+        var baseFD = Darwin.open(baseDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        if baseFD < 0 && errno == ENOENT && create {
+            try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+            baseFD = Darwin.open(baseDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard baseFD >= 0 else {
+            if errno == ELOOP { throw Self.denied() }
+            if errno == ENOENT { throw SmushError(code: .NOT_FOUND, message: "Directory not found") }
             throw SmushError(code: .INTERNAL, message: "Unable to open app files root")
         }
-        return fd
+        defer { _ = Darwin.close(baseFD) }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let result = buffer.withUnsafeMutableBufferPointer { ptr in
+            fcntl(baseFD, F_GETPATH, ptr.baseAddress!)
+        }
+        guard result == 0 else { throw Self.denied() }
+        let base = String(cString: buffer)
+        let fd = try Self.directoryFD(baseFD, segments: rootComponents, root: base, create: create)
+        return (fd, base)
     }
 
     // On older kernels, walk one component at a time with O_NOFOLLOW and check
     // F_GETPATH after each open. This fallback cannot make the path check atomic.
-    private static func openChild(_ parent: Int32, _ name: String, _ flags: Int32, root: URL, mode: mode_t = 0) throws -> Int32 {
+    private static func openChild(_ parent: Int32, _ name: String, _ flags: Int32, root: String, mode: mode_t = 0) throws -> Int32 {
         let extra = supportsNoFollowAny ? noFollowAny : O_NOFOLLOW
         let fd = Darwin.openat(parent, name, flags | extra | O_CLOEXEC, mode)
         if fd < 0 {
@@ -102,7 +122,7 @@ struct AppFileSandbox: Sendable {
                 fcntl(fd, F_GETPATH, ptr.baseAddress!)
             }
             let actual = String(cString: buffer)
-            let base = root.standardizedFileURL.resolvingSymlinksInPath().path
+            let base = root
             if result != 0 || !(actual == base || actual.hasPrefix(base + "/")) {
                 _ = Darwin.close(fd)
                 throw denied()
@@ -111,7 +131,7 @@ struct AppFileSandbox: Sendable {
         return fd
     }
 
-    private static func directoryFD(_ rootFD: Int32, segments: [String], root: URL, create: Bool) throws -> Int32 {
+    private static func directoryFD(_ rootFD: Int32, segments: [String], root: String, create: Bool) throws -> Int32 {
         var current = dup(rootFD)
         guard current >= 0 else { throw SmushError(code: .INTERNAL, message: "Unable to open directory") }
         do {
@@ -141,7 +161,7 @@ struct AppFileSandbox: Sendable {
         }
     }
 
-    private static func scan(_ fd: Int32, root: URL) throws -> Int {
+    private static func scan(_ fd: Int32, root: String) throws -> Int {
         let copy = dup(fd)
         guard copy >= 0, let dir = fdopendir(copy) else {
             if copy >= 0 { _ = Darwin.close(copy) }
@@ -177,15 +197,24 @@ struct AppFileSandbox: Sendable {
     }
 
     static func totalStoredBytes(in filesDirectory: URL) throws -> Int {
-        try rejectSymbolicPathComponents([filesDirectory.path])
-        guard FileManager.default.fileExists(atPath: filesDirectory.path) else { return 0 }
-        let fd = try rootFD(filesDirectory)
-        defer { _ = Darwin.close(fd) }
-        return try scan(fd, root: filesDirectory)
+        let appDirectory = filesDirectory.deletingLastPathComponent()
+        let appsDirectory = appDirectory.deletingLastPathComponent()
+        if filesDirectory.lastPathComponent == "files" && appsDirectory.lastPathComponent == "apps" {
+            return try AppFileSandbox(
+                baseDirectory: appsDirectory.deletingLastPathComponent(),
+                rootComponents: ["apps", appDirectory.lastPathComponent, "files"],
+                maxStorageBytes: Int.max
+            ).totalStoredBytes()
+        }
+        return try AppFileSandbox(filesDirectory: filesDirectory, maxStorageBytes: Int.max).totalStoredBytes()
     }
 
     func totalStoredBytes() throws -> Int {
-        try Self.totalStoredBytes(in: filesDirectory)
+        let context: (fd: Int32, base: String)
+        do { context = try rootFD(create: false) }
+        catch let error as SmushError where error.code == .NOT_FOUND { return 0 }
+        defer { _ = Darwin.close(context.fd) }
+        return try Self.scan(context.fd, root: context.base)
     }
 
     func read(path rawPath: String, encoding: String) throws -> ReadResult {
@@ -193,20 +222,21 @@ struct AppFileSandbox: Sendable {
             throw Self.invalidArg("encoding must be 'utf8' or 'base64'")
         }
         let validated = try Self.validateAndNormalizePath(rawPath)
-        try rejectSymbolicComponents(for: validated.segments)
 
-        if !FileManager.default.fileExists(atPath: filesDirectory.path) {
+        let context: (fd: Int32, base: String)
+        do { context = try rootFD(create: false) }
+        catch let error as SmushError where error.code == .NOT_FOUND {
             throw SmushError(code: .NOT_FOUND, message: "File not found: \(validated.normalized)")
         }
-        let root = try Self.rootFD(filesDirectory)
+        let root = context.fd
         defer { _ = Darwin.close(root) }
         let parent: Int32
-        do { parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: filesDirectory, create: false) }
+        do { parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: context.base, create: false) }
         catch let error as SmushError where error.code == .NOT_FOUND {
             throw SmushError(code: .NOT_FOUND, message: "File not found: \(validated.normalized)")
         }
         defer { _ = Darwin.close(parent) }
-        let fd = try Self.openChild(parent, validated.segments.last!, O_RDONLY | O_NONBLOCK, root: filesDirectory)
+        let fd = try Self.openChild(parent, validated.segments.last!, O_RDONLY | O_NONBLOCK, root: context.base)
         guard fd >= 0 else {
             if errno == ELOOP { throw SmushError(code: .DENIED, message: "App storage path is a symbolic link") }
             if errno == ENOENT { throw SmushError(code: .NOT_FOUND, message: "File not found: \(validated.normalized)") }
@@ -275,20 +305,18 @@ struct AppFileSandbox: Sendable {
             payload = decoded
         }
 
-        try rejectSymbolicComponents(for: validated.segments)
-        try rejectConflicts(for: validated.segments)
 
         guard payload.count <= maxFileBytes else {
             throw SmushError(code: .QUOTA, message: "File exceeds \(maxFileBytes) byte limit")
         }
 
-        try FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
-        let root = try Self.rootFD(filesDirectory)
+        let context = try rootFD(create: true)
+        let root = context.fd
         defer { _ = Darwin.close(root) }
         #if os(iOS) || os(watchOS)
         _ = fcntl(root, F_SETPROTECTIONCLASS, 3) // completeUntilFirstUserAuthentication (class C)
         #endif
-        let parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: filesDirectory, create: true)
+        let parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: context.base, create: true)
         defer { _ = Darwin.close(parent) }
         let name = validated.segments.last!
         var info = stat()
@@ -299,14 +327,14 @@ struct AppFileSandbox: Sendable {
         }
         let created = !exists
         let existingBytes = exists ? Int(info.st_size) : 0
-        let currentFilesBytes = try Self.scan(root, root: filesDirectory)
+        let currentFilesBytes = try Self.scan(root, root: context.base)
         let projectedTotal = otherUsedBytes + currentFilesBytes - existingBytes + payload.count
         guard projectedTotal <= maxStorageBytes else {
             throw SmushError(code: .QUOTA, message: "App storage quota (\(maxStorageBytes) bytes) exceeded")
         }
 
         let tempName = "\(Self.tempPrefix)\(UUID().uuidString)"
-        let fd = try Self.openChild(parent, tempName, O_WRONLY | O_CREAT | O_EXCL, root: filesDirectory, mode: mode_t(0o600))
+        let fd = try Self.openChild(parent, tempName, O_WRONLY | O_CREAT | O_EXCL, root: context.base, mode: mode_t(0o600))
         guard fd >= 0 else { throw SmushError(code: .INTERNAL, message: "Unable to create temporary file") }
         defer { _ = Darwin.close(fd); _ = unlinkat(parent, tempName, 0) }
         do {
@@ -320,7 +348,6 @@ struct AppFileSandbox: Sendable {
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             try handle.write(contentsOf: payload)
             try handle.synchronize()
-            try rejectSymbolicComponents(for: validated.segments)
             var result = renameatx_np(parent, tempName, parent, name, Self.renameNoFollowAny)
             if result != 0 && errno == EINVAL {
                 // Older kernels lack the rename flag; both names are single components
@@ -344,13 +371,17 @@ struct AppFileSandbox: Sendable {
             throw Self.invalidArg("limit must be an integer in 1..\(Self.maxListEntries)")
         }
         let validated = try Self.validateAndNormalizeDir(rawDir)
-        try rejectSymbolicComponents(for: validated.segments)
 
-        if !FileManager.default.fileExists(atPath: filesDirectory.path) && validated.segments.isEmpty { return [] }
-        let root = try Self.rootFD(filesDirectory)
+        let context: (fd: Int32, base: String)
+        do { context = try rootFD(create: false) }
+        catch let error as SmushError where error.code == .NOT_FOUND && validated.segments.isEmpty { return [] }
+        catch let error as SmushError where error.code == .NOT_FOUND {
+            throw SmushError(code: .NOT_FOUND, message: "Directory not found: \(validated.normalized)")
+        }
+        let root = context.fd
         defer { _ = Darwin.close(root) }
         let target: Int32
-        do { target = try Self.directoryFD(root, segments: validated.segments, root: filesDirectory, create: false) }
+        do { target = try Self.directoryFD(root, segments: validated.segments, root: context.base, create: false) }
         catch let error as SmushError where error.code == .NOT_FOUND {
             throw SmushError(code: .NOT_FOUND, message: "Directory not found: \(validated.normalized)")
         } catch let error as SmushError where error.code == .CONFLICT {
@@ -391,13 +422,14 @@ struct AppFileSandbox: Sendable {
 
     func remove(path rawPath: String) throws -> RemoveResult {
         let validated = try Self.validateAndNormalizePath(rawPath)
-        try rejectSymbolicComponents(for: validated.segments)
 
-        if !FileManager.default.fileExists(atPath: filesDirectory.path) { return RemoveResult(path: validated.normalized, deleted: false) }
-        let root = try Self.rootFD(filesDirectory)
+        let context: (fd: Int32, base: String)
+        do { context = try rootFD(create: false) }
+        catch let error as SmushError where error.code == .NOT_FOUND { return RemoveResult(path: validated.normalized, deleted: false) }
+        let root = context.fd
         defer { _ = Darwin.close(root) }
         let parent: Int32
-        do { parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: filesDirectory, create: false) }
+        do { parent = try Self.directoryFD(root, segments: Array(validated.segments.dropLast()), root: context.base, create: false) }
         catch let error as SmushError where error.code == .NOT_FOUND { return RemoveResult(path: validated.normalized, deleted: false) }
         defer { _ = Darwin.close(parent) }
         let name = validated.segments.last!
@@ -470,32 +502,6 @@ struct AppFileSandbox: Sendable {
             }
         }
         return (segments, segments.joined(separator: "/"))
-    }
-
-    private func rejectSymbolicComponents(for segments: [String]) throws {
-        var paths = [filesDirectory.path]
-        var cursor = filesDirectory
-        for segment in segments {
-            cursor = cursor.appendingPathComponent(segment, isDirectory: false)
-            paths.append(cursor.path)
-        }
-        try Self.rejectSymbolicPathComponents(paths)
-    }
-
-    private func rejectConflicts(for segments: [String]) throws {
-        var rootIsDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: filesDirectory.path, isDirectory: &rootIsDir), !rootIsDir.boolValue {
-            throw SmushError(code: .CONFLICT, message: "App files root is an existing file")
-        }
-        guard segments.count > 1 else { return }
-        var cursor = filesDirectory
-        for segment in segments.dropLast() {
-            cursor = cursor.appendingPathComponent(segment, isDirectory: true)
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: cursor.path, isDirectory: &isDir), !isDir.boolValue {
-                throw SmushError(code: .CONFLICT, message: "Parent path component is an existing file")
-            }
-        }
     }
 
     private static func invalidArg(_ message: String) -> SmushError {
