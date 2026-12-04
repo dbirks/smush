@@ -274,7 +274,7 @@ func queryPnpmStorePath(ctx context.Context, pnpm string) (string, error) {
 	if pnpm == "" {
 		pnpm = "pnpm"
 	}
-	work, err := os.MkdirTemp("", "smush-store-path")
+	work, err := os.MkdirTemp(storeProbeBase(), "smush-store-path")
 	if err != nil {
 		return "", err
 	}
@@ -300,6 +300,23 @@ func queryPnpmStorePath(ctx context.Context, pnpm string) (string, error) {
 		return "", fmt.Errorf("pnpm store path returned the filesystem root")
 	}
 	return storeVersionSuffix.ReplaceAllString(dir, ""), nil
+}
+
+// storeProbeBase is where the empty probe directory is created. pnpm picks a store per
+// filesystem (a `.pnpm-store` at the root of a filesystem other than the default store's), so
+// probing from the system temp dir returns the wrong store when it is a separate filesystem
+// (tmpfs /tmp). The user cache dir normally shares the home filesystem with pnpm's default store
+// (docs/research/pnpm-store-filesystems.md); fall back to the temp dir if it is unavailable.
+func storeProbeBase() string {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	base := filepath.Join(cache, "smush")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return ""
+	}
+	return base
 }
 
 // copyProjectForVerification copies the parts of the project an install needs
