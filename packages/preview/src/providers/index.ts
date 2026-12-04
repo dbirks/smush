@@ -3,6 +3,7 @@ import { createCapabilitiesMethods } from "./capabilities.js";
 import { configMethods } from "./config.js";
 import { createDbMethods, createDbStore } from "./db.js";
 import { deviceMethods } from "./device.js";
+import { createFileStore, createFilesMethods } from "./files.js";
 import { hapticsMethods } from "./haptics.js";
 import { createJobQueue, createJobsMethods } from "./jobs.js";
 import { logMethods } from "./log.js";
@@ -24,6 +25,7 @@ export interface ProviderRegistry {
 export function createProviderRegistry(): ProviderRegistry {
   const storage = createStorageStore();
   const db = createDbStore();
+  const files = createFileStore();
   const jobs = createJobQueue();
   const outbox = createOutboxStore();
 
@@ -38,6 +40,7 @@ export function createProviderRegistry(): ProviderRegistry {
   register(deviceMethods);
   register(createStorageMethods(storage));
   register(createDbMethods(db));
+  register(createFilesMethods(files));
   register(voiceMethods);
   register(createJobsMethods(jobs));
   register(createOutboxMethods(outbox, jobs));
@@ -77,6 +80,7 @@ export function createProviderRegistry(): ProviderRegistry {
     reset() {
       storage.reset();
       db.reset();
+      files.reset();
       jobs.reset();
       outbox.reset();
     },

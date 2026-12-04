@@ -62,14 +62,17 @@ device class, deliberately not a fingerprint (K-01).
 
 `@smush/preview` runs the same compiled bundle in QuickJS-NG (WASM) inside a
 sandboxed worker on a separate origin (ARCHITECTURE §9). Its provider registry
-(`packages/preview/src/providers/`) implements 39 of the 53 methods:
+(`packages/preview/src/providers/`) implements 47 of the 53 methods:
 `ai.*`, `apps.listInstalled`, `backend.request`, `capabilities.*`, `config.get`,
-`connections.*`, `db.*`, `device.*`, `haptics.play`, `jobs.*`, `log.*`,
-`permissions.*`, `storage.*`, `ui.alert`, `ui.toast`, `voice.*`.
+`connections.*`, `db.*`, `device.*`, `files.*`, `haptics.play`, `jobs.*`, `log.*`,
+`outbox.*`, `permissions.*`, `storage.*`, `ui.alert`, `ui.toast`, `voice.*`.
+`files.*` is an in-memory app sandbox honouring the registry limits (1 MiB per file,
+20 MiB per app, utf8/base64, `created`/`deleted` flags, deterministic `list`) and is
+gated on the `storage.files` grant like every other granted method.
 
 Anything else answers `UNAVAILABLE: Capability method '…' is not available in
-preview` — that currently means **`files.*`, `navigation.*`, `notifications.*`
-and `outbox.*` have no preview provider**. Server-located methods need fixtures in
+preview` — that currently means **`navigation.*` and `notifications.*` have no preview
+provider**. Server-located methods need fixtures in
 the preview session and fail `OFFLINE` while `SimSettings.offline` is on. Preview
 profiles are approximate: watch 184×224, iPhone 390×844, Android 412×915 CSS px
 (W-02) — a preview screenshot is not a simulator result, let alone a device one.
