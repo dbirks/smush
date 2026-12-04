@@ -64,8 +64,16 @@ func (e *ErrKeyMissing) Detail() string {
 
 // Unwrap exposes a Problem so httpx.WriteError renders a fixed code and the path-free message
 // instead of treating the error as an unknown internal failure.
+//
+// The code must be one httpx.Status maps. It used to be "FAILED_PRECONDITION", which is outside the
+// code vocabulary ARCHITECTURE.md §3 allows and therefore fell through Status's default to a 500:
+// a caller resolving a secret whose master-key version is gone got an "internal error"-shaped
+// failure that looks like a server bug and invites retries, when the real situation is that this
+// instance's keyring can no longer process that record. Report INCOMPATIBLE (422) instead, not
+// retryable, the same code internal/snapshots uses for master-key failures; the message stays
+// path-free and names the version the operator must restore.
 func (e *ErrKeyMissing) Unwrap() error {
-	return httpx.Errorf("FAILED_PRECONDITION", "%s", e.Error())
+	return httpx.Errorf(httpx.CodeIncompatible, "%s", e.Error())
 }
 
 type keyVersion struct {

@@ -427,11 +427,89 @@ func assertMissingKey(t *testing.T, err error, version int, path string) {
 	if !errors.As(err, &missing) || missing.Version != version || missing.Path != path {
 		t.Fatalf("missing key error = %v", err)
 	}
-	if !errors.As(err, &problem) || problem.Code != "FAILED_PRECONDITION" || !strings.Contains(problem.Message, missing.Error()) {
+	if !errors.As(err, &problem) || problem.Code != httpx.CodeIncompatible || !strings.Contains(problem.Message, missing.Error()) {
 		t.Fatalf("problem = %v", err)
+	}
+	// A mapped code is the point: an unmapped one silently renders as a 500.
+	if status := httpx.Status(problem.Code); status == http.StatusInternalServerError {
+		t.Fatalf("httpx.Status(%s) = %d, want a mapped non-500 status", problem.Code, status)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("missing key was created: %v", err)
+	}
+}
+
+// TestMissingKeyStatusIsNotInternalError renders the error the way the API middleware does, to pin
+// that a lost master-key version surfaces as a mapped 4xx and not as a 500 (FAILED_PRECONDITION was
+// unmapped and hit httpx.Status's default).
+func TestMissingKeyStatusIsNotInternalError(t *testing.T) {
+	v, dir := openTestVault(t)
+	ctx := context.Background()
+	if _, err := v.Set(ctx, "old", []byte("fake-old-value")); err != nil {
+		t.Fatal(err)
+	}
+	var blob []byte
+	if err := v.db.QueryRow(`SELECT ciphertext FROM secrets WHERE name = 'old'`).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.db.Exec(`UPDATE secrets SET ciphertext = ?, key_version = 1 WHERE name = 'old'`, blob); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "keys", "master.key")
+	if err := os.Remove(missing); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(v.db, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reopened.Resolve(ctx, "old")
+	assertMissingKey(t, err, 1, missing)
+
+	// This is exactly what internal/api middleware does with a handler error.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/connections/test", nil)
+	req = req.WithContext(httpx.WithRequestID(req.Context(), "req-fake-1"))
+	httpx.WriteError(rec, req, err)
+
+	if rec.Code == http.StatusInternalServerError {
+		t.Fatalf("status = 500, want a mapped status; body %s", rec.Body.String())
+	}
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d; body %s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, httpx.CodeIncompatible) {
+		t.Fatalf("body %s, want code %s", body, httpx.CodeIncompatible)
+	}
+	if strings.Contains(body, "INTERNAL") || strings.Contains(body, "internal error") {
+		t.Fatalf("body %s, want no internal-error framing", body)
+	}
+	if strings.Contains(body, "keys/") || strings.Contains(body, dir) {
+		t.Fatalf("body %s leaks the key file path", body)
+	}
+	var envelope struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Error.Code != httpx.CodeIncompatible {
+		t.Fatalf("code = %q, want %q", envelope.Error.Code, httpx.CodeIncompatible)
+	}
+	// Retrying without restoring the key cannot succeed, so the client must not be told to.
+	if envelope.Error.Retryable {
+		t.Fatalf("error %s must not be retryable", body)
+	}
+	if !strings.Contains(envelope.Error.Message, "version 1") {
+		t.Fatalf("message %q, want the key version to restore", envelope.Error.Message)
 	}
 }
 

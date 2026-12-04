@@ -106,7 +106,11 @@ func (s *Service) SetPassword(ctx context.Context, username, pw string) error {
 		return errInternal("set password", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return httpx.Errorf(httpx.CodeNotFound, "administrator %q not found", username)
+		// The username is deliberately not echoed: this error is a *httpx.Problem and could
+		// surface verbatim in an HTTP response body, where leaking the queried administrator
+		// name would enable user enumeration. The CLI (smush admin set-password) prompts for
+		// the username itself, so it loses nothing from the generic message.
+		return httpx.Errorf(httpx.CodeNotFound, "administrator not found")
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -39,6 +40,10 @@ func TestErrKeyMissingIsClientSafe(t *testing.T) {
 	}
 	if p.Code == httpx.CodeInternal {
 		t.Fatalf("problem code = %s, want a specific code", p.Code)
+	}
+	// A code outside httpx's map renders as a 500, so require a mapped, non-500 status.
+	if status := httpx.Status(p.Code); status == http.StatusInternalServerError {
+		t.Fatalf("problem code %s maps to %d, want a mapped non-500 status", p.Code, status)
 	}
 	if !strings.Contains(p.Message, "version 3") {
 		t.Fatalf("problem message %q, want the key version", p.Message)
