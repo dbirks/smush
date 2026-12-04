@@ -66,6 +66,7 @@ class CapabilityBroker(
     private val log: (String, String, JsonElement?) -> Unit = { _, _, _ -> },
     private val outbox: OutboxBridge? = null,
     private val config: () -> JsonElement = { DeviceConfig.EMPTY_RESULT },
+    private val files: AppFileStorage? = null,
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -81,6 +82,7 @@ class CapabilityBroker(
         }
         if (method !in SUPPORTED) throw CapabilityException("UNAVAILABLE", "Capability method '$method' is not available on this host")
         return when {
+            method.startsWith("files.") -> (files ?: throw CapabilityException("UNAVAILABLE", "files are unavailable")).call(method, args)
             method.startsWith("outbox.") -> (outbox ?: throw CapabilityException("UNAVAILABLE", "outbox is unavailable")).call(method, args)
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
@@ -268,6 +270,7 @@ class CapabilityBroker(
             "device.info", "device.capabilities",
             "config.get",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
+            "files.read", "files.write", "files.list", "files.remove",
             "haptics.play",
         )
 

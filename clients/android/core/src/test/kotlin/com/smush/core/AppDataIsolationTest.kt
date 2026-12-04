@@ -119,8 +119,8 @@ class AppDataIsolationTest {
     )
 
     /** The seam a guest uses: one dispatcher, one broker, one install's own store. */
-    private fun guest(grants: Set<String>, store: KeyValueStorage) = BridgeDispatcher(
-        { CapabilityBroker(store, grants, { info() }) },
+    private fun guest(grants: Set<String>, store: KeyValueStorage, files: AppFileStorage? = null) = BridgeDispatcher(
+        { CapabilityBroker(store, grants, { info() }, files = files) },
     ) { responses.add(it) }
 
     private fun call(dispatcher: BridgeDispatcher, method: String, argsJson: String, requestId: String): Pair<JsonObject, String> {
@@ -187,9 +187,8 @@ class AppDataIsolationTest {
 
     /**
      * Every escaping path or key a guest can name is refused, and no refusal ever carries bytes that
-     * belong to another install. `files.*` is in the canonical registry but unimplemented on this
-     * host, so it fails closed (UNAVAILABLE with the grant, DENIED without it) and never touches the
-     * filesystem; on the KV surface the guest does have, a path is simply not a legal key.
+     * belong to another install. Files use the app-scoped sandbox; on the KV surface a path is
+     * simply not a legal key.
      */
     @Test fun escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall() {
         val storeA = FileStore(root, appA)
@@ -200,25 +199,23 @@ class AppDataIsolationTest {
             "../../etc/passwd",
             "/data/data/com.smush.app/files/releases/$bHash/config.json",
             "../$appB/secret.bin",
-            "$appB/secret.bin",
             "notes/../../../etc/passwd",
             "%2e%2e%2f%2e%2e%2fetc%2fpasswd",
             "..%2f..%2fsecret.bin",
             "....//....//etc/passwd",
             ".\\..\\..\\windows\\win.ini",
-            "link-then-escape",
             "release/../../current",
         )
         // On the KV surface only arguments that actually carry a separator or an encoding can try to
         // become a path; `link-then-escape` is a legal key and is asserted separately below.
         val escapingKeys = escapes.filter { '/' in it || '\\' in it || '%' in it }
-        val granted = guest(setOf("storage.local", "storage.files", "storage.db", "device", "log", "haptics"), storeA)
+        val granted = guest(setOf("storage.local", "storage.files", "storage.db", "device", "log", "haptics"), storeA, JvmFileStorage(root, appA))
         val ungranted = guest(setOf("storage.local"), storeA)
         val seen = StringBuilder()
         var index = 0
         for (path in escapes) {
             index++
-            val refused = setOf("DENIED", "UNAVAILABLE", "INVALID_ARGUMENT")
+            val refused = setOf("DENIED", "NOT_FOUND", "INVALID_ARGUMENT")
             for ((method, args) in listOf(
                 "files.read" to """{"path":${json(path)}}""",
                 "files.write" to """{"path":${json(path)},"data":"cross-app-write"}""",
@@ -259,6 +256,20 @@ class AppDataIsolationTest {
         assertEquals("no escape attempt wrote anything into app A's store", emptyList<String>(), storeA.persistedKeys())
         assertEquals("app B's own data is untouched", json(secretB), storeB.get("smash-bro"))
         granted.close(); ungranted.close()
+    }
+
+    @Test fun fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation() {
+        val a = JvmFileStorage(root, appA, maxFileBytes = 4, maxAppBytes = 6)
+        fun args(text: String) = Json.parseToJsonElement(text).jsonObject
+        a.call("files.write", args("""{"path":"notes/a","data":"abcd"}"""))
+        assertEquals("abcd", JvmFileStorage(root, appA).call("files.read", args("""{"path":"notes/a"}""")).jsonObject.getValue("data").jsonPrimitive.content)
+        assertEquals("NOT_FOUND", (runCatching { JvmFileStorage(root, appB).call("files.read", args("""{"path":"notes/a"}""")) }.exceptionOrNull() as CapabilityException).code)
+        assertEquals("QUOTA", (runCatching { a.call("files.write", args("""{"path":"notes/b","data":"abc"}""")) }.exceptionOrNull() as CapabilityException).code)
+        assertEquals("QUOTA", (runCatching { a.call("files.write", args("""{"path":"notes/a","data":"abcde"}""")) }.exceptionOrNull() as CapabilityException).code)
+        assertEquals("abcd", a.call("files.read", args("""{"path":"notes/a"}""")).jsonObject.getValue("data").jsonPrimitive.content)
+        val base = root.resolve("apps").resolve(sha256Hex(appA)).resolve("files")
+        Files.createSymbolicLink(base.resolve("link"), root)
+        assertEquals("DENIED", (runCatching { a.call("files.read", args("""{"path":"link/secret"}""")) }.exceptionOrNull() as CapabilityException).code)
     }
 
     /**

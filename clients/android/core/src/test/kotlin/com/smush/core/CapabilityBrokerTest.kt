@@ -376,7 +376,12 @@ class CapabilityBrokerTest {
         // A registry method whose grant is missing is DENIED even if Android does not implement it (AC-27);
         // with the grant held, an unimplemented method is UNAVAILABLE; an unknown method is UNAVAILABLE.
         assertEquals("DENIED", code { broker().call("files.list", args("""{}""")) })
-        assertEquals("UNAVAILABLE", code { broker(grants = setOf("storage.files")).call("files.list", args("""{}""")) })
+        val root = java.nio.file.Files.createTempDirectory("smush-files-broker")
+        try {
+            val files = JvmFileStorage(root, "test-app")
+            val supported = CapabilityBroker(MapStorage(), setOf("storage.files"), { info() }, files = files)
+            assertEquals("OK", code { supported.call("files.list", args("""{}""")) })
+        } finally { root.toFile().deleteRecursively() }
         assertEquals("UNAVAILABLE", code { broker().call("nope.method", args("""{}""")) })
         assertEquals("UNAVAILABLE", code { broker(grants = setOf("outbox")).call("outbox.enqueue", args("""{}""")) })
     }

@@ -58,7 +58,7 @@ internal class HostBridge(
     deliver: (String) -> Unit,
 ) : AutoCloseable {
     private val dispatcher = BridgeDispatcher({
-        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox, config)
+        CapabilityBroker(storage, grants(), sinks.deviceInfo, sinks.haptic, sinks.log, outbox, config, (storage as? AppStorage)?.files)
     }, deliver)
 
     fun post(message: String) = dispatcher.post(message)

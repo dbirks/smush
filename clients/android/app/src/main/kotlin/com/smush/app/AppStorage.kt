@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.smush.core.CapabilityException
+import com.smush.core.JvmFileStorage
 import com.smush.core.KeyValueStorage
 import com.smush.core.StorageOp
 import com.smush.core.StoragePage
@@ -15,6 +16,8 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override val context: Context get() = hostContext
     private val name = MessageDigest.getInstance("SHA-256").digest(appId.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
+    private val quotaLock = lockFor(name)
+    val files = JvmFileStorage(context.noBackupFilesDir.toPath(), appId, maxAppBytes = QUOTA_BYTES, otherBytes = { kvBytes() }, lock = quotaLock)
     private val helper = object : SQLiteOpenHelper(context, "smush-$name.db", null, 1) {
         override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -24,10 +27,10 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
         if (it.moveToFirst()) it.getString(0) else null
     }
 
-    override fun set(key: String, value: String) {
+    override fun set(key: String, value: String) = synchronized(quotaLock) {
         val db = helper.writableDatabase
         db.inTransactionKeepingCause {
-            if (projectedBytes(db, mapOf(key to value)) > QUOTA_BYTES) throw CapabilityException("QUOTA")
+            if (projectedBytes(db, mapOf(key to value)) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA")
             db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
         }
     }
@@ -53,7 +56,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     }
 
     /** Single SQLite transaction: every op is durable or none is, quota checked before writing. */
-    override fun transaction(ops: List<StorageOp>) {
+    override fun transaction(ops: List<StorageOp>) = synchronized(quotaLock) {
         val staged = LinkedHashMap<String, String?>()
         val db = helper.writableDatabase
         db.inTransactionKeepingCause {
@@ -62,7 +65,7 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
                 "delete" -> staged[op.key] = null
                 else -> throw CapabilityException("INVALID_ARGUMENT", "unsupported storage op '${op.op}'")
             }
-            if (projectedBytes(db, staged) > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
+            if (projectedBytes(db, staged) + files.usedBytes() > QUOTA_BYTES) throw CapabilityException("QUOTA", "app storage quota exceeded")
             for ((key, value) in staged) {
                 if (value == null) db.delete("kv", "key = ?", arrayOf(key))
                 else db.execSQL("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", arrayOf(key, value))
@@ -81,6 +84,10 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
         return untouched + staged.entries.sumOf { (key, value) -> rowBytes(key, value) }
     }
 
+    private fun kvBytes(): Long = helper.readableDatabase.rawQuery(
+        "SELECT COALESCE(SUM(length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))), 0) FROM kv", null,
+    ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
     private fun rowBytes(key: String, value: String?): Long =
         if (value == null) 0L
         else key.toByteArray(Charsets.UTF_8).size.toLong() + value.toByteArray(Charsets.UTF_8).size.toLong()
@@ -89,6 +96,8 @@ class AppStorage(context: Context, appId: String) : KeyValueStorage, HostContext
     override fun close() = helper.close()
 
     companion object {
+        private val locks = mutableMapOf<String, Any>()
+        private fun lockFor(name: String): Any = synchronized(locks) { locks.getOrPut(name) { Any() } }
         const val QUOTA_BYTES = 100L * 1024 * 1024
         const val MAX_KEYS_PAGE = 1000
     }

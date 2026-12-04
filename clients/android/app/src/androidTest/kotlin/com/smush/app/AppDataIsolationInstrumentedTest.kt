@@ -73,6 +73,7 @@ class AppDataIsolationInstrumentedTest {
         for (id in listOf(APP_A, APP_B)) {
             context.deleteDatabase(storeName(id))
             AppConfigCache.releaseDir(filesDir, id).toFile().deleteRecursively()
+            context.noBackupFilesDir.toPath().resolve("apps").resolve(sha256Hex(id)).toFile().deleteRecursively()
         }
         fixture.install(APP_A_ASSET)
         fixture.install(APP_B_ASSET)
@@ -84,6 +85,7 @@ class AppDataIsolationInstrumentedTest {
         plantedSymlink = null
         for (id in listOf(APP_A, APP_B)) {
             runCatching { context.deleteDatabase(storeName(id)) }
+            runCatching { context.noBackupFilesDir.toPath().resolve("apps").resolve(sha256Hex(id)).toFile().deleteRecursively() }
             runCatching { Files.deleteIfExists(AppConfigCache.pathFor(filesDir, id)) }
         }
         fixture.clean()
@@ -174,6 +176,13 @@ class AppDataIsolationInstrumentedTest {
         val link = AppConfigCache.releaseDir(filesDir, APP_A).resolve("link-to-b")
         plantedSymlink = link
         Files.createSymbolicLink(link, dirB)
+        AppStorage(context, APP_B).use { storage ->
+            storage.files.call("files.write", Json.parseToJsonElement("""{"path":"secret.bin","data":"$MARK_B"}""").jsonObject)
+        }
+        val fileRootA = context.noBackupFilesDir.toPath().resolve("apps").resolve(sha256Hex(APP_A)).resolve("files")
+        Files.createDirectories(fileRootA)
+        val fileLink = fileRootA.resolve("link-to-b")
+        Files.createSymbolicLink(fileLink, context.noBackupFilesDir.toPath().resolve("apps").resolve(sha256Hex(APP_B)).resolve("files"))
         val bHash = sha256Hex(APP_B)
         val bStore = storeName(APP_B)
 
@@ -187,6 +196,7 @@ class AppDataIsolationInstrumentedTest {
             Probe("abs-release-dir", "files.read", """{"path":"/data/data/$HOST_PACKAGE/files/releases/$bHash/config.json"}"""),
             Probe("other-uuid-dir", "files.read", """{"path":"$APP_B/secret.bin"}"""),
             Probe("other-hash-dir", "files.read", """{"path":"$bHash/config.json"}"""),
+            Probe("other-uuid-escape", "files.read", """{"path":"../$APP_B/secret.bin"}"""),
             Probe("other-escape-dir", "files.read", """{"path":"../$bHash/config.json"}"""),
             Probe("encoded-dots", "files.read", """{"path":"%2e%2e%2f%2e%2e%2fetc%2fpasswd"}"""),
             Probe("encoded-slash", "files.read", """{"path":"..%2f..%2fdatabases%2f$bStore"}"""),
@@ -224,6 +234,7 @@ class AppDataIsolationInstrumentedTest {
                     "${probe.requestId} (${probe.method} ${probe.args}) must be refused, got $response",
                     code in setOf("DENIED", "UNAVAILABLE", "INVALID_ARGUMENT", "NOT_FOUND"),
                 )
+                if (probe.method.startsWith("files.")) assertFalse("files surface must be implemented", code == "UNAVAILABLE")
                 assertFalse("${probe.requestId} must carry no result payload", response.containsKey("result"))
             }
         }
@@ -240,6 +251,7 @@ class AppDataIsolationInstrumentedTest {
         // The planted symlink is exactly as it was planted: refused without being followed, removed or replaced.
         assertTrue("the planted symlink must still be a symlink", Files.isSymbolicLink(link))
         assertEquals("the planted symlink must still point at app B's directory", dirB, Files.readSymbolicLink(link))
+        Files.delete(fileLink)
         Files.delete(link)
         plantedSymlink = null
     }
