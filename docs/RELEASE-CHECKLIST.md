@@ -8,7 +8,8 @@
 > disclosure happens without separate authorization (P-18). CI and these steps only build, test, sign locally and
 > install onto the owner's own devices.
 
-Commands and references were audited against the working tree based on `c891b97`: Makefile targets from
+Commands and references were audited against the working tree based on `c891b97` and re-checked in the owner-step
+pass recorded in `docs/research/release-checklist-owner-audit.md` (working tree `c748f56`): Makefile targets from
 `make help` and the `Makefile`, script paths on disk, CLI subcommands and flags from a locally built
 `smush <cmd> --help`, workflow job names, action pins and permissions from the files under
 `.github/workflows/`, and ADR references from `docs/DECISIONS.md`. Apple and Android tooling commands
@@ -50,8 +51,9 @@ setup steps); they were not executed on this Linux host. Refresh this file whene
   [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
   obtain a green Security run for the release commit and record its run ID.
 - [ ] **`gitleaks` clean on full history** — `make secret-scan` locally, `SCAN_TREE=head make secret-scan` for the
-  committed tree, plus the `secret scan (full history)` job; resolve `M9-001`/`M9-002` before relying on
-  scan/log evidence.
+  committed tree, plus the `secret scan (full history)` job. `M9-001`/`M9-002` are fixed (`3bd92ec`, `379f573`)
+  per `docs/THREAT-MODEL.md`; `M9-001` is still marked *pending re-review* there, so record that re-review before
+  relying on scan/log evidence.
 - [ ] **SBOM and binary checksums archived** — from the release-commit runs collect artifact `sbom`
   (`dist/sbom.json`, `dist/license-audit.json`) from the `license audit + SBOM` job and artifact
   `smush-<goos>-<goarch>` (which contains `out/SHA256SUMS.txt`) from each `binary <os>/<arch>` job; record run IDs.
@@ -127,16 +129,51 @@ what follows is a to-do list, not evidence.
   `47238288700` (`8e86e31`); `47136995654` (`d9f6017`) failed the AC-24 watch UI test.
 - `Security` on `543704d`: run `47240942959` success. `OCI integration` on `543704d`: run `47240942948` success.
 
+### M9 non-hardware gates that ride on the blocked milestone rows
+
+These are software/documentation gates. They belong to rows whose status cell says `blocked`, so they must be
+closed separately and recorded separately; never fold them into a hardware blocker.
+
+1. **`AC-30` conformance matrix** — one table across runtimes, produced by `scripts/conformance-report.mjs`
+   (usage and exit codes in its own header: `0` fine, `1` a failed/missing test or a required runtime column that is
+   missing/not-run, `2` usage/IO error). On the release commit:
+   ```bash
+   mkdir -p .work-ac30
+   pnpm --filter @smush/testing  exec vitest run --reporter=junit --outputFile=.work-ac30/mock.xml
+   pnpm --filter @smush/preview  exec vitest run --reporter=json --outputFile=.work-ac30/preview.json
+   go test -p 1 -count=1 -json ./internal/backend/wasm/ > .work-ac30/go.json
+   node scripts/conformance-report.mjs --cases fixtures/conformance/cases.json \
+     --mock .work-ac30/mock.xml --preview .work-ac30/preview.json --go .work-ac30/go.json \
+     --android 'clients/android/**/build/test-results/**/*.xml' \
+     --apple clients/apple/build/conformance/*.json \
+     --require mock,preview,go,android,apple --out docs/CONFORMANCE.md; echo "exit=$?"
+   ```
+   The Android glob needs the Gradle XML of a real `:app:connectedDebugAndroidTest`/unit run and the `--apple` file
+   needs `xcrun xcresulttool get test-results tests --path <bundle>.xcresult` output (both are the CI jobs' own
+   inputs — see `.github/workflows/android.yml:51-56`, `.github/workflows/apple-simulator.yml:555-588`).
+   `mock` and `preview` are labelled non-native evidence classes and never stand in for a device column; a runtime
+   with no input file is `not-run`, never `pass`. Expect: the command's exit code, `docs/CONFORMANCE.md`, and one
+   `not-run`/`pass` cell per case × runtime, copied into the `M9` / `AC-30` rows of `docs/STATUS.md` with the SHA.
+2. **`M0-005` CI run IDs on the release SHA** — the `gh run list` / `gh run view` / `gh api … /dispatches` commands
+   under [CI gates](#ci-gates-three-required-workflows); paste run ID + `headSha` + `conclusion` per workflow.
+   Path filters mean a docs-only release commit needs the explicit dispatch.
+3. **`SEC-04` threat-model refresh** — `docs/THREAT-MODEL.md` findings register: zero open Critical/High and a
+   recorded independent re-review per fix (a fix commit is not re-review evidence). Record the register revision
+   and the `docs/reviews/rereview-NN.md` file used.
+4. **`RR5-002` and the other pending re-reviews** — named in the `open:` list of the `M9` row in `docs/STATUS.md`;
+   each needs a `docs/reviews/` artifact for the exact fix commit, then the `M9` row's `open:` text updated.
+
 ## Automated pre-release gates (local Linux tooling)
 
 Run every gate below on the release commit and record the results; none of them is physical-device or
 signing evidence, and none is a CI-green claim until its run ID is recorded in `docs/STATUS.md`.
 
 - `make verify` (`scripts/verify.sh`) — the single Linux entry point; exports `CGO_ENABLED=0`, first failing step
-  aborts. Steps in order: `fmt`, `test-redaction`, `python-lock`, `js-deps` (installs frozen dependencies only
-  when missing), `workflows`, `engine-versions`, `engine-source` (fetches the pinned source if missing),
-  `third-party`, `test-go`, `test-ts`, `target-matrix`, `conformance-selftest`, `sdk-fixture`,
-  `a2ui-android-fixture`, `test-engine`, `build`, `test-e2e`, and `smoke`. The fixture steps use their
+  aborts. Steps in order (`scripts/verify.sh:131-153`): `fmt`, `test-redaction`, `test-e2e-redaction`,
+  `python-lock`, `js-deps` (installs frozen dependencies only when missing), `workflows`, `engine-versions`,
+  `engine-source` (fetches the pinned source if missing), `quickjs-cache-test`, `third-party`, `test-go`,
+  `test-ts`, `target-matrix`, `conformance-selftest`, `sdk-fixture`, `a2ui-android-fixture`, `test-engine`,
+  `build`, `test-e2e`, then `smoke` (skipped with `SKIP_SMOKE=1`). The fixture steps use their
   respective `scripts/regen-*-fixture.sh --check` commands; `test-go` runs vet, tests and race tests when a C
   compiler exists; `test-ts` runs build, typecheck, lint, tests and SDK drift checks. `engine-source` precedes
   the license freshness check. Skip smoke with `SKIP_SMOKE=1 make verify`; select steps with
@@ -176,7 +213,16 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
 | Physical-device debug session (`AC-23`) | [§5](#5-physical-device-debug-session-and-screenshot-ac-23) |
 | Outbox power-loss durability, Android (`NATIVE-013`, `AC-11` power-loss half) | [§6](#6-android-outbox-power-loss-durability-native-013) |
 | Outbox power-loss durability, Apple (`NATIVE-013`, `AC-11` power-loss half) | [§7](#7-apple-outbox-power-loss-durability-native-013) |
+| Power-loss evidence rows that `docs/STATUS.md` records as blocked for other reasons (`M3`, `M6`, `N-01`, `N-02`, `N-03`, `P-08`) | [§6](#6-android-outbox-power-loss-durability-native-013) / [§7](#7-apple-outbox-power-loss-durability-native-013) (both name these rows in their evidence step) |
+| Signed build + install on all three hosts (`P-01`) | [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011), [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012), [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) |
 | CI matrix on the release commit (`AC-19`, `T-01`, `M0-005`) | [CI gates](#ci-gates-three-required-workflows) |
+
+**Milestone rows are `blocked` for hardware/signing only.** `M3`, `M5`, `M6`, `M9`, `N-01`, `N-02` and `AC-23` also
+carry non-hardware work, so hardware evidence alone cannot raise them. That work has its own procedure, never a
+`blocked` excuse: `AC-30` conformance report ([M9 non-hardware gates](#m9-non-hardware-gates-that-ride-on-the-blocked-milestone-rows)),
+`M0-005` CI run IDs ([CI snapshot observed for this refresh](#ci-snapshot-observed-for-this-refresh)),
+`SEC-04` threat-model refresh (`docs/THREAT-MODEL.md` findings register), `RR5-002` re-review
+(`docs/reviews/`), and the `NATIVE-010/011` test work named in each row's `open:` list.
 
 ### 1. Apple Code Signing & Archive (Hosted macOS or Owner Mac — `P-09`, ADR-0011)
 No signing team, certificates, or provisioning profiles exist in this environment. Never commit `.p12`,
@@ -228,14 +274,49 @@ presented as device evidence.
      DEVELOPMENT_TEAM=<TEAM_ID> \
      CODE_SIGNING_ALLOWED=YES
    ```
-6. Export the archives and install onto your own paired devices only (personal development / internal-only per
-   P-18): Xcode Organizer → Distribute App → *Development*, or export first
-   (`xcodebuild -exportArchive -archivePath build/SmushPhone.xcarchive -exportOptionsPlist <plist> -exportPath build/export`),
-   then:
+   Expected on success: the line `** ARCHIVE SUCCEEDED **` for each scheme and an `.xcarchive` at the
+   `-archivePath`. A signing failure ends with `** ARCHIVE FAILED **` plus a `no profiles found`/`No signing
+   certificate` line — record it verbatim; do not switch the build back to `CODE_SIGNING_ALLOWED=NO`, which would
+   make the archive unsigned and is exactly the state §1 exists to exclude. Then verify each built app bundle and
+   record the exit status:
    ```bash
-   xcrun devicectl list devices
-   xcrun devicectl device install app --device <iPhone-UDID> build/export/SmushPhone.app
+   codesign --verify --deep --strict --verbose=2 \
+     build/SmushPhone.xcarchive/Products/Applications/SmushPhone.app; echo "exit=$?"
+   codesign -dvv build/SmushPhone.xcarchive/Products/Applications/SmushPhone.app 2>&1 | \
+     grep -E '^(Authority|TeamIdentifier|Identifier)='
    ```
+   Expected: `exit=0` with no complaint lines, and `Identifier=dev.smush.local.phone`, a `TeamIdentifier=` value
+   ending in your Team ID last four and at least one `Authority=Apple Development:` line (bundle ids from
+   `clients/apple/project.yml`). Repeat for `SmushWatch.app` (`dev.smush.local.watch`).
+6. Export the archives and install onto your own paired devices only (personal development / internal-only per
+   P-18): Xcode Organizer → Distribute App → *Development*, or export first with an explicit options plist, which is
+   the branch to use when your Xcode's Organizer offers a different export label (record which route you took):
+   ```xml
+   <!-- build/export-options-dev.plist -->
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>method</key><string>development</string>
+     <key>signingStyle</key><string>automatic</string>
+     <key>teamID</key><string><TEAM_ID></string>
+     <key>compileBitcode</key><false/>
+     <key>uploadSymbols</key><false/>
+   </dict></plist>
+   ```
+   ```bash
+   xcodebuild -exportArchive -archivePath build/SmushPhone.xcarchive \
+     -exportOptionsPlist build/export-options-dev.plist -exportPath build/export
+   xcrun devicectl list devices          # copy the iPhone/Watch identifiers it prints
+   xcrun devicectl device install app --device <iPhone-UDID> build/export/SmushPhone.ipa
+   ```
+   Expected: the export writes `build/export/SmushPhone.ipa` (plus `DistributionSummary.plist`, `ExportOptions.plist`
+   and `Packaging.log`) and prints `** EXPORT SUCCEEDED **`; `devicectl list devices` shows the device as connected;
+   the install command reports the app bundle as installed. Then launch Smush on the device and record the first
+   screen you actually see: the host opens on its app list (**Apps** title on both hosts; iOS shows the ⓢ trusted-menu
+   button in the toolbar, watchOS shows the same shared host shell), and the pairing screen
+   (`Pair server`) is reachable from that menu — that launch is the observation `P-09` asks for, because an archive
+   that installs but never launches is a failure. If the launch itself is refused by the platform, record the exact
+   error line rather than the archive success line.
    Return to the repository root after installation. Do not run App Store Connect upload, TestFlight distribution or any notarization step: that would be external
    distribution and needs separate authorization (P-18).
 7. Evidence to paste into the `P-09` / `N-04` / `AC-04` rows of `docs/STATUS.md`: release SHA, Xcode version
@@ -251,8 +332,28 @@ policies stay disabled (both Apple plists set `NSAllowsArbitraryLoads = false`; 
 below has been executed. Begin by recording the release SHA (`git rev-parse HEAD`), the host machine, and the LAN
 address/port you will serve on.
 
-1. Provision a LAN HTTPS certificate with a SAN matching the address devices will use, and trust its local CA root
-   on the iPhone (`Settings → General → About → Certificate Trust Settings`, enable full trust). The Watch inherits
+1. Provision a LAN HTTPS certificate with a SAN matching the address devices will use. If you do not already have
+   one, this is the smallest self-contained way to make the CA, the leaf and the pin input in the same place (the
+   pin command below reads `host.pem`, so keep the paths or update them):
+   ```bash
+   mkdir -p /etc/smush && cd /etc/smush
+   openssl req -x509 -newkey rsa:3072 -sha256 -days 825 -nodes \
+     -addext 'basicConstraints=critical,CA:TRUE' \
+     -keyout ca.key -out ca.pem -subj '/CN=Smush LAN Test CA/O=Smush local/'
+   printf '[req]\ndistinguished_name=dn\nreq_extensions=v3\n[dn]\n[v3]\n' > san.cnf
+   printf 'subjectAltName=DNS:smush.lan,IP:192.168.1.20\n' >> san.cnf
+   printf 'keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' >> san.cnf
+   openssl req -newkey rsa:3072 -sha256 -nodes -keyout host.key -out host.csr \
+     -subj '/CN=smush.lan/O=Smush local/' -config san.cnf
+   openssl x509 -req -in host.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 398 \
+     -extfile san.cnf -extensions v3 -out host.pem
+   chmod 600 ca.key host.key
+   openssl x509 -in host.pem -noout -text | grep -A1 'Subject Alternative Name'
+   ```
+   Expected: the last command prints the SAN you will serve on (`DNS:smush.lan` and/or the LAN IP), and that exact
+   string is what goes in `public_url` and in the `--server`/`SMUSH_SERVER` value. Serve `host.pem` + `host.key`;
+   `ca.pem` is the root you trust. Trust it on the iPhone (`Settings → General → About → Certificate Trust
+   Settings`, enable full trust for the profile you install). The Watch inherits
    trust from its paired iPhone. Compute the pin out-of-band so you can compare it with what the device sees. The
    QR's `spki=` value is the SHA-256 of the leaf certificate's SubjectPublicKeyInfo in unpadded base64url
    (`internal/pairing/qr.go`); the padded standard base64 printed below is the same digest in another encoding, and
@@ -276,8 +377,23 @@ address/port you will serve on.
    ```bash
    smush serve --listen <LAN_IP>:8443 --tls-cert /etc/smush/host.pem --tls-key /etc/smush/host.key
    ```
-   Check what the server itself concludes about that setup and keep the output:
-   `smush doctor network --json` (S-04). This LAN setup has not been executed by the documentation pass that fixed
+   Check what the server itself concludes about that setup and keep the output: `smush doctor network --json
+   --server https://<LAN_HOST>:8443` (**S-04 pass criterion**). Add `--server` explicitly, or `tls-connect` and
+   `health` judge whatever origin the CLI would talk to, and a `http://` or empty value makes `tls-connect` report
+   `skip` instead of testing your TLS. `doctor` reports one record per check id — for this step read
+   `health`, `tls-connect`, `listen`, `port`, `dns`, `interfaces`, `providers` — each with `status`
+   `ok|warn|fail|skip`, `detail` and `remedy` (`internal/doctor/doctor.go:22-37`).
+   - Expected for a satisfying run: exit status **0** and `status: "ok"` on `health`, `tls-connect`, `listen`,
+     `port`, `interfaces`; `tls-connect`'s detail must name your address, the leaf expiry and `TLSv1.3`/`TLSv1.2`.
+   - `warn` and `skip` do not fail the run (`oci`, `engine`, `assets`, `providers` are routinely one of those on a
+     laptop): record them, do not chase them.
+   - Any `fail` makes the command exit **7** with the message
+     `N doctor check(s) failed: <ids>` and the full check set under `error.details.checks`
+     (`internal/cli/cmd_doctor.go:24-36,77-93`, `internal/cli/exit.go:71-96`). A `dns` failure with remedy
+     "mDNS names are resolved by the device platform, not here" is expected for a `.local` `public_url`: for S-04
+     either serve a unicast name/IP, or record the `dns: fail` line and the device-side reachability you measured
+     instead of claiming the check passed.
+   This LAN setup has not been executed by the documentation pass that fixed
    `M9-003`; the commands above are the supported form, not recorded evidence. Do not mark this gate satisfied
    until the owner runs it on a test host and records the observed results. To give the CLI a session against that
    origin, follow the documented first-run order (see `docs/AGENT-WORKFLOW.md`): start the server once, capture the
@@ -300,9 +416,36 @@ address/port you will serve on.
    ```bash
    smush pair "<phrase shown by the device>"
    ```
+   Expected console state after approval (`docs/STATUS.md` `AC-22` records exactly this): the **Pending enrollments**
+   table loses that row — with none left it reads `No pending enrollments.` — and the **Devices** table gains a row
+   whose Label is the device's own label: Apple hosts send `iPhone` / `Apple Watch`
+   (`clients/apple/Packages/SmushCore/Sources/SmushCore/HostShellView.swift:951-952`), the Android host sends
+   `ro.product.model` (`clients/android/app/src/main/kotlin/com/smush/app/MainActivity.kt:542`); platform
+   `ios`/`watchos`/`android`, status `active`. On the device the Apple host's **Status** section changes from
+   `Verify phrase and server certificate fingerprint, polling…` (the hint
+   `Run: smush pair <phrase> or approve in the console` is the server's own `verificationHint`,
+   `internal/pairing/pairing.go:71-72`) to `Paired: https://<LAN_HOST>:8443`; the Android host prints
+   `Paired successfully` under the button.
+   In the CLI, `smush pair` replies with the approved enrollment (pretty JSON with `id`, `label`, `platform`,
+   `fingerprint`, `expiresAt`), and `smush devices list --json` now returns that device with an `id`, `status:
+   "active"` and a `lastSeenAt` that advances as the device talks (written at most once per minute,
+   `internal/devices/devices.go:102,171-184`).
+   **Stale-phrase check (run it, it is part of `AC-22`).** Enrollments expire after 5 minutes
+   (`internal/pairing/pairing.go:47-48`) and the console counts the time down in the **Expires in** column. Let a
+   phrase lapse without approving it, then run `smush pair "<that phrase>"`: expect
+   `NOT_FOUND: no pending enrollment matches this phrase` and exit status **5** (expired rows are excluded from the
+   phrase lookup, `internal/pairing/pairing.go:738-740`; `internal/cli/exit.go:71-96`), with the device's own status
+   line reading `Enrollment expired; try again` on Apple
+   (`clients/apple/Packages/SmushCore/Sources/SmushCore/HostShellView.swift:1010-1011`) and
+   `Pairing expired. Start again.` on Android (`MainActivity.kt:568`). Approving the same phrase twice must fail the
+   same way, and denying from the console (**Deny**, confirm dialog) must leave the device unpaired.
    Record iPhone model, iOS version, watch model, watchOS version, the pin as the device reported it, whether the
-   pin matched, and any refusal (`pair-server-spki` / `pair-link-error` text). The watch stays phrase-only: no QR
-   scanner there. No physical QR pairing evidence exists yet, so `AC-22` and `NATIVE-002` owner evidence stay open.
+   pin matched, and any refusal (`pair-server-spki` / `pair-link-error` text; the Android refusal text is
+   `Server certificate does not match the paired server`, `PairingLink.kt:29`). The watch stays phrase-only: the
+   **QR Pairing** section (Scan QR / Paste pairing link) is built only for the phone profile
+   (`HostShellView.swift:1981-2018`), so on the Watch you enter the server URL and the optional
+   `Server SPKI sha256 (optional)` field by hand and press **Start Pairing**. No physical QR pairing evidence exists
+   yet, so `AC-22` and `NATIVE-002` owner evidence stay open.
 4. Deploy the release examples to both devices and confirm the console agrees:
    ```bash
    smush devices list --json
@@ -311,21 +454,71 @@ address/port you will serve on.
    smush deploy status dev.smush.example.counter --device <device-id> --json
    smush apps inspect dev.smush.example.counter --json
    ```
+   Expected per deploy (text mode): `deployed generation N to 1 device(s) (bundle <bytes>, <pct>% of the <limit>
+   limit)`; with `--json` the same record carries `generation`, `deployments[]` and `size`. `smush deploy status`
+   returns one row per (device, app) with `sequence` (the anti-replay counter, strictly increasing),
+   `desiredGeneration`, `observedGeneration` and `status` (`queued` → `downloading` → `activating` → `healthy`, or
+   `failed`/`blocked`/`rolled_back`; every value but `queued` is the device's own ack —
+   `internal/releases/deploy.go:18-51`). Nothing reaches the device until it syncs: press the host menu
+   (**Sync Now** on Apple, **Sync now** on Android) and wait for the row to read `healthy` with
+   `observedGeneration == desiredGeneration`; the console shows the same pair on the device detail page.
    (`AC-04`: `dev.smush.example.hello`, `dev.smush.example.counter` and `dev.smush.example.idea-inbox` are the app
    ids in `examples/*/smush.toml`; the same signed generation goes to all three hosts.)
-5. Verify on the devices and record each result:
-   - Counter increments and the value matches the browser preview and the Android device (§3).
-   - Watch connectivity with the iPhone nearby, then independently over Watch Wi-Fi (`AC-05`); record routing,
-     VLAN/relay limitations and what failed when the iPhone was unavailable.
-   - Kill the server (or airplane-mode the phone), keep interacting, restart the server, and confirm the outbox
-     replayed exactly once per action (`AC-11` client half).
+5. Verify on the devices and record each result. Name the controls exactly as the app renders them, so an Apple run
+   and an Android run can be compared:
+   - **Counter (`dev.smush.example.counter`)** — a `Text` with `testId: 'count'` showing the number and a
+     `Button` labelled **Increment** (`testId: 'increment'`, `examples/counter/src/main.ts:22-23`). Press
+     **Increment** on the Watch, on the iPhone and on Android, and compare the three `count` values. For the browser
+     number, open a preview session on the same generation and read its count after pressing the same number of
+     times:
+     ```bash
+     smush preview start dev.smush.example.counter --profile watch    # prints session id + console URL
+     smush preview start dev.smush.example.counter --profile iphone
+     make e2e-preview                                                 # scripted preview drive, screenshots in .work-e2e-preview/
+     ```
+     Expected: each host's `count` rises by exactly the presses made on that host and survives a host-app restart
+     (the value lives in that device's own `storage.local`, so a fresh install starts at 0 and two devices are
+     expected to differ once you have pressed a different number of times on each — parity means "each device's own
+     value + my presses", not "one shared number"). Record the four numbers and the restart value, not "matches".
+   - **Hello (`dev.smush.example.hello`)** has no interactive control at all: it renders **Hello from Smush** and a
+     `Platform: <platform>` line (`examples/hello/src/main.ts:15-17`). The `Platform:` value is the on-device engine
+     proof (`P-03`): it must read `watchos` on the Watch, `ios` on the iPhone and `android` on Android — the host
+     reports its own platform (`clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:46-54`,
+     `clients/android/app/src/main/kotlin/com/smush/app/HostBridge.kt:275`). Anything else (or a blank screen) is a
+     failure of on-device execution, not a cosmetic difference.
+   - Watch connectivity with the iPhone nearby, then independently over Watch Wi-Fi (`AC-05`). Precondition to
+     record before you claim the second half: the Watch must be able to reach the LAN origin by itself — this
+     checklist makes no claim about which models/versions expose a network picker, so write down what your
+     watchOS build actually offered (joined SSID name, or "no Wi-Fi picker; relied on the paired iPhone"). The
+     server-side proof that the *Watch* (not the phone) talked to the server is `smush devices list --json` for the
+     Watch's own `id`: its `lastSeenAt` must advance during the trial while the iPhone is off, and a
+     `smush deploy examples/counter --device <watch-id>` issued in that state must ack a new `sequence` on the
+     Watch's own deployment row.
+     Record routing, VLAN/relay limitations and what failed when the iPhone was unavailable.
+   - Offline durability: kill the server (or airplane-mode the phone), keep interacting, restart, and confirm the
+     queued work replayed exactly once (`AC-11` client half). Use **Idea Inbox** for this, not Counter: Counter only
+     writes device-local `storage.local` (`internal/permissions/capabilities/storage.json` — every `storage.*`
+     method is `location: device`), so the server can never see its increments. Idea Inbox enqueues
+     `jobs.submit` durably (`examples/idea-inbox/src/main.tsx:123-128`) and one job per capture must appear on the
+     console **Backends & jobs** page (`/#/jobs`). See [§6](#6-android-outbox-power-loss-durability-native-013)/
+     [§7](#7-apple-outbox-power-loss-durability-native-013) for the power-loss half of the same gate.
+   - Launcher and recovery on Apple (`AC-08`, `P-12`): with the server stopped, open the host from its icon and
+     confirm the ⓢ trusted menu still opens and the cached app list still renders (the native list, titled **Apps**,
+     or `No installed apps`), and that a cached app launches offline. Then **Menu** → **Safe Mode** and confirm
+     opening an app is refused with `Cannot open apps in Safe Mode` (`HostShellView.swift:1448`), that the menu
+     button now reads **Exit Safe Mode** (`HostShellView.swift:1722-1730`, id `menu-safe-mode`), and that remote
+     debugging is dead in that state (`UNAVAILABLE: Remote debugging is disabled in Safe Mode`,
+     `DebugSessionClient.swift:732`). Recovery must not depend on the server or on app UI.
    - Capture flow: run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) on this pairing.
    - Debug session: run [§5](#5-physical-device-debug-session-and-screenshot-ac-23) on this pairing (`AC-23`).
 6. Evidence to paste into the `AC-04` / `AC-05` / `AC-22` / `S-04` / `P-08` / `N-01` / `N-02` / `M3` rows of
    `docs/STATUS.md`: release SHA, server command line, `public_url`, certificate issuer/SAN and the SPKI pin,
-   `smush doctor network --json` output, device models + OS versions, pairing route used (QR scan vs paste vs
-   phrase), pin match/mismatch, device ids from `smush devices list --json`, deployed generations + deployment
-   sequences from `smush deploy status`, counter values before/after on each host, the offline/online routing
+   `smush doctor network --json` output **with its exit status and the S-04 verdict line** (`S-04: doctor network
+   exit 0, health/tls-connect/listen/port/interfaces ok`), device models + OS versions, pairing route used (QR scan
+   vs paste vs phrase) and the enrollment **label** the console showed, pin match/mismatch plus the stale-phrase
+   refusal line and its exit status, device ids and `lastSeenAt` values from `smush devices list --json`, deployed
+   generations + deployment sequences and ack status from `smush deploy status`, the Hello `Platform:` line per host,
+   counter values before/after on each host and in the preview, the offline/online routing
    observations, and the §4/§5 blocks. Still no signing material, no tokens, no personal data.
 
 ### 3. Android Signed Release APK (Local Keystore — Never Commit Keys)
@@ -372,57 +565,126 @@ the repository directory.
    adb devices
    adb install -r /tmp/smush-app-release-signed.apk
    ```
-6. Pair over LAN HTTPS: open the app's **Pair server** screen and paste the `smush://pair?v=1&url=…&spki=…` link
-   from the console **Pair a device** page (§2 step 3) — pasting the bare HTTPS URL pairs with **no** pin, which is
-   a finding, not a shortcut. Approve the phrase the device prints
-   (`smush pair "<phrase>"`, or Approve on the console **Devices** page), then deploy:
+6. Pair over LAN HTTPS: press **Menu** → **Pair server**, then paste the `smush://pair?v=1&url=…&spki=…` link
+   from the console **Pair a device** page (§2 step 3) into the field labelled **HTTPS server URL** and press
+   **Start pairing** (`clients/android/app/src/main/kotlin/com/smush/app/MainActivity.kt:285,518-526`).
+   There is no `smush://` intent filter in `clients/android/app/src/main/AndroidManifest.xml`, so
+   tapping the link does nothing on this host — pasting is the only route, and the parser also accepts a bare HTTPS
+   URL, which pairs with **no** pin (`PairingLink.kt:13-15,37-41`); that is a finding to record, not a shortcut.
+   Expected on-screen: `Phrase: <four words>` (`pairing.PhraseWords = 4`,
+   `internal/pairing/words.go:24-25`), `Fingerprint: <first 16 thumbprint chars in 4-groups>`,
+   `Approve this device on the server.`; then `Paired successfully`, or the exact refusal
+   (`Pairing expired. Start again.`, `Pairing failed: <code>`,
+   `Server certificate does not match the paired server`). Approve the phrase
+   (`smush pair "<phrase>"`, or Approve on the console **Devices** page — the pending row's label is the device
+   model, `MainActivity.kt:542`), then deploy:
    ```bash
    smush devices list --json
    smush deploy examples/hello --device <device-id> --json
    smush deploy examples/counter --device <device-id> --json
+   smush deploy examples/counter-react --device <device-id> --json
    ```
+   For the on-device observation and the expected deploy/ack lines, follow §2 steps 4–5 (same controls, same
+   expected `Platform: android` line from Hello). Press **Menu** → **Sync** → **Sync now** first if the app list
+   stays empty.
 7. Verify and record:
-   - Counter state matches the Apple devices and the preview (`AC-04`).
-   - Force-stop the app mid-action, relaunch with the server unreachable, restore connectivity, and confirm the
-     outbox replayed each action exactly once (`AC-11` client half).
+   - Counter state matches the Apple devices and the preview (`AC-04`): press **Increment**, read the `count` text.
+     Deploy `dev.smush.example.counter-react` too — it is the React twin of the raw-TypeScript counter with the same
+     `testId`s and the same `storage.local` key name (`examples/counter-react/src/main.tsx:8,44-47`). `storage.local`
+     is app-scoped (`…/apps/<appId>/storage.sqlite`, `CapabilityBroker.swift:2037-2046,2048-2052`), so the two app
+     ids hold independent numbers: parity here means the same **behaviour** — N presses raise each app's own count by
+     N, both survive a host-app restart, and the React build's `status` error line stays empty — not the same number.
+     That pair is the on-device engine-parity observation for `P-17`.
+   - Force-stop the app mid-action (`adb shell am force-stop com.smush.app`), relaunch with the server unreachable,
+     restore connectivity, and confirm the queued work replayed exactly once (`AC-11` client half). Queue it through
+     Idea Inbox (§2 step 5): Counter's `storage.local` writes never reach the server, so a Counter-only run proves
+     nothing here.
+   - Launcher and recovery (`AC-08`, `P-12`): with the server stopped, open the app from the icon and confirm the
+     trusted menu still opens (**Apps**, **Safe mode**, **Pair server**, **Sync**, **Wipe app data**,
+     **Diagnostics**, **Version**), that **Apps** lists the installed apps from cache (or `No installed apps`), and
+     that a cached app still launches offline. Then enter **Safe mode** and confirm opening an app is refused with
+     `Cannot open apps in Safe Mode` (`MainActivity.kt:219`, Apple `HostShellView.swift:1448`) and that the menu
+     itself stays reachable — recovery must not depend on the server or on app UI.
    - Run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) (Android dictation/recording
      branch) and [§5](#5-physical-device-debug-session-and-screenshot-ac-23) (`AC-23`), and note any SDK/API
      restriction you hit.
 8. Evidence to paste into the `AC-04` / `P-08` / `N-03` / `M6` rows of `docs/STATUS.md`: release SHA, device model
    (`adb shell getprop ro.product.model`) and `ro.build.version.release`/`sdk`, keystore path + key alias (never the
    keystore contents), `apksigner verify --print-certs` output, APK SHA-256
-   (`sha256sum /tmp/smush-app-release-signed.apk`), install command output, pin source and match result, deployed
-   generations, offline outbox results and the exact error text for anything that failed.
+   (`sha256sum /tmp/smush-app-release-signed.apk`), install command output, pin source and match result, the exact
+   pairing text the device printed (phrase line + refusal line), the `Platform: android` line from Hello, deployed
+   generations + ack `status`/`sequence`, the counter-react parity numbers, the offline launcher/safe-mode
+   observations, offline outbox results and the exact error text for anything that failed.
 
 ### 4. Watch capture and dictation measurement (`AC-10`, `AC-21`, `V-01`, `V-02`)
 The sheet to fill in is `docs/hardware/watch-capture.md` (owner edits it in the same commit as the `STATUS.md`
-update). Nothing has been measured on real hardware; simulator results must never be entered there.
+update): it has the run header, the per-trial table, the offline block, the Android branch and the two latency
+methods, all as empty fields. Nothing has been measured on real hardware; simulator, emulator and
+`make e2e-preview` results must never be entered there.
 
-1. Complete §1 and §2 first (signed Watch build installed, paired over LAN HTTPS), then deploy the capture app and
-   confirm it opens to the **Capture idea** button:
+1. Complete §1 and §2 first (signed Watch build installed, paired over LAN HTTPS), then deploy the capture app, give
+   it its grants, and confirm it opens to the **Capture idea** button with the status line reading `Ready`:
    ```bash
    smush deploy examples/idea-inbox --device <watch-or-iphone-device-id> --json
    ```
-2. In Shortcuts on the Watch or the paired iPhone, find Smush's **Capture idea** action (the `smush://capture` App
-   Intent, `9539ce6`) and add it to the Smart Stack, or assign it to the Action button on a supported Watch.
-   Availability and setup depend on the Watch model and watchOS version; record what your device actually offered.
+   In the console open **Permissions** (`/#/permissions`), **Create grant** for this app, and allow
+   `voice`, `storage.db`, `outbox` and `jobs.submit` — the four it declares in `examples/idea-inbox/smush.toml`;
+   the **Grants** table must then show them with decision `allow`. Press the host menu's **Sync Now** (Apple) /
+   **Sync** → **Sync now** (Android) so the device caches it, and open it from the app list. The button is
+   `testId: 'capture'`, label **Capture idea**, and the status line is `testId: 'status'`
+   (`examples/idea-inbox/src/main.tsx:78-84`); expected states are `Loading` → `Ready`, then `Dictating…` and finally
+   `Saved; submitted` (server reachable) or `Saved; queued` (offline), `Cancelled`, `Nothing heard`,
+   `Not saved: CODE` or `Saved; sync failed: CODE` (`examples/idea-inbox/src/main.tsx:9-13`). If the entry point fires
+   while the app is not installed, the Watch host shows **Idea Inbox is not installed**
+   (`clients/apple/Watch/SmushWatchApp.swift:16-21`) — that prompt is evidence too, record it.
+2. Choose and record the entry point. `AC-21` says "complication **or** supported shortcut", and this checkout ships
+   no complication: `grep -rl 'WidgetKit\|WidgetExtension' clients/apple` prints nothing, so the only capture entry
+   point is the App Intent / App Shortcut **Capture idea** (`clients/apple/Watch/CaptureIntent.swift:14-33`,
+   `smush://capture`, `9539ce6`). Measure the shortcut route and write that decision into the sheet's
+   *Complication branch* block. In Shortcuts on the Watch or the paired iPhone, find Smush's **Capture idea** action
+   and add it to the Smart Stack, or assign it to the Action button on a supported Watch; availability and setup
+   depend on model and watchOS version, so record what your device actually offered (including "not offered").
 3. Run at least five trials from a wrist-down, asleep display: raise wrist → invoke the shortcut → reach text
    entry or dictation. Count every tap or button press, including opening the Smart Stack and starting capture, and
-   record the route used, the tap count and the delay for each trial (spec V-02 targets ≤2 intentional actions —
-   report the real number, never the target).
-4. Capture one idea online, then one with the server unreachable, and confirm on the server host that exactly one
-   record arrived per capture and the offline one replayed once:
-   ```bash
-   smush logs --app dev.smush.example.idea-inbox --device <device-id> --json
-   ```
-   Record action counts, end-to-end latency, and whether native dictation or recorded-audio upload was used
-   (V-01: they are different paths; a remote transcription endpoint requires explicit consent).
-5. On Android, repeat steps 3–4 with the system speech recognizer where supported and the audio-recorder fallback,
-   and record which path your device took.
-6. Evidence to paste into the `AC-10` / `AC-21` / `V-01` / `V-02` / `M5` rows of `docs/STATUS.md` (and the Results
-   section of `docs/hardware/watch-capture.md`): release SHA, watch model + watchOS version (and Android model + OS
-   for the Android branch), shortcut route used, per-trial tap counts and delays, online vs offline capture results,
-   server-side action/job counts with the `smush logs` output, transcription path and consent state.
+   record the route and the tap count per trial (spec V-02 targets ≤2 intentional actions — report the real number,
+   never the target). For the delay, use the two methods named in the sheet, both of which are reproducible after
+   the fact: **wake-to-capture** from a ≥60 fps recording (frames ÷ frame rate), and **capture-to-server** from the
+   server host's own clock at press time minus the job's server-stamped `createdAt`. Write down which you used, the
+   frame rate or the clock source, and the file's SHA-256 if you used video. A stopwatch number is acceptable only
+   if you label it as a stopwatch number.
+4. Record the capture path and its consent state (`V-01`: dictation and recorded-audio upload are different paths).
+   The path is whatever `voice.dictate` reports in its `source` field (`native|remote|typed`,
+   `internal/permissions/capabilities/voice.json`), and the shipped hosts differ today: the Apple host presents a
+   text-entry sheet and always answers `typed` (`HostShellView.swift:1573-1587`,
+   `CapabilityBroker.swift:1495`), while the Android host runs the system recognizer and answers `native`
+   (`AndroidHostUI.kt:513-528`, `clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt:655-665`).
+   `examples/idea-inbox` calls only `voice.dictate`, so with the shipped example no audio ever reaches an STT provider
+   (`voice.record` + `voice.transcribe` is the remote path, `packages/sdk/src/facades.ts:138-140`; its consent is
+   `ai-provider`). If you test the remote leg with another app, configure the endpoint first on the console
+   **Connections & providers** page (`/#/connections`) under **Add provider**: Kind `stt`, Driver `openai`
+   (Base URL required) or `fake` (returns fixed text, no network), plus Model, optional Credential alias and
+   Timeout; the **Providers** table (caption "AI and speech providers") must list the alias, and
+   `smush doctor network --json` reports the `providers` check as ok/`N configured …; every base URL answered`.
+   The opt-in real-endpoint check is separate and owner-only: `docs/PROVIDERS-LIVE-TEST.md`
+   (`SMUSH_LIVE_PROVIDER=1`, `SMUSH_LIVE_STT_URL=…`). Record the microphone prompt outcome and, for a remote
+   transcription, the explicit consent you gave.
+5. Capture one idea online, then one with the server unreachable (airplane mode or stop the server), and confirm
+   exactly one effect per capture on the **server**. Count jobs, not logs: open the console **Backends & jobs** page
+   (`/#/jobs`, App = Idea Inbox, Kind `research`) or call the same endpoint the page reads
+   (`GET /api/v1/apps/dev.smush.example.idea-inbox/jobs`) and compare `Created` with your press time. The offline
+   capture must show `Saved; queued` on the device and then produce exactly one job when connectivity returns — the
+   idempotency key is the idea's own id (`examples/idea-inbox/src/main.tsx:123-128`), so a replay cannot duplicate
+   it. `smush logs --app dev.smush.example.idea-inbox --device <id> --json` is **not** the way to count here: no
+   native host uploads app logs to `POST /device/logs` today (only `internal/obs` tests call it), so the expected
+   result on a physical device is an empty page — record that as the observed gap rather than as a failed capture.
+   On Android, repeat steps 3–5 with the system speech recognizer where supported and the recorder fallback, and
+   record which path your device took and the refusal text if it fell back.
+6. Evidence to paste into the `AC-10` / `AC-21` / `V-01` / `V-02` / `M5` rows of `docs/STATUS.md` (and the Run block
+   of `docs/hardware/watch-capture.md`): release SHA, watch model + watchOS version (and Android model + API level
+   for the Android branch), the entry-point decision line from the sheet's complication block, the four grants in
+   force, per-trial route / tap count / wake-to-capture ms / capture-to-server ms with the method named, the
+   `voice.dictate` source per trial, the app's own status text per trial, online vs offline job counts with the
+   job ids, the STT provider alias + driver or `none configured`, and the consent state.
 
 ### 5. Physical-device debug session and screenshot (`AC-23`)
 Server-side debug sessions are tested (`internal/debugsess`, `DebugSessionClientTests` on the iOS simulator); no
@@ -432,19 +694,75 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    ```bash
    smush debug start --app <deployed-app-id> --device <device-id> --ttl 15m --json
    ```
-   (The console **Devices** page offers the same **Start debug session** / close controls.)
+   Expected: the session id on stdout (text mode) or `id`/`appId`/`deviceId`/`status`/`createdAt`/`expiresAt` with
+   `--json` (`internal/debugsess/debug.go:39-46,109`).
+   `--app`, `--device` and a whole-second TTL from 1 s to 1 h are required; anything else fails locally with
+   `INVALID_ARGUMENT: app, device and a whole-second TTL up to one hour are required` and exit 2
+   (`internal/cli/cmd_debug.go:34-54`, `internal/cli/exit.go:71-96`). The server applies the same bound (`ttlSeconds` 1…3600, default 900 —
+   `internal/debugsess/debug.go:64-76`).
+   (The console **Devices** page offers the same controls: select the device, pick **TTL** — 5 / 15 / 60 minutes —
+   and press **Start debug session**; while a session is live the device panel shows a `Debug session active` pill
+   with an **Expires in** countdown and a **Close** button, and that pill is the second observer for step 4.)
+   Remote debugging must also be switched on **on the device**, or nothing polls the session: the CLI sits until its
+   `--wait` deadline and reports `TIMEOUT` (exit 8), and in Safe mode the device answers `UNAVAILABLE` instead.
+   Apple — ⓢ trusted menu (accessibility label **Smush Trusted Menu**) → **Developer** → **Remote debugging**
+   (`HostShellView.swift:1545-1553,1753-1766`; the toggle is disabled while unpaired or in Safe mode, and the
+   **Diagnostics** sheet echoes the state as `Remote Debugging: On|Off`, `HostShellView.swift:2137`);
+   Android — **Menu** → **Remote debugging** (`MainActivity.kt:299`).
 2. Queue a screenshot and save it (the CLI posts the command and polls for the device's result):
    ```bash
    smush debug list
-   smush debug command <session-id> screenshot --output ac23-screenshot.png --wait 30s
+   mkdir -p .work-ac23   # the CLI writes the PNG over a temp file in this directory; it never creates it
+   smush debug command <session-id> screenshot --output .work-ac23/ac23-screenshot.png --wait 30s
    smush debug command <session-id> snapshot --json
    smush debug command <session-id> tap --args-json '{"ref":"e3"}'
    ```
-   Valid `kind` values are `snapshot`, `tap`, `input`, `scroll`, `wait`, `screenshot`, `inspect`, `logs`.
+   Valid `kind` values are `snapshot`, `tap`, `input`, `scroll`, `wait`, `screenshot`, `inspect`, `logs`, checked
+   client-side before any request (`internal/cli/cmd_debug.go:23,93-101`); `tap`/`input` resolve the `ref` from the
+   preceding `snapshot` (`DebugSessionClient.swift:754`, `DebugSessionClient.kt:543`). `--wait` bounds the whole
+   exchange and must be 1 ms…10 m (default 30 s); overrunning it is
+   `TIMEOUT: command <id> did not finish within --wait 30s (last status "pending")`, exit 8
+   (`internal/cli/cmd_debug.go:96,148-160`, `internal/cli/exit.go:71-96`). `--output` is accepted only for `screenshot`.
+   `smush debug list` prints tab-separated `id  appId  deviceId  expiresAt  status` rows. A finished `screenshot`
+   with `--output` prints `screenshot <path> <bytes> bytes <W>x<H>` and then the result view; that line is the
+   dimension evidence for step 3, and the file lands with 0600 mode (`internal/cli/cmd_debug.go:231-237,243-266`).
 3. Record whether the screenshot was app-owned (never a system/other-app surface), whether the session closed when
    the app was backgrounded, and every SDK/platform restriction that blocked a command; `AC-23` is explicitly
-   "if the SDK permits", so a documented refusal is valid evidence and a silent skip is not.
-4. **Android physical-device sub-steps** (in addition to steps 1–3 above):
+   "if the SDK permits", so a documented refusal is valid evidence and a silent skip is not. On Android the PNG is a
+   real `PixelCopy` of the app window; on Apple it is a **re-render of the app's own UI tree** at the profile
+   viewport (`DebugSessionClient.swift:87-135`), so the expected size is 396×484 px on the Watch profile
+   (198×242 @2×) and 780×1688 px on the iPhone profile (390×844 @2×) — smaller only if the PNG exceeded the
+   1.45 MB envelope limit and was downscaled — and the result payload reports `bytes`, `width`, `height`,
+   `mimeType`. Record those numbers: they prove which path produced the image.
+4. **Apple physical-device sub-steps** (in addition to steps 1–3):
+   - Indicator to observe: while remote debugging is on and the device is paired, the host shows an orange bar
+     reading **Remote debugging on** with an `ant.fill` symbol above the app surface, accessibility identifier
+     `remote-debugging-banner` (`HostShellView.swift:1523-1525,2221-2237`). It is the Apple counterpart of the
+     Android `debug-session-active` banner: record that it appears when you flip the toggle and disappears when you
+     flip it off or enter Safe mode.
+   - Background close: send the app to the background, confirm the banner disappears, then issue a command and record
+     `UNAVAILABLE: Debug session closed for background`; the client's own diagnostics line is
+     **Debug session closed for background; start a new session to resume remote debugging**
+     (`DebugSessionClient.swift:512-513,536-543`). Return to the foreground and confirm the session does **not**
+     silently reopen for the same server (`DebugSessionClient.swift:484-503`) — only an explicit toggle press
+     reopens it (`HostShellView.swift:476-492`). That is the Apple twin of the Android check in step 5 and the
+     `open:` item on the `AC-23` row asks for exactly this on-device observation.
+   - **TTL expiry check**: start a second session with `--ttl 60s`, wait past 60 s, then run
+     `smush debug command <session-id> snapshot --wait 2s`. Expect
+     `NOT_FOUND: session not found`, exit 5 (`internal/debugsess/debug.go:49-55`, `internal/cli/exit.go:71-96`) —
+     the same answer comes from a second `smush debug stop`. Note the honest quirk while recording it:
+     `smush debug list` still shows the row (status `active`) with an `expiresAt` in the past, because expiry is
+     enforced by the query, not by a status rewrite; only `smush debug stop` on a live session flips it to
+     `revoked` (`internal/debugsess/debug.go:143-146`) and prints `Debug session closed`. The console pill must have
+     vanished before you call the command expired.
+   - **Watch branch**: the Watch host runs the same shared controller (`SmushHostController(profile: .watch)`), so
+     the **Developer** → **Remote debugging** toggle, the orange banner, the background-close rule and the
+     `screenshot` re-render all exist there too — there is no watchOS gate in that code path. Two Watch-specific
+     facts to record: the Watch cannot scan the QR (pair it by hand as in §2 step 3), and its screenshot must come
+     back at the 198×242 watch viewport, not the phone one. If watchOS refuses the menu, the toggle or any command
+     on your device/watchOS version, record the refusal text verbatim — `AC-23` accepts a documented refusal and
+     this is the branch where "if the SDK permits" is most likely to bite.
+5. **Android physical-device sub-steps** (in addition to steps 1–4 above):
    - Confirm remote debugging is disabled by default (`Menu` → `Remote debugging` is off and no indicator banner is
      shown), and verify that **Safe mode** disables the toggle and hides the banner (`debug-session-active`).
    - Enable `Menu` → `Remote debugging` and record that the orange `Remote debugging on` banner appears above the
@@ -457,10 +775,13 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    - Record platform-boundary findings explicitly: confirm whether an open `Modal` (`Dialog` window) was absent from
      the activity-window `PixelCopy` capture (expected first-cut limitation), and whether `FLAG_SECURE` or a
      managed-profile `DevicePolicyManager.setScreenCaptureDisabled` policy blocked capture with `UNAVAILABLE`.
-5. Close the session with `smush debug stop <session-id>` after completing the applicable commands. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
-   generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256 and
-   where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission/banner/
-   modal/`FLAG_SECURE`/device-policy findings observed.
+6. Close the session with `smush debug stop <session-id>` (expected output: `Debug session closed`, and the row
+   flips to `revoked` in `smush debug list`). Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release
+   SHA, device model + OS (Watch, iPhone and Android each need their own block), app id + deployed
+   generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256,
+   its reported `width`/`height` and where it was saved (do not attach screenshots containing personal data), the
+   banner/toggle observations on-device, the background-close refusal text, the expired-session refusal line with its
+   exit status, and the permission/modal/`FLAG_SECURE`/device-policy findings observed.
 
 ### 6. Android outbox power-loss durability (`NATIVE-013`)
 The automated gates prove less than this step and none of them is a power cut: `OutboxInFlightKillTest` and
@@ -483,11 +804,18 @@ run it on your own physical device and never enter an emulator result.
    for 10–30 s until the screen dies with no boot animation. Sealed devices have no battery to pull, so the held-key
    power-off is the closest available equivalent — record which you used, because a forced power-off is a weaker
    claim than a battery pull while a write is in flight.
-3. Build an offline backlog: take the device offline (airplane mode, or stop the server), then in
-   `dev.smush.example.counter` perform at least five increments one at a time, waiting for the app to acknowledge
-   each. Write down the exact expected sequence (for example: counter was 3, five queued increments, expect 8).
-4. Cut power while a write is in flight: trigger one more increment and perform the step-2 power-off within that
-   same second. Confirm the device is really off — black screen, no charging animation or LED, and `adb devices`
+3. Build an offline backlog: take the device offline (airplane mode, or stop the server). The queued unit of work
+   must be something the server can see, so use **Idea Inbox** (`dev.smush.example.idea-inbox`): each capture
+   inserts a local row and enqueues one durable `jobs.submit` outbox entry keyed by that row's id
+   (`examples/idea-inbox/src/main.tsx:123-128`), and the app's own status line reads `Saved; queued` while it is
+   offline — that text is your on-device proof the entry is durable. Perform at least five captures one at a time,
+   waiting for `Saved; queued` each time, and write down the expected result (for example: 5 offline captures →
+   expect exactly 5 `research` jobs after replay, none duplicated). Then press **Increment** a few times in
+   `dev.smush.example.counter` and write that number down as the negative control: Counter only writes device-local
+   `storage.local` (`internal/permissions/capabilities/storage.json`), so its server-side effect is always zero, and
+   a Counter action showing up on the server would be a finding, not a pass.
+4. Cut power while a write is in flight: trigger one more Idea Inbox capture and perform the step-2 power-off within
+   that same second. Confirm the device is really off — black screen, no charging animation or LED, and `adb devices`
    no longer lists it. Record the wall-clock time of the cut and which action was in flight.
 5. Leave it off for at least two minutes, then boot normally (not Safe mode), unlock, and open Smush while the
    device is still offline. Record whether the app launched, whether any storage/DB error, retry banner or crash
@@ -505,28 +833,42 @@ run it on your own physical device and never enter an emulator result.
      'SELECT status, COUNT(*) FROM outbox GROUP BY status;'
    ```
    Copy the `-wal`/`-shm` sidecars too (they may not exist) and open the copy, so you are judging the recovered
-   database rather than a truncated main file. Expect `ok` and a pending-row count matching step 3; a missing row
+   database rather than a truncated main file (schema: table `outbox` with `id, appId, serverId, accountId,
+   generation, operation, payload, idem, target, createdAt, attempts, nextAttemptAt, status, lastError` —
+   `clients/android/app/src/main/kotlin/com/smush/app/SqliteOutboxStore.kt:9,18`). Expect `ok` and a pending-row
+   count matching step 3, with one row per capture and a distinct `idem`:
+   ```bash
+   sqlite3 /tmp/smush-outbox-after-powercut-outbox.db \
+     'SELECT operation, status, COUNT(*) FROM outbox GROUP BY operation, status;' \
+     'SELECT COUNT(DISTINCT idem) FROM outbox;'
+   ```
+   A missing row
    whose action never reached the server is a lost action, and one replayed twice is a duplicate effect — record
    either as a failure of this gate.
 7. Restore connectivity (airplane mode off / server back up), keep Smush in the foreground, and confirm the backlog
-   replayed **exactly once**: the server-side counter equals the step-3 sequence with nothing missing or doubled:
+   replayed **exactly once**: one `research` job per step-3 capture, nothing missing or doubled. Read it from the
+   console **Backends & jobs** page (`/#/jobs`, App = Idea Inbox, columns Kind / Status / Attempts / Created), which
+   is the same `GET /api/v1/apps/dev.smush.example.idea-inbox/jobs` the page calls; `smush logs` is not an
+   alternative here, because no native host uploads app logs today. The counter number from step 3 must have
+   survived unchanged on the device (it is never mirrored to the server):
    ```bash
-   smush logs --app dev.smush.example.counter --device <device-id> --json
    smush apps inspect dev.smush.example.counter --json
    ```
-8. Repeat steps 3–7 at least three times, moving the cut to just before, during and just after an increment. One
+8. Repeat steps 3–7 at least three times, moving the cut to just before, during and just after a capture. One
    pass is not the gate.
 9. Evidence to paste into the `NATIVE-013` / `AC-11` / `N-03` / `M6` rows of `docs/STATUS.md`: release SHA, device
    model + Android version + SDK level, the power-cut method actually used, per attempt the in-flight action and cut
    time, boot result, any error text, the `PRAGMA integrity_check` output and outbox row counts, the server-side
-   action/job counts with the `smush logs` output, and the pass/fail verdict per attempt. If you are not going to run
+   job counts from the console **Backends & jobs** page (job ids + `Created` times, never a `smush logs` line —
+   that table stays empty from a physical host), and the pass/fail verdict per attempt. If you are not going to run
    this, do not leave it silently unexecuted: record an explicit acceptance — “NATIVE-013 power-loss durability:
    accepted owner gate, not executed” — in `docs/STATUS.md` and on the `NATIVE-013` row of `docs/THREAT-MODEL.md`,
    and leave the power-loss half of `AC-11` unchecked.
 
 ### 7. Apple outbox power-loss durability (`NATIVE-013`)
 The Apple half of the same gate. The host app's outbox is the shared `CapabilityBroker` SQLite store
-(`baseDirectory/outbox.sqlite`, `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1764`,
+(`baseDirectory/outbox.sqlite`, `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1768`,
+with `baseDirectory` = `…/Application Support/Smush`, same file :105-109;
 class `SQLiteOutboxStore`, `OutboxStore.swift:211`) and has no integrity-check surface, so the evidence here is
 behavioural: the app must open after the reboot and the server must show exactly one effect per queued action.
 Simulator and Watch-simulator results do not count (`OutboxProcessKillTests` in CI is a simulator process kill, not a
@@ -540,23 +882,30 @@ power cut). Nothing below has been executed and no result is claimed.
    forced restart is the closest available equivalent and the record must say so: iPhone 8 and later, quickly press
    Volume Up, quickly press Volume Down, then hold Side until the Apple logo appears; iPhone 7 / 6s, hold Side +
    Volume Down; Apple Watch, hold Side + Digital Crown.
-3. Take the device offline (iPhone: airplane mode, or stop the server), then perform at least five increments in
-   `dev.smush.example.counter`, one at a time, and write down the expected sequence.
-4. Cut power while a write is in flight: trigger one more increment and perform the step-2 forced power-off within
+3. Take the device offline (iPhone: airplane mode, or stop the server), then perform at least five **Idea Inbox
+   captures** in `dev.smush.example.idea-inbox`, one at a time, waiting for `Saved; queued` each time, and write down
+   the expected job count (§6 step 3 explains why Idea Inbox and not Counter; Counter is the negative control here
+   too, and its `storage.local` value must never appear on the server).
+4. Cut power while a write is in flight: trigger one more capture and perform the step-2 forced power-off within
    that same second. Confirm the screen is black with no Apple logo, and leave it off at least two minutes.
 5. Boot, unlock, and open Smush while still offline; record whether it launched, what it showed as pending, and any
    storage error or crash it surfaced. Then restore connectivity with the app in the foreground and confirm exactly
-   once per queued action:
-   ```bash
-   smush logs --app dev.smush.example.counter --device <device-id> --json
-   smush apps inspect dev.smush.example.counter --json
-   ```
-6. Repeat steps 3–5 at least three times, moving the cut to just before, during and just after an increment. Then
+   once per queued action: open the console **Backends & jobs** page (`/#/jobs`, App = Idea Inbox) and count
+   `research` jobs with their `Created` times — there is no CLI job listing and no device log upload, so
+   `smush logs` stays empty and is not evidence either way. To judge the recovered store itself, download the app
+   container (Xcode → Window → Devices and Simulators → the device → the Smush app → Download Container) and open
+   `Library/Application Support/Smush/outbox.sqlite` from the copy, plus the app's own
+   `Library/Application Support/Smush/apps/<appId>/storage.sqlite` (`CapabilityBroker.swift:2048-2052`) and its
+   `voice/` sibling directory (`CapabilityBroker.swift:1388`). If a debug build is installed, the host's DEBUG-only
+   probe screen prints the persisted pending count as `outbox-pending: N`
+   (`HostShellView.swift:2202-2217`, id `outbox-probe`); on a release build record that no such surface exists:
+6. Repeat steps 3–5 at least three times, moving the cut to just before, during and just after a capture. Then
    repeat on the Apple Watch with the iPhone powered off (the Watch uses the same shared `CapabilityBroker` outbox
    store), recording what its connectivity actually was.
 7. Evidence to paste into the `NATIVE-013` / `AC-11` / `AC-04` / `N-01` / `N-02` / `M3` rows of `docs/STATUS.md`:
    release SHA, device models + OS versions, the forced-power-off method used and the fact that it is not a battery
-   disconnect, per attempt the in-flight action, boot result, app-side error text if any, server-side action/job
-   counts with the `smush logs` output, and the verdict per attempt. Same acceptance rule as §6 step 9: if the owner
+   disconnect, per attempt the in-flight action, boot result, app-side error text if any, the server-side job counts
+   read from the console **Backends & jobs** page (job ids + `Created`) or the container's `outbox.sqlite` row
+   counts, and the verdict per attempt. Same acceptance rule as §6 step 9: if the owner
    declines to run it, record “NATIVE-013 power-loss durability: accepted owner gate, not executed” in `STATUS.md`
    and on the `NATIVE-013` row of `docs/THREAT-MODEL.md` instead of leaving it silently unexecuted.
