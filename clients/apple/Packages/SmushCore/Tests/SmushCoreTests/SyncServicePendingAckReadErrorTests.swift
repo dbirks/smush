@@ -199,14 +199,30 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         let testAppId = appId
         let delivery = Task { try await service.deliverOrQueueAcks(batch, forAppId: testAppId, deviceKey: key) }
         defer { gate.signal() }
-        while !PendingAckRecorder.shared.hasEntered() { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<500 {
+            if PendingAckRecorder.shared.hasEntered() { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard PendingAckRecorder.shared.hasEntered() else {
+            XCTFail("Rollback request did not start")
+            return
+        }
         XCTAssertEqual(PendingAckRecorder.shared.currentState(), .failed)
-        let (restarted, restartKey) = try await makeService(root: root, io: io)
-        try await restarted.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: restartKey)
-        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .rolledBack)
-        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed, .failed, .rolledBack])
+        // Capture the disk image while the rollback request is in flight, as if the
+        // process stopped here. Release the URLProtocol before issuing another request.
+        let durable = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(durable, batch)
+        let restartRoot = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: restartRoot) }
+        try await ReleaseCache(baseDirectory: restartRoot).setPendingAcks(durable, for: appId)
         gate.signal()
         try await delivery.value
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, initialState: .failed)
+        let (restarted, restartKey) = try await makeService(root: restartRoot, io: io)
+        try await restarted.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: restartKey)
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .rolledBack)
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.failed, .rolledBack])
     }
 
     func testWriteAheadFailureDoesNotPreventSuccessfulDelivery() async throws {

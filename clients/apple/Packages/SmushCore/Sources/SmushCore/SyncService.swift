@@ -185,6 +185,11 @@ public actor SyncService {
                 deviceKey: deviceKey
             )
 
+            // Reconcile durable observations even for terminal deployments, but do not install them.
+            if app.deployment.status == "failed" || app.deployment.status == "rolled_back" {
+                continue
+            }
+
             let existingState = try? await releaseCache.state(for: app.appId)
             if let existingState {
                 if app.deployment.sequence < existingState.highestSeenSequence {
@@ -249,7 +254,9 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Downloading generation \(app.deployment.desiredGeneration)"
                 )
-                try await sendAckBestEffort(downloadingAck, forAppId: app.appId, deviceKey: deviceKey)
+                if app.deployment.status != "activating" && app.deployment.status != "healthy" {
+                    try await sendAckBestEffort(downloadingAck, forAppId: app.appId, deviceKey: deviceKey)
+                }
 
                 // Verify Ed25519 signature over raw UTF-8 manifest bytes BEFORE parsing or downloading objects (A-03).
                 let manifest = try ReleaseVerifier.verify(
@@ -304,7 +311,9 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
-                try await sendAckBestEffort(activatingAck, forAppId: app.appId, deviceKey: deviceKey)
+                if app.deployment.status != "healthy" {
+                    try await sendAckBestEffort(activatingAck, forAppId: app.appId, deviceKey: deviceKey)
+                }
                 didStartActivating = true
 
                 try await releaseCache.stageAndActivate(

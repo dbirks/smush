@@ -196,11 +196,13 @@ public struct DeviceSyncDeployment: Codable, Sendable, Equatable {
     public let sequence: Int
     public let desiredGeneration: Int
     public let isRollback: Bool
+    public let status: String?
 
-    public init(sequence: Int, desiredGeneration: Int, isRollback: Bool = false) {
+    public init(sequence: Int, desiredGeneration: Int, isRollback: Bool = false, status: String? = nil) {
         self.sequence = sequence
         self.desiredGeneration = desiredGeneration
         self.isRollback = isRollback
+        self.status = status
     }
 }
 

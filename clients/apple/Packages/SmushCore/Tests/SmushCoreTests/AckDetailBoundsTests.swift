@@ -854,7 +854,7 @@ final class AckDetailBoundsTests: XCTestCase {
         )
         try await syncService.deliverOrQueueAcks(
             [
-                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "latest")
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .rolledBack, observedGeneration: 0, detail: "latest")
             ],
             forAppId: state.appId,
             deviceKey: deviceKey
@@ -863,7 +863,7 @@ final class AckDetailBoundsTests: XCTestCase {
         let deduped = await syncService.pendingAcks(forAppId: state.appId)
         XCTAssertEqual(deduped.count, 2)
         XCTAssertEqual(deduped.map(\.status), [.failed, .rolledBack])
-        XCTAssertEqual(deduped.first?.detail, "latest")
+        XCTAssertEqual(deduped.last?.detail, "latest")
 
         for seq in 2...21 {
             try await syncService.deliverOrQueueAcks(
@@ -892,6 +892,39 @@ final class AckDetailBoundsTests: XCTestCase {
         )
         let persisted = await reopenedSync.pendingAcks(forAppId: state.appId)
         XCTAssertEqual(persisted.map(\.sequence), [1, 1] + Array(2...21))
+    }
+
+    @MainActor
+    func testFailedDeploymentFlushesQueuedRollbackWithoutInstalling() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-terminal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AckBoundsMockState()
+        let data = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let hash = "sha256:" + data.sha256Hex()
+        let release = try makeSignedRelease(appId: state.appId, appUuid: state.appUuid, generation: 1, entryData: data, signer: state.signer)
+        let trustKey = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey), publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1, serverId: "srv-mock-1", serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey], apps: [DeviceSyncApp(
+                appUuid: state.appUuid, appId: state.appId, name: "Terminal", isLauncher: false,
+                deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, status: "failed"),
+                release: release, objects: [DeviceSyncObject(hash: hash, bytes: Int64(data.count), kind: "entry")]
+            )]
+        )
+        state.withLock { $0.deploymentStatuses[1] = .failed }
+        let (service, cache, _, broker) = try await makeSyncService(state: state, tempRoot: root, trustKey: trustKey)
+        let rollback = DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .rolledBack, observedGeneration: 0, detail: "local fallback")
+        try await cache.setPendingAcks([rollback], for: state.appId)
+
+        let report = try await service.syncAll(instanceProvider: { _ in AppInstance(broker: broker) }, activeAppId: { nil })
+        XCTAssertTrue(report.apps.isEmpty)
+        XCTAssertEqual(state.withLock { $0.acks.map(\.status) }, [.rolledBack])
+        XCTAssertEqual(state.withLock { $0.deploymentStatuses[1] }, .rolledBack)
+        let pending = try await cache.pendingAcks(for: state.appId)
+        XCTAssertTrue(pending.isEmpty)
+        let cacheState = try? await cache.state(for: state.appId)
+        XCTAssertNil(cacheState?.currentGeneration)
     }
 
     @MainActor

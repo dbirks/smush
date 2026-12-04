@@ -89,6 +89,7 @@ final class SyncAndMockServerTests: XCTestCase {
         XCTAssertEqual(app.deployment.sequence, 7)
         XCTAssertEqual(app.deployment.desiredGeneration, 12)
         XCTAssertFalse(app.deployment.isRollback)
+        XCTAssertNil(app.deployment.status)
         XCTAssertTrue(app.isLauncher)
         XCTAssertEqual(app.objects.count, 4)
 
@@ -206,6 +207,102 @@ final class SyncAndMockServerTests: XCTestCase {
         let updatedTree = try await waitForTree(instance: instance, expectedText: "1")
         XCTAssertEqual(updatedTree.revision, 2)
         instance.stop()
+    }
+
+    @MainActor
+    func testDeploymentServerStatuses() async throws {
+        for serverStatus in ["failed", "rolled_back", "activating", "healthy"] {
+            try await assertDeploymentStatus(serverStatus)
+        }
+    }
+
+    @MainActor
+    private func assertDeploymentStatus(_ serverStatus: String) async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-e2e-mock-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = MockServerState()
+        let counterSource = try TestResources.loadString(name: "counter", ext: "js")
+        let counterData = Data(counterSource.utf8)
+        let counterHash = "sha256:" + counterData.sha256Hex()
+        state.objects[counterHash] = counterData
+
+        let signedRelease = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 1,
+            entryData: counterData,
+            signer: state.signer
+        )
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: "srv-mock-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: state.appUuid,
+                    appId: state.appId,
+                    name: "Counter",
+                    isLauncher: true,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, isRollback: false, status: serverStatus),
+                    release: signedRelease,
+                    objects: [DeviceSyncObject(hash: counterHash, bytes: Int64(counterData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        installMockRouter(state: state)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let apiClient = APIClient(configuration: config)
+        let serverStore = ServerStore(inMemoryOnly: true)
+        let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
+        let broker = CapabilityBroker(baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true), profile: .watch)
+        let controller = SmushHostController(
+            profile: .watch,
+            broker: broker,
+            releaseCache: releaseCache,
+            serverStore: serverStore,
+            apiClient: apiClient,
+            deviceKey: DeviceKey.ephemeralForTesting(),
+            bootTimeout: .seconds(5)
+        )
+        controller.serverURLString = state.baseURL.absoluteString
+
+        // 1. Pairing end-to-end (handles authorization_pending + slow_down -> approved)
+        let paired = await controller.performPairing()
+        XCTAssertTrue(paired)
+        XCTAssertNotNil(controller.pairingPhrase)
+        let session = try await serverStore.load()
+        XCTAssertEqual(session?.deviceId, "dev-mock-1")
+        XCTAssertEqual(session?.trustKeys, [trustKey])
+
+        let report = await controller.performSync()
+        XCTAssertNotNil(report)
+        let acks = state.withLock { $0.acks.map(\.status) }
+        switch serverStatus {
+        case "failed", "rolled_back":
+            XCTAssertTrue(report?.apps.isEmpty == true)
+            XCTAssertTrue(acks.isEmpty)
+            let cacheState = try? await releaseCache.state(for: state.appId)
+            XCTAssertNil(cacheState?.currentGeneration)
+        case "activating":
+            XCTAssertEqual(report?.apps.first?.status, .activated(generation: 1))
+            XCTAssertEqual(acks, [.activating, .healthy])
+        case "healthy":
+            XCTAssertEqual(report?.apps.first?.status, .activated(generation: 1))
+            XCTAssertEqual(acks, [.healthy])
+        default:
+            XCTFail("Unexpected status")
+        }
     }
 
     @MainActor
