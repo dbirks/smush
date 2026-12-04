@@ -174,6 +174,8 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
 | Physical Android (`AC-04`, `P-08`, `N-03`, `M6` Android half) | [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) |
 | Voice / capture measurement (`AC-10`, `AC-21`, `V-01`, `V-02`, `M5`) | [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) |
 | Physical-device debug session (`AC-23`) | [§5](#5-physical-device-debug-session-and-screenshot-ac-23) |
+| Outbox power-loss durability, Android (`NATIVE-013`, `AC-11` power-loss half) | [§6](#6-android-outbox-power-loss-durability-native-013) |
+| Outbox power-loss durability, Apple (`NATIVE-013`, `AC-11` power-loss half) | [§7](#7-apple-outbox-power-loss-durability-native-013) |
 | CI matrix on the release commit (`AC-19`, `T-01`, `M0-005`) | [CI gates](#ci-gates-three-required-workflows) |
 
 ### 1. Apple Code Signing & Archive (Hosted macOS or Owner Mac — `P-09`, ADR-0011)
@@ -459,3 +461,102 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256 and
    where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission/banner/
    modal/`FLAG_SECURE`/device-policy findings observed.
+
+### 6. Android outbox power-loss durability (`NATIVE-013`)
+The automated gates prove less than this step and none of them is a power cut: `OutboxInFlightKillTest` and
+`OutboxProcessDeathTest` are force-stops, `OutboxDurabilityTest` only reads back `PRAGMA journal_mode` = wal,
+`synchronous` = FULL and `integrity_check` = ok, and `OutboxServerRestartTest` (`24ab298`) restarts the test server
+**in-process**, which RR16-001 says cannot prove process-restart recovery. WAL + `synchronous=FULL` in
+`clients/android/app/src/main/kotlin/com/smush/app/SqliteOutboxStore.kt:25` is the configuration this step is meant
+to stress-test, not evidence that it survives a cut. Nothing below has been executed and no result is claimed here;
+run it on your own physical device and never enter an emulator result.
+
+1. Complete [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) first (release APK installed on the
+   device, paired over LAN HTTPS, examples deployed). Record the release SHA (`git rev-parse HEAD`) and the device:
+   ```bash
+   adb shell getprop ro.product.model
+   adb shell getprop ro.build.version.release   # Android version
+   adb shell getprop ro.build.version.sdk
+   ```
+2. Decide in advance how you will cut power on this model and write it down: pull the battery (only possible with a
+   removable back), or force a hardware power-off by holding Power + Volume Down (on some devices Power + Volume Up)
+   for 10–30 s until the screen dies with no boot animation. Sealed devices have no battery to pull, so the held-key
+   power-off is the closest available equivalent — record which you used, because a forced power-off is a weaker
+   claim than a battery pull while a write is in flight.
+3. Build an offline backlog: take the device offline (airplane mode, or stop the server), then in
+   `dev.smush.example.counter` perform at least five increments one at a time, waiting for the app to acknowledge
+   each. Write down the exact expected sequence (for example: counter was 3, five queued increments, expect 8).
+4. Cut power while a write is in flight: trigger one more increment and perform the step-2 power-off within that
+   same second. Confirm the device is really off — black screen, no charging animation or LED, and `adb devices`
+   no longer lists it. Record the wall-clock time of the cut and which action was in flight.
+5. Leave it off for at least two minutes, then boot normally (not Safe mode), unlock, and open Smush while the
+   device is still offline. Record whether the app launched, whether any storage/DB error, retry banner or crash
+   appeared, and what the app showed as pending.
+6. Verify the outbox database. On a **debug** build you can check it directly (the release build is not debuggable,
+   so `run-as` fails — record that you could not check it there rather than skipping the line):
+   ```bash
+   adb exec-out run-as com.smush.app ls databases
+   for f in outbox.db outbox.db-wal outbox.db-shm; do
+     adb exec-out run-as com.smush.app cat "databases/$f" > "/tmp/smush-outbox-after-powercut-$f" 2>/dev/null
+   done
+   sha256sum /tmp/smush-outbox-after-powercut-outbox.db*
+   sqlite3 /tmp/smush-outbox-after-powercut-outbox.db \
+     'PRAGMA integrity_check;' \
+     'SELECT status, COUNT(*) FROM outbox GROUP BY status;'
+   ```
+   Copy the `-wal`/`-shm` sidecars too (they may not exist) and open the copy, so you are judging the recovered
+   database rather than a truncated main file. Expect `ok` and a pending-row count matching step 3; a missing row
+   whose action never reached the server is a lost action, and one replayed twice is a duplicate effect — record
+   either as a failure of this gate.
+7. Restore connectivity (airplane mode off / server back up), keep Smush in the foreground, and confirm the backlog
+   replayed **exactly once**: the server-side counter equals the step-3 sequence with nothing missing or doubled:
+   ```bash
+   smush logs --app dev.smush.example.counter --device <device-id> --json
+   smush apps inspect dev.smush.example.counter --json
+   ```
+8. Repeat steps 3–7 at least three times, moving the cut to just before, during and just after an increment. One
+   pass is not the gate.
+9. Evidence to paste into the `NATIVE-013` / `AC-11` / `N-03` / `M6` rows of `docs/STATUS.md`: release SHA, device
+   model + Android version + SDK level, the power-cut method actually used, per attempt the in-flight action and cut
+   time, boot result, any error text, the `PRAGMA integrity_check` output and outbox row counts, the server-side
+   action/job counts with the `smush logs` output, and the pass/fail verdict per attempt. If you are not going to run
+   this, do not leave it silently unexecuted: record an explicit acceptance — “NATIVE-013 power-loss durability:
+   accepted owner gate, not executed” — in `docs/STATUS.md` and on the `NATIVE-013` row of `docs/THREAT-MODEL.md`,
+   and leave the power-loss half of `AC-11` unchecked.
+
+### 7. Apple outbox power-loss durability (`NATIVE-013`)
+The Apple half of the same gate. The host app's outbox is the shared `CapabilityBroker` SQLite store
+(`baseDirectory/outbox.sqlite`, `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1764`,
+class `SQLiteOutboxStore`, `OutboxStore.swift:211`) and has no integrity-check surface, so the evidence here is
+behavioural: the app must open after the reboot and the server must show exactly one effect per queued action.
+Simulator and Watch-simulator results do not count (`OutboxProcessKillTests` in CI is a simulator process kill, not a
+power cut). Nothing below has been executed and no result is claimed.
+
+1. Complete [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011) and
+   [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012) first. Record the
+   release SHA, iPhone model + iOS version (`Settings → General → About`, or `xcrun devicectl list devices`) and, for
+   the Watch branch, watch model + watchOS version.
+2. Look up and write down the forced power-off for your hardware — no iPhone or Watch has a removable battery, so a
+   forced restart is the closest available equivalent and the record must say so: iPhone 8 and later, quickly press
+   Volume Up, quickly press Volume Down, then hold Side until the Apple logo appears; iPhone 7 / 6s, hold Side +
+   Volume Down; Apple Watch, hold Side + Digital Crown.
+3. Take the device offline (iPhone: airplane mode, or stop the server), then perform at least five increments in
+   `dev.smush.example.counter`, one at a time, and write down the expected sequence.
+4. Cut power while a write is in flight: trigger one more increment and perform the step-2 forced power-off within
+   that same second. Confirm the screen is black with no Apple logo, and leave it off at least two minutes.
+5. Boot, unlock, and open Smush while still offline; record whether it launched, what it showed as pending, and any
+   storage error or crash it surfaced. Then restore connectivity with the app in the foreground and confirm exactly
+   once per queued action:
+   ```bash
+   smush logs --app dev.smush.example.counter --device <device-id> --json
+   smush apps inspect dev.smush.example.counter --json
+   ```
+6. Repeat steps 3–5 at least three times, moving the cut to just before, during and just after an increment. Then
+   repeat on the Apple Watch with the iPhone powered off (the Watch uses the same shared `CapabilityBroker` outbox
+   store), recording what its connectivity actually was.
+7. Evidence to paste into the `NATIVE-013` / `AC-11` / `AC-04` / `N-01` / `N-02` / `M3` rows of `docs/STATUS.md`:
+   release SHA, device models + OS versions, the forced-power-off method used and the fact that it is not a battery
+   disconnect, per attempt the in-flight action, boot result, app-side error text if any, server-side action/job
+   counts with the `smush logs` output, and the verdict per attempt. Same acceptance rule as §6 step 9: if the owner
+   declines to run it, record “NATIVE-013 power-loss durability: accepted owner gate, not executed” in `STATUS.md`
+   and on the `NATIVE-013` row of `docs/THREAT-MODEL.md` instead of leaving it silently unexecuted.
