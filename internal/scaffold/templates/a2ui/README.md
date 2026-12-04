@@ -113,11 +113,12 @@ smush preview start dev.smush.example.a2ui --profile watch --json
 What was actually observed while writing this: `pnpm --filter ./examples/a2ui
 typecheck` and `test` pass (17 tests, all mock-host evidence), and
 `scripts/check-examples.sh a2ui` bundles the app — 37,511 UI bytes, no Node
-builtin imports. The bundle gate runs esbuild 0.28.2 with the §8 options because
-this CLI build has no `smush build` / `smush apps validate` command yet
-(`smush apps` offers `create` and `list` only), so the `deploy` / `preview` lines
-above are the documented shape, not a result. Deploying, previewing and running
-this on a device or simulator has **not** been verified.
+builtin imports. The bundle gate runs esbuild 0.28.2 with the §8 options, and
+this CLI build does register `smush build` and `smush apps validate` (plus
+`smush apps inspect`), so the commands above are runnable rather than a
+description of a future CLI — but the `deploy` / `preview` lines are the
+documented shape, not a result. Deploying, previewing and running this on a
+device or simulator has **not** been verified.
 
 A new example must also be synced into the embedded template tree
 (`scripts/sync-templates.sh`, which writes `internal/scaffold/templates/a2ui/`).

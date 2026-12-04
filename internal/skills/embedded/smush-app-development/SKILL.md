@@ -52,12 +52,14 @@ HTTP API by hand.
    timeout. A snapshot plus one interaction plus a screenshot is the minimum
    evidence that an interactive change works.
 8. **Fix, then run the project tests.** A project inside this checkout: `pnpm
-   --filter <pkg> test`. A standalone scaffold: `pnpm test` / `pnpm typecheck`
-   fail with `vitest: command not found` / `tsc: command not found` because the
-   starter declares no test toolchain of its own; add the exact-version dev
-   dependencies or
-   say plainly that the tests were not run. Report real output; never claim a
-   check you did not run.
+   --filter <pkg> test`. A standalone scaffold: `pnpm test` works once
+   `pnpm install --ignore-workspace` has run, because `smush init` injects the
+   workspace's exact `vitest` as a devDependency into every starter whose `test`
+   script runs vitest. `pnpm typecheck` does **not** work there: `typescript` is
+   not injected and only this repo's workspace provides it, so it fails with
+   `tsc: command not found` until you add the exact-version dev dependency. Add
+   it or say plainly that the check was not run. Report real output; never claim
+   a check you did not run.
 9. **Deploy only to an explicitly selected device.** List devices first:
    `smush devices list --json`. Then
    `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json`, or

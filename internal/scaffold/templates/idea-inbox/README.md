@@ -52,9 +52,15 @@ smush apps validate --project examples/idea-inbox --json
 smush build --project examples/idea-inbox --json
 smush preview start dev.smush.example.idea-inbox --profile watch --json
 smush ui tap CAPTURE_NODE_ID --session SESSION
-smush ui snapshot --session SESSION --json
-smush outbox list --json                  # the queued jobs.submit operation
+smush ui snapshot --session SESSION --json      # status line: Saved; queued -> Saved; submitted
 ```
+
+There is no `smush outbox` verb. The queued `jobs.submit` operation is reported
+by the app itself (the `outbox.status` SDK method, `smush sdk describe
+outbox.status --json`, with attempts and next retry time), and the work it
+replays lands as a job on the server:
+`GET /apps/dev.smush.example.idea-inbox/jobs`, which the console **Backends &
+jobs** page renders.
 
 Dictation in preview is the preview's fake dictation (`fixtures/preview.json`
 mirrors it). No microphone, watch or server results are claimed.

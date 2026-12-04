@@ -13,7 +13,7 @@ often cascades.
 | `id: … does not match pattern` | id must be lowercase reverse-DNS, ≤128 chars | `id = "com.example.counter"`. |
 | `entry_kind must be one of script, react` | Wrong/missing `entry_kind` | Use `script` or `react` and match the file extension. |
 | `targets … must contain at least one item` | Empty/omitted `targets` | List at least one of `watchos`, `ios`, `android`, `preview`. |
-| `capabilities` present but call fails `DENIED` | Declared in manifest but not granted on the device, or grant name wrong | Compare `smush sdk describe <id> --json` `.grant` with the manifest entry; grant via `smush permissions grant <app> --device <id> --capability <grant> --confirm`. |
+| `capabilities` present but call fails `DENIED` | Declared in manifest but not granted on the device, or grant name wrong | Compare `smush sdk describe <method-id> --json` `.grant` with the manifest entry; approve the grant in the console **Permissions** page (`POST /admin/grants`, `"confirm": true` for a sensitive capability) — there is no `smush permissions` verb. |
 | `entry … does not match pattern` | Entry must be a relative `*.ts|tsx|js|jsx` path inside the project | Move the file into the project and fix the path. |
 
 ## Import policy (B-02, esbuild `smush-policy` errors)
@@ -43,8 +43,8 @@ often cascades.
 
 | Symptom | Fix |
 |---|---|
-| `smush preview start` fails `CONFLICT` | A session for that app already runs: `smush preview list --json`, reuse its session id or stop it. |
-| Snapshot is empty / blank screen | The entry threw at boot: `smush ui logs --session <S> --limit 50 --json`, and confirm `entry_kind` matches the code you wrote. |
+| You lost a preview session id, or `ui` says `preview session not found` | There is no `smush preview list`; every successful `smush preview start` mints a fresh id and only its own `--json` output prints it, so reuse that id. If it is gone, start another session (a closed or wrong id exits `5`) and `smush preview stop <SESSION>` the ones you do not need. |
+| Snapshot is empty / blank screen | The entry threw at boot: `smush ui logs --session <S> --json` (`ui logs` has no `--limit`; it returns the guest's log ring, the last 500 entries), and confirm `entry_kind` matches the code you wrote. |
 | `ui tap`/`ui snapshot` says unknown session | You dropped the session id from the `preview start` JSON; sessions are per preview, not per shell. |
 | Interaction works in preview but not on device | The capability is `location: server` or `offline: unavailable` and the preview has network the device lacks — check `smush sdk describe <id> --target watchos --json`. |
 | Cross-origin/postMessage errors in browser preview | Preview content must be served from the preview origin by the server; never open `dist/index.html` from disk. |
@@ -54,11 +54,11 @@ often cascades.
 
 | Symptom | Fix |
 |---|---|
-| `FORBIDDEN` / `UNAUTHENTICATED` from any write command | `smush login --server <url>` (or `smush login --bootstrap` locally), then re-check `smush doctor --json`. |
+| `FORBIDDEN` / `UNAUTHENTICATED` from any write command | `smush login --server <url> --token-stdin` (the token is read from stdin; `login` accepts exactly one of `--token-stdin`/`--bootstrap`, so a bare `--server` exits `2`) or `smush login --bootstrap` locally, then re-check `smush doctor --json`. |
 | `devices list` shows the device offline | Nothing to fix in the app: verify the URL/TLS with `smush doctor network --json` and the device's approved status. |
-| `deploy status` never acknowledged | `smush logs --app <id> --limit 100 --json` on the server and `smush devices capabilities <id> --json` on the device; usually an unsupported `minimum_runtime` or a failed capability check at install. |
+| `deploy status` never acknowledged | `smush logs --app <id> --since <RFC3339> --json` on the server (`logs` has no `--limit`; filter by `--since`/`--level`) and `smush devices capabilities <id> --json` on the device; usually an unsupported `minimum_runtime` or a failed capability check at install. |
 | `STALE_REVISION` on config/permission writes | Re-read the current revision and retry once; never blind-retry a mutation. |
-| Rollback needed | `smush generations list <app> --json`, then `smush rollback <app> --generation <N> --device <id> --confirm`. |
+| Rollback needed | There is no `smush generations` / `smush rollback` verb. `smush apps inspect <app> --json` gives `latestGeneration`, `smush deploy status <app> --device <DEVICE_ID> --json` gives what the device runs; republish an older generation with `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json` (recorded as an ordinary deployment, and stopped by `MIGRATION_APPROVAL_REQUIRED` if its storage schema is lower). |
 
 ## Command hygiene
 

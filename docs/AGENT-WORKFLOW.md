@@ -129,9 +129,9 @@ Notes:
   "listen":"127.0.0.1:9314","previewListen":"127.0.0.1:9315","tls":false,
   "serverId":"01a23c02-…"}`), which is why the readiness probe above greps for
   `server listening`.
-- Graceful shutdown drains in-flight long-polls, so `kill <pid>` can take ~25 s
-  to finish if a preview driver is connected. Wait for the process to exit
-  before reusing the data directory.
+- Graceful shutdown drains in-flight long-polls (the drain bound is 30 s), so
+  `kill <pid>` can take up to 30 s to finish if a preview driver is connected.
+  Wait for the process to exit before reusing the data directory.
 - Plain HTTP is allowed on loopback only. `--dev-insecure-http` is needed for
   non-loopback HTTP and prints a warning; `--tls-cert`/`--tls-key` enable TLS.
 
@@ -185,11 +185,11 @@ the new project is executed and existing files are never overwritten.
 $ smush init --list
 a2ui              11 files  **assistant** hands the app a declarative A2UI message, and the app renders it.
 backend-demo      12 files  A note list whose persistence lives server-side in the app's own store. The UI
-counter           10 files  The `@smush/ui` counter from the SDK-02 snippet: no framework, no build-time
-counter-react     10 files  react-reconciler renderer). Same `testId`s (`count`, `increment`), same
+counter           11 files  The `@smush/ui` counter from the SDK-02 snippet: no framework, no build-time
+counter-react     11 files  react-reconciler renderer). Same `testId`s (`count`, `increment`), same
 hello             10 files  Shows a static greeting plus the platform reported by `device.info`, and writes
 homelab           11 files  Lists the connection **aliases** this app may use, and polls
-idea-inbox        10 files  The §9.1 flow finished into a real app: capture an idea by voice, store it on the
+idea-inbox        12 files  The §9.1 flow finished into a real app: capture an idea by voice, store it on the
 launcher          10 files  A grid of big buttons, one per app the device reports, each opening that app
 research          10 files  Type a topic, tap **Research**, and the app submits a durable job
 ```
@@ -199,7 +199,7 @@ $ smush init "$PROJ" --template counter --app-id com.example.counter
 created /tmp/ac18/proj from template counter
   id:    com.example.counter
   name:  proj
-  files: 10
+  files: 11
     AGENTS.md
     README.md
     fixtures/preview.json
@@ -332,7 +332,9 @@ with its byte count and owning package;
 `data.warnings[]` carries esbuild diagnostics (`file`, `line`, `column`, `text`,
 `kind`). Fix every diagnostic before previewing. A fresh scaffold builds with
 `"warnings":[]`; its `tsconfig.json` is standalone (no `extends` outside the
-project).
+project). `build` also accepts `--minify`, `--target watchos|ios|android|preview`
+(size budget, default `preview`) and `--output` (default
+`<project>/.smush/build/bundle.js`).
 
 Without `--json`, `build` prints the same object as pretty-printed JSON (there is
 no compact human form yet).
@@ -470,11 +472,12 @@ $ smush ui wait Increment --session "$SID"
 ```
 
 `ui screenshot` prints the path it wrote; `--output` is required. There is no
-`--limit`, `--follow` or `--since` on `smush ui logs` (those belong to
-`smush logs`, which reads device-side app logs and is empty until an app has run
-on a paired device). `ui wait TEXT` returns `{"found":true}`; if the text never
-appears it exits `8` with `Timed out waiting for text='…'` after the server's
-default 3 s. A snapshot + one interaction + a screenshot is the minimum evidence
+`--limit`, `--follow` or `--since` on `smush ui logs` (`smush logs` has
+`--since` and `--follow`, but **also** has no `--limit`; it reads device-side app
+logs and is empty until an app has run on a paired device). `ui wait TEXT`
+returns `{"found":true}`; if the text never appears it exits `8` with
+`Timed out waiting for text='…'` after the default 3 s applied in the preview
+guest. A snapshot + one interaction + a screenshot is the minimum evidence
 that an interactive change works.
 
 `ui input REF TEXT` targets a text node (`role: textbox`); `ui input` on a button
@@ -685,7 +688,7 @@ describes the working command in every case.
   `server does not expose /devices/{id}/capabilities yet`.
 - `smush logs` prints nothing until an app has run on a paired device, and it has
   no `--limit` (only `--app`, `--device`, `--level`, `--since`, `--follow`).
-- `smush ui wait TEXT --timeout-ms N` (N greater than the server's default 3 s)
+- `smush ui wait TEXT --timeout-ms N` (N greater than the guest's default 3 s)
   for text that is not on screen detaches the preview page: the session then
   answers `no preview page is attached` to everything until you
   `smush preview stop` and start a new session. Without `--timeout-ms` the same

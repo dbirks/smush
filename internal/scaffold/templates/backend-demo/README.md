@@ -42,11 +42,17 @@ pnpm --filter @smush-examples/backend-demo typecheck
 pnpm --filter @smush-examples/backend-demo test
 smush apps validate --project examples/backend-demo --json
 smush build --project examples/backend-demo --json   # builds UI and backend bundles
-smush backend list --json
 smush preview start dev.smush.example.backend-demo --json
-smush ui input TEXT_NODE_ID --text 'First note' --session SESSION
+smush ui input TEXT_NODE_ID 'First note' --session SESSION
 smush ui tap ADD_NODE_ID --session SESSION
 ```
+
+There is no `smush backend` verb. The backend declaration travels with the
+generation: read it from the build manifest that the command above prints as
+`data.manifestPath` (`.smush/build/manifest.json`, whose `backend` object carries
+the `kind`, plus `jobs` for templates that declare job kinds), or from the
+catalogue after a deploy with
+`smush apps inspect dev.smush.example.backend-demo --json` (`latestGeneration`).
 
 `@smush/server` ships types plus `json()`/`router()`/`HttpError`; it is a
 type/handler package, not a Node dependency — the bundle has no Node builtins.

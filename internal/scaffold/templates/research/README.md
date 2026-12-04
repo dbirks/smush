@@ -56,7 +56,7 @@ pnpm --filter @smush-examples/research test
 smush apps validate --project examples/research --json
 smush build --project examples/research --json
 smush preview start dev.smush.example.research --json
-smush ui input TOPIC_NODE_ID --text 'Watch face battery use' --session SESSION
+smush ui input TOPIC_NODE_ID 'Watch face battery use' --session SESSION
 smush ui tap SUBMIT_NODE_ID --session SESSION
 smush ui snapshot --session SESSION --json      # state: queued -> running -> succeeded
 ```
