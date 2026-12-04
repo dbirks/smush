@@ -549,14 +549,14 @@ test('parseXcresulttool reads Xcode testNodes JSON, retries, and multiple Apple 
     assert.equal(exitCode, 1); // intentional failure in iosBundle triggers exit 1
     const doc = JSON.parse(fs.readFileSync(out, 'utf8'));
     const byId = Object.fromEntries(doc.rows.map((r) => [r.id, r.cells.apple]));
-    assert.equal(byId['timeout-interrupts-runaway-script'].status, 'pass');
+    assert.equal(byId['timeout-interrupts-runaway-script'].status, 'n/a');
     assert.equal(byId['memory-budget-contained'].status, 'pass');
-    assert.equal(byId['jobs-budget-quota'].status, 'pass');
+    assert.equal(byId['jobs-budget-quota'].status, 'n/a');
     assert.equal(byId['storage-quota-budget'].status, 'pass');
     assert.equal(byId['cancellation-stops-inflight-work'].status, 'pass');
     assert.equal(byId['timer-fault-reports-fatal-and-disposes'].status, 'fail');
     assert.match(byId['timer-fault-reports-fatal-and-disposes'].detail, /EngineTests\.swift:170/);
-    assert.equal(byId['stale-instance-event-dropped'].status, 'not-run');
+    assert.equal(byId['stale-instance-event-dropped'].status, 'n/a');
     assert.equal(byId['stale-generation-rejected'].status, 'n/a');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -578,31 +578,88 @@ function sourceFiles(dir, suffixes, skip = new Set(['build', '.gradle', 'node_mo
   return found;
 }
 
-/** Test method names declared per class/suite name in a set of source files. */
-function methodsByClass(files, newMethodRegex) {
-  const byClass = new Map();
+// Mask comments and strings so their braces and declarations cannot affect ownership.
+function maskLiterals(source) {
+  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"""[\s\S]*?"{3,}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'/g,
+    (match) => match.replace(/[^\n]/g, ' '));
+}
+
+function methodsInSource(source, language) {
+  const text = maskLiterals(source);
+  const pkg = language === 'kotlin' ? text.match(/^\s*package\s+([\w.]+)/m)?.[1] : '';
+  const classes = language === 'kotlin'
+    ? /\bclass\s+([A-Za-z_]\w*)\b[^{}]*\{/g
+    : /\bfinal\s+class\s+([A-Za-z_]\w*)\s*:\s*XCTestCase\b[^{}]*\{/g;
+  const result = new Map();
+  for (const match of text.matchAll(classes)) {
+    if (language === 'kotlin' && !pkg) continue;
+    let depth = 1;
+    let end = match.index + match[0].length;
+    const start = end;
+    for (; end < text.length && depth; end++) {
+      if (text[end] === '{') depth++;
+      else if (text[end] === '}') depth--;
+    }
+    if (depth) continue;
+    const body = text.slice(start, end - 1);
+    const methods = new Set();
+    const declarations = language === 'kotlin'
+      ? /@(?:[\w.]+\.)?Test\b(?:\s*\([^)]*\))?\s+(?:(?:public|internal|private|suspend)\s+)*fun\s+\x60?([A-Za-z_]\w*)\x60?\s*\(/g
+      : /\bfunc\s+(test[A-Za-z0-9_]*)\s*\(/g;
+    for (const method of body.matchAll(declarations)) {
+      // Only declarations at class scope belong to the class, not nested types or methods.
+      let level = 0;
+      for (const c of body.slice(0, method.index)) {
+        if (c === '{') level++;
+        else if (c === '}') level--;
+      }
+      if (level === 0) methods.add(method[1]);
+    }
+    const name = language === 'kotlin' ? `${pkg}.${match[1]}` : match[1];
+    result.set(name, methods);
+  }
+  return result;
+}
+
+function methodsByClass(files, language) {
+  const result = new Map();
   for (const file of files) {
-    const text = fs.readFileSync(file, 'utf8');
-    for (const classMatch of text.matchAll(/class\s+([A-Za-z0-9_]+)/g)) {
-      const methods = byClass.get(classMatch[1]) ?? new Set();
-      byClass.set(classMatch[1], methods);
-      for (const method of text.matchAll(newMethodRegex())) methods.add(method[1]);
+    for (const [name, methods] of methodsInSource(fs.readFileSync(file, 'utf8'), language)) {
+      const existing = result.get(name) ?? new Set();
+      for (const method of methods) existing.add(method);
+      result.set(name, existing);
     }
   }
-  return byClass;
+  return result;
 }
+
+test('native declarations retain class and Kotlin package ownership', () => {
+  const kotlin = methodsInSource(`package com.example
+class First { @Test fun one() { val text = "}" } }
+class Second { @Test fun two() {} fun helper() {} }
+`, 'kotlin');
+  assert.ok(kotlin.get('com.example.First').has('one'));
+  assert.equal(kotlin.get('com.example.Second').has('one'), false); // wrong class
+  assert.equal(kotlin.has('com.wrong.First'), false); // wrong package
+  assert.equal(kotlin.get('com.example.Second').has('helper'), false); // no @Test
+  const swift = methodsInSource(`final class First: XCTestCase { func testOne() {} }
+final class Second: XCTestCase { func testTwo() {} }
+`, 'swift');
+  assert.ok(swift.get('First').has('testOne'));
+  assert.equal(swift.get('Second').has('testOne'), false); // wrong class
+});
 
 test('the shipped case list names android/apple tests that exist in the tree (no stale native ids)', () => {
   const casesDoc = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'fixtures', 'conformance', 'cases.json'), 'utf8'));
-  const kotlin = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'android'), ['.kt']), () => /fun\s+`?([A-Za-z0-9_]+)`?\s*\(/g);
-  const swift = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'apple'), ['.swift']), () => /func\s+(test[A-Za-z0-9_]+)\s*\(/g);
+  const kotlin = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'android'), ['.kt']), 'kotlin');
+  const swift = methodsByClass(sourceFiles(path.join(REPO_ROOT, 'clients', 'apple'), ['.swift']), 'swift');
   const problems = [];
   let checked = 0;
   for (const testCase of casesDoc.cases) {
     for (const identifier of testCase.tests.android ?? []) {
       checked += 1;
       const [className, method] = identifier.split('#');
-      const methods = kotlin.get(className.split('.').pop());
+      const methods = kotlin.get(className);
       if (!methods) problems.push(`${testCase.id}: android class ${className} has no source file`);
       else if (!methods.has(method)) problems.push(`${testCase.id}: android ${className}#${method} is not declared`);
     }
@@ -614,6 +671,6 @@ test('the shipped case list names android/apple tests that exist in the tree (no
       else if (!methods.has(method)) problems.push(`${testCase.id}: apple ${suite}/${method} is not declared`);
     }
   }
-  assert.ok(checked > 100, `expected the native columns to carry identifiers, found ${checked}`);
+  assert.ok(checked > 0, `expected the native columns to carry identifiers, found ${checked}`);
   assert.deepEqual(problems, []);
 });

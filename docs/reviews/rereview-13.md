@@ -21,3 +21,140 @@ Reviewed `HEAD` (`79c93c4`) and the scoped changes since `8ff31f0` against `docs
 - The voice registry and permissions mirror agree on `unavailable`; generated SDK metadata, Android embedded metadata and SDK offline documentation reflect that contract. The preview dispatcher returns `OFFLINE` for server calls while offline. The SDK generation check does not establish native runtime behavior.
 - The sidebar route matching, preview toolbar and statically bundled target-gap mapping were inspected; no concrete defect was established. Preview grant checks precede provider dispatch. Navigation params are retained as data, with no concrete prototype-pollution path established; the `ok` property collision is RR13-001. Log output uses a bounded host ring and a bounded rolling rate limiter.
 - `verify.sh` uses `--frozen-lockfile` when it does install and verifies the downloaded QuickJS archive SHA-256; RR13-006 and RR13-007 concern the existing-dependency and cached-source paths. The shared worktree had a pre-existing change to `docs/TEST-MATRIX.md`; it was not edited for this review.
+
+## Dispositions
+
+| ID | Disposition |
+|---|---|
+| RR13-001 | Fixed in `packages/preview/src/providers/navigation.ts`: `validateScreen` and `validateParams` now return a discriminated `{ kind: "value" \| "error" }` result instead of overloading `ProviderResult` / `"ok" in value`. `packages/preview/test/navigation.test.ts` tests `params` containing `{ ok: true }`, `{ ok: false }`, forged error shapes, own `"__proto__"`, and `{ constructor: 1 }` across `navigation.push`, `navigation.replace`, and `navigation.openApp`. |
+| RR13-002 | Fixed in `packages/preview/src/providers/voice.ts`: `voice.dictate`, `voice.record`, and `voice.transcribe` now reject unexpected keys (`INVALID_ARGUMENT`), enforce `voice.json` input bounds and patterns (`mode`, `prompt` 1..256 chars, `maxSeconds` integer 1..120, `handle`, `provider`), and clamp/validate canned outputs via `sanitizeDictateResult`, `sanitizeRecordResult`, and `sanitizeTranscribeResult`. Covered by `packages/preview/test/voice.test.ts`. |
+| RR13-003 | Fixed in `packages/preview/src/providers/notifications.ts`: `createNotificationStore` now bounds stored items to `MAX_STORED_NOTIFICATIONS` (64) independently of `maxPerHour`, evicting delivered/expired entries (`scheduledAtMs <= nowMs`) before still-pending entries. Covered by `packages/preview/test/notifications.test.ts`. |
+| RR13-004 | Removed the three cited mappings and the stale-revision debug mapping. Also removed `QuickJsEngineTest#interruptsInfiniteLoop` and `EngineTests/testInfiniteLoopIsInterrupted` (no subsequent usability assertion), `QuickJsEngineTest#containsOutOfMemory` (no out-of-memory classification assertion), `EngineTests/testWatchDefaultLimitsMatchBudget` (defaults only, not enforcement), and `EngineTests/testEventInterruptIsReported` (no host recovery assertion). The complete native mapping audit follows; each retained identifier independently covers its named scenario. |
+| RR13-005 | The source check now matches Kotlin package and class and class-scoped `@Test` methods, and Swift XCTestCase classes and their test methods. Synthetic wrong-class and wrong-package checks exercise ownership. |
+
+### RR13-004 native mapping audit
+
+Each row evaluates the mapping present at the start of the follow-up. Removed mappings no longer contribute to native report cells.
+
+| Case | Test ID | Verdict | Assertion evidence |
+|---|---|---|---|
+| cancellation-stops-inflight-work | `ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging` | keep | cancelled watchdog returns promptly with failed outcome. |
+| timer-fault-reports-fatal-and-disposes | `com.smush.quickjs.QuickJsEngineFaultTest#timerFaultIsReportedToHostAndDisposesEngine` | keep | runaway timer emits fatal and disposed engine refuses eval. |
+| timer-fault-reports-fatal-and-disposes | `EngineTests/testTimerInterruptReportsFatal` | keep | runaway timer emits fatal and disposed engine refuses eval. |
+| memory-budget-contained | `EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine` | keep | allocation faults out of memory, disposes engine, replacement works. |
+| denied-vs-unavailable-distinct | `com.smush.core.CapabilityDenialTest#everyGrantMethodWithoutItsGrantReturnsDenied` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| denied-vs-unavailable-distinct | `com.smush.core.CapabilityDenialTest#unknownMethodFailsClosedAsUnavailable` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| denied-vs-unavailable-distinct | `com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| denied-vs-unavailable-distinct | `com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| denied-vs-unavailable-distinct | `CapabilityBrokerStorageTests/testRegistryGrantParity` | keep | probes denied, unimplemented, and unknown methods with distinct responses. |
+| denied-vs-unavailable-distinct | `ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| denied-vs-unavailable-distinct | `HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks` | remove | only tests a subset of denied, unimplemented, and unknown methods. |
+| invalid-argument-rejected | `com.smush.core.CapabilityBrokerTest#storageKeysDeniedWithoutGrantAndValidatesArgs` | remove | rejects inputs but does not assert the handler or fake was not called. |
+| invalid-argument-rejected | `com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults` | remove | rejects inputs but does not assert the handler or fake was not called. |
+| invalid-argument-rejected | `com.smush.core.ServerCapabilityMethodsTest#invalidArgumentsAreRejectedBeforeCallingServerClient` | keep | invalid server arguments return INVALID_ARGUMENT and fake has no calls. |
+| invalid-argument-rejected | `com.smush.core.CapabilityContractTest#statusRejectsInvalidArguments` | remove | rejects inputs but does not assert the handler or fake was not called. |
+| invalid-argument-rejected | `DebugSessionClientTests/testUnknownKindAndEvalReturnErrorResult` | remove | rejects inputs but does not assert the handler or fake was not called. |
+| invalid-argument-rejected | `ServerCapabilityMethodTests/testArgValidationRejectsMalformedInputsBeforeCallingServerClient` | keep | malformed server arguments return INVALID_ARGUMENT and fake has no calls. |
+| invalid-argument-rejected | `CapabilityBrokerNotificationTests/testRequestValidatesBeforeUnavailable` | remove | rejects inputs but does not assert the handler or fake was not called. |
+| response-contract-violation-contained | `com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope` | remove | checks normal envelopes, not a malformed handler result. |
+| response-contract-violation-contained | `com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults` | keep | malformed DB port results return INTERNAL. |
+| response-contract-violation-contained | `com.smush.core.CapabilityBrokerTest#deviceInfoRejectsContractViolations` | keep | malformed device results return INTERNAL. |
+| response-contract-violation-contained | `TreeValidatorTests/testRejectsUnknownNodeTypeAndHandlerInjection` | remove | rejects UI trees rather than malformed handler responses. |
+| bridge-error-text-without-host-stack | `com.smush.quickjs.QuickJsEngineFaultTest#hostFatalEnvelopeIsJsonWithArbitraryText` | remove | tests host-generated envelope encoding, not guest error propagation. |
+| bridge-error-text-without-host-stack | `com.smush.quickjs.QuickJsEngineFaultTest#errorMessageWithEmojiRoundTrips` | remove | checks emoji substring, not verbatim text or absence of host stack. |
+| storage-quota-budget | `com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull` | remove | checks failed shared-budget writes but does not assert failed write leaves state unchanged. |
+| storage-quota-budget | `CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe` | keep | quota failure rolls back transaction and leaves prior key absent. |
+| files-sandboxed-per-app | `com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation` | remove | only checks cross-app read, not list and delete. |
+| files-sandboxed-per-app | `com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge` | remove | probes escapes but does not assert all three cross-app read, list and delete operations. |
+| files-sandboxed-per-app | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | keep | cross-app read, list and remove are refused or absent. |
+| files-path-escape-refused | `com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall` | remove | probes escapes and absolute paths but no symlink. |
+| files-path-escape-refused | `com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge` | keep | probes absolute, escape and planted symlink paths and checks foreign data intact. |
+| files-path-escape-refused | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | keep | escape and absolute paths plus planted symlink refused without exposing other app. |
+| files-per-file-limit | `com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation` | keep | oversized replacement returns QUOTA and previous contents remain. |
+| files-per-file-limit | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | keep | oversized replacement returns QUOTA and previous contents remain. |
+| files-sandbox-isolation | `com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall` | remove | checks escape and grant but not quota. |
+| files-sandbox-isolation | `com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation` | remove | checks quotas and read isolation but not grant and path escapes. |
+| files-sandbox-isolation | `com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge` | remove | checks escapes and isolation but not quotas and grant. |
+| files-sandbox-isolation | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | keep | checks grant, cross-app isolation, escapes, symlink and quotas. |
+| files-sandbox-isolation | `CapabilityBrokerStorageTests/testRegistryGrantParity` | remove | checks registry and bridge grants, not file sandbox and quotas. |
+| jobs-budget-quota | `com.smush.core.OutboxTest#quotas` | remove | checks outbox row and byte quotas, not the hourly job budget. |
+| jobs-budget-quota | `OutboxTests/testQuotasRowsAndBytesPerApp` | remove | checks outbox row and byte quotas, not the hourly job budget. |
+| transaction-rollback-atomic | `com.smush.core.CapabilityBrokerTest#storageTransactionRollsBackEveryOpWhenOneFails` | keep | failing transaction is followed by assertions that earlier writes rolled back. |
+| transaction-rollback-atomic | `com.smush.app.HostBridgeMethodsTest#transactionAppliesAtomicallyAndRollsBackThroughTheBridge` | keep | failing transaction is followed by assertions that earlier writes rolled back. |
+| transaction-rollback-atomic | `com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull` | keep | failing transaction is followed by assertions that earlier writes rolled back. |
+| transaction-rollback-atomic | `CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe` | keep | failing transaction is followed by assertions that earlier writes rolled back. |
+| transaction-rollback-atomic | `AppCollectionsTests/testTransactionAtomicCommitAndRollback` | keep | failing transaction is followed by assertions that earlier writes rolled back. |
+| queued-work-cancel | `com.smush.core.OutboxTest#duplicateAndCancel` | remove | checks outbox cancellation only, not queued server job cancellation. |
+| queued-work-cancel | `OutboxTests/testDuplicateKeyAndCancelRules` | remove | checks outbox cancellation only, not queued server job cancellation. |
+| shared-ui-fixtures-validated | `com.smush.core.FixtureTest#uiFixtures` | keep | validates both valid and invalid shared UI fixtures. |
+| shared-ui-fixtures-validated | `TreeValidatorTests/testRejectsInvalidUIFixturesFromProtocol` | remove | only checks invalid fixtures. |
+| shared-ui-fixtures-validated | `TreeValidatorTests/testAcceptsValidUIFixturesAndAllR03NodeTypes` | remove | only checks valid fixtures, and permits an empty fixture list. |
+| storage-crud-roundtrip | `com.smush.core.CapabilityBrokerTest#storageMethodsReturnContractShapes` | keep | checks storage get, set, delete, absence and argument validation. |
+| storage-crud-roundtrip | `com.smush.core.AppDataIsolationTest#perInstallDataIsIsolatedAndSurvivesAHostRestart` | remove | checks isolation and persistence, not complete CRUD and invalid arguments. |
+| storage-crud-roundtrip | `CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe` | remove | checks CRUD and absence but not invalid arguments. |
+| storage-keys-pagination | `com.smush.core.CapabilityBrokerTest#storageKeysPagesAndReportsTruncation` | remove | checks pagination but not per-app isolation. |
+| storage-keys-pagination | `com.smush.core.CapabilityBrokerTest#storageKeysNeverCrossAppBoundaries` | remove | checks isolation but not full pagination and truncation. |
+| storage-keys-pagination | `com.smush.app.HostBridgeMethodsTest#storageKeysPagesThroughTheBridgeAndStaysPerApp` | remove | checks cursor and isolation but does not test a prefix or follow the cursor. |
+| storage-keys-pagination | `CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe` | remove | checks prefix pagination and truncation for one app, not per-app isolation. |
+| files-read-write-roundtrip | `com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation` | remove | checks UTF-8 read/write and isolation but not base64, size and mtime. |
+| files-read-write-roundtrip | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | keep | asserts UTF-8 and base64 read/write, size, mtime and app scoping. |
+| files-list-and-remove-notfound | `com.smush.core.AppFilesToctouTest#parentDirectorySwappedForSymlinkBeforeEachOperationIsDeniedAndOutsideIsUntouched` | remove | tests symlink race, not list ordering and missing paths. |
+| files-list-and-remove-notfound | `com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation` | remove | tests quota and read isolation, not list and remove behavior. |
+| files-list-and-remove-notfound | `AppDataIsolationTests/testFilesAreSandboxedPerApp` | remove | checks a one-item list and idempotent removal but not deterministic ordering and all missing cases. |
+| files-symlink-refused | `com.smush.core.AppFilesAnchorTest#finalAndTemporarySymlinksAreRefused` | keep | planted or swapped symlink is refused without redirecting writes outside sandbox. |
+| files-symlink-refused | `com.smush.core.AppFilesAnchorTest#symlinkedAncestorOfTheHostRootIsAllowedButLinksInsideTheSandboxAreRefused` | remove | checks symlinked read denial but does not attempt redirected writes. |
+| files-symlink-refused | `com.smush.core.AppFilesToctouTest#concurrentDirSymlinkSwapDuringWritesNeverLeaksFilesOutsideTheAnchor` | remove | checks no outside writes during race but does not assert DENIED. |
+| files-symlink-refused | `com.smush.core.AppDataIsolationTest#releaseFilesStayScopedToTheirInstallAcrossRestartAndSymlink` | remove | tests release cache symlink, not files capability. |
+| files-symlink-refused | `AppFileSandboxSymlinkTests/testPlantedDirectorySymlinkIsDenied` | keep | planted or swapped symlink is refused without redirecting writes outside sandbox. |
+| files-symlink-refused | `AppFileSandboxSymlinkTests/testPlantedSandboxAncestorSymlinksAreDenied` | keep | planted or swapped symlink is refused without redirecting writes outside sandbox. |
+| files-symlink-refused | `AppFileSandboxSymlinkTests/testConcurrentDirectorySymlinkSwapDoesNotWriteOutside` | remove | checks no outside writes during race but does not assert DENIED. |
+| files-symlink-refused | `AppDataIsolationTests/testPlantedFileSymlinkCannotRedirectStorageIntoAnotherApp` | remove | checks storage.sqlite symlink, not files capability. |
+| files-symlink-refused | `AppDataIsolationTests/testPlantedDirectorySymlinkCannotRedirectStorageIntoAnotherApp` | remove | checks KV storage directory, not files capability. |
+| outbox-method-roundtrip | `com.smush.core.OutboxBridgeTest#nullIdTreatedAsAbsentAndNonUuidRejected` | remove | checks ID validation only. |
+| outbox-method-roundtrip | `com.smush.core.OutboxBridgeTest#canonicalizesPayloadJsonBeforeIdempotencyComparison` | remove | checks enqueue idempotency only. |
+| outbox-method-roundtrip | `OutboxTests/testCapabilityBrokerOutboxMethodsAndGrants` | remove | checks bridge methods and missing item but not enqueue idempotency. |
+| outbox-method-roundtrip | `OutboxTests/testDuplicateKeyAndCancelRules` | remove | checks outbox directly, not all methods through bridge. |
+| outbox-disk-full-clean | `com.smush.core.OutboxDiskFullTest#statementFullEscapesEnqueueWithNoPartialRow` | remove | injects raw disk error into fake store, not SQLite QUOTA mapping. |
+| outbox-disk-full-clean | `com.smush.core.OutboxDiskFullTest#commitFullEscapesEnqueueWithNoPartialRow` | remove | injects raw disk error into fake store, not SQLite QUOTA mapping. |
+| outbox-disk-full-clean | `com.smush.core.OutboxDiskFullTest#flushRefusedCommitBeforeDeliveryEscapesWithoutPartialState` | remove | injects raw disk error into fake store, not SQLite QUOTA mapping. |
+| outbox-disk-full-clean | `com.smush.app.OutboxDiskFullTest#enqueueFailsCleanlyWhenDbIsFullAndRecoveryReplaysCommits` | remove | checks raw SQLite full exception and recovery, not QUOTA mapping. |
+| outbox-disk-full-clean | `com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull` | remove | tests collection disk full, not outbox. |
+| outbox-disk-full-clean | `AppDataIsolationTests/testCollectionsAreSandboxedPerApp` | remove | tests collections isolation, not outbox disk full. |
+| outbox-process-kill-dedup | `com.smush.core.OutboxTest#committedBeforeReturnAndNewInstanceResumes` | remove | reopens or retries a store without killing a process. |
+| outbox-process-kill-dedup | `com.smush.core.OutboxTest#lostResponseRetriesSameKey` | remove | reopens or retries a store without killing a process. |
+| outbox-process-kill-dedup | `com.smush.app.OutboxKillTest#survivesRealProcessKillAndLostResponseRetryDeduplicates` | remove | kills before sending, not during in-flight request. |
+| outbox-process-kill-dedup | `com.smush.app.OutboxInFlightKillTest#replaysSendingRowAfterProcessKill` | remove | kills in-flight sender and checks same key twice, but does not assert server side effect settles exactly once. |
+| outbox-process-kill-dedup | `OutboxTests/testPersistedBeforeResolveAndSurvivesSQLiteReopen` | remove | reopens or retries a store without killing a process. |
+| outbox-process-kill-dedup | `OutboxLostResponseTests/testLostResponseReplaysSameKeyAfterSQLiteReopenAndSettlesExactlyOnce` | remove | reopens or retries a store without killing a process. |
+| outbox-process-kill-dedup | `OutboxLostResponseTests/testKillMidFlightBeforeRecordingResponseReplaysSameKeyOnReopenAndSettlesOnce` | remove | reopens or retries a store without killing a process. |
+| db-create-collection-idempotent-conflict | `com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull` | keep | repeats identical schema and rejects changed schema with CONFLICT. |
+| db-create-collection-idempotent-conflict | `AppDataIsolationTests/testCollectionsAreSandboxedPerApp` | remove | checks per-app collections but not replay and conflicting declaration. |
+| db-crud-notfound | `com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall` | remove | checks invalid names and isolation, not CRUD schema and missing record behavior. |
+| db-crud-notfound | `com.smush.core.AppDataIsolationTest#collectionsAreIsolatedAndSurviveHostRestart` | remove | checks creation, insert and isolation, not update/delete validation and NOT_FOUND. |
+| db-crud-notfound | `AppCollectionsTests/testAllFieldTypesWhereOperatorsOrderingAndPagination` | remove | tests query operators and fields, not all CRUD validation and missing records. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityBrokerTest#unsupportedMethodsAndMissingOutboxFailClosed` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityBrokerTest#grantIsPerMethodFamilyAndDefaultDenyHolds` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityDenialTest#unrelatedGrantDoesNotUnlockAGrantMethod` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `com.smush.core.CapabilityBrokerConsentTest#notificationsPermissionRequiresGrantAndPromptsOnlyWhenUndetermined` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `CapabilityBrokerStorageTests/testRegistryGrantParity` | keep | probes every registry method for grant denial and unavailable unimplemented methods. |
+| grant-denied-vs-unavailable-per-method | `AppDataIsolationTests/testUngrantedAppsCannotReadAnyStorage` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| grant-denied-vs-unavailable-per-method | `CapabilityBrokerNotificationTests/testPermissionRequiresGrantAndReportsAuthorizationState` | remove | checks selected grants or methods, not the full per-method distinctions. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityRegistryParityTest#storageAndOutboxFamiliesKeepTheirGrants` | remove | checks registry metadata, not capabilities.status. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityRegistryParityTest#grantFreeRowsAreNeverDeniable` | remove | checks registry grant metadata, not capabilities.status. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityBrokerTest#capabilitiesDescribeAndStatusEvaluateGrantAndConfiguration` | keep | checks supported, granted and available across grant and configuration states. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityContractTest#statusDbQueryWithoutGrantIsSupportedButNotGranted` | remove | checks ungranted state only. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityContractTest#statusDbQueryWithGrantIsAvailable` | remove | checks granted state only. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityContractTest#statusReportsEverySupportedMethodAvailableWhenWiredAndGranted` | remove | checks granted state only. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityBrokerConsentTest#capabilitiesStatusReportsNotConfiguredWhenHostUiIsNull` | keep | checks supported, granted and available when grant and configuration change. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly` | remove | checks configuration and availability, not grant changes in status. |
+| capabilities-status-reflects-grants | `com.smush.core.CapabilityBrokerVoiceTest#voiceStatusRequiresHostUiAndServerClientAppropriately` | remove | checks configuration changes with a fixed grant. |
+| capabilities-status-reflects-grants | `com.smush.core.ServerCapabilityMethodsTest#capabilitiesStatusReflectsServerClientAndAppUuid` | keep | checks status fields with grant and configuration changes. |
+| capabilities-status-reflects-grants | `CapabilityBrokerPermissionStatusTests/testStatusUsesEffectiveMethodAndRegistryGrants` | remove | checks permissions.status, not capabilities.status. |
+| capabilities-status-reflects-grants | `CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract` | keep | checks supported, granted and available across grant states. |
+| capabilities-status-reflects-grants | `ServerCapabilityMethodTests/testCapabilitiesStatusReflectsServerClientAndAppUuid` | remove | checks configuration changes but not grant changes. |
+| instance-teardown-refuses-work | `DebugSessionClientTests/testBackgroundCloseStopsSessionAndRejectsCommands` | remove | closes debug session, not the app instance or its engine. |

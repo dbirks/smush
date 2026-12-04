@@ -29,16 +29,14 @@
       "id": "stale-instance-event-dropped",
       "title": "An event addressed to another running instance is dropped",
       "tests": {
-        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events addressed to another instance"],
-        "apple": ["DebugSessionClientTests/testCrossAppRefRejectedAndLogsAreScopedToCurrentApp"]
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events addressed to another instance"]
       }
     },
     {
       "id": "stale-revision-event-dropped",
       "title": "Events for a stale or future tree revision are dropped, the previous commit stays deliverable",
       "tests": {
-        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores stale and future revisions, tolerating the previous commit"],
-        "apple": ["DebugSessionClientTests/testEnabledSnapshotAndTapIncrementCounterDemoWithTokenRefresh"]
+        "mock": ["packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores stale and future revisions, tolerating the previous commit"]
       }
     },
     {
@@ -61,8 +59,6 @@
       "tests": {
         "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
         "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > interrupts infinite loops and disposes the VM"],
-        "android": ["com.smush.quickjs.QuickJsEngineTest#interruptsInfiniteLoop"],
-        "apple": ["EngineTests/testInfiniteLoopIsInterrupted"],
         "go": ["internal/backend/wasm.TestLoopTerminates"]
       }
     },
@@ -87,8 +83,6 @@
       "id": "interrupt-disposes-engine",
       "title": "After an interrupt the engine refuses new work and the host process stays healthy",
       "tests": {
-        "android": ["com.smush.quickjs.QuickJsEngineFaultTest#defaultSliceStillInterruptsLongEval"],
-        "apple": ["EngineTests/testEventInterruptIsReported"]
       }
     },
     {
@@ -96,7 +90,6 @@
       "title": "Exceeding the JS heap budget is an out-of-memory fault, contained by the host",
       "tests": {
         "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > enforces watch 16 MiB memory limit"],
-        "android": ["com.smush.quickjs.QuickJsEngineTest#containsOutOfMemory"],
         "apple": ["EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine"],
         "go": ["internal/backend/wasm.TestMemBombContained"]
       }
@@ -105,9 +98,7 @@
       "id": "budget-defaults-declared",
       "title": "The declared per-target resource budgets are the ones the engines enforce",
       "tests": {
-        "mock": ["packages/testing/test/units.test.ts > registry helpers > exposes the registry rows and the limits the fakes budget against"],
-        "android": ["com.smush.core.CapabilityRegistryParityTest#generatedTableMatchesCanonicalRegistryExactly"],
-        "apple": ["EngineTests/testWatchDefaultLimitsMatchBudget"]
+        "mock": ["packages/testing/test/units.test.ts > registry helpers > exposes the registry rows and the limits the fakes budget against"]
       }
     },
     {
@@ -118,13 +109,8 @@
           "packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures",
           "packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a method that is not in the registry with UNAVAILABLE"
         ],
-        "android": [
-          "com.smush.core.CapabilityDenialTest#everyGrantMethodWithoutItsGrantReturnsDenied",
-          "com.smush.core.CapabilityDenialTest#unknownMethodFailsClosedAsUnavailable",
-          "com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull",
-          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly"
-        ],
-        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity", "ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck", "HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks"],
+        "android": [],
+        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity"],
         "go": ["internal/backend/wasm.TestLifecycleAndLogs"]
       }
     },
@@ -134,15 +120,10 @@
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > validates arguments against the registry input schema before the fake runs"],
         "android": [
-          "com.smush.core.CapabilityBrokerTest#storageKeysDeniedWithoutGrantAndValidatesArgs",
-          "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
-          "com.smush.core.ServerCapabilityMethodsTest#invalidArgumentsAreRejectedBeforeCallingServerClient",
-          "com.smush.core.CapabilityContractTest#statusRejectsInvalidArguments"
+          "com.smush.core.ServerCapabilityMethodsTest#invalidArgumentsAreRejectedBeforeCallingServerClient"
         ],
         "apple": [
-          "DebugSessionClientTests/testUnknownKindAndEvalReturnErrorResult",
-          "ServerCapabilityMethodTests/testArgValidationRejectsMalformedInputsBeforeCallingServerClient",
-          "CapabilityBrokerNotificationTests/testRequestValidatesBeforeUnavailable"
+          "ServerCapabilityMethodTests/testArgValidationRejectsMalformedInputsBeforeCallingServerClient"
         ],
         "go": ["internal/backend/wasm.TestRequestLimits"]
       }
@@ -153,11 +134,10 @@
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > reports a fake result that violates the registry output schema as INTERNAL"],
         "android": [
-          "com.smush.app.HostBridgeMethodsTest#responsesAlwaysCarryRequestIdAndContractEnvelope",
           "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
           "com.smush.core.CapabilityBrokerTest#deviceInfoRejectsContractViolations"
         ],
-        "apple": ["TreeValidatorTests/testRejectsUnknownNodeTypeAndHandlerInjection"],
+        "apple": [],
         "go": ["internal/backend/wasm.TestResponseContractViolations"]
       }
     },
@@ -165,7 +145,7 @@
       "id": "bridge-error-text-without-host-stack",
       "title": "Guest error text reaches the host verbatim without leaking host internals",
       "tests": {
-        "android": ["com.smush.quickjs.QuickJsEngineFaultTest#hostFatalEnvelopeIsJsonWithArbitraryText", "com.smush.quickjs.QuickJsEngineFaultTest#errorMessageWithEmojiRoundTrips"],
+        "android": [],
         "go": ["internal/backend/wasm.TestThrowsNoHostStack"]
       }
     },
@@ -178,7 +158,7 @@
           "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > commits no partial keys when a storage transaction breaches the shared budget",
           "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > keeps each provider's own QUOTA code and message at the shared limit"
         ],
-        "android": ["com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"],
+        "android": [],
         "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
       }
     },
@@ -187,7 +167,7 @@
       "title": "One app's files.* surface cannot read, list or delete another app's files",
       "tests": {
         "preview": ["packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > resets state when the preview session is reconfigured"],
-        "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
+        "android": [],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
     },
@@ -196,7 +176,7 @@
       "title": "Escaping, absolute and symlinked files.* paths are refused and never leak another app's bytes",
       "tests": {
         "preview": ["packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > rejects escaping and invalid paths with INVALID_ARGUMENT"],
-        "android": ["com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
+        "android": ["com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
     },
@@ -224,12 +204,8 @@
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact",
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > gates on the storage.files permission and reports status honestly"
         ],
-        "android": [
-          "com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall",
-          "com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation",
-          "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"
-        ],
-        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp", "CapabilityBrokerStorageTests/testRegistryGrantParity"]
+        "android": [],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
     },
     {
@@ -237,8 +213,8 @@
       "title": "The per-hour job budget and the per-app outbox quotas are enforced",
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > jobs fakes > enforces the per-hour job budget with QUOTA"],
-        "android": ["com.smush.core.OutboxTest#quotas"],
-        "apple": ["OutboxTests/testQuotasRowsAndBytesPerApp"],
+        "android": [],
+        "apple": [],
         "go": ["internal/backend/wasm.TestConcurrencyLimit"]
       }
     },
@@ -273,8 +249,8 @@
           "packages/testing/test/fakes.test.ts > jobs fakes > cancels queued work, is idempotent and refuses finished jobs",
           "packages/testing/test/fakes.test.ts > outbox fakes > cancels pending work, is idempotent and enforces the queue capacity"
         ],
-        "android": ["com.smush.core.OutboxTest#duplicateAndCancel"],
-        "apple": ["OutboxTests/testDuplicateKeyAndCancelRules"]
+        "android": [],
+        "apple": []
       }
     },
     {
@@ -283,7 +259,7 @@
       "tests": {
         "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
         "android": ["com.smush.core.FixtureTest#uiFixtures"],
-        "apple": ["TreeValidatorTests/testRejectsInvalidUIFixturesFromProtocol", "TreeValidatorTests/testAcceptsValidUIFixturesAndAllR03NodeTypes"]
+        "apple": []
       }
     },
     {
@@ -299,8 +275,8 @@
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > storage fakes > round-trips values and reports absence rather than an error"],
         "preview": ["packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"],
-        "android": ["com.smush.core.CapabilityBrokerTest#storageMethodsReturnContractShapes", "com.smush.core.AppDataIsolationTest#perInstallDataIsIsolatedAndSurvivesAHostRestart"],
-        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+        "android": ["com.smush.core.CapabilityBrokerTest#storageMethodsReturnContractShapes"],
+        "apple": []
       }
     },
     {
@@ -309,8 +285,8 @@
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > storage fakes > lists keys by prefix in ascending order with a cursor and a truncation flag"],
         "preview": ["packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"],
-        "android": ["com.smush.core.CapabilityBrokerTest#storageKeysPagesAndReportsTruncation", "com.smush.core.CapabilityBrokerTest#storageKeysNeverCrossAppBoundaries", "com.smush.app.HostBridgeMethodsTest#storageKeysPagesThroughTheBridgeAndStaysPerApp"],
-        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+        "android": [],
+        "apple": []
       }
     },
     {
@@ -322,7 +298,7 @@
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > round-trips utf8 data and reports size and RFC 3339 modifiedAt",
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > round-trips base64 data and transcodes between encodings"
         ],
-        "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
+        "android": [],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
     },
@@ -339,8 +315,8 @@
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > lists deterministically with synthetic dir rows and honours limit",
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > returns NOT_FOUND for missing files, missing dirs and dirs-as-files"
         ],
-        "android": ["com.smush.core.AppFilesToctouTest#parentDirectorySwappedForSymlinkBeforeEachOperationIsDeniedAndOutsideIsUntouched", "com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
-        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+        "android": [],
+        "apple": []
       }
     },
     {
@@ -348,17 +324,11 @@
       "title": "Symlinked paths inside the files.* sandbox are refused (DENIED) and never redirect writes outside it",
       "tests": {
         "android": [
-          "com.smush.core.AppFilesAnchorTest#finalAndTemporarySymlinksAreRefused",
-          "com.smush.core.AppFilesAnchorTest#symlinkedAncestorOfTheHostRootIsAllowedButLinksInsideTheSandboxAreRefused",
-          "com.smush.core.AppFilesToctouTest#concurrentDirSymlinkSwapDuringWritesNeverLeaksFilesOutsideTheAnchor",
-          "com.smush.core.AppDataIsolationTest#releaseFilesStayScopedToTheirInstallAcrossRestartAndSymlink"
+          "com.smush.core.AppFilesAnchorTest#finalAndTemporarySymlinksAreRefused"
         ],
         "apple": [
           "AppFileSandboxSymlinkTests/testPlantedDirectorySymlinkIsDenied",
-          "AppFileSandboxSymlinkTests/testPlantedSandboxAncestorSymlinksAreDenied",
-          "AppFileSandboxSymlinkTests/testConcurrentDirectorySymlinkSwapDoesNotWriteOutside",
-          "AppDataIsolationTests/testPlantedFileSymlinkCannotRedirectStorageIntoAnotherApp",
-          "AppDataIsolationTests/testPlantedDirectorySymlinkCannotRedirectStorageIntoAnotherApp"
+          "AppFileSandboxSymlinkTests/testPlantedSandboxAncestorSymlinksAreDenied"
         ]
       }
     },
@@ -376,39 +346,24 @@
           "packages/preview/test/outbox.test.ts > outbox provider > is idempotent per idempotencyKey and conflicts across operations",
           "packages/preview/test/outbox.test.ts > outbox provider > retries and cancels by id, and reports one item at a time"
         ],
-        "android": ["com.smush.core.OutboxBridgeTest#nullIdTreatedAsAbsentAndNonUuidRejected", "com.smush.core.OutboxBridgeTest#canonicalizesPayloadJsonBeforeIdempotencyComparison"],
-        "apple": ["OutboxTests/testCapabilityBrokerOutboxMethodsAndGrants", "OutboxTests/testDuplicateKeyAndCancelRules"]
+        "android": [],
+        "apple": []
       }
     },
     {
       "id": "outbox-disk-full-clean",
       "title": "A disk-full host SQLite store fails the write cleanly, mutates nothing and keeps prior rows intact (QUOTA, never INTERNAL)",
       "tests": {
-        "android": [
-          "com.smush.core.OutboxDiskFullTest#statementFullEscapesEnqueueWithNoPartialRow",
-          "com.smush.core.OutboxDiskFullTest#commitFullEscapesEnqueueWithNoPartialRow",
-          "com.smush.core.OutboxDiskFullTest#flushRefusedCommitBeforeDeliveryEscapesWithoutPartialState",
-          "com.smush.app.OutboxDiskFullTest#enqueueFailsCleanlyWhenDbIsFullAndRecoveryReplaysCommits",
-          "com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"
-        ],
-        "apple": ["AppDataIsolationTests/testCollectionsAreSandboxedPerApp"]
+        "android": [],
+        "apple": []
       }
     },
     {
       "id": "outbox-process-kill-dedup",
       "title": "After a process kill the persisted outbox resumes and an in-flight request settles exactly once with the same idempotency key",
       "tests": {
-        "android": [
-          "com.smush.core.OutboxTest#committedBeforeReturnAndNewInstanceResumes",
-          "com.smush.core.OutboxTest#lostResponseRetriesSameKey",
-          "com.smush.app.OutboxKillTest#survivesRealProcessKillAndLostResponseRetryDeduplicates",
-          "com.smush.app.OutboxInFlightKillTest#replaysSendingRowAfterProcessKill"
-        ],
-        "apple": [
-          "OutboxTests/testPersistedBeforeResolveAndSurvivesSQLiteReopen",
-          "OutboxLostResponseTests/testLostResponseReplaysSameKeyAfterSQLiteReopenAndSettlesExactlyOnce",
-          "OutboxLostResponseTests/testKillMidFlightBeforeRecordingResponseReplaysSameKeyOnReopenAndSettlesOnce"
-        ]
+        "android": [],
+        "apple": []
       }
     },
     {
@@ -421,7 +376,7 @@
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > createCollection reports created once and replays an identical declaration",
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > treats a different definition as CONFLICT and never alters the collection"
         ],
-        "apple": ["AppDataIsolationTests/testCollectionsAreSandboxedPerApp"]
+        "apple": []
       }
     },
     {
@@ -436,11 +391,8 @@
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > reports NOT_FOUND for unknown collections and unknown records",
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > inserts, updates, queries and deletes with registry-shaped results"
         ],
-        "android": [
-          "com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall",
-          "com.smush.core.AppDataIsolationTest#collectionsAreIsolatedAndSurviveHostRestart"
-        ],
-        "apple": ["AppCollectionsTests/testAllFieldTypesWhereOperatorsOrderingAndPagination"]
+        "android": [],
+        "apple": []
       }
     },
     {
@@ -455,21 +407,9 @@
           "packages/preview/test/providers.test.ts > capability providers > enforces default-deny permissions unless granted via manifest.grants or sim.permissions (M1-R-009)",
           "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > refuses every method without storage.db and only flips status with that grant"
         ],
-        "android": [
-          "com.smush.core.CapabilityBrokerTest#unsupportedMethodsAndMissingOutboxFailClosed",
-          "com.smush.core.CapabilityBrokerTest#grantIsPerMethodFamilyAndDefaultDenyHolds",
-          "com.smush.core.CapabilityDenialTest#unrelatedGrantDoesNotUnlockAGrantMethod",
-          "com.smush.core.CapabilityBrokerTest#dbRequiresGrantThenPortAndValidatesArgsAndResults",
-          "com.smush.core.ServerCapabilityMethodsTest#deniedWithoutGrantAndUnavailableWhenServerClientIsNull",
-          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly",
-          "com.smush.core.CapabilityBrokerConsentTest#notificationsPermissionRequiresGrantAndPromptsOnlyWhenUndetermined"
-        ],
+        "android": [],
         "apple": [
-          "CapabilityBrokerStorageTests/testRegistryGrantParity",
-          "AppDataIsolationTests/testUngrantedAppsCannotReadAnyStorage",
-          "ServerCapabilityMethodTests/testNilServerClientReturnsUnavailableAfterGrantCheck",
-          "HostUICapabilityTests/testNilHostUIReturnsUnavailableAfterGrantChecks",
-          "CapabilityBrokerNotificationTests/testPermissionRequiresGrantAndReportsAuthorizationState"
+          "CapabilityBrokerStorageTests/testRegistryGrantParity"
         ]
       }
     },
@@ -483,21 +423,12 @@
           "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > gates on the storage.files permission and reports status honestly"
         ],
         "android": [
-          "com.smush.core.CapabilityRegistryParityTest#storageAndOutboxFamiliesKeepTheirGrants",
-          "com.smush.core.CapabilityRegistryParityTest#grantFreeRowsAreNeverDeniable",
           "com.smush.core.CapabilityBrokerTest#capabilitiesDescribeAndStatusEvaluateGrantAndConfiguration",
-          "com.smush.core.CapabilityContractTest#statusDbQueryWithoutGrantIsSupportedButNotGranted",
-          "com.smush.core.CapabilityContractTest#statusDbQueryWithGrantIsAvailable",
-          "com.smush.core.CapabilityContractTest#statusReportsEverySupportedMethodAvailableWhenWiredAndGranted",
           "com.smush.core.CapabilityBrokerConsentTest#capabilitiesStatusReportsNotConfiguredWhenHostUiIsNull",
-          "com.smush.core.CapabilityBrokerHostUITest#unconfiguredHostUiReturnsUnavailableAndReportsStatusCorrectly",
-          "com.smush.core.CapabilityBrokerVoiceTest#voiceStatusRequiresHostUiAndServerClientAppropriately",
           "com.smush.core.ServerCapabilityMethodsTest#capabilitiesStatusReflectsServerClientAndAppUuid"
         ],
         "apple": [
-          "CapabilityBrokerPermissionStatusTests/testStatusUsesEffectiveMethodAndRegistryGrants",
-          "CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract",
-          "ServerCapabilityMethodTests/testCapabilitiesStatusReflectsServerClientAndAppUuid"
+          "CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract"
         ]
       }
     },
@@ -515,7 +446,7 @@
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > stops every call with CANCELLED after shutdown and restores globals on dispose"],
         "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > interrupts infinite loops and disposes the VM"],
-        "apple": ["DebugSessionClientTests/testBackgroundCloseStopsSessionAndRejectsCommands"],
+        "apple": [],
         "go": ["internal/backend/wasm.TestLifecycleAndLogs"]
       }
     }
