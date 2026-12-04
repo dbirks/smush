@@ -901,9 +901,13 @@ func TestCoverageSetRetriesBusyAllocation(t *testing.T) {
 
 	t.Run("sustained conflict is reported, never silently dropped", func(t *testing.T) {
 		tx := lock()
-		go func() { <-held; tx.Rollback() }()
+		released := make(chan struct{})
+		go func() { <-held; tx.Rollback(); close(released) }()
 		_, _, err := s.Set(context.Background(), "app", nil, versionSchema, map[string]any{"name": "busy"}, "tester", false)
 		close(held)
+		// Wait for the blocker to roll back before the next subtest takes the lock again;
+		// otherwise its lock() races this rollback and fails with SQLITE_BUSY (Linux core 0442e08).
+		<-released
 		// After the retries are exhausted the driver error is returned verbatim; the HTTP layer maps
 		// it to INTERNAL. Nothing may be reported as success and nothing may be stored.
 		if err == nil {
@@ -919,11 +923,16 @@ func TestCoverageSetRetriesBusyAllocation(t *testing.T) {
 
 	t.Run("released conflict is retried to success", func(t *testing.T) {
 		tx := lock()
+		released := make(chan struct{})
 		go func() {
-			time.Sleep(40 * time.Millisecond)
+			// 10ms, well inside insertVersion's ~108ms retry budget (24 attempts of 1-8ms) even on a
+			// slow hosted runner, but long enough that the first attempt meets the held lock.
+			time.Sleep(10 * time.Millisecond)
 			tx.Rollback()
+			close(released)
 		}()
 		n, _, err := s.Set(context.Background(), "app", nil, versionSchema, map[string]any{"name": "retry"}, "tester", false)
+		<-released
 		if err != nil {
 			t.Fatalf("Set did not recover from a transient write conflict: %v", err)
 		}
