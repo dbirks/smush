@@ -316,7 +316,8 @@ func TestShimStartFailures(t *testing.T) {
 		{name: "port lookup fails", needDeploy: true, env: map[string]string{"FAKE_PODMAN_FAIL": "port"}, msg: "port failed", keys: upTo("port", "rm"), rollback: true},
 		{name: "published port is not loopback", needDeploy: true, env: map[string]string{"FAKE_PODMAN_PORT": "0.0.0.0:18080"}, msg: "invalid loopback port", keys: upTo("port", "rm"), rollback: true},
 		{name: "published port is missing", needDeploy: true, env: map[string]string{"FAKE_PODMAN_PORT": ""}, msg: "invalid loopback port", keys: upTo("port", "rm"), rollback: true},
-		{name: "published port is out of range", needDeploy: true, env: map[string]string{"FAKE_PODMAN_PORT": "127.0.0.1:99999"}, msg: "invalid podman port", keys: upTo("port")},
+		{name: "published port is out of range", needDeploy: true, env: map[string]string{"FAKE_PODMAN_PORT": "127.0.0.1:99999"}, msg: "invalid podman port", keys: upTo("port", "rm"), rollback: true},
+		{name: "published port is zero", needDeploy: true, env: map[string]string{"FAKE_PODMAN_PORT": "127.0.0.1:0"}, msg: "invalid podman port", keys: upTo("port", "rm"), rollback: true},
 		{name: "generation not prepared", code: httpx.CodeNotFound, msg: "deployment not prepared", keys: upTo("info")},
 	}
 	for _, tc := range cases {

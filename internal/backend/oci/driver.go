@@ -171,7 +171,8 @@ func (d *Driver) Start(ctx context.Context, id string, gen int64) error {
 		_, _ = d.command(ctx, "rm", "-f", "smush-"+key(id, gen))
 		return httpx.Errorf(httpx.CodeUnavailable, "podman returned an invalid loopback port")
 	}
-	if _, err = strconv.ParseUint(strings.TrimPrefix(port, "127.0.0.1:"), 10, 16); err != nil {
+	if n, err := strconv.ParseUint(strings.TrimPrefix(port, "127.0.0.1:"), 10, 16); err != nil || n == 0 {
+		_, _ = d.command(ctx, "rm", "-f", "smush-"+key(id, gen))
 		return httpx.Errorf(httpx.CodeUnavailable, "invalid podman port")
 	}
 	dep.port = port
