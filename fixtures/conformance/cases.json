@@ -60,6 +60,7 @@
       "title": "An infinite loop is interrupted by the time budget and the runtime stays usable",
       "tests": {
         "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
+        "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > interrupts infinite loops and disposes the VM"],
         "android": ["com.smush.quickjs.QuickJsEngineTest#interruptsInfiniteLoop"],
         "apple": ["EngineTests/testInfiniteLoopIsInterrupted"],
         "go": ["internal/backend/wasm.TestLoopTerminates"]
@@ -94,6 +95,7 @@
       "id": "memory-budget-contained",
       "title": "Exceeding the JS heap budget is an out-of-memory fault, contained by the host",
       "tests": {
+        "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > enforces watch 16 MiB memory limit"],
         "android": ["com.smush.quickjs.QuickJsEngineTest#containsOutOfMemory"],
         "apple": ["EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine"],
         "go": ["internal/backend/wasm.TestMemBombContained"]
@@ -154,6 +156,10 @@
       "title": "Going over the storage byte quota fails the write and changes nothing",
       "tests": {
         "mock": ["packages/testing/test/fakes.test.ts > storage fakes > answers QUOTA when a write would pass the app byte quota, changing nothing"],
+        "preview": [
+          "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > commits no partial keys when a storage transaction breaches the shared budget",
+          "packages/preview/test/quota.test.ts > shared preview budget across providers (RR10-003) > keeps each provider's own QUOTA code and message at the shared limit"
+        ],
         "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
       }
     },
@@ -232,8 +238,12 @@
           "packages/testing/test/fakes.test.ts > storage fakes > applies storage.transaction all-or-nothing",
           "packages/testing/test/fakes.test.ts > db fakes > rolls the whole db.transaction back when one op fails"
         ],
+        "preview": [
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > applies db.transaction atomically and accepts the declared 1..200 ops",
+          "packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"
+        ],
         "android": ["com.smush.core.CapabilityBrokerTest#storageTransactionRollsBackEveryOpWhenOneFails", "com.smush.app.HostBridgeMethodsTest#transactionAppliesAtomicallyAndRollsBackThroughTheBridge"],
-        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe", "AppCollectionsTests/testTransactionAtomicCommitAndRollback"]
       }
     },
     {
@@ -262,6 +272,202 @@
       "title": "Mock results are labelled mock evidence and never claim a device",
       "tests": {
         "mock": ["packages/testing/test/host.test.ts > mock host plumbing > reports itself as mock evidence only"]
+      }
+    },
+    {
+      "id": "storage-crud-roundtrip",
+      "title": "storage.get/set/delete round-trip values, report absence as found:false and validate args",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > storage fakes > round-trips values and reports absence rather than an error"],
+        "preview": ["packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"],
+        "android": ["com.smush.core.CapabilityBrokerTest#storageMethodsReturnContractShapes", "com.smush.core.AppDataIsolationTest#perInstallDataIsIsolatedAndSurvivesAHostRestart"],
+        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+      }
+    },
+    {
+      "id": "storage-keys-pagination",
+      "title": "storage.keys lists by prefix in ascending order with a cursor and a truncation flag, per app",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > storage fakes > lists keys by prefix in ascending order with a cursor and a truncation flag"],
+        "preview": ["packages/preview/test/providers.test.ts > capability providers > storage.* supports CRUD, prefix pagination, and atomic transactions"],
+        "android": ["com.smush.core.CapabilityBrokerTest#storageKeysPagesAndReportsTruncation", "com.smush.core.CapabilityBrokerTest#storageKeysNeverCrossAppBoundaries", "com.smush.app.HostBridgeMethodsTest#storageKeysPagesThroughTheBridgeAndStaysPerApp"],
+        "apple": ["CapabilityBrokerStorageTests/testSQLiteStorageCRUDPaginationTransactionQuotaAndWipe"]
+      }
+    },
+    {
+      "id": "files-read-write-roundtrip",
+      "title": "files.write/read round-trip utf8 and base64 payloads with size and mtime, per-app scoped",
+      "tests": {
+        "mock": ["packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > round-trips utf8 and base64 files with sizes, mtimes and created flags"],
+        "preview": [
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > round-trips utf8 data and reports size and RFC 3339 modifiedAt",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > round-trips base64 data and transcodes between encodings"
+        ],
+        "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "files-list-and-remove-notfound",
+      "title": "files.list is deterministic and files.remove is idempotent; missing files, missing dirs and dirs-as-files answer NOT_FOUND",
+      "tests": {
+        "mock": [
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > removes idempotently and lists deterministically with synthetic dir rows and a limit",
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > answers NOT_FOUND for missing files, missing dirs and dirs-as-files"
+        ],
+        "preview": [
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > removes idempotently and updates the list",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > lists deterministically with synthetic dir rows and honours limit",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > returns NOT_FOUND for missing files, missing dirs and dirs-as-files"
+        ],
+        "android": ["com.smush.core.AppFilesToctouTest#parentDirectorySwappedForSymlinkBeforeEachOperationIsDeniedAndOutsideIsUntouched", "com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "files-symlink-refused",
+      "title": "Symlinked paths inside the files.* sandbox are refused (DENIED) and never redirect writes outside it",
+      "tests": {
+        "android": [
+          "com.smush.core.AppFilesAnchorTest#finalAndTemporarySymlinksAreRefused",
+          "com.smush.core.AppFilesAnchorTest#symlinkedAncestorOfTheHostRootIsAllowedButLinksInsideTheSandboxAreRefused",
+          "com.smush.core.AppFilesToctouTest#concurrentDirSymlinkSwapDuringWritesNeverLeaksFilesOutsideTheAnchor",
+          "com.smush.core.AppDataIsolationTest#releaseFilesStayScopedToTheirInstallAcrossRestartAndSymlink"
+        ],
+        "apple": [
+          "AppFileSandboxSymlinkTests/testPlantedDirectorySymlinkIsDenied",
+          "AppFileSandboxSymlinkTests/testPlantedSandboxAncestorSymlinksAreDenied",
+          "AppFileSandboxSymlinkTests/testConcurrentDirectorySymlinkSwapDoesNotWriteOutside",
+          "AppDataIsolationTests/testPlantedFileSymlinkCannotRedirectStorageIntoAnotherApp",
+          "AppDataIsolationTests/testPlantedDirectorySymlinkCannotRedirectStorageIntoAnotherApp"
+        ]
+      }
+    },
+    {
+      "id": "outbox-method-roundtrip",
+      "title": "outbox.enqueue/status/cancel/retry answer through the bridge with idempotency and NOT_FOUND rules",
+      "tests": {
+        "mock": [
+          "packages/testing/test/fakes.test.ts > outbox fakes > enqueues once per idempotency key and counts pending items",
+          "packages/testing/test/fakes.test.ts > outbox fakes > reports one item by id or NOT_FOUND",
+          "packages/testing/test/fakes.test.ts > outbox fakes > retries, settles and cancels items"
+        ],
+        "preview": [
+          "packages/preview/test/outbox.test.ts > outbox provider > delivers online immediately and leaves a job behind",
+          "packages/preview/test/outbox.test.ts > outbox provider > is idempotent per idempotencyKey and conflicts across operations",
+          "packages/preview/test/outbox.test.ts > outbox provider > retries and cancels by id, and reports one item at a time"
+        ],
+        "android": ["com.smush.core.OutboxBridgeTest#nullIdTreatedAsAbsentAndNonUuidRejected", "com.smush.core.OutboxBridgeTest#canonicalizesPayloadJsonBeforeIdempotencyComparison"],
+        "apple": ["OutboxTests/testCapabilityBrokerOutboxMethodsAndGrants", "OutboxTests/testDuplicateKeyAndCancelRules"]
+      }
+    },
+    {
+      "id": "outbox-disk-full-clean",
+      "title": "A disk-full host SQLite store fails the write cleanly, mutates nothing and keeps prior rows intact (QUOTA, never INTERNAL)",
+      "tests": {
+        "android": [
+          "com.smush.core.OutboxDiskFullTest#statementFullEscapesEnqueueWithNoPartialRow",
+          "com.smush.core.OutboxDiskFullTest#commitFullEscapesEnqueueWithNoPartialRow",
+          "com.smush.core.OutboxDiskFullTest#flushRefusedCommitBeforeDeliveryEscapesWithoutPartialState",
+          "com.smush.app.OutboxDiskFullTest#enqueueFailsCleanlyWhenDbIsFullAndRecoveryReplaysCommits",
+          "com.smush.app.AppDataIsolationInstrumentedTest#collectionsEnforceSchemaContractsSharedQuotaAndDiskFull"
+        ],
+        "apple": ["AppDataIsolationTests/testCollectionsAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "outbox-process-kill-dedup",
+      "title": "After a process kill the persisted outbox resumes and an in-flight request settles exactly once with the same idempotency key",
+      "tests": {
+        "android": [
+          "com.smush.core.OutboxTest#committedBeforeReturnAndNewInstanceResumes",
+          "com.smush.core.OutboxTest#lostResponseRetriesSameKey",
+          "com.smush.app.OutboxKillTest#survivesRealProcessKillAndLostResponseRetryDeduplicates",
+          "com.smush.app.OutboxInFlightKillTest#replaysSendingRowAfterProcessKill"
+        ],
+        "apple": [
+          "OutboxTests/testPersistedBeforeResolveAndSurvivesSQLiteReopen",
+          "OutboxLostResponseTests/testLostResponseReplaysSameKeyAfterSQLiteReopenAndSettlesExactlyOnce",
+          "OutboxLostResponseTests/testKillMidFlightBeforeRecordingResponseReplaysSameKeyOnReopenAndSettlesOnce"
+        ]
+      }
+    },
+    {
+      "id": "db-create-collection-idempotent-conflict",
+      "title": "db.createCollection replays an identical declaration (created:false) and answers CONFLICT for a different one",
+      "tests": {
+        "mock": ["packages/testing/test/fakes.test.ts > db fakes > declares collections, describes them and refuses duplicates"],
+        "preview": [
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > createCollection reports created once and replays an identical declaration",
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > treats a different definition as CONFLICT and never alters the collection"
+        ],
+        "apple": ["AppDataIsolationTests/testCollectionsAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "db-crud-notfound",
+      "title": "db insert/update/delete validate records against the schema and answer NOT_FOUND for unknown collections and records",
+      "tests": {
+        "mock": [
+          "packages/testing/test/fakes.test.ts > db fakes > inserts, validating records against the declared schema",
+          "packages/testing/test/fakes.test.ts > db fakes > patches and deletes by primary key with honest flags"
+        ],
+        "preview": [
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > reports NOT_FOUND for unknown collections and unknown records",
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > inserts, updates, queries and deletes with registry-shaped results"
+        ],
+        "apple": ["AppCollectionsTests/testAllFieldTypesWhereOperatorsOrderingAndPagination"]
+      }
+    },
+    {
+      "id": "grant-denied-vs-unavailable-per-method",
+      "title": "Missing grants answer DENIED (never UNAVAILABLE) and unimplemented/untargeted methods stay distinct from both",
+      "tests": {
+        "mock": [
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > answers DENIED without the storage.files grant, distinctly from UNAVAILABLE",
+          "packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a registered but unfaked method with UNAVAILABLE carrying the method in details"
+        ],
+        "preview": [
+          "packages/preview/test/providers.test.ts > capability providers > enforces default-deny permissions unless granted via manifest.grants or sim.permissions (M1-R-009)",
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > refuses every method without storage.db and only flips status with that grant"
+        ],
+        "android": [
+          "com.smush.core.CapabilityBrokerTest#unsupportedMethodsAndMissingOutboxFailClosed",
+          "com.smush.core.CapabilityBrokerTest#grantIsPerMethodFamilyAndDefaultDenyHolds",
+          "com.smush.core.CapabilityDenialTest#unrelatedGrantDoesNotUnlockAGrantMethod"
+        ],
+        "apple": ["CapabilityBrokerStorageTests/testRegistryGrantParity", "AppDataIsolationTests/testUngrantedAppsCannotReadAnyStorage"]
+      }
+    },
+    {
+      "id": "capabilities-status-reflects-grants",
+      "title": "capabilities.status reports supported/granted/available truthfully as grants flip",
+      "tests": {
+        "preview": [
+          "packages/preview/test/providers.test.ts > capability providers > enforces default-deny permissions unless granted via manifest.grants or sim.permissions (M1-R-009)",
+          "packages/preview/test/db.test.ts > db.* preview providers (Step 0 of docs/research/db-capability.md) > refuses every method without storage.db and only flips status with that grant",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > gates on the storage.files permission and reports status honestly"
+        ],
+        "android": ["com.smush.core.CapabilityRegistryParityTest#storageAndOutboxFamiliesKeepTheirGrants", "com.smush.core.CapabilityRegistryParityTest#grantFreeRowsAreNeverDeniable"],
+        "apple": ["CapabilityBrokerPermissionStatusTests/testStatusUsesEffectiveMethodAndRegistryGrants", "CapabilityBrokerStorageTests/testCapabilitiesStatusAndDescribeContract"]
+      }
+    },
+    {
+      "id": "per-call-timeout-answered",
+      "title": "A call that exceeds its time budget is answered TIMEOUT and the runtime stays usable afterwards",
+      "tests": {
+        "mock": ["packages/testing/test/conformance.test.ts > conformance runner > passes every fixture and mock-host scenario against the shared fixtures"],
+        "go": ["internal/backend/wasm.TestLoopTerminates"]
+      }
+    },
+    {
+      "id": "instance-teardown-refuses-work",
+      "title": "After the host shuts an instance down every later call is refused and the surface is disposed",
+      "tests": {
+        "mock": ["packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > stops every call with CANCELLED after shutdown and restores globals on dispose"],
+        "preview": ["packages/preview/test/vm.test.ts > SmushVm (QuickJS-NG) > interrupts infinite loops and disposes the VM"],
+        "apple": ["DebugSessionClientTests/testBackgroundCloseStopsSessionAndRejectsCommands"],
+        "go": ["internal/backend/wasm.TestLifecycleAndLogs"]
       }
     }
   ]
