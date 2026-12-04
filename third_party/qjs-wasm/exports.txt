@@ -1,99 +1,125 @@
-JS_AtomToValue
-JS_CallConstructor
-JS_DeleteProperty
-JS_FreeAtom
-JS_FreeCString
-JS_FreeContext
-JS_FreeValue
-JS_GetException
-JS_GetGlobalObject
-JS_GetProperty
-JS_GetPropertyStr
-JS_HasException
-JS_HasProperty
-JS_IsDate
-JS_NewArray
-JS_NewArrayBufferCopy
-JS_NewAtom
-JS_NewAtomUInt32
-JS_NewDate
-JS_NewError
-JS_NewNull
-JS_NewObject
-JS_NewUndefined
-JS_NewUninitialized
-JS_SetProperty
-JS_SetPropertyStr
-JS_SetPropertyUint32
-JS_Throw
-JS_ToBool
-JS_ToObject
-JS_ValueToAtom
-New_QJS
-New_QJSContext
-QJS_AtomToCString
-QJS_Call
-QJS_CloneValue
-QJS_Compile
-QJS_Compile2
-QJS_CreateEvalOption
-QJS_CreateFunctionProxy
-QJS_Eval
-QJS_Free
-QJS_FreeValue
-QJS_GetArrayBuffer
-QJS_GetContext
-QJS_GetOwnPropertyNames
-QJS_GetPropertyUint32
-QJS_GetRuntime
-QJS_IsArray
-QJS_IsBigInt
-QJS_IsBool
-QJS_IsConstructor
-QJS_IsError
-QJS_IsException
-QJS_IsFunction
-QJS_IsInstanceOf
-QJS_IsNull
-QJS_IsNumber
-QJS_IsObject
-QJS_IsPromise
-QJS_IsString
-QJS_IsSymbol
-QJS_IsUndefined
-QJS_IsUninitialized
-QJS_JSONStringify
-QJS_Load
-QJS_ModuleLoader
-QJS_NewArrayBufferCopy
-QJS_NewAtomUInt32
-QJS_NewBigInt64
-QJS_NewBigUint64
-QJS_NewBool
-QJS_NewFloat64
-QJS_NewInt32
-QJS_NewInt64
-QJS_NewProxyValue
-QJS_NewString
-QJS_NewUint32
-QJS_Panic
-QJS_ParseJSON
-QJS_SetPropertyUint32
-QJS_ThrowInternalError
-QJS_ThrowRangeError
-QJS_ThrowReferenceError
-QJS_ThrowSyntaxError
-QJS_ThrowTypeError
-QJS_ToCString
-QJS_ToEpochTime
-QJS_ToFloat64
-QJS_ToInt32
-QJS_ToInt64
-QJS_ToUint32
-QJS_UpdateStackTop
-_start
-free
-initialize
-js_std_await
-malloc
-memory
+export JS_AtomToValue (i32,i32)->(i64)
+export JS_CallConstructor (i32,i64,i32,i32)->(i64)
+export JS_DeleteProperty (i32,i64,i32,i32)->(i32)
+export JS_FreeAtom (i32,i32)->()
+export JS_FreeCString (i32,i32)->()
+export JS_FreeContext (i32)->()
+export JS_FreeValue (i32,i64)->()
+export JS_GetException (i32)->(i64)
+export JS_GetGlobalObject (i32)->(i64)
+export JS_GetProperty (i32,i64,i32)->(i64)
+export JS_GetPropertyStr (i32,i64,i32)->(i64)
+export JS_HasException (i32)->(i32)
+export JS_HasProperty (i32,i64,i32)->(i32)
+export JS_IsDate (i64)->(i32)
+export JS_NewArray (i32)->(i64)
+export JS_NewArrayBufferCopy (i32,i32,i32)->(i64)
+export JS_NewAtom (i32,i32)->(i32)
+export JS_NewAtomUInt32 (i32,i32)->(i32)
+export JS_NewDate (i32,f64)->(i64)
+export JS_NewError (i32)->(i64)
+export JS_NewNull ()->(i64)
+export JS_NewObject (i32)->(i64)
+export JS_NewUndefined ()->(i64)
+export JS_NewUninitialized ()->(i64)
+export JS_SetProperty (i32,i64,i32,i64)->(i32)
+export JS_SetPropertyStr (i32,i64,i32,i64)->(i32)
+export JS_SetPropertyUint32 (i32,i64,i32,i64)->(i32)
+export JS_Throw (i32,i64)->(i64)
+export JS_ToBool (i32,i64)->(i32)
+export JS_ToObject (i32,i64)->(i64)
+export JS_ValueToAtom (i32,i64)->(i32)
+export New_QJS (i32,i32,i32,i32)->(i32)
+export New_QJSContext (i32)->(i32)
+export QJS_AtomToCString (i32,i32)->(i32)
+export QJS_Call (i32,i64,i64,i32,i64)->(i64)
+export QJS_CloneValue (i32,i64)->(i64)
+export QJS_Compile (i32,i32,i32)->(i32)
+export QJS_Compile2 (i32,i32)->(i32)
+export QJS_CreateEvalOption (i32,i32,i32,i32,i32)->(i32)
+export QJS_CreateFunctionProxy (i32,i64,i64,i64)->(i64)
+export QJS_Eval (i32,i32)->(i64)
+export QJS_Free (i32)->()
+export QJS_FreeValue (i32,i64)->()
+export QJS_GetArrayBuffer (i32,i64)->(i32)
+export QJS_GetContext (i32)->(i32)
+export QJS_GetOwnPropertyNames (i32,i64)->(i32)
+export QJS_GetPropertyUint32 (i32,i64,i32)->(i64)
+export QJS_GetRuntime ()->(i32)
+export QJS_IsArray (i64)->(i32)
+export QJS_IsBigInt (i64)->(i32)
+export QJS_IsBool (i64)->(i32)
+export QJS_IsConstructor (i32,i64)->(i32)
+export QJS_IsError (i32,i64)->(i32)
+export QJS_IsException (i64)->(i32)
+export QJS_IsFunction (i32,i64)->(i32)
+export QJS_IsInstanceOf (i32,i64,i64)->(i32)
+export QJS_IsNull (i64)->(i32)
+export QJS_IsNumber (i64)->(i32)
+export QJS_IsObject (i64)->(i32)
+export QJS_IsPromise (i32,i64)->(i32)
+export QJS_IsString (i64)->(i32)
+export QJS_IsSymbol (i64)->(i32)
+export QJS_IsUndefined (i64)->(i32)
+export QJS_IsUninitialized (i64)->(i32)
+export QJS_JSONStringify (i32,i64)->(i32)
+export QJS_Load (i32,i32)->(i64)
+export QJS_ModuleLoader (i32,i32,i32)->(i32)
+export QJS_NewArrayBufferCopy (i32,i64,i64)->(i64)
+export QJS_NewAtomUInt32 (i32,i64)->(i32)
+export QJS_NewBigInt64 (i32,i64)->(i64)
+export QJS_NewBigUint64 (i32,i64)->(i64)
+export QJS_NewBool (i32,i32)->(i64)
+export QJS_NewFloat64 (i32,i64)->(i64)
+export QJS_NewInt32 (i32,i32)->(i64)
+export QJS_NewInt64 (i32,i64)->(i64)
+export QJS_NewProxyValue (i32,i64)->(i64)
+export QJS_NewString (i32,i32)->(i64)
+export QJS_NewUint32 (i32,i32)->(i64)
+export QJS_Panic ()->()
+export QJS_ParseJSON (i32,i32)->(i64)
+export QJS_SetPropertyUint32 (i32,i64,i64,i64)->(i32)
+export QJS_ThrowInternalError (i32,i32)->(i64)
+export QJS_ThrowRangeError (i32,i32)->(i64)
+export QJS_ThrowReferenceError (i32,i32)->(i64)
+export QJS_ThrowSyntaxError (i32,i32)->(i64)
+export QJS_ThrowTypeError (i32,i32)->(i64)
+export QJS_ToCString (i32,i64)->(i32)
+export QJS_ToEpochTime (i32,i64)->(f64)
+export QJS_ToFloat64 (i32,i64)->(f64)
+export QJS_ToInt32 (i32,i64)->(i32)
+export QJS_ToInt64 (i32,i64)->(i64)
+export QJS_ToUint32 (i32,i64)->(i32)
+export QJS_UpdateStackTop (i32)->()
+export _start ()->()
+export free (i32)->()
+export initialize ()->()
+export js_std_await (i32,i64)->(i64)
+export malloc (i32)->(i32)
+export memory
+import env.jsFunctionProxy (i32,i64,i32,i32)->(i64)
+import wasi_snapshot_preview1.args_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.args_sizes_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.clock_time_get (i32,i64,i32)->(i32)
+import wasi_snapshot_preview1.environ_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.environ_sizes_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_close (i32)->(i32)
+import wasi_snapshot_preview1.fd_fdstat_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_fdstat_set_flags (i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_prestat_dir_name (i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_prestat_get (i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_read (i32,i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_readdir (i32,i32,i32,i64,i32)->(i32)
+import wasi_snapshot_preview1.fd_seek (i32,i64,i32,i32)->(i32)
+import wasi_snapshot_preview1.fd_write (i32,i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_create_directory (i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_filestat_get (i32,i32,i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_filestat_set_times (i32,i32,i32,i32,i64,i64,i32)->(i32)
+import wasi_snapshot_preview1.path_open (i32,i32,i32,i32,i32,i64,i64,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_remove_directory (i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_rename (i32,i32,i32,i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.path_unlink_file (i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.poll_oneoff (i32,i32,i32,i32)->(i32)
+import wasi_snapshot_preview1.proc_exit (i32)->()
+memory min=3 max=none
+stack 165408

@@ -8,7 +8,7 @@
 +target_compile_definitions(qjswasm PRIVATE BUILDING_QJS_SHARED)
  target_compile_options(qjswasm PRIVATE "-fvisibility=default")
 +# Override the engine directory stack size for this command-model target.
-+target_link_options(qjswasm PRIVATE "LINKER:-z,stack-size=1048576")
++target_link_options(qjswasm PRIVATE "LINKER:--stack-first" "LINKER:--initial-memory=1310720" "LINKER:-z,stack-size=1048576")
  
  target_compile_definitions(qjswasm PRIVATE ${qjs_defines})
  

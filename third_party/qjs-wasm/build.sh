@@ -6,7 +6,9 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 out=${1:-"$root/qjs-wasm-build"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/smush-qjs.XXXXXXXX")
+work=${QJS_WORK_DIR:-/tmp/smush-qjs-build-${UID}}
+mkdir "$work"
+work=$(cd "$work" && pwd)
 trap 'rm -rf "$work"' EXIT
 wrapper=461716f4f380f81ffd09378751f1812919cddbca
 engine=d7215b0ad3fc2c562e8317fd9bca058fd4863804
@@ -41,5 +43,13 @@ cmake -S "$src" -B "$work/build" -G Ninja \
   -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
   -DCMAKE_C_FLAGS="-ffile-prefix-map=$work=/build"
 cmake --build "$work/build" --target qjswasm -j 4
-"$work/binaryen/bin/wasm-opt" --closed-world -O3 --strip-debug --strip-producers "$work/build/qjswasm" -o "$out/qjs.wasm"
+"$work/binaryen/bin/wasm-opt" -O3 --strip-debug --strip-producers "$work/build/qjswasm" -o "$out/qjs.wasm"
 (cd "$out" && sha256sum qjs.wasm | tee SHA256SUMS)
+{
+  printf 'wrapper_commit=%s\nengine_commit=%s\nwasi_sdk_sha256=%s\nbinaryen_sha256=%s\n' "$wrapper" "$engine" "$wasi_sha" "$binaryen_sha"
+  cmake --version | head -n 1
+  ninja --version | sed 's/^/ninja /'
+  "$work/wasi/bin/clang" --version | head -n 1
+  "$work/binaryen/bin/wasm-opt" --version
+  cat "$out/SHA256SUMS"
+} > "$out/build-manifest.txt"

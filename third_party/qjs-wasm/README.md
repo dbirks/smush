@@ -7,7 +7,9 @@ Ninja and Go installed run `third_party/qjs-wasm/build.sh /absolute/output/path`
 then `go run third_party/qjs-wasm/check-exports.go /absolute/output/path/qjs.wasm third_party/qjs-wasm/exports.txt`.
 The script downloads and verifies the toolchains, clones sources into a temporary
 directory, applies the numbered patches in order, and outputs `qjs.wasm` and
-`SHA256SUMS`. It requires substantial temporary disk space.
+`SHA256SUMS` and `build-manifest.txt`. It requires substantial temporary disk space.
+The fixed work path defaults to `/tmp/smush-qjs-build-$UID`; set `QJS_WORK_DIR`
+to an absent absolute path to override it. The script removes that directory on exit.
 
 Inputs:
 
@@ -21,11 +23,14 @@ remove obsolete declarations, and fix JSON stringify's returned pointer lifetime
 The last fix stores the bytes and handle in one allocation because the unchanged
 Go binding frees the handle only. The split-source build does not need the
 amalgamation-specific include change described in the feasibility study.
-`exports.txt` is the complete shipped v0.0.6 ABI: 98 functions and memory.
+`exports.txt` records the shipped v0.0.6 function signatures, imports and memory
+geometry. Use `--shipped` after the manifest argument to validate the original
+module; the default validates the new 20-page, stack-first layout (1 MiB stack).
 The final artifact still needs functional testing through wazero, including WASI
-initialization, stack and memory behavior, before any engine swap. Runner CMake,
-Ninja and image versions are not pinned; byte-for-byte reproducibility is not
-established. See `docs/research/qjs-optionA-feasibility.md` and
+initialization, stack and memory behavior, before any engine swap. The workflow builds twice at the same work path and compares bytes; CMake and
+Ninja versions are recorded but depend on the runner image. A successful CI run
+is still needed to establish reproducibility. QJS-04 runtime integration and
+QJS-07 wasi-libc/compiler-rt licence audit are deferred to the vendoring step. See `docs/research/qjs-optionA-feasibility.md` and
 `docs/research/qjs-server-ci-build.md` for the remaining risks.
 
 fastschema/qjs is MIT licensed, copyright (c) 2025 Nguyen Ngoc Phuong and

@@ -11,14 +11,22 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build pinned module
-        run: third_party/qjs-wasm/build.sh "$RUNNER_TEMP/qjs-output"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build pinned module twice
+        run: |
+          third_party/qjs-wasm/build.sh "$RUNNER_TEMP/qjs-output"
+          third_party/qjs-wasm/build.sh "$RUNNER_TEMP/qjs-rebuild"
+          cmp "$RUNNER_TEMP/qjs-output/qjs.wasm" "$RUNNER_TEMP/qjs-rebuild/qjs.wasm"
+          cmp "$RUNNER_TEMP/qjs-output/build-manifest.txt" "$RUNNER_TEMP/qjs-rebuild/build-manifest.txt"
       - name: Verify final export ABI
         run: go run third_party/qjs-wasm/check-exports.go "$RUNNER_TEMP/qjs-output/qjs.wasm" third_party/qjs-wasm/exports.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -27,5 +35,6 @@ jobs:
           path: |
             ${{ runner.temp }}/qjs-output/qjs.wasm
             ${{ runner.temp }}/qjs-output/SHA256SUMS
+            ${{ runner.temp }}/qjs-output/build-manifest.txt
           if-no-files-found: error
           retention-days: 90
