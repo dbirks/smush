@@ -25,6 +25,7 @@ import (
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/jobs"
 	"github.com/dbirks/smush/internal/objects"
+	"github.com/dbirks/smush/internal/pairing"
 	"github.com/dbirks/smush/internal/permissions"
 	"github.com/dbirks/smush/internal/providers"
 	"github.com/dbirks/smush/internal/releases"
@@ -436,6 +437,10 @@ func (s *Server) runJTIPurge(ctx context.Context) {
 		case <-ticker.C:
 			if err := s.purgeExpiredJTI(ctx); err != nil && ctx.Err() == nil {
 				s.log.Warn("dpop jti purge failed", "err", err)
+			}
+			// RR8-002: dead enrollment rows (24h past expiry) on the same cadence.
+			if _, err := pairing.Purge(ctx, s.db, s.now().UTC()); err != nil && ctx.Err() == nil {
+				s.log.Warn("enrollment purge failed", "err", err)
 			}
 		}
 	}
