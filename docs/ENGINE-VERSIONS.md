@@ -1,8 +1,8 @@
 # QuickJS-NG engine versions (R-01)
 
 Smush executes guest JavaScript on three QuickJS-NG runtimes (ADR-0004: one engine family everywhere). They are
-pinned in three different places, by three different artifacts, and today preview lags native and server.
-That is the open item **R-01** in `docs/STATUS.md`.
+pinned in three different places, by three different artifacts. Since the preview vendor switch all three run
+**0.18.0**; **R-01** in `docs/STATUS.md` tracks keeping them in step.
 
 This page is the human-readable record. The machine-readable record is `fixtures/engine-versions.json`, and
 `scripts/check-engine-versions.mjs` (parser tests: `scripts/check-engine-versions.test.mjs`) fails when a pin moves
@@ -12,7 +12,7 @@ from its source.
 | Engine surface | Where the version is pinned | QuickJS-NG | Upstream release | Licence |
 |---|---|---|---|---|
 | Native: Apple `CQuickJS`, Android NDK, C harness, `make test-engine` | `engines/quickjs/VERSION` (`tag=`, `sha256=`), fetched and hash-checked by `scripts/fetch-quickjs.sh` into `engines/quickjs/src/` (gitignored) | **0.18.0** | <https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0> (2026-11-01) — amalgamation URL pinned in the file | MIT (engine); our shim in `engines/quickjs/shim/` is Apache-2.0 |
-| Browser preview (`@smush/preview`, `packages/preview`) | `packages/preview/package.json` dependency `@jitl/quickjs-ng-wasmfile-release-sync` `0.32.0` (+ `quickjs-emscripten-core` `0.32.0`), resolved in `pnpm-lock.yaml`; the engine version is read out of the shipped `dist/emscripten-module.wasm` bytes | **0.12.1** | <https://github.com/quickjs-ng/quickjs/releases/tag/v0.12.1> (2026-02-12), vendored by quickjs-emscripten [`vendor/quickjs-ng/VERSION` at `v0.32.0`](https://github.com/justjake/quickjs-emscripten/blob/v0.32.0/vendor/quickjs-ng/VERSION) | MIT (engine and both npm packages) |
+| Browser preview (`@smush/preview`, `packages/preview`) | `packages/preview/package.json` dependency `@jitl/quickjs-ng-wasmfile-release-sync` as `file:./vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz` (+ `quickjs-emscripten-core` `0.32.0` from npm), integrity-locked in `pnpm-lock.yaml` (sha512 of the tarball; `vendor/quickjs-emscripten/SHA256SUMS`); the engine version is read out of the installed `dist/emscripten-module.wasm` bytes | **0.18.0** | Self-built by `.github/workflows/preview-engine-build.yml` from quickjs-emscripten PR #287 head `0479295` with emsdk 5.0.1 by digest; provenance in `packages/preview/vendor/quickjs-emscripten/PREVIEW-BUILD.json` (tarball SHA-256 `1204b005…`, wasm SHA-256 `57079d16f3917aea40d5a5cbde54b6972f04691c38bff65fdbe960b121e81ac0`, 67 FFI symbols) | MIT (engine and both packages) |
 | Server `wasm-js` backend | Embedded `internal/backend/wasm/qjs-0.18.0.wasm`, SHA-256 pinned in `engine.go`; vendored binding `fastschema/qjs` v0.0.6 | **0.18.0** | [Workflow run 47422370594](https://github.com/dbirks/smush/actions/runs/47422370594), commit `461716f4f380f81ffd09378751f1812919cddbca`; reproducible double build, SHA-256 `8960746aea02b53eb6d4719abbf29723975e11f216233571933ad9d53cf8aebf` | MIT (binding and engine); wasi-libc and compiler-rt notices in NOTICE |
 
 What the check reads, per engine (all three must agree with `fixtures/engine-versions.json`):
@@ -20,7 +20,7 @@ What the check reads, per engine (all three must agree with `fixtures/engine-ver
 ```
 node scripts/check-engine-versions.mjs
 native  0.18.0   engines/quickjs/VERSION tag
-preview 0.12.1   packages/preview/node_modules/@jitl/quickjs-ng-wasmfile-release-sync/dist/emscripten-module.wasm (via @jitl/quickjs-ng-wasmfile-release-sync@0.32.0)
+preview 0.18.0   packages/preview/node_modules/@jitl/quickjs-ng-wasmfile-release-sync/dist/emscripten-module.wasm (via @jitl/quickjs-ng-wasmfile-release-sync@file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz)
 wasm    0.18.0   internal/backend/wasm/engine.go enginePinnedVersion
 ```
 
@@ -63,7 +63,7 @@ containment works, are these:
   caps are much looser in preview than on device.
 * **Error.stack shape (0.16.0).** `Error.prototype.stack` became an accessor
   ([#1536](https://github.com/quickjs-ng/quickjs/pull/1536)) instead of a plain own string property, so error text
-  produced by a guest can differ between preview (0.12.1) and device (0.18.0). Anything that parses guest stack
+  produced by a guest differed between preview (0.12.1, before the vendor switch) and device (0.18.0); they now match. Anything that parses guest stack
   traces should treat the string as opaque.
 * **Bytecode / wire format.** Constant atoms are stored more compactly in the wire format in 0.17.0
   ([#1719](https://github.com/quickjs-ng/quickjs/pull/1719)) and malformed-bytecode handling was fixed in 0.11.0
@@ -147,3 +147,13 @@ behaves differently on those three diffs is a real risk of preview/device diverg
 Related: `docs/ARCHITECTURE.md` §1 (dependency pins) and §11 (shared C shim), ADR-0004, ADR-0002 (wasm backend),
 `docs/research/quickjs-ng.md` (pin currency survey), `docs/research/qjs-wasm-upgrade.md` (backend upgrade notes),
 `docs/THIRD-PARTY.md` (notices), `docs/THREAT-MODEL.md`.
+
+## Preview on 0.18.0: OOM classification
+
+On 0.18.0 heap exhaustion is an uncatchable InternalError. A large single allocation still surfaces the readable
+"out of memory" message, but gradual heap fill surfaces an exception value of `null`. `packages/preview/src/vm.ts`
+classifies an opaque (`null`/`undefined`) exception as the memory-limit fatal when the runtime's C-side memory
+counter (`dumpMemoryUsage`) is within max(3 MiB, 17% of the cap) of the cap. The measured gap was 2.7 MiB at a 16 MiB
+cap and 5 MiB at 32 MiB. Any other opaque exception is a fatal "unreadable engine error". In both cases the VM is
+disposed, because a fresh context on a runtime after an OOM can crash. Follow-up: the dev-only
+`evalInIsolatedContext` has no OOM classification.

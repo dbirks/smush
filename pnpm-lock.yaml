@@ -396,8 +396,8 @@ importers:
   packages/preview:
     dependencies:
       '@jitl/quickjs-ng-wasmfile-release-sync':
-        specifier: 0.32.0
-        version: 0.32.0
+        specifier: file:./vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz
+        version: file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0
@@ -765,8 +765,9 @@ packages:
   '@jitl/quickjs-ffi-types@0.32.0':
     resolution: {integrity: sha512-v9T+GQpmk43VDJ7d72sf0Nexhk+ArvtUihW27dy7lqAl0zBObFKtSBBIm5RBjwIhE8VwsPPm9PNuvPvNqLWUEg==}
 
-  '@jitl/quickjs-ng-wasmfile-release-sync@0.32.0':
-    resolution: {integrity: sha512-XAX2jjZWWh3M0YaRqi82xMKNW/gkF6mo3MpW3UY2cmVxnQai1JuboVsJQVoLU629iEL4XWvHtO4h5lo7NRnAcg==}
+  '@jitl/quickjs-ng-wasmfile-release-sync@file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz':
+    resolution: {integrity: sha512-Ai0qeQsgzpsvILpdpnz0vDrCI9bPLZE69Ic+BUhSv+0Mnl++ciVWtQ6/VJkLsORcydVW/VMaskB6FmgMsKbCvw==, tarball: file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz}
+    version: 0.32.0
 
   '@jridgewell/resolve-uri@3.1.3':
     resolution: {integrity: sha512-lhTtjtoEArWBjismtfS761S9Hlyn+nIZqOZVYoZ1Xn82PMNMVnk+jj/NhC4fAXGTs7ydONcJiR5vyQBTMDu27g==}
@@ -1934,7 +1935,7 @@ snapshots:
 
   '@jitl/quickjs-ffi-types@0.32.0': {}
 
-  '@jitl/quickjs-ng-wasmfile-release-sync@0.32.0':
+  '@jitl/quickjs-ng-wasmfile-release-sync@file:packages/preview/vendor/quickjs-emscripten/jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz':
     dependencies:
       '@jitl/quickjs-ffi-types': 0.32.0
 

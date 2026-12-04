@@ -269,7 +269,10 @@ export function collect(repo, { readFileSync = (p) => fs.readFileSync(p) } = {})
     const dep = findQuickjsWasmDependency(deps);
     const lock = parsePnpmLockDependency(text('pnpm-lock.yaml'), 'packages/preview', dep.name);
     const crossChecks = [{
-      ok: lock.version === lock.specifier && lock.specifier === dep.specifier,
+      // A registry pin locks to itself; a vendored `file:./x.tgz` pin (ADR-0033 preview build) locks to the
+      // same file spelled relative to the workspace root (`file:packages/preview/x.tgz`).
+      ok: lock.specifier === dep.specifier && (lock.version === lock.specifier ||
+        (dep.specifier.startsWith('file:./') && lock.version === `file:packages/preview/${dep.specifier.slice('file:./'.length)}`)),
       message: `packages/preview/package.json asks for ${dep.name}@${dep.specifier} but pnpm-lock.yaml resolves ` +
         `${lock.specifier}/${lock.version} — the engine version above was read from the locked resolution`,
     }];

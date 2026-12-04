@@ -1,6 +1,6 @@
 {
   "native": "0.18.0",
-  "preview": "0.12.1",
+  "preview": "0.18.0",
   "wasm": "0.18.0",
-  "acceptedDrift": "Native and server use QuickJS-NG 0.18.0; browser preview uses 0.12.1 from its upstream WASM package. See docs/ENGINE-VERSIONS.md."
+  "acceptedDrift": "None: native, server and preview all run QuickJS-NG 0.18.0 (server and preview from self-built, sha256-pinned artifacts, ADR-0033). See docs/ENGINE-VERSIONS.md."
 }

@@ -755,6 +755,13 @@ one of them has produced a reviewed artifact, while neither artifact is committe
 `wasm-js` engine is still 0.10.1 and the browser preview is still 0.12.1; the server-side vendoring change that
 consumes this artifact is in progress (uncommitted in the shared tree when this ADR was written).
 
+Adoption update (2026-12-04): the server switched to its self-built 0.18.0 module in `afee43c` (run 47422370594,
+SHA-256 `8960746a…`, fastschema/qjs v0.0.6 vendored with patches). The browser preview then switched to its
+self-built tarball (preview-engine-build on `2acb369`, tarball SHA-256 `1204b005…`, wasm `57079d16…`), vendored at
+`packages/preview/vendor/quickjs-emscripten/` and integrity-locked by pnpm. All three surfaces now run 0.18.0, so the
+GHSA-m53g-qx47-3h38 exposure below is historical. The OOM-path findings QJS-SW-01..03 on the server
+(`docs/reviews/qjs-server-switch-review.md`) are tracked separately.
+
 Context: three runtime surfaces run three QuickJS-NG versions — native 0.18.0, browser preview 0.12.1, server
 `wasm-js` backend 0.10.1 (`docs/research/quickjs-ng.md`; ADR-0004 as amended by ADR-0019) — and both lagging
 surfaces sit inside **GHSA-m53g-qx47-3h38** (critical, CVSS 3.1 9.4, range `<0.14.1`; no `v0.14.1` tag exists, the

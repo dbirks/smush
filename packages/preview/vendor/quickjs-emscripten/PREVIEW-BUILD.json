@@ -1,0 +1,22 @@
+{
+  "kind": "preview-engine-build",
+  "upstreamRepo": "DilankaAsiri/quickjs-emscripten",
+  "upstreamBranch": "quickjs-ng-v0.18.0",
+  "upstreamCommit": "0479295d1853367a226fc597dd644b41dcfc6dfd",
+  "upstreamPr": 287,
+  "emscriptenImage": "emscripten/emsdk:5.0.1@sha256:c89732ef63a56de5a96395c5a8c1c7904f7420131a045406e6fedc4cbe1cc198",
+  "engineTag": "v0.18.0",
+  "engineAmalgamZipSha256": "6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e",
+  "variant": "@jitl/quickjs-ng-wasmfile-release-sync",
+  "node": "v22.23.5",
+  "pnpm": "10.29.3",
+  "tarball": "jitl-quickjs-ng-wasmfile-release-sync-0.32.0.tgz",
+  "tarballSha256": "1204b0054005c2bfda76aee511b8c659b49421f34af5d647524ffa1beea2d41a",
+  "inspection": {
+    "wasm_engine_version": "0.18.0",
+    "wasm_size_bytes": "572415",
+    "wasm_sha256": "57079d16f3917aea40d5a5cbde54b6972f04691c38bff65fdbe960b121e81ac0",
+    "loader_ffi_symbols": "67",
+    "loader_ffi_sha256": "d55c2a49a2d924192d9821b59ecd163a74ec687b440bfc2074a6378aec0cf2be"
+  }
+}

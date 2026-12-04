@@ -19,6 +19,16 @@ export const INTERRUPT_ERROR_MESSAGE = "Script exceeded time slice (infinite loo
 
 const encoder = new TextEncoder();
 
+// QuickJS-NG 0.18.0 reports heap exhaustion as an *uncatchable* InternalError. For big single
+// allocations its "out of memory" message still reaches the host; for gradual heap fill the
+// exception value is `null` — the host cannot read it. That case is classified after the fact
+// from the runtime's C-side memory counter (rt.dumpMemoryUsage), which allocates no guest
+// memory and stays readable after the OOM. At the OOM the counter sits below the configured
+// cap because the malloc arena retains dirty blocks and the OOM retry's GC frees garbage
+// before giving up; measured slack: ~2.7 MiB at a 16 MiB cap, ~5 MiB at 32 MiB.
+const OOM_COUNTER_SLACK_MIN_BYTES = 3 * 1024 * 1024;
+const OOM_COUNTER_SLACK_FACTOR = 0.17;
+
 export interface VmCallbacks {
   onPost: (json: string) => void;
   onLog: (level: LogLevel, message: string) => void;
@@ -319,9 +329,18 @@ export class SmushVm {
         return false;
       }
       const message = err instanceof Error ? err.message : String(err);
-      if (message.includes("out of memory") || message.includes("OutOfMemory")) {
+      const opaque = message === "null" || message === "undefined";
+      if (message.includes("out of memory") || message.includes("OutOfMemory") || (opaque && this.isHeapExhaustion())) {
         this.dispose();
         this.callbacks.onFatal(`Script exceeded memory limit (${Math.round(this.limits.memoryBytes / (1024 * 1024))} MiB)`);
+        return false;
+      }
+      if (opaque) {
+        // An unreadable exception value means an uncatchable internal engine error (in 0.18.0
+        // the guest cannot even catch it). The runtime state after one cannot be trusted — a
+        // fresh context on the same runtime can crash — so contain it the same way as OOM.
+        this.dispose();
+        this.callbacks.onFatal("Script failed with an unreadable engine error");
         return false;
       }
       this.callbacks.onFatal(message);
@@ -329,6 +348,31 @@ export class SmushVm {
     } finally {
       this.deadlineMs = Number.POSITIVE_INFINITY;
     }
+  }
+
+  /** Parse "memory used <count> <bytes>" out of the C-side usage dump; 0 if unreadable. */
+  private memoryUsedBytes(): number {
+    let dump: string;
+    try {
+      dump = this.rt.dumpMemoryUsage();
+    } catch {
+      return 0;
+    }
+    const match = /memory used\s+\d+\s+(\d+)/.exec(dump);
+    return match ? Number(match[1]) : 0;
+  }
+
+  /**
+   * Whether the heap counter is consistent with having just OOM'd: within a bounded slack of
+   * the cap (see OOM_COUNTER_SLACK_* above). Only consulted for opaque exceptions, so a guest
+   * error with a readable message is never misattributed.
+   */
+  private isHeapExhaustion(): boolean {
+    const slack = Math.max(
+      OOM_COUNTER_SLACK_MIN_BYTES,
+      Math.floor(this.limits.memoryBytes * OOM_COUNTER_SLACK_FACTOR),
+    );
+    return this.memoryUsedBytes() >= this.limits.memoryBytes - slack;
   }
 
   private checkEvalResult(res: ReturnType<QuickJSContext["evalCode"]>): void {
