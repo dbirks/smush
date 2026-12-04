@@ -233,4 +233,84 @@ final class OutboxSuspendFlusherTests: XCTestCase {
         XCTAssertEqual(recorder.flushStarts, 2)
         XCTAssertEqual(recorder.ends, 2)
     }
+
+    // RR9-001: a flush that ignores cancellation must not hold the window open, and must not
+    // overlap the next cycle while it is still running.
+    func testNonCooperativeFlushStillReleasesWindowOnTimeAndBlocksOverlap() async {
+        let recorder = SuspendRecorder()
+        let started = Gate()
+        let release = Gate()
+        let flusher = OutboxSuspendFlusher(
+            flush: {
+                recorder.recordFlushStart()
+                started.open()
+                // Ignores cancellation: only the test's gate ends it.
+                await release.wait()
+                return OutboxFlushReport()
+            },
+            acquireBackgroundTime: {
+                recorder.recordBegin()
+                return SuspendBackgroundTime(end: { recorder.recordEnd() })
+            },
+            maximumDuration: .milliseconds(150)
+        )
+
+        let clock = ContinuousClock()
+        let begin = clock.now
+        await flusher.handleBackground()
+        await started.wait()
+        await flusher.waitUntilIdle()
+        let elapsed = clock.now - begin
+
+        XCTAssertEqual(recorder.ends, 1)
+        XCTAssertLessThan(elapsed, .seconds(10))
+
+        // The abandoned flush is still running: a new suspend transition must not start another.
+        await flusher.handleBackground()
+        await flusher.waitUntilIdle()
+        XCTAssertEqual(recorder.flushStarts, 1)
+        XCTAssertEqual(recorder.begins, 1)
+
+        // Once it returns, flushing is possible again.
+        release.open()
+        var restarted = false
+        for _ in 0..<200 {
+            await flusher.handleBackground()
+            await flusher.waitUntilIdle()
+            if recorder.flushStarts == 2 {
+                restarted = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(recorder.ends, recorder.begins)
+    }
+
+    func testPlatformExpiryEndsWindowBeforeTimer() async {
+        let recorder = SuspendRecorder()
+        let started = Gate()
+        let expiry = SuspendExpiry()
+        let flusher = OutboxSuspendFlusher(
+            flush: {
+                recorder.recordFlushStart()
+                started.open()
+                try await Task.sleep(for: .seconds(3600))
+                return OutboxFlushReport()
+            },
+            acquireBackgroundTime: {
+                recorder.recordBegin()
+                return SuspendBackgroundTime(end: { recorder.recordEnd() }, expiry: expiry)
+            },
+            maximumDuration: .seconds(3600)
+        )
+
+        await flusher.handleBackground()
+        await started.wait()
+        expiry.fire()
+        await flusher.waitUntilIdle()
+
+        XCTAssertEqual(recorder.begins, 1)
+        XCTAssertEqual(recorder.ends, 1)
+    }
 }

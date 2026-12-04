@@ -11,9 +11,84 @@ import UIKit
 /// platform window-release APIs (UIKit background tasks, ProcessInfo activities) are main-actor.
 public struct SuspendBackgroundTime: Sendable {
     public let end: @MainActor @Sendable () -> Void
+    /// Fired by the provider when the platform expires the window early (iOS expiration
+    /// handler). The flusher subscribes to it so expiry cancels the flush and releases the
+    /// window immediately (RR9-001).
+    public let expiry: SuspendExpiry
 
-    public init(end: @escaping @MainActor @Sendable () -> Void) {
+    public init(end: @escaping @MainActor @Sendable () -> Void, expiry: SuspendExpiry = SuspendExpiry()) {
         self.end = end
+        self.expiry = expiry
+    }
+}
+
+/// One-shot expiry signal shared between a background-time provider and the flusher. A
+/// handler registered after `fire()` runs immediately.
+public final class SuspendExpiry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var handlers: [@Sendable () -> Void] = []
+
+    public init() {}
+
+    public func fire() {
+        lock.lock()
+        guard !fired else { lock.unlock(); return }
+        fired = true
+        let handlers = self.handlers
+        self.handlers.removeAll()
+        lock.unlock()
+        for handler in handlers { handler() }
+    }
+
+    public func onFire(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        if fired {
+            lock.unlock()
+            handler()
+            return
+        }
+        handlers.append(handler)
+        lock.unlock()
+    }
+}
+
+/// Why a bounded flush wait ended.
+private enum FlushWaitOutcome: Sendable {
+    case finished
+    case timedOut
+}
+
+/// Resumes one continuation exactly once with the first outcome reported, whichever of the
+/// flush, the timer or the platform expiry gets there first. Outcomes reported before the
+/// continuation is installed are kept and delivered on install.
+private final class FlushWaitGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<FlushWaitOutcome, Never>?
+    private var outcome: FlushWaitOutcome?
+    private var delivered = false
+
+    func install(_ continuation: CheckedContinuation<FlushWaitOutcome, Never>) {
+        lock.lock()
+        if let outcome, !delivered {
+            delivered = true
+            lock.unlock()
+            continuation.resume(returning: outcome)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func report(_ value: FlushWaitOutcome) {
+        lock.lock()
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = value
+        guard let continuation, !delivered else { lock.unlock(); return }
+        delivered = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(returning: value)
     }
 }
 
@@ -64,6 +139,9 @@ public actor OutboxSuspendFlusher {
     private let acquireBackgroundTime: SuspendBackgroundTimeProvider
     private let maximumDuration: Duration
     private var activeCycle: Task<Void, Never>?
+    /// A flush that outlived its window (cancelled but not yet returned). No new cycle starts
+    /// while it is still running, so an abandoned flush never overlaps the next one.
+    private var abandonedFlush: Task<Void, Never>?
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
@@ -77,9 +155,10 @@ public actor OutboxSuspendFlusher {
     }
 
     /// Starts a bounded outbox flush for a background/suspend transition.
-    /// A second call while a flush cycle is running is ignored (at most one concurrent flush).
+    /// A second call while a flush cycle is running is ignored (at most one concurrent flush),
+    /// as is a call while a previous, already-abandoned flush has not returned yet.
     public func handleBackground() {
-        guard activeCycle == nil else { return }
+        guard activeCycle == nil, abandonedFlush == nil else { return }
         activeCycle = Task { [self] in
             await self.runCycle()
         }
@@ -99,39 +178,52 @@ public actor OutboxSuspendFlusher {
             finishCycle()
             return
         }
-        await boundedFlush()
-        // The window is released on every path: success, flush failure, and bounded-wait
-        // expiry (the flush is cancelled, never awaited past the window).
+        await boundedFlush(expiry: time.expiry)
+        // The window is released on every path: success, flush failure, bounded-wait expiry
+        // and platform expiry. The flush is cancelled on expiry but never awaited past the
+        // window, even if it ignores cancellation (RR9-001).
         await time.end()
         finishCycle()
     }
 
-    /// Races the flush against `maximumDuration`. On expiry the flush task is cancelled
-    /// (URLSession and the outbox actor are cancellation-aware).
-    private func boundedFlush() async {
+    /// Races the flush against `maximumDuration` and the platform expiry signal without
+    /// structured waiting: the flush runs in an unstructured task, so a flush that ignores
+    /// cancellation cannot hold the window open. On expiry the flush task is cancelled and
+    /// remembered as `abandonedFlush` until it actually returns.
+    private func boundedFlush(expiry: SuspendExpiry) async {
         let flushOperation = self.flush
         let bound = self.maximumDuration
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                do {
-                    _ = try await flushOperation()
-                    return true
-                } catch {
-                    return false
-                }
+        let gate = FlushWaitGate()
+        let flushTask = Task<Void, Never> {
+            _ = try? await flushOperation()
+            gate.report(.finished)
+        }
+        let timer = Task<Void, Never> {
+            do {
+                try await Task.sleep(for: bound)
+                gate.report(.timedOut)
+            } catch {
+                // Cancelled because the flush finished first.
             }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: bound)
-                } catch {
-                    // Timer cancelled because the flush finished first.
-                }
-                return false
+        }
+        expiry.onFire { gate.report(.timedOut) }
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<FlushWaitOutcome, Never>) in
+            gate.install(continuation)
+        }
+        timer.cancel()
+        if outcome == .timedOut {
+            flushTask.cancel()
+            abandonedFlush = flushTask
+            Task { [weak self] in
+                await flushTask.value
+                await self?.clearAbandoned(flushTask)
             }
-            let finishedFirst = (await group.next()) ?? false
-            group.cancelAll()
-            await group.waitForAll()
-            _ = finishedFirst
+        }
+    }
+
+    private func clearAbandoned(_ task: Task<Void, Never>) {
+        if abandonedFlush == task {
+            abandonedFlush = nil
         }
     }
 
@@ -164,7 +256,10 @@ extension OutboxSuspendFlusher {
     @MainActor private static func acquirePlatformBackgroundTime() -> SuspendBackgroundTime? {
         #if os(iOS)
         let box = OnceBox()
+        let expiry = SuspendExpiry()
         let task = UIApplication.shared.beginBackgroundTask(withName: "SmushOutboxSuspendFlush") {
+            // Cancel the flush first so the flusher stops work; the window is ended here too.
+            expiry.fire()
             if let ended = box.consume() as? UIBackgroundTaskIdentifier {
                 // UIKit delivers the expiration handler on the main thread.
                 MainActor.assumeIsolated {
@@ -178,7 +273,7 @@ extension OutboxSuspendFlusher {
             if let ended = box.consume() as? UIBackgroundTaskIdentifier {
                 UIApplication.shared.endBackgroundTask(ended)
             }
-        })
+        }, expiry: expiry)
         #elseif os(watchOS)
         let box = OnceBox()
         box.set(ProcessInfo.processInfo.beginActivity(options: [], reason: "Smush outbox suspend flush"))

@@ -85,8 +85,10 @@ final class SDKBundleTests: XCTestCase {
         let engine = try Engine(limits: .defaults(for: .watch)) { messages.append($0) }
         defer { engine.disposeSync() }
 
-        // Same startup budget AppInstance uses for eval + start.
-        engine.setSliceMs(2000)
+        // AppInstance uses 2000 ms for eval + start; this test checks behaviour, not the budget, and
+        // a debug QuickJS build on a loaded hosted simulator overran 2000 ms for the React bundle
+        // (CI 47278802956), so the test allows 10 s. The production budget is unchanged.
+        engine.setSliceMs(10_000)
         try engine.evalSync(source: source, filename: filename)
         try engine.startSync()
         engine.setSliceMs(0)
