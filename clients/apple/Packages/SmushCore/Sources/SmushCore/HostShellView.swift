@@ -767,6 +767,8 @@ public final class SmushHostController: ObservableObject {
             syncStatus = "Failed to launch \(appId): \(error.localizedDescription)"
             activeAppId = nil
             activeInstance = nil
+            // A thrown boot can still have recorded a failed generation: refresh so its fallback note shows.
+            await refreshCachedApps()
         }
     }
 
@@ -1459,6 +1461,7 @@ private struct NativeAppsListView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .lineLimit(1)
+                                    .accessibilityIdentifier("launcher-fallback-\(summary.appId)")
                             }
                         }
                     }

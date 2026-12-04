@@ -171,11 +171,21 @@ final class SmushWatchUITests: XCTestCase {
         XCTAssertTrue(scrollUntilVisible(crashRow, in: app), "Crashing app row should be reachable")
         crashRow.tap()
 
-        let fallbackNote = app.staticTexts.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Fallback note:")
+        // The recovery note is either the crashed app's own fallback line (`launcher-fallback-<appId>`) or the
+        // launcher's failure status (`launcher-status`, "Failed to launch …" / "No healthy release …").
+        let fallbackNote = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ OR label BEGINSWITH %@", "launcher-fallback-", "Fallback note:")
         ).firstMatch
-        XCTAssertTrue(fallbackNote.waitForExistence(timeout: 20),
-                      "Launcher should show an error/recovery note for the crashed app, not a blank screen")
+        let failureStatus = app.staticTexts.matching(
+            NSPredicate(format: "identifier == %@ AND (label BEGINSWITH %@ OR label BEGINSWITH %@)",
+                        "launcher-status", "Failed to launch", "No healthy release")
+        ).firstMatch
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline && !fallbackNote.exists && !failureStatus.exists {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        XCTAssertTrue(fallbackNote.exists || failureStatus.exists,
+                      "Launcher should show an error/recovery note for the crashed app, not a blank screen; launcher status: \(launcherStatus(app))")
         XCTAssertTrue(app.descendants(matching: .any)["native-app-list"].exists, "Launcher should remain on screen")
         XCTAssertFalse(app.buttons["increment"].exists, "The crashed app must not render a UI")
         attachScreenshot(named: "watch-launcher-crash-recovered")
