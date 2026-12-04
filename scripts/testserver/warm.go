@@ -23,6 +23,11 @@ import (
 // before writeDescriptor is free CI time: warm the engine there instead of
 // letting a native test pay for it. compileBudget is deliberately NOT raised —
 // it is a production safety limit, not a CI knob.
+//
+// Since RR16-001 the API runs in a CHILD OS process that the supervisor can kill
+// and re-execute, so every child — the first one and every one after a restart —
+// warms its own process-global caches at startup before it reports ready (see
+// child.go / runChild). No client request can ever be the first guest of a process.
 const (
 	// warmBudget bounds the pre-descriptor warm-up. No client is waiting on it,
 	// so it is longer than the driver's compileBudget on purpose.
@@ -61,10 +66,10 @@ func warmBackend() (time.Duration, error) {
 	return time.Since(t0), nil
 }
 
-// warmBackendLogged warms and reports the cost. Called before the descriptor is
-// published and again after every POST /__testserver/restart: the in-process
-// caches survive an api.Server restart, but a restart builds a new driver and the
-// first guest after it should still not be a client request.
+// warmBackendLogged warms and reports the cost. Called by every API child process
+// at startup, before the ready file is published: each child is a fresh OS process
+// whose caches are empty, and the first guest of a process must not be a client
+// request.
 func warmBackendLogged(phase string) error {
 	before := wasm.CompileCacheStats()
 	d, err := warmBackend()

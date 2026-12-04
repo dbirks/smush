@@ -3,13 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/dbirks/smush/internal/backend/wasm"
 )
 
 func TestFixture(t *testing.T) {
@@ -64,22 +63,22 @@ func TestFixture(t *testing.T) {
 }
 
 // keyed issues an API request with the admin bearer and an optional Idempotency-Key header.
-func (f *fixture) keyed(t *testing.T, method, path string, body any, key string) (int, string) {
+func (s *supervisor) keyed(t *testing.T, method, path string, body any, key string) (int, string) {
 	t.Helper()
 	data, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequest(method, f.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
+	req, err := http.NewRequest(method, s.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+f.desc.AdminToken)
+	req.Header.Set("Authorization", "Bearer "+s.desc.AdminToken)
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
-	resp, err := f.client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,23 +90,27 @@ func (f *fixture) keyed(t *testing.T, method, path string, body any, key string)
 	return resp.StatusCode, raw.String()
 }
 
-func (f *fixture) counter(t *testing.T, key string) int {
+func (s *supervisor) counter(t *testing.T, key string) int {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, f.desc.BaseURL+"/__testserver/counters", nil)
+	req, err := http.NewRequest(http.MethodGet, s.desc.BaseURL+"/__testserver/counters", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := f.client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	var out struct {
-		Total int            `json:"total"`
-		Paths map[string]int `json:"paths"`
+		Total    int            `json:"total"`
+		Paths    map[string]int `json:"paths"`
+		ChildPID int            `json:"childPid"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatal(err)
+	}
+	if key == "" {
+		return out.ChildPID
 	}
 	return out.Paths[key]
 }
@@ -203,10 +206,13 @@ func TestSeededReplayRoutes(t *testing.T) {
 	}
 }
 
-// TestRestartEndpoint verifies the /__testserver/restart hook: the API closes and reopens from
-// the same on-disk paths on the same address and certificate, persisted idempotency receipts
-// survive the restart (same key, no duplicate upstream effect), and new keyed requests still
-// work with the original admin token.
+// TestRestartEndpoint verifies the /__testserver/restart hook as a REAL process restart
+// (RR16-001): the supervisor SIGTERMs the API child, waits for the exit (the old PID is
+// gone), and starts a new child on the same data dir, the same external address and the
+// same certificate — the pinned f.client (root CAs = the original leaf) still connects
+// after the restart. Persisted idempotency receipts survive the restart (same key, no
+// duplicate upstream effect) and new keyed requests still work with the original admin
+// token.
 func TestRestartEndpoint(t *testing.T) {
 	f, err := start()
 	if err != nil {
@@ -214,6 +220,10 @@ func TestRestartEndpoint(t *testing.T) {
 	}
 	defer f.close()
 
+	pidBefore := f.counter(t, "")
+	if pidBefore <= 0 {
+		t.Fatalf("no child PID reported before restart")
+	}
 	path := "/apps/" + f.desc.AppUUID + "/connections/" + f.desc.ConnectionAlias + "/request"
 	body := map[string]any{"method": "POST", "path": "/api/echo", "body": map[string]any{"text": "hello"}}
 	status, first := f.keyed(t, http.MethodPost, path, body, "restart-key-1")
@@ -223,10 +233,24 @@ func TestRestartEndpoint(t *testing.T) {
 	if got := f.counter(t, "POST /api/echo"); got != 1 {
 		t.Fatalf("upstream hits after first = %d, want 1", got)
 	}
-	if err := f.restart(); err != nil {
+	oldPid, newPid, err := f.restartHTTP(t)
+	if err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	// The original admin token still authenticates after the restart.
+	if oldPid != pidBefore {
+		t.Fatalf("restart oldPid %d != running child %d", oldPid, pidBefore)
+	}
+	if newPid <= 0 || newPid == oldPid {
+		t.Fatalf("restart did not change the child process: old=%d new=%d", oldPid, newPid)
+	}
+	if pidAlive(oldPid) {
+		t.Fatalf("old child %d still alive after restart", oldPid)
+	}
+	if got := f.counter(t, ""); got != newPid {
+		t.Fatalf("counters childPid after restart = %d, want %d", got, newPid)
+	}
+	// Same address and same certificate: the pinned f.client talks to the same BaseURL
+	// and the original admin token still authenticates.
 	var apps struct {
 		Items []struct {
 			ID string `json:"id"`
@@ -238,7 +262,7 @@ func TestRestartEndpoint(t *testing.T) {
 	if len(apps.Items) != 1 || apps.Items[0].ID != f.desc.AppUUID {
 		t.Fatalf("unexpected apps after restart: %+v", apps.Items)
 	}
-	// The pre-restart idempotency receipt is persisted: same key replays without a new effect.
+	// The pre-restart idempotency receipt is persisted in the DB: same key replays without a new effect.
 	status, second := f.keyed(t, http.MethodPost, path, body, "restart-key-1")
 	if status != http.StatusOK || second != first {
 		t.Fatalf("replay after restart: %d first=%s second=%s", status, first, second)
@@ -256,44 +280,70 @@ func TestRestartEndpoint(t *testing.T) {
 	}
 }
 
-// TestBackendEngineWarmedBeforeDescriptor guards the ordering that native replay tests depend on:
-// the descriptor file is the gate the client run waits on, so start() must not publish it until the
-// QuickJS engine has been compiled. Apple run 47329646572 charged that one-off compile to a client
-// validate and hit the 30 s compileBudget (HTTP 504 TIMEOUT) at 49 s into the test; a hot cache
-// takes it out of every client's budget. The warm-up must also not touch the replay app's state.
-func TestBackendEngineWarmedBeforeDescriptor(t *testing.T) {
-	before := wasm.CompileCacheStats()
+// restartHTTP exercises the restart hook over HTTP and parses its JSON response, so the
+// contract the native tests read (ok, oldPid, newPid) is covered too.
+func (s *supervisor) restartHTTP(t *testing.T) (int, int, error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, s.desc.BaseURL+"/__testserver/restart", bytes.NewReader(nil))
+	if err != nil {
+		return 0, 0, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		OK     bool `json:"ok"`
+		OldPID int  `json:"oldPid"`
+		NewPID int  `json:"newPid"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, 0, err
+	}
+	if resp.StatusCode != http.StatusOK || !out.OK {
+		return out.OldPID, out.NewPID, fmt.Errorf("restart: %d", resp.StatusCode)
+	}
+	return out.OldPID, out.NewPID, nil
+}
+
+// TestEngineWarmedBeforeDescriptor guards the ordering native replay tests depend on:
+// the descriptor file is the gate the client run waits on, so start() must not publish it
+// until the API child has compiled the QuickJS engine. A fresh process pays that one-off
+// compile inside whichever request creates its first guest; Apple run 47329646572 charged
+// it to a client validate and hit the 30 s compileBudget. Since RR16-001 the API runs in a
+// child OS process, so the child reports its post-warm-up cache stats in its ready file
+// and the supervisor gates on that file. Every restart spawns a fresh child, so every
+// child must warm before it is reported ready. The warm-up must not touch replay state.
+func TestEngineWarmedBeforeDescriptor(t *testing.T) {
 	f, err := start()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.close()
-	after := wasm.CompileCacheStats()
-	// Whichever order the tests in this binary ran in, start() must have gone
-	// through the bundle compile cache and left something cached.
-	if after.Entries < 1 || (after.Hits+after.Misses) <= (before.Hits+before.Misses) {
-		t.Fatalf("start() did not warm the backend engine before publishing the descriptor: %+v -> %+v", before, after)
+
+	ready := f.lastReady()
+	if ready.Warm == nil || ready.Warm.Entries < 1 || ready.Warm.Misses < 1 {
+		t.Fatalf("start() published the descriptor before the child warmed the backend engine: %+v", ready)
 	}
-	// The second warm-up (what POST /__testserver/restart does) must reuse the cached
-	// bytecode rather than re-parse, which also proves the warm bundle is the cached entry.
-	hitsBefore := after.Hits
-	if err := warmBackendLogged("second warm"); err != nil {
-		t.Fatal(err)
-	}
-	if got := wasm.CompileCacheStats(); got.Hits <= hitsBefore || got.Misses != after.Misses {
-		t.Fatalf("second warm-up recompiled instead of hitting the cache: %+v", got)
-	}
-	// The warm-up runs on a throwaway app id: the fixture's replay backend still counts
-	// invocations exactly as the native tests expect.
+	// The warm-up runs on a throwaway app id: the fixture's upstream counters stay clean.
 	if got := f.counter(t, "POST /api/echo"); got != 0 {
 		t.Fatalf("warm-up touched the upstream counters: %d", got)
 	}
-	// Restart keeps working and re-warms.
-	if err := f.restart(); err != nil {
+	// A restart spawns a FRESH child process, which must warm before the hook reports ready.
+	oldPid, newPid, err := f.restartHTTP(t)
+	if err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	if got := wasm.CompileCacheStats(); got.Hits <= hitsBefore {
-		t.Fatalf("restart did not re-warm the backend engine: %+v", got)
+	if newPid == oldPid {
+		t.Fatalf("restart did not change the child process: %d", oldPid)
+	}
+	ready = f.lastReady()
+	if ready.PID != newPid {
+		t.Fatalf("ready file PID %d != restart newPid %d", ready.PID, newPid)
+	}
+	if ready.Warm == nil || ready.Warm.Entries < 1 || ready.Warm.Misses < 1 {
+		t.Fatalf("post-restart child did not warm the backend engine: %+v", ready)
 	}
 	var apps struct {
 		Items []struct {
@@ -303,4 +353,29 @@ func TestBackendEngineWarmedBeforeDescriptor(t *testing.T) {
 	if err := f.call("GET", "/apps", nil, f.desc.AdminToken, &apps); err != nil {
 		t.Fatalf("admin after restart: %v", err)
 	}
+}
+
+// lastReady returns the ready record of the child currently serving.
+func (s *supervisor) lastReady() childReady {
+	c := s.currentChild()
+	if c == nil {
+		return childReady{}
+	}
+	return c.ready
+}
+
+// TestSmushTestserverChildEntry is the child-process entry point under `go test`: the
+// test binary's entry is the generated testing main (which never calls main()), so the
+// supervisor selects this single test by name when it re-execs the test binary (see
+// childLaunch in main.go). In a normal test run the supervisor env vars are unset and the
+// entry is inert.
+func TestSmushTestserverChildEntry(t *testing.T) {
+	dir := os.Getenv("SMUSH_TESTSERVER_CHILD_DIR")
+	ready := os.Getenv("SMUSH_TESTSERVER_CHILD_READY")
+	cert := os.Getenv("SMUSH_TESTSERVER_CHILD_CERT")
+	key := os.Getenv("SMUSH_TESTSERVER_CHILD_KEY")
+	if dir == "" || ready == "" || cert == "" || key == "" {
+		t.Skip("supervised child entry; runs only when re-exec'd by the supervisor")
+	}
+	runChild(dir, ready, cert, key) // returns only after the supervisor sends SIGTERM
 }

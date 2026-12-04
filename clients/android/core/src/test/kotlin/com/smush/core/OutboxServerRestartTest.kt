@@ -11,6 +11,7 @@ import java.security.KeyPairGenerator
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -36,8 +37,9 @@ private fun doAdmin(client: OkHttpClient, base: String, adminToken: String,
 
 /**
  * NATIVE-013: a real-server replay across a server RESTART between attempts. The first delivery
- * completes server-side but the response is lost; the testserver then restarts (its API closes
- * and reopens from the same on-disk paths); the outbox replays the same item and key and the
+ * completes server-side but the response is lost; the testserver then restarts its API as a real
+ * child OS process (the supervisor SIGTERMs the child and starts a new one on the same on-disk
+ * paths, address and certificate; RR16-001); the outbox replays the same item and key and the
  * server-side effect must happen exactly once (the pre-restart idempotency receipt is durable).
  */
 class OutboxServerRestartTest {
@@ -87,33 +89,56 @@ class OutboxServerRestartTest {
         fun admin(method: String, path: String, body: JsonObject? = null): JsonObject =
             doAdmin(client, base, adminToken, method, path, body)
 
-        /** POST /__testserver/restart: the testserver closes and reopens its API in place. */
-        fun restartServer() {
-            // The request that triggers the restart is itself aborted (the restart closes the
-            // listener serving it), which mirrors a real restart; then poll until the server is
-            // back on the same address.
+        /**
+         * The API child PID the testserver supervisor reports (GET /__testserver/counters),
+         * or null while the server is restarting. The supervisor owns the listener, so the
+         * child PID is stable evidence of which OS process serves the API.
+         */
+        fun childPid(): Int? {
+            val request = Request.Builder().url("$base/__testserver/counters").build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return null
+                    val text = response.body.string()
+                    return Json.parseToJsonElement(text).jsonObject["childPid"]?.jsonPrimitive?.intOrNull
+                }
+            } catch (_: IOException) {
+                return null // still restarting
+            }
+        }
+
+        /**
+         * POST /__testserver/restart: the supervisor SIGTERMs the API child process and
+         * starts a new one on the same data dir, address and certificate; the response
+         * carries the old and new child PIDs (`{"ok":true,"oldPid":N,"newPid":M}`).
+         * Returns the PIDs from the response; a fresh child recompiles the wasm engine
+         * before it reports ready, so the trigger call gets a long read timeout and an
+         * aborted response is still tolerated (the supervisor keeps going either way).
+         */
+        fun restartServer(): Pair<Int, Int> {
+            val restartClient = client.newBuilder()
+                .readTimeout(300, TimeUnit.SECONDS)
+                .build()
+            var oldPid = -1
+            var newPid = -1
             try {
                 val trigger = Request.Builder().url("$base/__testserver/restart").post("".toRequestBody()).build()
-                client.newCall(trigger).execute().use { response ->
+                restartClient.newCall(trigger).execute().use { response ->
                     val text = response.body.string()
                     assertTrue("restart: ${response.code} $text", response.isSuccessful)
+                    val json = Json.parseToJsonElement(text).jsonObject
+                    oldPid = json["oldPid"]?.jsonPrimitive?.intOrNull ?: -1
+                    newPid = json["newPid"]?.jsonPrimitive?.intOrNull ?: -1
                 }
-            } catch (_: java.io.IOException) {
-                // expected: the connection is torn down mid-request
+            } catch (_: IOException) {
+                // expected when the trigger connection is torn down mid-request
             }
-            var deadline = System.currentTimeMillis() + 15_000
-            while (true) {
-                try {
-                    val request = Request.Builder().url("$base/__testserver/counters").build()
-                    client.newCall(request).execute().use { response ->
-                        if (response.isSuccessful) { response.body.string(); return }
-                    }
-                } catch (_: java.io.IOException) {
-                    // still restarting
-                }
+            var deadline = System.currentTimeMillis() + 300_000
+            while (childPid() == null) {
                 if (System.currentTimeMillis() > deadline) error("server did not come back after restart")
                 Thread.sleep(200)
             }
+            return oldPid to newPid
         }
     }
 
@@ -150,6 +175,8 @@ class OutboxServerRestartTest {
 
     @Test fun replayAfterServerRestartDeliversExactlyOnce() {
         val env = env()
+        val pidBefore = env.childPid()
+        assertTrue("supervisor did not report a child PID before restart", pidBefore != null && pidBefore > 0)
         val dir = Files.createTempDirectory("smush-restart-")
         try {
             val path = dir.resolve("outbox.bin")
@@ -169,8 +196,13 @@ class OutboxServerRestartTest {
             }
             assertEquals(1, deliveries)
             assertEquals("pending", box.items(env.app).single().status)
-            // The server restarts between attempts: new process state, same on-disk data.
-            env.restartServer()
+            // The server restarts between attempts: a real OS process restart (RR16-001) —
+            // the supervisor kills the child process and starts a new one on the same on-disk data.
+            val (oldPid, newPid) = env.restartServer()
+            // The restart must have replaced the child process, not just rebuilt it in place.
+            assertEquals("restart response carried the old child PID", pidBefore, oldPid)
+            assertTrue("child PID must change across restart: old=$oldPid new=$newPid", newPid > 0 && newPid != oldPid)
+            assertEquals("supervisor reports the new child after restart", newPid, env.childPid())
             clock += 10_000
             // Delivery 2 replays the same key; the receipt from before the restart answers it.
             box.flush(pairing, { 1L }, { _, _ -> true }) { item -> env.api.replay(env.accessToken, item); deliveries++ }

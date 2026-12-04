@@ -1,4 +1,15 @@
-// testserver runs an isolated real API for native replay integration tests.
+// testserver is the supervisor for the native replay integration tests. It runs the real
+// API in a CHILD OS process (re-executing its own binary) and serves the test-only hooks
+// on a stable TLS listener. POST /__testserver/restart really kills the child (SIGTERM,
+// SIGKILL after a grace period), waits for its exit, and starts a new child on the same
+// data directory, the same external address and the same TLS certificate — so native
+// replay tests exercise recovery from an actual process restart in which every
+// process-global state is gone (RR16-001), while SPKI pinning survives.
+//
+// The loopback mock upstream and its hit counters live in the supervisor, so
+// /__testserver/counters persists across restarts (the native tests take deltas against
+// it). The supervisor never opens the API database itself: the child holds the
+// single-writer instance lock for its whole life.
 package main
 
 import (
@@ -12,6 +23,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,20 +33,36 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/dbirks/smush/internal/api"
-	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/pairing"
 )
 
+// childEntryTest is the test that acts as the child-process entry point when the supervisor
+// is itself a `go test` binary (see childLaunch). Keep the name in sync with main_test.go.
+const childEntryTest = "TestSmushTestserverChildEntry"
+
+const (
+	// childReadyTimeout bounds how long the supervisor waits for a child to warm the wasm
+	// engine (up to warmBudget in warm.go) and report ready.
+	childReadyTimeout = 5 * time.Minute
+	// childStopGrace is how long a child gets to drain and release its DB and the
+	// single-writer lock before the supervisor SIGKILLs it.
+	childStopGrace = 10 * time.Second
+)
+
+// descriptor is the JSON the native tests read. The existing fields are stable; new fields
+// are additive.
 type descriptor struct {
 	BaseURL         string `json:"baseURL"`
 	PairingCode     string `json:"pairingCode"`
@@ -44,10 +72,14 @@ type descriptor struct {
 	Certificate     string `json:"certificate"`
 	ProviderAlias   string `json:"providerAlias"`
 	ConnectionAlias string `json:"connectionAlias"`
+	// ChildPID identifies the API child process currently serving.
+	ChildPID int `json:"childPid"`
 }
 
 // upstreamCounters tallies hits on the loopback mock upstream so replay tests can assert
-// server-side effects (one hit per logical operation, not one per delivery attempt).
+// server-side effects (one hit per logical operation, not one per delivery attempt). It
+// lives in the supervisor on purpose: restarts must not reset it, because the native tests
+// take deltas across restarts.
 type upstreamCounters struct {
 	mu    sync.Mutex
 	total int
@@ -75,13 +107,11 @@ func (c *upstreamCounters) snapshot() map[string]any {
 	return map[string]any{"total": c.total, "paths": paths}
 }
 
-// testCert builds a self-signed server certificate for the loopback API listener. The same
-// certificate is reused when the server restarts so the SPKI pinned by native replay tests
-// stays valid across a restart (POST /__testserver/restart).
-func testCert() (tls.Certificate, *x509.Certificate, *x509.CertPool, error) {
+// testCert builds a self-signed server certificate for the loopback API listener.
+func testCert() (tls.Certificate, *x509.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, nil, nil, err
+		return tls.Certificate{}, nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
@@ -94,144 +124,302 @@ func testCert() (tls.Certificate, *x509.Certificate, *x509.CertPool, error) {
 	}
 	d, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
-		return tls.Certificate{}, nil, nil, err
+		return tls.Certificate{}, nil, err
 	}
 	leaf, err := x509.ParseCertificate(d)
 	if err != nil {
-		return tls.Certificate{}, nil, nil, err
+		return tls.Certificate{}, nil, err
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-	return tls.Certificate{Certificate: [][]byte{d}, PrivateKey: key}, leaf, pool, nil
+	return tls.Certificate{Certificate: [][]byte{d}, PrivateKey: key}, leaf, nil
 }
 
-type fixture struct {
-	server   atomic.Pointer[api.Server]
-	http     *http.Server
-	addr     string
-	tlsCfg   *tls.Config
-	client   *http.Client
-	upstream *httptest.Server
-	counters *upstreamCounters
-	dir      string
-	desc     descriptor
+// loadOrCreateCert persists the test certificate and key as PEM files in the fixture dir
+// and reuses them if they are already there, so the supervisor always serves the same
+// key/cert pair — hence the same SPKI pin — and a fixture dir that outlives the supervisor
+// keeps its TLS identity.
+func loadOrCreateCert(certFile, keyFile string) (tls.Certificate, *x509.Certificate, error) {
+	if certPEM, err := os.ReadFile(certFile); err == nil {
+		if keyPEM, err := os.ReadFile(keyFile); err == nil {
+			cert, err := tls.X509KeyPair(certPEM, keyPEM)
+			if err == nil {
+				leaf, err := x509.ParseCertificate(cert.Certificate[0])
+				if err == nil {
+					return cert, leaf, nil
+				}
+			}
+		}
+	}
+	cert, leaf, err := testCert()
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(cert.PrivateKey.(*ecdsa.PrivateKey))
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	if err := os.WriteFile(certFile, certPEM, 0600); err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	return cert, leaf, nil
 }
 
-func (f *fixture) close() {
-	if f.http != nil {
-		f.http.Close()
+// pidAlive reports whether a process with the given PID currently exists.
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
 	}
-	if f.upstream != nil {
-		f.upstream.Close()
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
 	}
-	if srv := f.server.Swap(nil); srv != nil {
-		_ = srv.Close()
+	if runtime.GOOS == "windows" {
+		return true // no signal(0) on Windows; assume alive
 	}
-	_ = os.RemoveAll(f.dir)
+	return p.Signal(syscall.Signal(0)) == nil
 }
 
-// serve is the stable mux on the API listener: the /__testserver/* hooks are test-only, the
-// rest of the traffic is delegated to the current api.Server.
-func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
+// apiChild is the supervisor's handle on one API child process.
+type apiChild struct {
+	cmd      *exec.Cmd
+	pid      int
+	proxy    *httputil.ReverseProxy
+	ready    childReady
+	exited   chan struct{}
+	exitErr  error
+	stopOnce sync.Once
+}
+
+// stop sends SIGTERM and waits up to childStopGrace for the exit, escalating to SIGKILL.
+// It is idempotent; the caller holds the supervisor lock.
+func (c *apiChild) stop() {
+	c.stopOnce.Do(func() {
+		if pidAlive(c.pid) {
+			_ = c.cmd.Process.Signal(syscall.SIGTERM)
+		}
+		select {
+		case <-c.exited:
+		case <-time.After(childStopGrace):
+			_ = c.cmd.Process.Kill()
+			<-c.exited
+		}
+	})
+}
+
+// supervisor owns the fixture dir, the stable TLS listener with the test hooks, and the
+// mock upstream; the current apiChild serves all API traffic.
+type supervisor struct {
+	mu        sync.Mutex
+	child     *apiChild
+	addr      string
+	httpSrv   *http.Server
+	tlsCfg    *tls.Config
+	rootCAs   *x509.CertPool
+	certFile  string
+	keyFile   string
+	client    *http.Client
+	upstream  *httptest.Server
+	counters  *upstreamCounters
+	dir       string
+	readyFile string
+	desc      descriptor
+}
+
+func (s *supervisor) currentChild() *apiChild {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.child
+}
+
+// childPID reports the PID of the API child currently serving (0 while none is up).
+func (s *supervisor) childPID() int {
+	if c := s.currentChild(); c != nil {
+		return c.pid
+	}
+	return 0
+}
+
+// serve is the stable mux on the TLS listener: the /__testserver/* hooks are test-only and
+// answered by the supervisor, the rest of the traffic is reverse-proxied to the current
+// API child.
+func (s *supervisor) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/__testserver/counters" {
+		snap := s.counters.snapshot()
+		snap["childPid"] = s.childPID()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(f.counters.snapshot())
+		_ = json.NewEncoder(w).Encode(snap)
 		return
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/__testserver/restart" {
-		if err := f.restart(); err != nil {
+		oldPid, newPid, err := s.restart()
+		if err != nil {
 			http.Error(w, "restart: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"ok":true}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "oldPid": oldPid, "newPid": newPid})
 		return
 	}
-	srv := f.server.Load()
-	if srv == nil {
+	c := s.currentChild()
+	if c == nil {
 		http.Error(w, "server restarting", http.StatusServiceUnavailable)
 		return
 	}
-	srv.Handler().ServeHTTP(w, r)
+	c.proxy.ServeHTTP(w, r)
 }
 
-// restart stops the API server (closing the database and the single-writer lock), reopens it
-// from the same on-disk paths, and serves on the same address with the same certificate, so
-// native replay tests can exercise a lost response followed by a replay after a restart.
-func (f *fixture) restart() error {
-	if err := f.http.Close(); err != nil {
-		return err
+// restart replaces the API child with a fresh OS process on the same data dir, the same
+// external address and the same certificate: SIGTERM the old child (SIGKILL after the
+// grace period), wait for its exit (releasing the DB and the single-writer lock), start a
+// new child and wait until it reports ready (engine warmed, DB reopened, listener bound).
+// It returns the old and new child PIDs.
+func (s *supervisor) restart() (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.child
+	if old == nil {
+		return 0, 0, errors.New("no API child running")
 	}
-	if srv := f.server.Swap(nil); srv != nil {
-		if err := srv.Close(); err != nil {
-			return err
+	oldPid := old.pid
+	old.stop()
+	if old.exitErr != nil {
+		log.Printf("testserver: child %d exited with error during shutdown: %v", oldPid, old.exitErr)
+	}
+	c, _, err := s.startChild()
+	if err != nil {
+		s.child = nil
+		return oldPid, 0, err
+	}
+	log.Printf("testserver: restart: child process %d -> %d", oldPid, c.pid)
+	return oldPid, c.pid, nil
+}
+
+// childLaunch returns the args and env for re-executing this binary as the API child.
+//
+// In a production build the binary's entry point is main(), which handles the -child flag.
+// Under `go test` the binary's entry point is the generated testing main, which never
+// calls main(); instead the test binary selects the single child-entry test by name and
+// the fixture state travels in the environment.
+func childLaunch(dir, readyFile, certFile, keyFile string) ([]string, []string) {
+	env := os.Environ()
+	if flag.Lookup("test.run") != nil {
+		return []string{"-test.run=^" + childEntryTest + "$", "-test.timeout=1h"},
+			append(env,
+				"SMUSH_TESTSERVER_CHILD_DIR="+dir,
+				"SMUSH_TESTSERVER_CHILD_READY="+readyFile,
+				"SMUSH_TESTSERVER_CHILD_CERT="+certFile,
+				"SMUSH_TESTSERVER_CHILD_KEY="+keyFile)
+	}
+	return []string{"-child", "-dir", dir, "-readyFile", readyFile, "-certFile", certFile, "-keyFile", keyFile}, env
+}
+
+// startChild launches the API child process and waits until it reports ready (engine
+// warmed, DB open, listener bound; verified against the launched PID). The caller holds
+// s.mu. It also returns the one-time bootstrap token when the child created a fresh DB.
+func (s *supervisor) startChild() (*apiChild, string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, "", err
+	}
+	_ = os.Remove(s.readyFile)
+	args, env := childLaunch(s.dir, s.readyFile, s.certFile, s.keyFile)
+	cmd := exec.Command(exe, args...)
+	cmd.Env = env
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, "", fmt.Errorf("start child: %w", err)
+	}
+	c := &apiChild{cmd: cmd, pid: cmd.Process.Pid, exited: make(chan struct{})}
+	go func() {
+		c.exitErr = cmd.Wait()
+		close(c.exited)
+	}()
+	deadline := time.Now().Add(childReadyTimeout)
+	for {
+		select {
+		case <-c.exited:
+			return nil, "", fmt.Errorf("child %d exited before ready: %v", c.pid, c.exitErr)
+		case <-time.After(100 * time.Millisecond):
+		}
+		ready, err := readChildReady(s.readyFile)
+		if err == nil && ready.PID == c.pid {
+			// The child terminates TLS with the same certificate, and this proxy rewrites
+			// only r.URL (the client's Host header passes through untouched), so the API
+			// sees https://<supervisor-host>/... — the exact URI the native clients sign
+			// into their DPoP proofs.
+			target, err := url.Parse("https://" + ready.Addr)
+			if err != nil {
+				c.stop()
+				return nil, "", fmt.Errorf("child %d bad ready addr %q: %w", c.pid, ready.Addr, err)
+			}
+			c.proxy = &httputil.ReverseProxy{
+				Director:  func(r *http.Request) { r.URL.Scheme, r.URL.Host = target.Scheme, target.Host },
+				Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: s.rootCAs}},
+			}
+			c.ready = ready
+			_ = os.Remove(s.readyFile) // consumed once; the child also unlinks it on exit
+			s.child = c
+			log.Printf("testserver: child %d ready at https://%s (warm: %+v)", c.pid, ready.Addr, ready.Warm)
+			return c, ready.BootstrapToken, nil
+		}
+		if time.Now().After(deadline) {
+			c.stop()
+			return nil, "", fmt.Errorf("child %d not ready within %s", c.pid, childReadyTimeout)
 		}
 	}
-	paths, err := config.ResolvePaths(f.dir)
-	if err != nil {
-		return err
-	}
-	ns, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
-	if err != nil {
-		return err
-	}
-	ln, err := net.Listen("tcp", f.addr)
-	if err != nil {
-		_ = ns.Close()
-		return err
-	}
-	f.http = &http.Server{Handler: http.HandlerFunc(f.serve)}
-	f.server.Store(ns)
-	go f.http.Serve(tls.NewListener(ln, f.tlsCfg))
-	// The api.Server (and its backend driver) is new after a restart; warm it
-	// before answering so the first backend request of the next test case is not
-	// the one that pays an engine compile.
-	return warmBackendLogged("after restart")
 }
 
-func start() (_ *fixture, err error) {
-	// Warm the backend engine before anything else: the descriptor file is the
-	// gate the native tests wait on, so nothing may be published ahead of a hot
-	// engine (see warm.go).
-	if err := warmBackendLogged("startup"); err != nil {
-		return nil, err
+func (s *supervisor) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.httpSrv != nil {
+		_ = s.httpSrv.Close()
 	}
+	if c := s.child; c != nil {
+		c.stop()
+		s.child = nil
+	}
+	if s.upstream != nil {
+		s.upstream.Close()
+	}
+	_ = os.RemoveAll(s.dir)
+}
+
+func start() (_ *supervisor, err error) {
 	dir, err := os.MkdirTemp("", "smush-testserver-")
 	if err != nil {
 		return nil, err
 	}
-	f := &fixture{dir: dir}
+	s := &supervisor{dir: dir, readyFile: filepath.Join(dir, "testserver-child.ready.json")}
 	defer func() {
 		if err != nil {
-			f.close()
+			s.close()
 		}
 	}()
-	paths, err := config.ResolvePaths(dir)
+	cert, leaf, err := loadOrCreateCert(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
 	if err != nil {
 		return nil, err
 	}
-	srv, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
-	if err != nil {
-		return nil, err
-	}
-	f.server.Store(srv)
-	bootstrap, _, err := srv.Bootstrap(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	// Local mock upstream (loopback, no external egress) standing in for the connection target,
-	// with a hit counter exposed at /__testserver/counters on the API TLS listener so native
-	// replay tests can verify server-side effect counts. The AI alias uses the server's built-in
-	// fake driver (internal/providers), which needs no network at all.
-	f.counters = newUpstreamCounters()
-	cert, leaf, pool, err := testCert()
-	if err != nil {
-		return nil, err
-	}
-	f.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}}
-	f.client = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
-	f.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.counters.record(r)
+	s.certFile = filepath.Join(dir, "tls.crt")
+	s.keyFile = filepath.Join(dir, "tls.key")
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	s.rootCAs = pool
+	s.tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}}
+	s.client = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	// Local mock upstream (loopback, no external egress) standing in for the connection
+	// target, with a hit counter exposed at /__testserver/counters on the TLS listener so
+	// native replay tests can verify server-side effect counts. The AI alias uses the
+	// server's built-in fake driver (internal/providers), which needs no network at all.
+	// It lives in the supervisor so the counters survive child restarts.
+	s.counters = newUpstreamCounters()
+	s.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.counters.record(r)
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "chat/completions") {
 			io.WriteString(w, `{"model":"test","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
@@ -243,35 +431,43 @@ func start() (_ *fixture, err error) {
 	if err != nil {
 		return nil, err
 	}
-	f.addr = ln.Addr().String()
-	f.http = &http.Server{Handler: http.HandlerFunc(f.serve)}
-	f.desc.BaseURL = "https://" + f.addr
-	f.desc.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
-	go f.http.Serve(tls.NewListener(ln, f.tlsCfg))
-	f.desc.PairingCode, err = pairing.QRPayload(f.desc.BaseURL, leaf)
+	s.addr = ln.Addr().String()
+	s.httpSrv = &http.Server{Handler: http.HandlerFunc(s.serve)}
+	go s.httpSrv.Serve(tls.NewListener(ln, s.tlsCfg))
+	s.desc.BaseURL = "https://" + s.addr
+	s.desc.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
+	if s.desc.PairingCode, err = pairing.QRPayload(s.desc.BaseURL, leaf); err != nil {
+		return nil, err
+	}
+	s.desc.AppID = "com.example.replay"
+	s.desc.ProviderAlias = "mock-llm"
+	s.desc.ConnectionAlias = "echo-svc"
+
+	// The first child owns the API for the whole fixture; the setup below goes over the
+	// proxy exactly like native client traffic does. The fresh DB makes the child the
+	// owner of the one-time bootstrap token, which it hands over in its ready file.
+	child, bootstrapToken, err := s.startChild()
 	if err != nil {
 		return nil, err
 	}
-	f.desc.AppID = "com.example.replay"
-	f.desc.ProviderAlias = "mock-llm"
-	f.desc.ConnectionAlias = "echo-svc"
+	s.desc.ChildPID = child.pid
 	var redeemed struct {
 		Token string `json:"token"`
 	}
-	if err = f.call("POST", "/auth/bootstrap", map[string]any{"token": bootstrap, "label": "replay test"}, "", &redeemed); err != nil {
+	if err = s.call("POST", "/auth/bootstrap", map[string]any{"token": bootstrapToken, "label": "replay test"}, "", &redeemed); err != nil {
 		return nil, err
 	}
-	f.desc.AdminToken = redeemed.Token
+	s.desc.AdminToken = redeemed.Token
 	var app struct {
 		ID string `json:"id"`
 	}
-	if err = f.call("POST", "/apps", map[string]any{"appId": f.desc.AppID, "name": "Replay test"}, redeemed.Token, &app); err != nil {
+	if err = s.call("POST", "/apps", map[string]any{"appId": s.desc.AppID, "name": "Replay test"}, redeemed.Token, &app); err != nil {
 		return nil, err
 	}
-	f.desc.AppUUID = app.ID
+	s.desc.AppUUID = app.ID
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	draft, _ := json.Marshal(map[string]any{"appId": f.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android", "ios"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "connections.request", "ai.chat", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
+	draft, _ := json.Marshal(map[string]any{"appId": s.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android", "ios"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "connections.request", "ai.chat", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
 	if err = w.WriteField("manifestDraft", string(draft)); err != nil {
 		return nil, err
 	}
@@ -291,13 +487,13 @@ func start() (_ *fixture, err error) {
 	if err = w.Close(); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest("POST", f.desc.BaseURL+"/api/v1/apps/"+app.ID+"/generations", &b)
+	req, err := http.NewRequest("POST", s.desc.BaseURL+"/api/v1/apps/"+app.ID+"/generations", &b)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+redeemed.Token)
 	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := f.client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -309,25 +505,26 @@ func start() (_ *fixture, err error) {
 	if resp.StatusCode != 201 {
 		return nil, fmt.Errorf("generation: %d %s", resp.StatusCode, raw)
 	}
-	if err = f.call("POST", "/admin/providers", map[string]any{"alias": f.desc.ProviderAlias, "kind": "llm", "driver": "fake", "model": "test"}, redeemed.Token, nil); err != nil {
+	if err = s.call("POST", "/admin/providers", map[string]any{"alias": s.desc.ProviderAlias, "kind": "llm", "driver": "fake", "model": "test"}, redeemed.Token, nil); err != nil {
 		return nil, err
 	}
-	if err = f.call("POST", "/admin/connections", map[string]any{"alias": f.desc.ConnectionAlias, "origin": f.upstream.URL, "pathPrefixes": []string{"/api"}, "methods": []string{"POST"}, "allowPrivate": true, "allowedCidrs": []string{"127.0.0.0/8"}, "maxBytes": 4096, "timeoutMs": 5000, "appIds": []string{app.ID}}, redeemed.Token, nil); err != nil {
+	if err = s.call("POST", "/admin/connections", map[string]any{"alias": s.desc.ConnectionAlias, "origin": s.upstream.URL, "pathPrefixes": []string{"/api"}, "methods": []string{"POST"}, "allowPrivate": true, "allowedCidrs": []string{"127.0.0.0/8"}, "maxBytes": 4096, "timeoutMs": 5000, "appIds": []string{app.ID}}, redeemed.Token, nil); err != nil {
 		return nil, err
 	}
 	for _, cap := range []string{"backend", "connections", "ai.chat", "jobs.submit"} {
-		if err = f.call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": cap, "decision": "allow", "confirm": true}, redeemed.Token, nil); err != nil {
+		if err = s.call("POST", "/admin/grants", map[string]any{"appId": app.ID, "capability": cap, "decision": "allow", "confirm": true}, redeemed.Token, nil); err != nil {
 			return nil, err
 		}
 	}
-	return f, nil
+	return s, nil
 }
-func (f *fixture) call(method, path string, body any, token string, out any) error {
+
+func (s *supervisor) call(method, path string, body any, token string, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(method, f.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
+	req, err := http.NewRequest(method, s.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -335,7 +532,7 @@ func (f *fixture) call(method, path string, body any, token string, out any) err
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := f.client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -352,32 +549,46 @@ func (f *fixture) call(method, path string, body any, token string, out any) err
 	}
 	return nil
 }
+
 func writeDescriptor(path string, d descriptor) error {
 	data, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	if err = os.WriteFile(tmp, data, 0600); err != nil {
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
 }
+
 func main() {
+	child := flag.Bool("child", false, "hidden: run as the supervised API child process")
+	cdir := flag.String("dir", "", "hidden (with -child): instance home dir")
+	ready := flag.String("readyFile", "", "hidden (with -child): where to write the ready file")
+	certFile := flag.String("certFile", "", "hidden (with -child): TLS certificate PEM")
+	keyFile := flag.String("keyFile", "", "hidden (with -child): TLS private key PEM")
 	out := flag.String("out", "", "descriptor path")
 	flag.Parse()
+	if *child {
+		if *cdir == "" || *ready == "" || *certFile == "" || *keyFile == "" {
+			log.Fatal("-child requires -dir, -readyFile, -certFile and -keyFile")
+		}
+		runChild(*cdir, *ready, *certFile, *keyFile)
+		return
+	}
 	if *out == "" {
 		log.Fatal("-out is required")
 	}
-	f, err := start()
+	s, err := start()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer f.close()
-	if err = writeDescriptor(*out, f.desc); err != nil {
+	defer s.close()
+	if err := writeDescriptor(*out, s.desc); err != nil {
 		log.Fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
