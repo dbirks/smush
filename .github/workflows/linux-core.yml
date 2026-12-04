@@ -111,6 +111,24 @@ jobs:
       - name: Install JS dependencies (locked)
         run: pnpm install --frozen-lockfile
 
+      - name: Refuse frozen-install bypass (AC-29)
+        # SMUSH_BUILD_SKIP_FROZEN_INSTALL=1 downgrades installed-package content
+        # verification to a warning (internal/build emits it via Bundle). The Linux
+        # gate must never build with the bypass active: fail the job if the variable
+        # is set in the CI environment, whether exported here or injected into
+        # $GITHUB_ENV by an earlier step.
+        run: |
+          set -euo pipefail
+          if [ -n "${SMUSH_BUILD_SKIP_FROZEN_INSTALL:-}" ]; then
+            echo "::error::SMUSH_BUILD_SKIP_FROZEN_INSTALL must not be set in CI (AC-29): it disables frozen installed-package verification"
+            exit 1
+          fi
+          if grep -Eq '^SMUSH_BUILD_SKIP_FROZEN_INSTALL=' "${GITHUB_ENV:-/nonexistent}" 2>/dev/null; then
+            echo "::error::SMUSH_BUILD_SKIP_FROZEN_INSTALL was written to \$GITHUB_ENV (AC-29 bypass forbidden in CI)"
+            exit 1
+          fi
+          echo "frozen install verification is enabled"
+
       - name: Standalone scaffold test
         run: bash scripts/test-standalone-scaffold.sh
 
@@ -136,6 +154,24 @@ jobs:
 
       - name: Install JS dependencies (locked)
         run: pnpm install --frozen-lockfile
+
+      - name: Refuse frozen-install bypass (AC-29)
+        # SMUSH_BUILD_SKIP_FROZEN_INSTALL=1 downgrades installed-package content
+        # verification to a warning (internal/build emits it via Bundle). The Linux
+        # gate must never build with the bypass active: fail the job if the variable
+        # is set in the CI environment, whether exported here or injected into
+        # $GITHUB_ENV by an earlier step.
+        run: |
+          set -euo pipefail
+          if [ -n "${SMUSH_BUILD_SKIP_FROZEN_INSTALL:-}" ]; then
+            echo "::error::SMUSH_BUILD_SKIP_FROZEN_INSTALL must not be set in CI (AC-29): it disables frozen installed-package verification"
+            exit 1
+          fi
+          if grep -Eq '^SMUSH_BUILD_SKIP_FROZEN_INSTALL=' "${GITHUB_ENV:-/nonexistent}" 2>/dev/null; then
+            echo "::error::SMUSH_BUILD_SKIP_FROZEN_INSTALL was written to \$GITHUB_ENV (AC-29 bypass forbidden in CI)"
+            exit 1
+          fi
+          echo "frozen install verification is enabled"
 
       - name: Build and stage console assets
         run: make web

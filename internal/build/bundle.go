@@ -435,11 +435,11 @@ func parseMetafile(raw string) (*metafile, error) {
 
 // packageOfInput returns the npm package name for a node_modules input path.
 func packageOfInput(path string) string {
-	i := strings.LastIndex(path, "node_modules/")
-	if i < 0 {
+	_, end, ok := lastNodeModulesComponent(path)
+	if !ok {
 		return ""
 	}
-	rest := path[i+len("node_modules/"):]
+	rest := path[end+1:]
 	segs := strings.Split(rest, "/")
 	if strings.HasPrefix(rest, "@") && len(segs) >= 2 {
 		return segs[0] + "/" + segs[1]
@@ -447,7 +447,10 @@ func packageOfInput(path string) string {
 	return segs[0]
 }
 
-func isNodeModulesInput(path string) bool { return strings.Contains(path, "node_modules/") }
+func isNodeModulesInput(path string) bool {
+	_, _, ok := lastNodeModulesComponent(path)
+	return ok
+}
 
 // inputEscapeCheck rejects metafile inputs that live outside the project
 // directory, following symlinks (M1-R-003, M2-001). It is the second

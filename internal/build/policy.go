@@ -89,7 +89,7 @@ var policyFilter = func() string {
 	}
 	sort.Strings(denied)
 	d := "^(?:" + strings.Join(denied, "|") + ")(?:/.*)?$"
-	return strings.Join([]string{`^node:`, `^https?:`, `\.node$`, `^/`, `^\.`, b, d}, "|")
+	return strings.Join([]string{`^node:`, `^https?:`, `\.node$`, `^/`, `^\.`, `(?i)(?:^|/)node_modules/`, b, d}, "|")
 }()
 
 // policyPlugin returns the smush-policy esbuild plugin (B-02, PKG-04, SDK-01).

@@ -205,7 +205,32 @@ func projectStoreDir(projectDir string) string {
 	if !filepath.IsAbs(dir) {
 		return ""
 	}
-	return storeVersionSuffix.ReplaceAllString(dir, "")
+	dir = filepath.Clean(dir)
+	project, err := filepath.EvalSymlinks(filepath.Clean(projectDir))
+	if err != nil {
+		return ""
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	// Check both spellings: a symlink must not hide an untrusted component.
+	for _, candidate := range []string{dir, real} {
+		if inside(project, candidate) || inside(filepath.Clean(projectDir), candidate) || hasNodeModulesComponent(candidate) {
+			return ""
+		}
+	}
+	return storeVersionSuffix.ReplaceAllString(real, "")
+}
+
+// hasNodeModulesComponent includes a final node_modules component as well.
+func hasNodeModulesComponent(path string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		if isNodeModulesName(part) {
+			return true
+		}
+	}
+	return false
 }
 
 // copyProjectForVerification copies the parts of the project an install needs
