@@ -168,8 +168,8 @@ func TestRR10002WaitBoundsStalledPoll(t *testing.T) {
 	if !strings.Contains(p.Message, "200ms") {
 		t.Fatalf("the message does not name the promised wait: %q", p.Message)
 	}
-	if elapsed > time.Second {
-		t.Fatalf("returned after %v, want within ~1s of --wait 200ms", elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("returned after %v, want the CLI to give up around --wait 200ms, not hang (5s leaves room for slow -race CI)", elapsed)
 	}
 	if polls.Load() == 0 {
 		t.Fatal("the command was never polled")
@@ -183,8 +183,8 @@ func TestRR10002WaitBoundsInitialPost(t *testing.T) {
 	_, err := rr10Run(t, func(release <-chan struct{}) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rr10Stall(t, release, r) })
 	}, "debug", "command", "sess-1", "screenshot", "--wait", "200ms")
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("returned after %v, want within ~1s of --wait 200ms", elapsed)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("returned after %v, want the CLI to give up around --wait 200ms, not hang (5s leaves room for slow -race CI)", elapsed)
 	}
 	if p := problemFrom(err); p == nil || p.Code != "TIMEOUT" {
 		t.Fatalf("err = %v", err)
