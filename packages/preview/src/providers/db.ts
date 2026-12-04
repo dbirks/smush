@@ -19,7 +19,10 @@ import { fail, ok, type MethodMetadata, type ProviderResult } from "./types.js";
 
 export const IDENT_RE = /^[a-z][A-Za-z0-9_]{0,63}$/; // collection / field / primaryKey names
 export const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/; // record ids (outputs and id args)
-const CURSOR_RE = /^(?:0|[1-9][0-9]{0,255})$/; // preview's cursor is a row offset, ≤256 chars
+// Canonical db.query cursor: the plain decimal row offset of the next page, no leading zeros,
+// at most 18 digits — the native hosts' format (Android AppCollectionsSqlite.kt:309 + the CURSOR
+// regex at :734; Apple AppCollections.swift:323 decoded by CapabilityBroker.swift:1307-1318).
+const CURSOR_RE = /^(?:0|[1-9][0-9]{0,17})$/;
 const DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/; // RFC 3339 UTC
 
 const FIELD_TYPES = new Set<string>(["string", "number", "integer", "boolean", "json", "datetime"]);
@@ -31,7 +34,7 @@ const OP_KEYS = new Set<string>(["op", "collection", "id", "record", "patch"]);
 const MAX_WHERE_CLAUSES = 32; // registry db.query input where.maxItems
 const MAX_ORDER_CLAUSES = 8; // registry db.query input orderBy.maxItems
 const MAX_RECORD_PROPS = 64; // registry db.insert/db.update record|patch.maxProperties
-const MAX_QUERY_LIMIT = 500; // registry db.query limits.maxLimit
+const MAX_QUERY_LIMIT = 500; // registry db.query limits.maxLimit; also the default page size on both hosts
 const MAX_TRANSACTION_OPS = 200; // registry db.transaction limits.maxOps
 const MAX_COLLECTIONS = 64; // registry db.createCollection limits.maxCollections
 const MAX_FIELDS = 64; // registry db.createCollection limits.maxFields
@@ -622,7 +625,7 @@ export function createDbStore(limits: DbStoreLimits = DB_LIMITS): DbStore {
       const rawCursor = args["cursor"];
       let offset = 0;
       if (rawCursor !== undefined) {
-        if (typeof rawCursor !== "string" || !CURSOR_RE.test(rawCursor)) return invalid(`unrecognised cursor '${String(rawCursor)}'`);
+        if (typeof rawCursor !== "string" || !CURSOR_RE.test(rawCursor)) return invalid(`invalid cursor '${String(rawCursor)}'`);
         offset = Number.parseInt(rawCursor, 10);
       }
 

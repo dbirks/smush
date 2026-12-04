@@ -491,6 +491,53 @@ describe("db.* preview providers (Step 0 of docs/research/db-capability.md)", ()
     expect(errorCode(invoke(host, "db.query", { collection: "notes", nope: 1 }))).toBe("INVALID_ARGUMENT");
   });
 
+  // RR10-004: the canonical pagination contract of the native hosts, shared verbatim with the
+  // @smush/testing fake (same DEFAULT_CANONICAL_LIMIT / CURSOR_VECTORS in
+  // packages/testing/test/db-pagination.test.ts). Hosts: Android AppCollections.kt:164-173 +
+  // AppCollectionsSqlite.kt:309,734; Apple CapabilityBroker.swift:1092-1104,1307-1318 +
+  // AppCollections.swift:323.
+  it("paginates like the native hosts: omitted limit means 500 and the cursor is a decimal offset", () => {
+    const host = makeHost();
+    createNotes(host);
+    for (let i = 0; i < 501; i += 1) insert(host, { id: `p${String(i).padStart(4, "0")}`, title: "row", score: i });
+
+    const page1 = rows(host);
+    expect(page1.records).toHaveLength(500); // canonical default page size, not 100
+    expect(page1.truncated).toBe(true);
+    expect(page1.nextCursor).toBe("500"); // plain decimal offset
+    // An explicit limit at the registry maximum is the same page.
+    expect(rows(host, { limit: 500 })).toEqual(page1);
+
+    const page2 = rows(host, { cursor: page1.nextCursor });
+    expect(page2.records).toHaveLength(1);
+    expect(page2.records[0]?.id).toBe("p0500");
+    expect(page2.truncated).toBe(false);
+    expect("nextCursor" in page2).toBe(false);
+
+    // Cursors are interchangeable with the @smush/testing fake only in the canonical format.
+    const CURSOR_VECTORS: Array<[string, "accept" | "reject"]> = [
+      ["0", "accept"],
+      ["2", "accept"],
+      ["500", "accept"],
+      ["999999999999999999", "accept"], // 18 digits, past every end: an empty page
+      ["c2", "reject"], // the old @smush/testing format
+      ["01", "reject"],
+      ["-1", "reject"],
+      ["", "reject"],
+      ["abc", "reject"],
+      ["1234567890123456789", "reject"], // 19 digits, rejected by Android's CURSOR regex
+    ] as const;
+    for (const [cursor, verdict] of CURSOR_VECTORS) {
+      const res = invoke(host, "db.query", { collection: "notes", cursor });
+      if (verdict === "accept") {
+        expect(res.ok, cursor).toBe(true);
+      } else {
+        expect(errorCode(res), cursor).toBe("INVALID_ARGUMENT");
+      }
+    }
+    expect(rows(host, { cursor: "0" }).records).toEqual(page1.records);
+  });
+
   it("applies db.transaction atomically and accepts the declared 1..200 ops", () => {
     const host = makeHost();
     createNotes(host);

@@ -201,17 +201,18 @@ describe("db fakes", () => {
       });
       expect(page1.records.map((row) => row["id"])).toEqual(["b", "c"]);
       expect(page1.truncated).toBe(true);
-      expect(page1.nextCursor).toBe("c2");
+      expect(page1.nextCursor).toBe("2"); // canonical decimal offset (RR10-004)
       const page2 = await call<{ records: Record<string, unknown>[]; truncated: boolean; nextCursor?: string }>("db.query", {
         collection: "entries",
         orderBy: [{ field: "score" }],
         limit: 2,
-        cursor: "c2",
+        cursor: "2",
       });
       expect(page2.records.map((row) => row["id"])).toEqual(["a", "d"]);
       expect(page2.truncated).toBe(false);
       expect(page2.nextCursor).toBeUndefined();
       await expect(call("db.query", { collection: "entries", cursor: "not-a-cursor" })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(call("db.query", { collection: "entries", cursor: "c2" })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
       await expect(call("db.query", { collection: "entries", limit: 900 })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     });
   });

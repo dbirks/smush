@@ -31,7 +31,23 @@ export interface OrderClause {
 const NAME_PATTERN = /^[a-z][A-Za-z0-9_]{0,63}$/u;
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/u;
 const DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/u;
-const DEFAULT_QUERY_LIMIT = 100;
+
+/**
+ * Canonical `db.query` pagination, identical in both native hosts and in the preview fake:
+ * an omitted `limit` defaults to the registry maximum (`db.query.limits.maxLimit`, 500)
+ * (Android `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:164-173`;
+ * Apple `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1092-1104`),
+ * and the cursor is the plain decimal row offset of the next page, no leading zeros, at most 18
+ * digits (Android `clients/android/app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt:309`
+ * with the `CURSOR` regex at `:734`; Apple `clients/apple/Packages/SmushCore/Sources/SmushCore/AppCollections.swift:323`
+ * decoding in `CapabilityBroker.swift:1307-1318`). Anything else is `INVALID_ARGUMENT`.
+ */
+const CURSOR_PATTERN = /^(?:0|[1-9][0-9]{0,17})$/u;
+
+/** Registry `db.query.limits.maxLimit`; also the default page size, as on the hosts. */
+function maxQueryLimit(): number {
+  return capabilityLimit("db.query", "maxLimit", 500);
+}
 
 function asString(value: unknown): string {
   return String(value);
@@ -157,10 +173,10 @@ function checkOrderBy(orderBy: unknown): readonly OrderClause[] {
 
 function parseCursor(cursor: unknown): number {
   if (cursor === undefined) return 0;
-  if (typeof cursor !== "string" || !/^c\d+$/u.test(cursor)) {
-    fail("INVALID_ARGUMENT", `unrecognised cursor: ${String(cursor)}`);
+  if (typeof cursor !== "string" || !CURSOR_PATTERN.test(cursor)) {
+    fail("INVALID_ARGUMENT", `invalid cursor: ${String(cursor)}`);
   }
-  return Number(cursor.slice(1));
+  return Number(cursor);
 }
 
 /** Registry-shaped description of one collection. */
@@ -251,7 +267,7 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
     const slice = records.slice(offset, offset + limit);
     const next = offset + slice.length;
     const result: Record<string, unknown> = { records: slice.map((row) => ({ ...row })), truncated: next < records.length };
-    if (next < records.length) result["nextCursor"] = `c${String(next)}`;
+    if (next < records.length) result["nextCursor"] = String(next);
     return result;
   }
 
@@ -351,10 +367,15 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       const collection = need(args["collection"]);
       const where = checkFieldTypes(args["where"]);
       const orderBy = checkOrderBy(args["orderBy"]);
-      const limit = args["limit"] === undefined ? DEFAULT_QUERY_LIMIT : Number(args["limit"]);
-      if (!Number.isInteger(limit) || limit < 1) fail("INVALID_ARGUMENT", "limit must be a positive integer");
-      const maxLimit = capabilityLimit("db.query", "maxLimit", 500);
-      if (limit > maxLimit) fail("INVALID_ARGUMENT", `limit may not exceed ${String(maxLimit)}`);
+      const maxLimit = maxQueryLimit();
+      const rawLimit = args["limit"];
+      // Same bounds and the same strictness as the preview fake and both hosts: an integer
+      // 1..maxLimit, so an omitted limit means the registry maximum (the canonical default page
+      // size) and a non-number never quietly becomes one.
+      if (rawLimit !== undefined && (typeof rawLimit !== "number" || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > maxLimit)) {
+        fail("INVALID_ARGUMENT", `limit must be an integer 1..${String(maxLimit)}`);
+      }
+      const limit = rawLimit === undefined ? maxLimit : rawLimit;
       const offset = parseCursor(args["cursor"]);
       let rows = [...collection.rows.values()];
       if (where.length > 0) rows = rows.filter((row) => matchesWhere(row, where));
