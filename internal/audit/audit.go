@@ -253,10 +253,15 @@ var (
 	// internal/obs secretValue; Bearer and DPoP stay case-sensitive (scheme spelling)
 	// so ordinary prose such as "retry-after bearer x" is not blanked, while the
 	// anchored bearerRe still blanks a lowercase scheme at the start of a value.
+	// The separator class is spelled out (ASCII whitespace plus U+00A0, U+1680,
+	// U+2000-U+200A, U+202F, U+205F, U+3000) instead of \s, because Go's RE2 \s is
+	// ASCII-only while the Apple host's ICU \s is not: `Bearer`+U+00A0+`secret` used to
+	// be redacted on Apple and left visible here. The value half is the negation of the
+	// same class, so a run of separators alone never counts as a credential.
 	// Go's regexp is linear-time, so unanchored alternation carries no ReDoS risk.
 	credentialShapeRe = regexp.MustCompile(`(?i:smush_[a-z]+_[A-Za-z0-9_-]{16,})` +
-		`|Bearer\s+\S+` +
-		`|DPoP\s+\S+` +
+		`|Bearer[ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+[^ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+` +
+		`|DPoP[ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+[^ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+` +
 		// three base64url segments, header starting like a JSON object (eyJ)
 		`|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 )
