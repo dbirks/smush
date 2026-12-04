@@ -144,6 +144,26 @@ class RealServerReplayTest {
         box.flush(pairing, { 1L }, { _, _ -> true }) { item -> env.api.replay(env.accessToken, item); deliveries++ }
         assertEquals(2, deliveries)
         assertEquals("sent", box.items(env.app).single().status)
+
+        // A second outbox models another installation holding the same key with a changed body.
+        val conflictBox = Outbox(FileStore(dir.resolve("conflict.bin")), { clock }, { 1.0 })
+        conflictBox.enqueue(env.app, pairing, 1, operation, payload.replace("\"fake\"", "\"changed\""), key)
+        var status: Int? = null
+        var code: String? = null
+        conflictBox.flush(pairing, { 1L }, { _, _ -> true }) { item ->
+            try {
+                env.api.replay(env.accessToken, item)
+            } catch (e: ApiException) {
+                status = e.status
+                code = e.code
+                throw e
+            }
+        }
+        assertEquals(409, status)
+        assertEquals("CONFLICT", code)
+        val conflict = conflictBox.items(env.app).single()
+        assertEquals("failed", conflict.status)
+        assertEquals("CONFLICT", conflict.lastError)
     }
 
     @Test fun persistedOutboxReplaysAgainstRealServer() {
@@ -154,7 +174,7 @@ class RealServerReplayTest {
             val jobs = env.admin("GET", "/apps/${env.app}/jobs").getValue("items").jsonArray
             assertEquals(1, jobs.size)
             assertEquals("research", jobs.single().jsonObject.getValue("type").jsonPrimitive.content)
-        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir) }
+        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 
     @Test fun connectionsRequestReplaysWithoutDuplicateEffect() {
@@ -169,7 +189,7 @@ class RealServerReplayTest {
                 "fake-rr11-conn-0001")
             val paths = env.counters().getValue("paths").jsonObject
             assertEquals(1, paths.getValue("POST /api/echo").jsonPrimitive.int)
-        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir) }
+        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 
     @Test fun aiChatReplaysWithAppQuery() {
@@ -182,7 +202,7 @@ class RealServerReplayTest {
                 env, dir, "ai.chat",
                 """{"provider":"${env.providerAlias}","messages":[{"role":"user","content":"fake"}]}""",
                 "fake-rr11-ai-0001")
-        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir) }
+        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 
     @Test fun backendRequestReplaysWithoutDuplicateEffect() {
@@ -198,6 +218,6 @@ class RealServerReplayTest {
             // retry was answered from the idempotency receipt, not re-executed).
             val probe = env.admin("POST", "/apps/${env.app}/backend/echo", buildJsonObject { put("text", "probe") })
             assertTrue("expected backend counter 2 in $probe", probe.toString().contains("\"count\":2"))
-        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir) }
+        } finally { Files.deleteIfExists(dir.resolve("outbox.bin")); Files.deleteIfExists(dir.resolve("conflict.bin")); Files.deleteIfExists(dir) }
     }
 }

@@ -188,6 +188,37 @@ final class RealServerReplayTests: XCTestCase {
         clock.set((try XCTUnwrap(item)).nextAttemptAtMs + 1)
     }
 
+    private func assertChangedBodyConflict(
+        env: ReplayEnv, pairing: OutboxPairing, dir: URL, operation: String, payload: String, key: String
+    ) async throws {
+        let store = try SQLiteOutboxStore(dbURL: dir.appendingPathComponent("conflict.sqlite"))
+        defer { store.close() }
+        let box = Outbox(store: store)
+        try await box.enqueue(appId: env.desc.appId, appUuid: env.desc.appUuid, pairing: pairing, generation: 1,
+            operation: operation, payload: payload, idempotencyKey: key)
+        let report = try await box.flush(pairing: pairing, generation: { _ in 1 }, allowed: { _, _ in true }) { item in
+            do {
+                try await OutboxReplayHTTP.send(item: item, appUuid: env.desc.appUuid, baseURL: env.baseURL,
+                    accessToken: env.accessToken, deviceKey: env.deviceKey, apiClient: env.apiClient)
+                XCTFail("Expected HTTP 409")
+            } catch let error as APIClientError {
+                guard case .httpError(let status, let problem) = error else {
+                    XCTFail("Expected HTTP error: \(error)")
+                    throw error
+                }
+                XCTAssertEqual(status, 409)
+                XCTAssertEqual(problem?.code, .CONFLICT)
+                throw error
+            }
+        }
+        XCTAssertEqual(report.attempted, 1)
+        XCTAssertEqual(report.delivered, 0)
+        XCTAssertEqual(report.failed, 1)
+        let items = try await box.items(appId: env.desc.appId)
+        XCTAssertEqual(items.first?.status, .failed)
+        XCTAssertEqual(items.first?.lastError, "CONFLICT")
+    }
+
     func testPersistedOutboxReplaysAgainstRealServer() async throws {
         let env = try await makeReplayEnv()
         defer { env.close() }
@@ -220,6 +251,8 @@ final class RealServerReplayTests: XCTestCase {
         XCTAssertEqual(second.delivered, 1)
         let settled = try await reopened.items(appId: env.desc.appId)
         XCTAssertEqual(settled.first?.status, .sent)
+        try await assertChangedBodyConflict(env: env, pairing: pairing, dir: dir, operation: "jobs.submit",
+            payload: #"{"type":"research","input":{"text":"changed"}}"#, key: "fake-replay-key-001")
         let jobsData = try await env.admin("GET", "/apps/\(env.desc.appUuid)/jobs")
         let jobs = try JSONDecoder().decode(JobList.self, from: jobsData)
         XCTAssertEqual(jobs.items.count, 1)
@@ -252,6 +285,8 @@ final class RealServerReplayTests: XCTestCase {
         XCTAssertEqual(second.delivered, 1)
         let settled = try await box.items(appId: env.desc.appId)
         XCTAssertEqual(settled.first?.status, .sent)
+        try await assertChangedBodyConflict(env: env, pairing: pairing, dir: dir, operation: "connections.request",
+            payload: payload.replacingOccurrences(of: "fake", with: "changed"), key: "fake-rr11-conn-0001")
         // Without the Idempotency-Key the device route would answer 400, so delivery proves the
         // key was sent; the upstream gained exactly one hit across both attempts, so the
         // lost-response retry was answered from the idempotency receipt, not re-executed.
@@ -284,6 +319,8 @@ final class RealServerReplayTests: XCTestCase {
         XCTAssertEqual(second.delivered, 1)
         let settled = try await box.items(appId: env.desc.appId)
         XCTAssertEqual(settled.first?.status, .sent)
+        try await assertChangedBodyConflict(env: env, pairing: pairing, dir: dir, operation: "ai.chat",
+            payload: payload.replacingOccurrences(of: "fake", with: "changed"), key: "fake-rr11-ai-0001")
         // The chat route requires ?app= (400 without it) and authorizes it against the device's
         // deployment, so a delivered retry proves ?app=<appUuid> and the Idempotency-Key were sent
         // and the second attempt replayed the stored receipt (the fake driver has no side effect).
@@ -317,6 +354,8 @@ final class RealServerReplayTests: XCTestCase {
         XCTAssertEqual(second.delivered, 1)
         let settled = try await box.items(appId: env.desc.appId)
         XCTAssertEqual(settled.first?.status, .sent)
+        try await assertChangedBodyConflict(env: env, pairing: pairing, dir: dir, operation: "backend.request",
+            payload: payload.replacingOccurrences(of: "fake", with: "changed"), key: "fake-rr11-be-0001")
         // The seeded handle route counts invocations in the app DB. A fresh admin call re-runs it,
         // so baseline + 2 means the device effect happened exactly once (the lost-response retry was
         // answered from the idempotency receipt, not re-executed).
