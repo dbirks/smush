@@ -6,7 +6,9 @@ import { deviceMethods } from "./device.js";
 import { createFileStore, createFilesMethods, FILE_LIMITS } from "./files.js";
 import { hapticsMethods } from "./haptics.js";
 import { createJobQueue, createJobsMethods } from "./jobs.js";
-import { logMethods } from "./log.js";
+import { createLogLimiter, createLogMethods } from "./log.js";
+import { createNavigationMethods, createNavigationStack } from "./navigation.js";
+import { createNotificationStore, createNotificationsMethods } from "./notifications.js";
 import { createOutboxMethods, createOutboxStore } from "./outbox.js";
 import { permissionsMethods } from "./permissions.js";
 import {
@@ -88,6 +90,9 @@ export function createProviderRegistry(options: ProviderRegistryOptions = {}): P
   accountant.register("files", reader(() => files.usedBytes()));
   accountant.register("storage", reader(() => storage.usedBytes()));
 
+  const logs = createLogLimiter();
+  const navigation = createNavigationStack();
+  const notifications = createNotificationStore();
   const jobs = createJobQueue();
   const outbox = createOutboxStore();
 
@@ -98,7 +103,7 @@ export function createProviderRegistry(options: ProviderRegistryOptions = {}): P
     }
   };
 
-  register(logMethods);
+  register(createLogMethods(logs));
   register(deviceMethods);
   register(createStorageMethods(storage));
   register(createDbMethods(db));
@@ -108,6 +113,8 @@ export function createProviderRegistry(options: ProviderRegistryOptions = {}): P
   register(createOutboxMethods(outbox, jobs));
   register(hapticsMethods);
   register(permissionsMethods);
+  register(createNavigationMethods(navigation));
+  register(createNotificationsMethods(notifications));
   register(configMethods);
   register(remoteAndMiscMethods);
   register(createCapabilitiesMethods(() => Array.from(methods.values())));
@@ -147,6 +154,9 @@ export function createProviderRegistry(options: ProviderRegistryOptions = {}): P
       storage.reset();
       db.reset();
       files.reset();
+      logs.reset();
+      navigation.reset();
+      notifications.reset();
       jobs.reset();
       outbox.reset();
       app = DEFAULT_QUOTA_APP_ID;

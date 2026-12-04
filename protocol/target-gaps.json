@@ -3,23 +3,5 @@
     "watchos": "Admin-only route; no device API (native-ai-models)",
     "ios": "Admin-only route; no device API (native-ai-models)",
     "android": "Admin-only route; no device API (native-ai-models)"
-  },
-  "navigation.push": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "navigation.pop": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "navigation.replace": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "navigation.openApp": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "notifications.request": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "notifications.permission": {
-    "preview": "Preview provider not implemented (preview-capabilities)"
   }
 }
