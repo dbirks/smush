@@ -4,7 +4,6 @@ import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
-import org.junit.Ignore
 import org.junit.Test
 
 /**
@@ -90,9 +89,11 @@ class CapabilityContractTest {
         files: AppFileStorage? = null,
         collections: AppCollectionStorage? = null,
         serverClient: ServerCapabilityClient? = null,
+        hostUI: CapabilityHostUI? = null,
     ) = CapabilityBroker(
         storage, grants, { info() }, outbox = outbox, files = files, collections = collections,
         serverClient = serverClient, appUuid = if (serverClient != null) WIRED_APP_UUID else null,
+        hostUI = hostUI,
     )
 
     /** Server-located methods are configured once a paired client exists; these tests never call it. */
@@ -101,9 +102,26 @@ class CapabilityContractTest {
             error("contract tests never reach the server")
     }
 
+    /** Presence-only host UI port: availability probes read wiring, never prompt or notify. */
+    private object UnusedHostUI : CapabilityHostUI {
+        override fun permissionStatus(kind: String): String =
+            error("contract tests never probe OS permissions")
+        override suspend fun requestPermission(kind: String): String =
+            error("contract tests never prompt")
+        override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) =
+            error("contract tests never post notifications")
+    }
+
     /** Every registry grant held and every host port wired. */
     private fun fullyWired(grants: Set<String> = ALL_GRANTS) =
-        broker(grants, outbox = outboxBridge(), files = UnusedFiles, collections = UnusedCollections(), serverClient = UnusedServerClient)
+        broker(
+            grants,
+            outbox = outboxBridge(),
+            files = UnusedFiles,
+            collections = UnusedCollections(),
+            serverClient = UnusedServerClient,
+            hostUI = UnusedHostUI,
+        )
 
     private fun call(broker: CapabilityBroker, method: String, json: String): JsonElement =
         broker.call(method, Json.parseToJsonElement(json).jsonObject)
@@ -187,7 +205,9 @@ class CapabilityContractTest {
         "haptics.play",
         "jobs.cancel", "jobs.get", "jobs.list", "jobs.submit",
         "log.debug", "log.error", "log.info", "log.warn",
+        "notifications.permission", "notifications.request",
         "outbox.cancel", "outbox.enqueue", "outbox.retry", "outbox.status",
+        "permissions.request", "permissions.status",
         "storage.delete", "storage.get", "storage.keys", "storage.set", "storage.transaction",
     )
 
@@ -275,34 +295,20 @@ class CapabilityContractTest {
         }
     }
 
-    /**
-     * cs-7: Apple answers `NOT_FOUND` for a well-formed id with no registry record; the Android
-     * broker answers `ok` with `supported: false, reason: "not_supported"` instead (the shape the
-     * preview provider uses too, see `packages/preview/src/providers/capabilities.ts`). The registry
-     * lists `NOT_FOUND` among this method's errors, so Apple's answer is the contract.
-     */
-    @Ignore("Android reports ok{supported:false,reason:not_supported} for an unregistered method where Apple reports NOT_FOUND (host-coverage gap 6, CapabilityBroker.capabilitiesStatusResult)")
+    /** cs-7: Apple answers `NOT_FOUND` for a well-formed id with no registry record. */
     @Test fun statusUnknownMethodReportsNotFound() {
         assertEquals("NOT_FOUND", code { call(broker(emptySet()), "capabilities.status", """{"method":"nope.missing"}""") })
     }
 
-    /**
-     * Apple forces `configured: false` for anything it does not implement; the Android broker
-     * derives `configured` from port wiring alone, so `voice.dictate` reports
-     * `configured: true, supported: false`.
-     */
-    @Ignore("Android reports configured:true for unimplemented methods (voice.dictate) where Apple forces configured:false when unsupported (host-coverage gap 6)")
+    /** Apple forces `configured: false` for any method this host does not implement. */
     @Test fun statusUnsupportedMethodIsNotConfigured() {
         assertEquals(false, status(broker(emptySet()), "voice.dictate").flag("configured"))
     }
 
     /**
      * `CapabilityBroker.call` accepts a grant recorded under the method id itself
-     * (`method in grants || grant in grants`) and Apple's `capabilities.status` applies the same
-     * rule. The Android status path checks only the registry grant, so it reports `granted: false`
-     * for a call that would actually be dispatched — an availability lie in the safe direction.
+     * (`method in grants || grant in grants`) and `capabilities.status` applies the same rule.
      */
-    @Ignore("capabilities.status ignores the method-name grant form that CapabilityBroker.call accepts, so status.granted disagrees with dispatch (host-coverage gap 6)")
     @Test fun statusGrantFlagMatchesTheDispatchGrantRule() {
         val result = status(broker(setOf("db.query"), collections = UnusedCollections()), "db.query")
         assertEquals(true, result.flag("granted"))
@@ -393,14 +399,7 @@ class CapabilityContractTest {
         }
     }
 
-    /**
-     * Registry `description` prose, verbatim. Disabled because the generated mobile tables are stale
-     * on one row: `files.remove` gained "Removing a directory path fails with NOT_FOUND." in d480505
-     * (canonical `protocol/capabilities/files.json`), which neither the Android `CAPABILITY_INFO`
-     * line nor Apple's `CapabilityMetadata` copy carries. That is generated-mirror drift on both
-     * mobile hosts rather than an Android-only gap — regenerate both tables, then re-enable.
-     */
-    @Ignore("files.remove description is stale in the generated Android and Apple tables since d480505 (canonical adds 'Removing a directory path fails with NOT_FOUND.')")
+    /** Registry `description` prose, verbatim, matching `protocol/capabilities`. */
     @Test fun describeDescriptionsMatchTheCanonicalRegistryText() {
         val subject = fullyWired(emptySet())
         for ((id, row) in canonicalMethods().toSortedMap()) {

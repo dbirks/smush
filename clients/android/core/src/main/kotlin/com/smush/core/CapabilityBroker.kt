@@ -1,5 +1,8 @@
 package com.smush.core
 
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import kotlin.coroutines.Continuation
@@ -77,6 +80,9 @@ class CapabilityBroker(
     private val serverClient: ServerCapabilityClient? = null,
     private val appId: String = "",
     private val appUuid: String? = null,
+    private val hostUI: CapabilityHostUI? = null,
+    private val nowProvider: () -> Long = System::currentTimeMillis,
+    private val notificationTimes: MutableList<Long> = mutableListOf(),
 ) {
     @Synchronized
     fun call(method: String, args: JsonObject): JsonElement {
@@ -98,6 +104,9 @@ class CapabilityBroker(
             method in ServerCapabilityProtocol.METHODS -> serverResult(method, args)
             method == "capabilities.describe" -> capabilitiesDescribeResult(args)
             method == "capabilities.status" -> capabilitiesStatusResult(args)
+            method == "permissions.status" || method == "permissions.request" -> permissionsResult(method, args)
+            method == "notifications.permission" -> notificationsPermissionResult(args)
+            method == "notifications.request" -> notificationsRequestResult(args)
             method.startsWith("log.") -> logResult(method, args)
             method == "device.info" -> deviceInfoResult()
             method == "device.capabilities" -> deviceCapabilitiesResult()
@@ -241,18 +250,17 @@ class CapabilityBroker(
         rejectUnexpected(args, setOf("method"))
         val method = capabilitiesMethodArg(args, allowNamespace = false)
         val entry = CapabilityRegistry.entryFor(method)
-        val supported = entry != null && method in SUPPORTED
-        val granted = entry == null || entry.grant == null || entry.grant in grants || method in grants
-        val configured = when {
+            ?: throw CapabilityException("NOT_FOUND", "Unknown capability method: $method")
+        val supported = method in SUPPORTED
+        val granted = entry.grant == null || entry.grant in grants || method in grants
+        val configured = if (!supported) false else when {
             method.startsWith("db.") -> collections != null
             method.startsWith("files.") -> files != null
             method.startsWith("outbox.") -> outbox != null
             method in ServerCapabilityProtocol.METHODS -> serverClient != null && resolveAppUuid() != null
+            method in HOST_UI_BACKED_METHODS -> hostUI != null
             else -> true
         }
-        // Every method this host implements is device-local and offline: works; server-located
-        // methods are not implemented here, so not_supported is their answer instead of a
-        // connectivity claim.
         val online = true
         val available = supported && granted && configured && online
         return buildJsonObject {
@@ -265,8 +273,8 @@ class CapabilityBroker(
                 val reason = when {
                     !supported -> "not_supported"
                     !granted -> "not_granted"
-                    !online -> "offline"
-                    else -> "not_configured"
+                    !configured -> "not_configured"
+                    else -> "offline"
                 }
                 put("reason", reason)
             }
@@ -281,6 +289,176 @@ class CapabilityBroker(
             throw CapabilityException("INVALID_ARGUMENT", "invalid capability method '$method'")
         }
         return method
+    }
+
+    // ---- permissions and notifications (K-01, K-02) ----
+
+    private fun osPermissionKind(capability: String): String? = when (capability) {
+        "notifications", "notifications.request", "notifications.permission" -> "notifications"
+        "microphone", "voice", "voice.record", "voice.dictate" -> "microphone"
+        else -> null
+    }
+
+    private fun permissionsResult(method: String, args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("capability"))
+        val capability = args.stringValue("capability")
+            ?.takeIf { it.length <= MAX_CAPABILITY_NAME_CHARS && CAPABILITY_NAMESPACE_OR_METHOD.matches(it) }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Missing or invalid capability")
+
+        if (method == "permissions.request" && (capability == "permissions" || capability.startsWith("permissions."))) {
+            throw CapabilityException("DENIED", "Cannot request permissions capability")
+        }
+
+        val osKind = osPermissionKind(capability)
+        if (osKind != null) {
+            val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for $method")
+            val state = if (method == "permissions.request") {
+                try {
+                    runSuspend { ui.requestPermission(osKind) }
+                } catch (e: CapabilityException) {
+                    throw e
+                } catch (_: CancellationException) {
+                    throw CapabilityException("CANCELLED", "Permission request cancelled")
+                } catch (_: Exception) {
+                    throw CapabilityException("INTERNAL", "Unable to request permission")
+                }
+            } else {
+                try {
+                    ui.permissionStatus(osKind)
+                } catch (e: CapabilityException) {
+                    throw e
+                } catch (_: Exception) {
+                    throw CapabilityException("INTERNAL", "Unable to read permission status")
+                }
+            }
+            if (state !in VALID_PERMISSION_STATES) {
+                throw CapabilityException("INTERNAL", "Invalid permission state '$state'")
+            }
+            return buildJsonObject {
+                put("capability", capability)
+                put("state", state)
+            }
+        }
+
+        if (capability == "permissions" || capability.startsWith("permissions.")) {
+            if (capability != "permissions" && !CapabilityRegistry.isRegistered(capability)) {
+                throw CapabilityException("NOT_FOUND", "Unknown capability '$capability'")
+            }
+            val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for $method")
+            @Suppress("UNUSED_VARIABLE") val configured = ui
+            return buildJsonObject {
+                put("capability", capability)
+                put("state", "denied")
+            }
+        }
+
+        val entry = CapabilityRegistry.entryFor(capability)
+        val granted = when {
+            entry != null -> entry.grant == null || entry.grant in grants || capability in grants
+            capability in KNOWN_REGISTRY_GRANTS -> capability in grants
+            else -> throw CapabilityException("NOT_FOUND", "Unknown capability '$capability'")
+        }
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for $method")
+        @Suppress("UNUSED_VARIABLE") val configured = ui
+        return buildJsonObject {
+            put("capability", capability)
+            put("state", if (granted) "granted" else "denied")
+        }
+    }
+
+    private fun resolveNotificationPermission(ui: CapabilityHostUI): String {
+        val current = try {
+            ui.permissionStatus("notifications")
+        } catch (e: CapabilityException) {
+            throw e
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to read notification permission")
+        }
+        val resolved = if (current == "prompt") {
+            try {
+                runSuspend { ui.requestPermission("notifications") }
+            } catch (e: CapabilityException) {
+                throw e
+            } catch (_: CancellationException) {
+                throw CapabilityException("CANCELLED", "Notification permission cancelled")
+            } catch (_: Exception) {
+                throw CapabilityException("INTERNAL", "Unable to request notification permission")
+            }
+        } else {
+            current
+        }
+        if (resolved !in VALID_PERMISSION_STATES) {
+            throw CapabilityException("INTERNAL", "Invalid permission state '$resolved'")
+        }
+        return resolved
+    }
+
+    private fun notificationsPermissionResult(args: JsonObject): JsonObject {
+        if (args.isNotEmpty()) {
+            throw CapabilityException("INVALID_ARGUMENT", "notifications.permission takes no arguments")
+        }
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Notifications are unavailable")
+        val status = resolveNotificationPermission(ui)
+        return buildJsonObject { put("status", status) }
+    }
+
+    private fun notificationsRequestResult(args: JsonObject): JsonObject {
+        rejectUnexpected(args, setOf("title", "body", "at"))
+        val title = args.stringValue("title")
+            ?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= MAX_NOTIFICATION_TITLE_BYTES }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid notification title")
+        val body = args.stringValue("body")
+            ?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= MAX_NOTIFICATION_BODY_BYTES }
+            ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid notification body")
+
+        val nowMs = nowProvider()
+        var scheduledMs = nowMs
+        var scheduledAtArg: Long? = null
+        if ("at" in args) {
+            val at = args.stringValue("at")
+                ?.takeIf { it.length <= MAX_NOTIFICATION_AT_CHARS && NOTIFICATION_AT_PATTERN.matches(it) }
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid notification time")
+            val parsed = runCatching { Instant.parse(at).toEpochMilli() }.getOrNull()
+                ?: throw CapabilityException("INVALID_ARGUMENT", "Invalid notification time")
+            if (parsed <= nowMs) {
+                throw CapabilityException("INVALID_ARGUMENT", "Notification time must be in the future")
+            }
+            scheduledMs = parsed
+            scheduledAtArg = parsed
+        }
+
+        val ui = hostUI ?: throw CapabilityException("UNAVAILABLE", "Notifications are unavailable")
+        val permission = resolveNotificationPermission(ui)
+        if (permission == "denied") {
+            throw CapabilityException("DENIED", "Notification permission denied")
+        }
+        if (permission != "granted") {
+            throw CapabilityException("UNAVAILABLE", "Notifications are unavailable")
+        }
+
+        val currentMs = nowProvider()
+        synchronized(notificationTimes) {
+            notificationTimes.removeAll { currentMs - it >= NOTIFICATION_RATE_WINDOW_MS }
+            if (notificationTimes.size >= MAX_NOTIFICATIONS_PER_HOUR) {
+                throw CapabilityException("QUOTA", "Notification rate limit exceeded")
+            }
+        }
+        try {
+            runSuspend { ui.postNotification(appId, title, body, scheduledAtArg) }
+        } catch (e: CapabilityException) {
+            throw e
+        } catch (_: Exception) {
+            throw CapabilityException("INTERNAL", "Unable to schedule notification")
+        }
+        synchronized(notificationTimes) {
+            notificationTimes.add(currentMs)
+        }
+        val id = UUID.randomUUID().toString().lowercase()
+        val scheduledAt = Instant.ofEpochMilli(scheduledMs).toString()
+        return buildJsonObject {
+            put("id", id)
+            put("scheduledAt", scheduledAt)
+        }
     }
 
     // ---- log ----
@@ -446,11 +624,28 @@ class CapabilityBroker(
         const val MAX_LOG_MESSAGE_CHARS = 4096
         const val MAX_STORAGE_VALUE_BYTES = 262144
         const val MAX_TRANSACTION_OPS = 100
+        const val MAX_CAPABILITY_NAME_CHARS = 64
+        const val MAX_NOTIFICATION_TITLE_BYTES = 192
+        const val MAX_NOTIFICATION_BODY_BYTES = 1024
+        const val MAX_NOTIFICATION_AT_CHARS = 40
+        const val MAX_NOTIFICATIONS_PER_HOUR = 10
+        const val NOTIFICATION_RATE_WINDOW_MS = 3_600_000L
 
         val STORAGE_KEY: Regex = Regex("^[A-Za-z0-9_.:-]{1,256}$")
         val STORAGE_PREFIX: Regex = Regex("^[A-Za-z0-9_.:-]{0,256}$")
         val HAPTIC_PATTERNS = setOf("success", "failure", "warning", "click", "start", "stop")
         val DEVICE_INFO_FIELDS = listOf("platform", "screenClass", "runtimeVersion", "sdkVersion", "locale")
+        private val NOTIFICATION_AT_PATTERN = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$")
+        private val VALID_PERMISSION_STATES = setOf("granted", "denied", "prompt", "unavailable")
+        private val KNOWN_REGISTRY_GRANTS: Set<String> by lazy {
+            CapabilityRegistry.ENTRIES.mapNotNullTo(mutableSetOf()) { it.grant }
+        }
+        private val HOST_UI_BACKED_METHODS = setOf(
+            "permissions.status",
+            "permissions.request",
+            "notifications.permission",
+            "notifications.request",
+        )
 
         private val SUPPORTED = setOf(
             "outbox.enqueue", "outbox.status", "outbox.cancel", "outbox.retry",
@@ -458,6 +653,8 @@ class CapabilityBroker(
             "device.info", "device.capabilities",
             "config.get",
             "capabilities.describe", "capabilities.status",
+            "permissions.status", "permissions.request",
+            "notifications.permission", "notifications.request",
             "storage.get", "storage.set", "storage.delete", "storage.keys", "storage.transaction",
             "files.read", "files.write", "files.list", "files.remove",
             "db.collections", "db.createCollection", "db.query", "db.insert", "db.update", "db.delete", "db.transaction",
@@ -504,7 +701,7 @@ class CapabilityBroker(
         "{\"id\":\"device.info\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Report minimal non-identifying platform and device-class information for the active host.\"}",
         "{\"id\":\"files.list\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"List entries under one app-relative directory, defaulting to the sandbox root.\"}",
         "{\"id\":\"files.read\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"query\",\"offline\":\"works\",\"timeoutMs\":5000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Read one app-relative file as UTF-8 text or base64.\"}",
-        "{\"id\":\"files.remove\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Delete one app-relative file; removing an absent file succeeds.\"}",
+        "{\"id\":\"files.remove\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"DENIED\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Delete one app-relative file; removing an absent file succeeds. Removing a directory path fails with NOT_FOUND.\"}",
         "{\"id\":\"files.write\",\"version\":1,\"grant\":\"storage.files\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"CONFLICT\",\"DENIED\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Write or replace one app-relative file atomically from UTF-8 text or base64 data.\"}",
         "{\"id\":\"haptics.play\",\"version\":1,\"grant\":null,\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"device\",\"interaction\":\"mutation\",\"offline\":\"works\",\"timeoutMs\":10000,\"errors\":[\"INVALID_ARGUMENT\",\"UNAVAILABLE\",\"QUOTA\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":false,\"description\":\"Play one bounded haptic pattern; preview hosts return a simulated acknowledgement.\"}",
         "{\"id\":\"jobs.cancel\",\"version\":1,\"grant\":\"jobs.submit\",\"targets\":[\"watchos\",\"ios\",\"android\",\"preview\"],\"location\":\"server\",\"interaction\":\"mutation\",\"offline\":\"unavailable\",\"timeoutMs\":30000,\"errors\":[\"INVALID_ARGUMENT\",\"NOT_FOUND\",\"CONFLICT\",\"DENIED\",\"UNAVAILABLE\",\"OFFLINE\",\"TIMEOUT\",\"INTERNAL\"],\"sensitive\":false,\"idempotent\":true,\"description\":\"Request cancellation of a queued or running job owned by this app.\"}",

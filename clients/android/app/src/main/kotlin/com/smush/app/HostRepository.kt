@@ -84,6 +84,7 @@ internal data class HostDeps(
         }
     },
     val serverCapabilityClient: () -> ServerCapabilityClient? = { null },
+    val hostUI: () -> CapabilityHostUI? = { null },
 )
 
 /** One live grant row of a `device/sync` response, for one app (NATIVE-001). */
@@ -256,6 +257,7 @@ class HostRepository internal constructor(
                 outbox = { outbox(context) },
                 generations = generations,
                 serverCapabilityClient = { pairedServerCapabilityClient(context) },
+                hostUI = { AndroidHostUI(context) },
             )
         }
 
@@ -579,6 +581,7 @@ class HostRepository internal constructor(
                     outboxBridge(id),
                     config = { cachedConfig(id) },
                     serverClient = deps.serverCapabilityClient(),
+                    hostUI = deps.hostUI(),
                 ) { response -> runCatching { engine.deliver(response) } }
                 try {
                     val start = engine.eval(candidate.toFile().readText()).thenCompose { engine.start() }.exceptionally {

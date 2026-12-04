@@ -24,18 +24,10 @@
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "notifications.request": {
-    "android": "Needs on-device consent UX (native-consent-ux)",
     "preview": "Preview provider not implemented (preview-capabilities)"
   },
   "notifications.permission": {
-    "android": "Android permission status integration pending (native-android-methods)",
     "preview": "Preview provider not implemented (preview-capabilities)"
-  },
-  "permissions.status": {
-    "android": "Android permission status integration pending (native-android-methods)"
-  },
-  "permissions.request": {
-    "android": "Needs on-device consent UX (native-consent-ux)"
   },
   "ui.alert": {
     "android": "Android host UI pending (native-android-methods)"

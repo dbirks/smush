@@ -12,6 +12,7 @@ import com.smush.core.ApiServerCapabilityClient
 import com.smush.core.BridgeDispatcher
 import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
+import com.smush.core.CapabilityHostUI
 import com.smush.core.DeviceConfig
 import com.smush.core.KeyValueStorage
 import com.smush.core.OutboxBridge
@@ -30,6 +31,7 @@ internal class BridgeSinks(
     val haptic: (String) -> Boolean = AndroidHaptics(context),
     val log: (String, String, JsonElement?) -> Unit = AndroidLogSink(),
     val deviceInfo: () -> JsonElement = AndroidDeviceInfo(context),
+    val hostUI: CapabilityHostUI? = context?.let { AndroidHostUI(it) },
 ) {
     companion object {
         /** App-scoped storage created by the host carries the host [Context] (NATIVE-006). */
@@ -63,8 +65,10 @@ internal class HostBridge(
     config: () -> JsonElement = { InstallScopedConfig.forBridge(outbox, storage) },
     appId: String? = HostRepository.installScope(outbox),
     serverClient: ServerCapabilityClient? = sinks.context?.let(::pairedServerCapabilityClient),
+    hostUI: CapabilityHostUI? = sinks.hostUI,
     deliver: (String) -> Unit,
 ) : AutoCloseable {
+    private val notificationTimes = mutableListOf<Long>()
     /**
      * The sink the broker is given: the platform sink first, then the same line in this install's
      * debug ring when the install is known (AC-23). The ring clamps the text itself.
@@ -86,6 +90,8 @@ internal class HostBridge(
             (storage as? AppStorage)?.collections,
             serverClient = serverClient,
             appId = appId ?: "",
+            hostUI = hostUI,
+            notificationTimes = notificationTimes,
         )
     }, deliver)
 

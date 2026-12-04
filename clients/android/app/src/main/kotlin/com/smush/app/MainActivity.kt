@@ -3,6 +3,7 @@ package com.smush.app
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -73,6 +74,14 @@ class MainActivity : ComponentActivity() {
         private set
     internal lateinit var debugSessionClient: DebugSessionClient
         private set
+    internal lateinit var hostUI: AndroidHostUI
+        private set
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (::hostUI.isInitialized) hostUI.onPermissionResult(granted)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +91,11 @@ class MainActivity : ComponentActivity() {
         DebugTargets.isSafeMode = safe
         DebugTargets.surfaceRectInWindow = null
         DebugTargets.activityRef = WeakReference(this)
+        hostUI = AndroidHostUI(
+            context = applicationContext,
+            activity = this,
+            permissionLauncher = permissionLauncher,
+        )
         remoteDebuggingStore = SharedPrefsRemoteDebuggingStore(this)
         debugSessionStore = CredentialDebugSessionStore(this)
         screenshotCapture = WindowScreenshotCapture({ DebugTargets.activityRef?.get() })
@@ -102,6 +116,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::hostUI.isInitialized) {
+            hostUI.clearActivity(this)
+        }
         if (::debugSessionClient.isInitialized) {
             debugSessionClient.setEnabled(false)
         }
@@ -495,6 +512,7 @@ class MainActivity : ComponentActivity() {
                 repository.outboxBridge(appId),
                 appId = appId,
                 serverClient = serverClient,
+                hostUI = activity.hostUI,
             ) { response ->
                 runCatching { engine.deliver(response) }
             }
