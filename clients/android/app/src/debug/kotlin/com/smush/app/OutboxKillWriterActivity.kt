@@ -7,6 +7,7 @@ import android.os.Process
 import com.smush.core.Outbox
 import com.smush.core.OutboxPairing
 import java.io.File
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 
 /**
@@ -28,6 +29,7 @@ class OutboxKillWriterActivity : Activity() {
         const val EXTRA_ITEM_ID = "itemId"
         const val EXTRA_WRITER_PID = "writerPid"
         const val EXTRA_ERROR = "error"
+        const val EXTRA_FLUSH_PORT = "flushPort"
     }
 
     private val keepAliveLatch = CountDownLatch(1)
@@ -56,7 +58,8 @@ class OutboxKillWriterActivity : Activity() {
         Thread({
             try {
                 val store = SqliteOutboxStore(applicationContext, dbName)
-                val item = Outbox(store).enqueue(
+                val outbox = Outbox(store)
+                val item = outbox.enqueue(
                     appId,
                     OutboxPairing(serverId, accountId),
                     generation,
@@ -64,15 +67,23 @@ class OutboxKillWriterActivity : Activity() {
                     payload,
                     idempotencyKey,
                 )
-                sendBroadcast(
-                    Intent(ACTION_ENQUEUED)
-                        .setPackage(applicationContext.packageName)
-                        .putExtra(EXTRA_RUN_ID, runId)
-                        .putExtra(EXTRA_ITEM_ID, item.id)
-                        .putExtra(EXTRA_IDEMPOTENCY_KEY, item.idempotencyKey)
-                        .putExtra(EXTRA_WRITER_PID, Process.myPid()),
-                )
-                // Keep store open and thread blocked to simulate an in-flight flush until SIGKILL.
+                val port = intent.getIntExtra(EXTRA_FLUSH_PORT, 0)
+                if (port != 0) {
+                    outbox.flush(OutboxPairing(serverId, accountId), { generation }, { _, _ -> true }) { sending ->
+                        Socket("127.0.0.1", port).use { socket ->
+                            val body = sending.payload.toByteArray(Charsets.UTF_8)
+                            socket.getOutputStream().apply {
+                                write("POST / HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: ${sending.idempotencyKey}\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                                write(body)
+                                flush()
+                            }
+                            signal(runId, item.id, item.idempotencyKey)
+                            socket.getInputStream().read() // The server withholds its response until the kill.
+                        }
+                    }
+                } else {
+                    signal(runId, item.id, item.idempotencyKey)
+                }
                 keepAliveLatch.await()
             } catch (t: Throwable) {
                 sendBroadcast(
@@ -83,5 +94,11 @@ class OutboxKillWriterActivity : Activity() {
                 )
             }
         }, "outbox-kill-writer").start()
+    }
+
+    private fun signal(runId: String, itemId: String, key: String) {
+        sendBroadcast(Intent(ACTION_ENQUEUED).setPackage(applicationContext.packageName)
+            .putExtra(EXTRA_RUN_ID, runId).putExtra(EXTRA_ITEM_ID, itemId)
+            .putExtra(EXTRA_IDEMPOTENCY_KEY, key).putExtra(EXTRA_WRITER_PID, Process.myPid()))
     }
 }
