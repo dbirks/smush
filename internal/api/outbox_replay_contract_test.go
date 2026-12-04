@@ -228,7 +228,16 @@ func TestOutboxReplayContract(t *testing.T) {
 				}
 			}
 			status, second := send(req.Body)
-			if status < 200 || status >= 300 || !bytes.Equal(first, second) {
+			if strings.Contains(file, "jobs.submit") {
+				// ARCHITECTURE §Submit step 1: a replay returns the existing job, whose
+				// state may have advanced (the runner can claim it between the two
+				// calls), so the identity is stable, not the bytes.
+				var a, b struct{ ID, AppID, Type string }
+				if status < 200 || status >= 300 || json.Unmarshal(first, &a) != nil || json.Unmarshal(second, &b) != nil ||
+					a.ID == "" || a != b {
+					t.Fatalf("replay: %d first=%s second=%s", status, first, second)
+				}
+			} else if status < 200 || status >= 300 || !bytes.Equal(first, second) {
 				t.Fatalf("replay: %d first=%s second=%s", status, first, second)
 			}
 			if hits.Load() != after {
