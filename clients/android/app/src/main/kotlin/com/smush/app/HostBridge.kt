@@ -257,7 +257,7 @@ internal class AndroidLogSink(
         // prefixes (smush_adm_, smush_dat_, smush_drt_; any smush_<word>_<43-char body) plus
         // Authorization schemes, and a JWT-shaped header.payload.signature run.
         private val SECRET_TOKEN = Regex("(?i)(?<![A-Za-z0-9_-])(smush_[a-z]++_)[A-Za-z0-9_-]{16,}+")
-        private val SECRET_SCHEME = Regex("(?i)(?<![A-Za-z0-9_-])(Bearer|DPoP)\\s++\\S++")
+        private val SECRET_SCHEME = Regex("(?i)(?<![A-Za-z0-9_-])(Bearer|DPoP)[ \\t\\n\\x0B\\f\\r\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{202F}\\x{205F}\\x{3000}]++[^ \\t\\n\\x0B\\f\\r\\x{00A0}\\x{1680}\\x{2000}-\\x{200A}\\x{202F}\\x{205F}\\x{3000}]++")
         // Second branch: a dotless eyJ run of 16+ chars (real JWT headers are longer) is redacted
         // too, so a header cut by the bounding window below fails closed. Possessive runs plus the
         // lookbehind keep every branch linear (RR29-001).

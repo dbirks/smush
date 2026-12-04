@@ -202,6 +202,24 @@ class AndroidLogSinkTest {
         assertEquals(AndroidLogSink.REDACTED, AndroidLogSink.sanitize("Bearer fakefakefakefake"))
     }
 
+    /**
+     * F-1 of docs/research/sanitizer-regex-portability.md: `java.util.regex` `\s` is ASCII-only while
+     * Apple's ICU `\s` matches Unicode spaces, so SECRET_SCHEME now spells the separator class out (the
+     * same literal the server's internal/obs secretValue uses). A credential behind a Unicode space is
+     * redacted here as it is on Apple; one behind a non-separator such as U+200B stays visible on every
+     * platform, and the value half still stops at the next separator, so no secret material survives.
+     */
+    @Test fun sanitizeRedactsUnicodeSeparatedSchemeCredentials() {
+        val nbsp = "\u00A0"
+        val ideographic = "\u3000"
+        assertEquals("[redacted]", AndroidLogSink.sanitize("Bearer" + nbsp + "x-nbsp-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("DPoP" + nbsp + "x-nbsp-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("DPoP" + ideographic + "x-ideo-secret"))
+        assertEquals("[redacted]", AndroidLogSink.sanitize("bearer\u2000x-enquad-secret"))
+        assertEquals("[redacted]" + nbsp + "def tail", AndroidLogSink.sanitize("Bearer abc" + nbsp + "def tail"))
+        val visible = "DPoP\u200Bx-visible"
+        assertEquals(visible, AndroidLogSink.sanitize(visible))
+    }
 }
 
 /** Minimal `device.info` payload for a bridge built in JVM tests. */

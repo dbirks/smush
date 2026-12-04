@@ -18,7 +18,7 @@ var secretKey = regexp.MustCompile(`(?i)(token|secret|password|authorization|coo
 // (internal/devices.AccessPrefix / RefreshPrefix); each body is 43 base64url chars, so the {16,}
 // repetition separates real tokens from prose that merely names a prefix. Keep in sync with the
 // CI filter in scripts/verify.sh.
-var secretValue = regexp.MustCompile(`(?i)(smush_[a-z]+_[A-Za-z0-9_-]{16,}|Bearer\s+\S+|DPoP\s+\S+)`)
+var secretValue = regexp.MustCompile(`(?i)(smush_[a-z]+_[A-Za-z0-9_-]{16,}|(?:Bearer|DPoP)[ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+[^ \t\n\x0B\f\r\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+)`)
 
 func redact(s string) string { return secretValue.ReplaceAllString(s, "[redacted]") }
 
