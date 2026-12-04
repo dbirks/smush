@@ -9,7 +9,7 @@ GO_BUILD   := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 OS         := $(shell uname -s)
 
 .PHONY: help deps generate web build test test-go test-ts test-e2e test-engine verify \
-        e2e-preview test-android test-apple test-oci secret-scan license-audit clean
+        e2e-preview test-android test-apple test-oci vuln secret-scan license-audit clean
 
 help:
 	@printf '%s\n' \
@@ -26,6 +26,7 @@ help:
 	  'test-android    Android unit tests + debug APK (needs Android SDK)' \
 	  'test-apple      macOS only: XcodeGen + xcodebuild simulator tests' \
 	  'test-oci        OCI backend integration tests (build tag oci)' \
+	  'vuln            govulncheck at the CI pin (network; not part of verify)' \
 	  'secret-scan     gitleaks over unpushed commits + working tree' \
 	  'license-audit   classify all dependency licenses, fail on disallowed' \
 	  'clean           remove build outputs'
@@ -114,6 +115,12 @@ test-apple:
 
 test-oci:
 	go test -tags oci ./internal/backend/oci/...
+
+# Go vulnerability scan: runs exactly the govulncheck job of .github/workflows/security.yml
+# (same pinned version). Needs network to fetch the scanner and the vulnerability DB, so it is
+# deliberately NOT a prerequisite of `verify`, which stays offline-capable.
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
 secret-scan:
 	scripts/secret-scan.sh
