@@ -7,7 +7,8 @@ output was captured from a real run of this flow (Linux, Node 26.13.1,
 pnpm 12.23.0, pin now 12.26.0). **AC-18 gate:** `scripts/test-agent-workflow.sh` extracts every
 line starting with `$ ` from the `console` blocks below and runs it literally,
 in order, in a throwaway home and project directory — so the blocks are an
-executable script, not an illustration (ids, sizes and times differ per run).
+executable script, not an illustration (ids, ports, sizes and times differ per
+run — captured prose below assumes the documented default `PORT=9314`).
 Admin/bootstrap tokens are shown as `smush_[redacted]`; never paste a real token
 into a file, log or report.
 
@@ -119,8 +120,12 @@ $ sed -n 's/^Token: //p' "$SERVE1" | head -n 1 >"$TOKEN_FILE" && chmod 600 "$TOK
 
 Notes:
 
-- `--no-open` suppresses the browser launch; without it the CLI tries
-  `xdg-open`/`open` and only warns if that fails.
+- `--no-open` suppresses the browser launch; without it `serve` opens a browser
+  only when the environment actually has one (on Linux that requires
+  `DISPLAY`/`WAYLAND_DISPLAY`, and `xdg-open`/`open` must exist). On a headless
+  box it therefore neither launches nor warns — the log is the same banner plus
+  `server listening` either way. A launch that is attempted and fails is
+  reported and is not fatal.
 - `--home DIR` (global) and `serve --data-dir DIR` both relocate config, data and
   cache; `--data-dir` wins. Layout is `DIR/config`, `DIR/data`, `DIR/cache`.
 - The server holds `DIR/data/smush.lock`. A second `serve` on the same
@@ -162,7 +167,7 @@ only this once:
 
 ```console
 $ cat "$SMUSH_TEST_HOME/config/server-url"
-http://127.0.0.1:9328
+http://127.0.0.1:9314
 ```
 
 The admin token is stored at `$SMUSH_TEST_HOME/config/admin-token` (mode `0600`).
@@ -204,7 +209,8 @@ created /tmp/ac18/proj from template counter
     README.md
     fixtures/preview.json
     package.json
-…
+    …
+next: smush sdk install --project /tmp/ac18/proj
 next: smush deps install --project /tmp/ac18/proj --locked
 next: smush apps validate --project /tmp/ac18/proj --json
 next: smush build --project /tmp/ac18/proj --json
@@ -217,7 +223,11 @@ directory; still never overwrites), `--list`.
 
 `init` rewrites `smush.toml`/`package.json` for the new project and replaces the
 templates' `workspace:*` SDK dependencies with `file:./vendor/smush-sdk/…`
-placeholders, so step 4 and step 5 are mandatory before building.
+placeholders, so step 4 and step 5 are mandatory before building. The `…` above
+elides file names only: `init` prints exactly the five `next:` lines shown, and
+the first one carries no `--kit`, so it only works once `$SMUSH_SDK_KIT` or
+`<home>/cache/sdk-kit/<version>` names a kit (see
+[Known gaps](#known-gaps-in-this-build)).
 
 ## 4. Install the SDK (source checkout only)
 
@@ -297,9 +307,13 @@ see below):
 
 ```
 $ smush deps install --project . --locked
-{ "Packages": [ "@smush/runtime", "@smush/sdk", "@smush/testing", "@smush/ui" ],
+{ "Packages": [ "@smush/runtime", "@smush/sdk", "@smush/testing", "@smush/ui",
+    "vitest" ],
   "Rejected": null, "Command": [ "pnpm", "install", "--frozen-lockfile", … ] }
 ```
+
+`Packages` lists the kit packages **plus every dependency the lockfile pins**, so
+on a scaffold it also names `vitest` (which `smush init` injects — see below).
 
 On a fresh scaffold without a lockfile it fails first (exit `1`):
 `ERR_PNPM_NO_LOCKFILE … Headless installation requires a pnpm-lock.yaml file`.
@@ -313,10 +327,11 @@ and never the store a project's `node_modules/.modules.yaml` names (M2-002).
 pnpm silently picks a store per filesystem, and with a mismatch the frozen
 install fails with `ERR_PNPM_NO_OFFLINE_TARBALL`. This walkthrough does not
 use `--locked`. `smush init` injects the workspace's exact `vitest` into any
-starter whose test script runs vitest, so `pnpm test` works in a standalone
-scaffold; `typescript` is **not** injected, so `pnpm typecheck` fails there with
-`tsc: command not found` (inside this repo the workspace provides both, so
-`pnpm --filter … test|typecheck` works for `examples/*`).
+starter whose test script runs vitest, and the exact `typescript` and
+`@types/node` into any starter whose scripts run `tsc`. A standalone scaffold
+can therefore run both `pnpm test` and `pnpm typecheck`; inside this repo the
+workspace provides both, so `pnpm --filter … test|typecheck` works for
+`examples/*`.
 
 ## 6. Validate and build
 
@@ -367,7 +382,7 @@ been deployed to a device).
 
 ```console
 $ smush preview start com.example.counter --profile watch --headless --json | tee "$SID_FILE"
-{"data":{"id":"01a23cbc-d4cb-7a35-a733-ec4279bcddf7","consoleUrl":"http://127.0.0.1:9328/#/preview/01a23cbc-d4cb-7a35-a733-ec4279bcddf7","appId":"01a23cbc-cdbf-7da6-8910-d3214f1553e7","generation":2,"profile":"watch","expiresAt":"2026-12-03T18:28:57.931669323Z"},"ok":true,"schema":"smush.cli/v1"}
+{"data":{"id":"01a23cbc-d4cb-7a35-a733-ec4279bcddf7","consoleUrl":"http://127.0.0.1:9314/#/preview/01a23cbc-d4cb-7a35-a733-ec4279bcddf7","appId":"01a23cbc-cdbf-7da6-8910-d3214f1553e7","generation":2,"profile":"watch","expiresAt":"2026-12-03T18:28:57.931669323Z"},"ok":true,"schema":"smush.cli/v1"}
 $ export SID=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).data.id))' <"$SID_FILE")
 ```
 
@@ -481,18 +496,25 @@ guest. A snapshot + one interaction + a screenshot is the minimum evidence
 that an interactive change works.
 
 `ui input REF TEXT` targets a text node (`role: textbox`); `ui input` on a button
-is a clean refusal, and the tap/input exchange below is from the `a2ui` starter,
-which renders a `TextField` (the counter has none, which is why its `ui input`
-answers with exit `2`):
+is a clean refusal. The tap/input exchange below is from the `a2ui` starter,
+which renders a `TextField`; the last command is back on the counter, which has
+no text field, so `ui input` on its button (the button's ref in the newest
+snapshot, `e12`) answers with exit `2`:
 
 ```
 $ smush ui input e7 'Water the plants' --session "$SID"
 {"nodeId":"n0.k:root.k:answer-card.k:answer-body.k:answer-field","updated":true}
 $ smush ui tap e8 --session "$SID"
 {"nodeId":"n0.k:root.k:answer-card.k:answer-body.k:submit-button","tapped":true}
-$ smush ui input e9 hello --session "$SID"       # counter has no text field
+$ smush ui input e12 hello --session "$SID"      # the counter's button takes no input
 Node 'Button' does not accept input              # exit 2
 ```
+
+Keep the two refusals apart: an accepted-but-wrong **node** is exit `2` with
+`Node '<type>' does not accept input`, while any ref invalidated by an earlier
+mutation is exit `6` with `take a new snapshot` — even one that names a node
+still on screen (a `tap`/`input` that re-renders invalidates the refs of the
+snapshot it came from, so run at most one mutation per snapshot).
 
 On that `a2ui` starter the guest keeps reporting `props.value: ""` for the field
 after `ui input`, and the snapshot reports the field's label rather than its
@@ -527,8 +549,11 @@ The counter's `Screen` title is `Counter`; change it, redeploy (a new
 generation), and start a fresh session — the new session renders the new
 generation. Pin an old generation with `--generation N` to compare. The edit
 below is deliberately visible to `ui snapshot`, whose first line then reads
-`e1 screen "Counter v2"`; the starter's own `pnpm test` asserts the old title, so
-update `tests/main.test.ts` with the fix (step 5) or the test breaks.
+`e1 screen "Counter v2"`; the starter's own `pnpm test` asserts the old title in
+**two** files, so update `tests/main.test.ts` (`restores the persisted count and
+renders it`) **and** `tests/contract.test.ts` (`commits the same shell: title, a
+zero count and an increment button`, thrown from the shared
+`@smush/testing/dist/contracts/counter.js`) with the fix or the suite breaks.
 
 ```console
 $ sed -i "s/title: 'Counter'/title: 'Counter v2'/" src/main.ts && grep -n "title: 'Counter v2'" src/main.ts
@@ -536,7 +561,7 @@ $ sed -i "s/title: 'Counter'/title: 'Counter v2'/" src/main.ts && grep -n "title
 $ smush deploy .
 uploaded generation 3 (bundle 107844 bytes, 5% of the watchos limit; no device targeted; use --device or --all)
 $ smush preview start com.example.counter --profile watch --headless --json | tee "$SID_FILE"
-{"data":{"id":"01a23cbc-e7e6-739a-9728-8ffae3ef52d0","consoleUrl":"http://127.0.0.1:9328/#/preview/01a23cbc-e7e6-739a-9728-8ffae3ef52d0","appId":"01a23cbc-cdbf-7da6-8910-d3214f1553e7","generation":3,"profile":"watch","expiresAt":"2026-12-03T18:29:02.822236746Z"},"ok":true,"schema":"smush.cli/v1"}
+{"data":{"id":"01a23cbc-e7e6-739a-9728-8ffae3ef52d0","consoleUrl":"http://127.0.0.1:9314/#/preview/01a23cbc-e7e6-739a-9728-8ffae3ef52d0","appId":"01a23cbc-cdbf-7da6-8910-d3214f1553e7","generation":3,"profile":"watch","expiresAt":"2026-12-03T18:29:02.822236746Z"},"ok":true,"schema":"smush.cli/v1"}
 $ export SID=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).data.id))' <"$SID_FILE")
 $ timeout 90 bash -c 'until smush ui logs --session "$1" | grep -q "\"message\""; do sleep 1; done' _ "$SID"
 $ smush ui snapshot --session "$SID"
@@ -560,10 +585,9 @@ Preview closed
 Preview storage is per session (the preview host keeps an in-memory store), so a
 new session starts the counter at `0` again; the tapped state above is the
 evidence that the **new** generation responds. `smush dev --project .` is the
-one-command form of deploy + preview start, but it currently panics
-(`smush dev` calls `deploy`'s run function without propagating a context, so
-`build.Bundle` dereferences a nil `context.Context`; see
-[Known gaps](#known-gaps-in-this-build)); use the two commands.
+one-command form of deploy + preview start. It does not watch for changes, so
+re-run it, or the two commands, after every edit (see
+[Known gaps](#known-gaps-in-this-build)).
 
 ## 11. Device deploy (only when a device exists)
 
@@ -591,7 +615,7 @@ CLI and versioned with it):
 
 ```console
 $ smush skills list --json
-{"data":{"agents":["claude-code","codex","generic"],"scopes":["project","user"],"skills":[{"name":"smush-app-development","description":"Build, preview, test and deploy Smush apps with the smush CLI. Use when working in a Smush project (a directory with smush.toml), scaffolding a new Smush app, fixing build or preview errors, or when asked to verify an app on a device.","version":"0.1.0-dev","files":[{"path":"SKILL.md","sha256":"ab7b93fa4b11f1588a8206cb1e6ce1b6a39b8ccd093b058e091fa6afc743c883","size":6831},{"path":"references/sdk.md","sha256":"10602859232d7645604c9aa814c05a489eb3db275e6380ae2a004a8d9b0f3922","size":4664},{"path":"references/troubleshooting.md","sha256":"c36d76b1e7d5c6be1087d73e8e7d6812c274dd8f20a4cc52b2ffda8257b6914c","size":6218}]}]},"ok":true,"schema":"smush.cli/v1"}
+{"data":{"agents":["claude-code","codex","generic"],"scopes":["project","user"],"skills":[{"name":"smush-app-development","description":"Build, preview, test and deploy Smush apps with the smush CLI. Use when working in a Smush project (a directory with smush.toml), scaffolding a new Smush app, fixing build or preview errors, or when asked to verify an app on a device.","version":"0.1.0-dev","files":[{"path":"SKILL.md","sha256":"488dbad1ae1fc531e17b5c683579ab087c8ee6f6edd13de9c520391f34c60a3b","size":7051},{"path":"references/sdk.md","sha256":"10602859232d7645604c9aa814c05a489eb3db275e6380ae2a004a8d9b0f3922","size":4664},{"path":"references/troubleshooting.md","sha256":"9637f340e4a945aaf6afcd505d96b837b2141ecdeb2563661a68d951744fcccd","size":7103}]}]},"ok":true,"schema":"smush.cli/v1"}
 $ smush skills install --agent codex --scope project --project "$PROJ"
 installed smush-app-development 0.1.0-dev in /tmp/ac18/proj/.agents/skills/smush-app-development
   create     SKILL.md
@@ -616,30 +640,43 @@ own and did not change.
 `.smush-skill.json` is the ownership marker — files we do not own are
 never overwritten, and shell profiles are never touched.
 
+Those two sentences compose into a dead end you can walk into: an uninstall that
+had to **keep** a modified file still deletes `.smush-skill.json`, so the
+leftover tree is unowned and *both* `skills install` and `skills install --force`
+then refuse (exit `6`) with `refusing to overwrite 1 file(s) in <dir> that this
+command does not own (SKILL.md); remove them or choose another agent/scope`.
+`--force` overrides *owned* files only. Recovery is to delete the leftovers first
+(`rm <dir>/SKILL.md`, or the whole skill directory); the next `skills install`
+succeeds and writes the marker again.
+
 ## 13. Other commands worth knowing
 
 ```console
 $ smush doctor --json
-{"data":[{"id":"version","title":"Version","status":"warn","detail":"smush 0.1.0-dev commit unknown; go1.27.4-X:nodwarf5 linux/amd64","remedy":"Unstamped build: `make build` passes -X github.com/dbirks/smush/internal/version.Commit; fine for hacking, not for a deployed instance."},{"id":"config","title":"Server configuration","status":"ok","detail":"Configuration loaded.","remedy":""},{"id":"data-dir","title":"Data directory","status":"ok","detail":"/tmp/ac18/home/data; mode 0700; 3.1 GiB free","remedy":""},{"id":"db","title":"Database","status":"ok","detail":"/tmp/ac18/home/data/smush.db (339968 bytes); PRAGMA integrity_check ok; schema 006_job_kind_policy (6 migration(s) applied)","remedy":""},{"id":"keys","title":"Vault master key","status":"ok","detail":"Keyring in /tmp/ac18/home/data/keys: active version 1 (master.key, 32 key bytes), 3 file(s); no key material printed","remedy":""},{"id":"tls","title":"TLS certificate","status":"skip","detail":"No tls_cert configured (loopback development mode)","remedy":"Devices require TLS: set tls_cert and tls_key in server.toml before enrolling hardware."},{"id":"providers","title":"LLM/STT providers","status":"ok","detail":"0 configured","remedy":""},{"id":"engine","title":"QuickJS-NG engine pin","status":"skip","detail":"engines/quickjs/VERSION not found","remedy":"Run doctor from the Smush checkout, or record the engine pin beside the instance; scripts/fetch-quickjs.sh trusts engines/quickjs/VERSION."},{"id":"oci","title":"OCI backend runtime","status":"skip","detail":"podman not found; docker is present but the OCI driver only speaks rootless podman","remedy":"Install podman and run it rootless for the smush user, or leave OCI backends unused; the base server works without it."},{"id":"assets","title":"Embedded console assets","status":"ok","detail":"Built console embedded.","remedy":""},{"id":"health","title":"Server health","status":"ok","detail":"http://127.0.0.1:9328/healthz answered 200 OK","remedy":""}],"ok":true,"schema":"smush.cli/v1"}
+{"data":[{"id":"version","title":"Version","status":"warn","detail":"smush 0.1.0-dev commit unknown; go1.27.4-X:nodwarf5 linux/amd64","remedy":"Unstamped build: `make build` passes -X github.com/dbirks/smush/internal/version.Commit; fine for hacking, not for a deployed instance."},{"id":"config","title":"Server configuration","status":"ok","detail":"Configuration loaded.","remedy":""},{"id":"data-dir","title":"Data directory","status":"ok","detail":"/tmp/ac18/home/data; mode 0700; 3.1 GiB free","remedy":""},{"id":"db","title":"Database","status":"ok","detail":"/tmp/ac18/home/data/smush.db (339968 bytes); PRAGMA integrity_check ok; schema 010_idempotency_prune_index (10 migration(s) applied)","remedy":""},{"id":"keys","title":"Vault master key","status":"ok","detail":"Keyring in /tmp/ac18/home/data/keys: active version 1 (master.key, 32 key bytes), 3 file(s); no key material printed","remedy":""},{"id":"tls","title":"TLS certificate","status":"skip","detail":"No tls_cert configured (loopback development mode)","remedy":"Devices require TLS: set tls_cert and tls_key in server.toml before enrolling hardware."},{"id":"providers","title":"LLM/STT providers","status":"ok","detail":"0 configured","remedy":""},{"id":"engine","title":"QuickJS-NG engine pin","status":"skip","detail":"engines/quickjs/VERSION not found","remedy":"Run doctor from the Smush checkout, or record the engine pin beside the instance; scripts/fetch-quickjs.sh trusts engines/quickjs/VERSION."},{"id":"oci","title":"OCI backend runtime","status":"skip","detail":"podman not found; docker is present but the OCI driver only speaks rootless podman","remedy":"Install podman and run it rootless for the smush user, or leave OCI backends unused; the base server works without it."},{"id":"assets","title":"Embedded console assets","status":"ok","detail":"Built console embedded.","remedy":""},{"id":"health","title":"Server health","status":"ok","detail":"http://127.0.0.1:9314/healthz answered 200 OK","remedy":""}],"ok":true,"schema":"smush.cli/v1"}
 $ smush dashboard --no-open
-http://127.0.0.1:9328
+http://127.0.0.1:9314
 $ smush init --list --json
-{"data":{"templates":[{"name":"a2ui","description":"**assistant** hands the app a declarative A2UI message, and the app renders it.","files":11},{"name":"backend-demo","description":"A note list whose persistence lives server-side in the app's own store. The UI","files":12},{"name":"counter","description":"The `@smush/ui` counter from the SDK-02 snippet: no framework, no build-time","files":10},{"name":"counter-react","description":"react-reconciler renderer). Same `testId`s (`count`, `increment`), same","files":10},{"name":"hello","description":"Shows a static greeting plus the platform reported by `device.info`, and writes","files":10},{"name":"homelab","description":"Lists the connection **aliases** this app may use, and polls","files":11},{"name":"idea-inbox","description":"The §9.1 flow finished into a real app: capture an idea by voice, store it on the","files":10},{"name":"launcher","description":"A grid of big buttons, one per app the device reports, each opening that app","files":10},{"name":"research","description":"Type a topic, tap **Research**, and the app submits a durable job","files":10}]},"ok":true,"schema":"smush.cli/v1"}
+{"data":{"templates":[{"name":"a2ui","description":"**assistant** hands the app a declarative A2UI message, and the app renders it.","files":11},{"name":"backend-demo","description":"A note list whose persistence lives server-side in the app's own store. The UI","files":12},{"name":"counter","description":"The `@smush/ui` counter from the SDK-02 snippet: no framework, no build-time","files":11},{"name":"counter-react","description":"react-reconciler renderer). Same `testId`s (`count`, `increment`), same","files":11},{"name":"hello","description":"Shows a static greeting plus the platform reported by `device.info`, and writes","files":10},{"name":"homelab","description":"Lists the connection **aliases** this app may use, and polls","files":11},{"name":"idea-inbox","description":"The §9.1 flow finished into a real app: capture an idea by voice, store it on the","files":12},{"name":"launcher","description":"A grid of big buttons, one per app the device reports, each opening that app","files":10},{"name":"research","description":"Type a topic, tap **Research**, and the app submits a durable job","files":10}]},"ok":true,"schema":"smush.cli/v1"}
 $ smush sdk describe storage.get --target watchos --json
 {"data":{"id":"storage.get","version":1,"grant":"storage.local","targets":["watchos","ios","android","preview"],"location":"device","interaction":"query","offline":"works","timeoutMs":5000,"errors":["INVALID_ARGUMENT","DENIED","INTERNAL"],"sensitive":false,"idempotent":true,"description":"Read one app-scoped value by key, reporting absence rather than erroring."},"ok":true,"schema":"smush.cli/v1"}
 ```
 
 `smush apps create APP_ID NAME` is the explicit registration form (`deploy` does
 it for you). `doctor` is the first thing to run when something looks
-environment-related; each check carries a `remedy`. `smush debug start|stop`
+environment-related; each check carries a `remedy`. The `db` detail ends in this
+build's migration head (`schema <id> (<N> migration(s) applied)`), which moves
+whenever a migration file is added — read `ls internal/store/migrations/`, not
+the line above, for the current value. `smush debug start|stop`
 covers device debug sessions and needs a paired device, so it is outside this
 walkthrough.
 
 ## 14. Undo the skill install, and clean up
 
 Removing the skill deletes only what the CLI owns (the ownership marker and the
-files it wrote, none of them edited); stopping the server releases the
-data-directory lock:
+files it wrote, none of them edited — if a file *was* edited it is kept and the
+marker goes with it, so delete the leftovers before reinstalling; see step 12);
+stopping the server releases the data-directory lock:
 
 ```console
 $ smush skills uninstall --agent codex --scope project --project "$PROJ"
@@ -650,7 +687,9 @@ $ kill "$SRV_PID"; wait "$SRV_PID"
 ```
 
 Nothing in this flow writes outside `$HOME` (the `--home` tree), `$PROJ`, the
-pnpm store and `$ART`.
+source checkout you ran `sdk pack` in (gitignored `dist/` build output only —
+`smush sdk pack` shells `pnpm sdk:pack`, which builds every `@smush/*` package in
+place), the pnpm store and `$ART`.
 ## Exit codes
 
 | Code | Meaning (CLI-01) | Observed in this flow as |
@@ -670,18 +709,19 @@ pnpm store and `$ART`.
 Verified against `bb0fd3a`; none of them block steps 1–13, and this document
 describes the working command in every case.
 
-- `smush dev --project .` panics (`nil` context into
-  `Bundle` in `internal/build`, from `internal/cli/cmd_parity.go`); use
-  `deploy` + `preview start`.
+- `smush dev --project .` is a non-watching shortcut: it runs one
+  `deploy` + `preview start` and exits, so re-run it (or the two commands)
+  after every edit.
 - The `next:` hints `smush init` prints assume a kit is already cached: the
   literal `smush sdk install --project ./proj` needs `--kit`, `$SMUSH_SDK_KIT` or
   `$HOME/cache/sdk-kit/<version>`, and `smush deps install --project ./proj
   --locked` needs the lockfile from step 5.
-- A standalone scaffold can run its own `pnpm test` (`smush init` injects the
-  workspace's exact `vitest`, and the fresh `counter` scaffold's 3 tests pass),
-  but not `pnpm typecheck`: `typescript` is only provided by this repo's
-  workspace, so `tsc` is not on the scaffold's `PATH`. Any `pnpm test` after the
-  step-10 edit fails until the starter's assertion is updated with the edit.
+- A standalone scaffold can run its own `pnpm test` and `pnpm typecheck`
+  (`smush init` injects the workspace's exact `vitest`, `typescript` and
+  `@types/node`; the fresh `counter` scaffold's **7 tests in 2 files** pass).
+  `pnpm test` after
+  the step-10 edit fails until **both** title assertions (`tests/main.test.ts`
+  and `tests/contract.test.ts`) are updated with the edit.
 - `smush deps install --locked` fails on a scaffold until
   `pnpm install --ignore-workspace` has created `pnpm-lock.yaml`.
 - `smush devices capabilities ID --json` → `UNAVAILABLE`, message
@@ -706,7 +746,8 @@ CLI owns, and `kill "$SRV_PID"; wait "$SRV_PID"` stops the server by the PID you
 started (waiting matters — the data-directory lock is only released on exit) —
 never `pkill smush`, which would hit other instances on the machine. Then remove
 `$T`. Close any browser session you opened. Nothing in this flow writes outside
-`$SMUSH_TEST_HOME`, `$PROJ`, the pnpm store and `$ART`.
+`$SMUSH_TEST_HOME`, `$PROJ`, the source checkout (`sdk pack` leaves gitignored
+`dist/` output in it), the pnpm store and `$ART`.
 
 `scripts/test-agent-workflow.sh` is this page as a test: it extracts every `$ `
 line of the console blocks above, runs them in order in a throwaway tree against
