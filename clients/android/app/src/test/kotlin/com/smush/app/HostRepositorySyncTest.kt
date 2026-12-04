@@ -363,6 +363,7 @@ class HostRepositorySyncTest {
         prefs: FakeHostPrefs = FakeHostPrefs(),
         outbox: Outbox = Outbox(InMemoryOutboxStore()),
         bootTimeoutMs: Long = 200L,
+        clock: () -> Long = System::currentTimeMillis,
         engineBehavior: (source: String, post: (String) -> Unit) -> Unit,
     ): HostDeps = HostDeps(
         credentials = FakeCredentials(enrolledCredentialsJson(key)),
@@ -374,6 +375,7 @@ class HostRepositorySyncTest {
         outbox = { outbox },
         generations = ConcurrentHashMap(),
         bootTimeoutMs = bootTimeoutMs,
+        clock = clock,
     )
 
     // ---- Tests ----
@@ -697,7 +699,171 @@ class HostRepositorySyncTest {
         assertEquals("sent", outbox.items(appUuid).single().status)
     }
 
+    // ---- outbox replay grants (NATIVE-010, NATIVE-013) ----
+
+    /** Host clock the grant tests move forward; stands in for time passing on a running device. */
+    private class SyncClock(startMs: Long = 1_764_000_000_000L) {
+        private val millis = java.util.concurrent.atomic.AtomicLong(startMs)
+        val nowMs: Long get() = millis.get()
+        fun advance(delta: Long) { millis.addAndGet(delta) }
+    }
+
+    /** One `device/sync` grant row, as the server sends it (appId, capability, decision, expiresAt). */
+    private fun grantRow(appId: String, capability: String, decision: String, expiresAt: String? = null): JsonObject =
+        buildJsonObject {
+            put("appId", appId)
+            put("capability", capability)
+            put("decision", decision)
+            if (expiresAt != null) put("expiresAt", expiresAt)
+        }
+
+    /** One app install with one queued operation and the grant rows its sync carries. */
+    private data class QueuedOperation(
+        val appUuid: String,
+        val operation: String,
+        val grants: List<JsonObject>,
+    )
+
+    private class FlushFixture(val api: FakeHostApi, val outbox: Outbox, val repo: HostRepository)
+
+    /**
+     * Deploys one healthy app per case and queues exactly one operation for each; the returned host
+     * is ready to sync, which is when the outbox flush happens.
+     */
+    private fun flushFixture(
+        clock: SyncClock,
+        advanceMsDuringBoot: Long,
+        cases: List<QueuedOperation>,
+    ): FlushFixture {
+        val key = loadTestSigningKey()
+        val outbox = Outbox(InMemoryOutboxStore())
+        val pairing = OutboxPairing("srv-test-1", "dev-test-1")
+        val api = FakeHostApi(syncResponseJson(emptyList()))
+        val apps = mutableListOf<JsonObject>()
+        val grants = mutableListOf<JsonObject>()
+        cases.forEachIndexed { index, case ->
+            val bundle = "// queued $index".toByteArray()
+            val release = signRelease(key, "app.queue$index", case.appUuid, 1, bundle)
+            api.objects[sha256Ref(bundle)] = bundle
+            apps.add(appEntry(case.appUuid, 1, 1, release))
+            outbox.enqueue(case.appUuid, pairing, 1, case.operation, """{"type":"t","input":{}}""", "idem-queue-$index")
+            grants.addAll(case.grants)
+        }
+        api.syncResponse = syncResponseJson(apps, grants)
+        val repo = HostRepository(makeDeps(key, api, outbox = outbox, clock = { clock.nowMs }) { _, post ->
+            if (advanceMsDuringBoot > 0) clock.advance(advanceMsDuringBoot)
+            post(validUiCommitMessage())
+        }) { _, rendered -> rendered() }
+        return FlushFixture(api, outbox, repo)
+    }
+
+    /** Status of the single queued item of one case after a flush; "failed" carries `DENIED`. */
+    private fun FlushFixture.statusOf(appUuid: String): String = outbox.items(appUuid).single().status
+
+    /** Allow rows for one install: the outbox grant plus the operation's canonical grant. */
+    private fun allowRows(appId: String, vararg capabilities: String): List<JsonObject> =
+        capabilities.map { grantRow(appId, it, "allow") }
+
+    @Test
+    fun outboxFlushMapsEveryQueuedOperationToItsCanonicalRegistryGrant() {
+        val clock = SyncClock()
+        val cases = listOf(
+            QueuedOperation("cccc1111-1111-4111-8111-111111111111", "backend.request", allowRows("cccc1111-1111-4111-8111-111111111111", "outbox", "backend")),
+            QueuedOperation("cccc2222-2222-4222-8222-222222222222", "connections.request", allowRows("cccc2222-2222-4222-8222-222222222222", "outbox", "connections")),
+            QueuedOperation("cccc3333-3333-4333-8333-333333333333", "ai.chat", allowRows("cccc3333-3333-4333-8333-333333333333", "outbox", "ai.chat")),
+            QueuedOperation("cccc4444-4444-4444-8444-444444444444", "jobs.submit", allowRows("cccc4444-4444-4444-8444-444444444444", "outbox", "jobs.submit")),
+        )
+        val fixture = flushFixture(clock, 0, cases)
+        fixture.repo.sync()
+
+        assertEquals(4, fixture.api.replayed.size)
+        assertTrue("every canonical grant must replay: " + cases.map { it.appUuid to fixture.statusOf(it.appUuid) },
+            cases.all { fixture.statusOf(it.appUuid) == "sent" })
+    }
+
+    @Test
+    fun outboxFlushDeniesGrantsNamedAfterTheMethodAndUnregisteredOperations() {
+        val clock = SyncClock()
+        val cases = listOf(
+            // The pre-fix host gated `backend.request` on a grant named after the method; that name
+            // is not the canonical grant of the registry record (protocol/capabilities/backend.json).
+            QueuedOperation("ddd11111-1111-4111-8111-111111111111", "backend.request", allowRows("ddd11111-1111-4111-8111-111111111111", "outbox", "backend.request")),
+            QueuedOperation("ddd22222-2222-4222-8222-222222222222", "connections.request", allowRows("ddd22222-2222-4222-8222-222222222222", "outbox", "connections.request")),
+            QueuedOperation("ddd33333-3333-4333-8333-333333333333", "ai.chat", allowRows("ddd33333-3333-4333-8333-333333333333", "outbox", "ai")),
+            QueuedOperation("ddd44444-4444-4444-8444-444444444444", "nope.submit", allowRows("ddd44444-4444-4444-8444-444444444444", "outbox", "nope.submit")),
+            // The outbox grant alone never authorises the operation itself.
+            QueuedOperation("ddd55555-5555-5555-8555-555555555555", "backend.request", allowRows("ddd55555-5555-5555-8555-555555555555", "outbox")),
+        )
+        val fixture = flushFixture(clock, 0, cases)
+        fixture.repo.sync()
+
+        assertEquals(0, fixture.api.replayed.size)
+        assertTrue("uncanonical grants must not replay: " + cases.map { it.appUuid to fixture.statusOf(it.appUuid) },
+            cases.all { fixture.statusOf(it.appUuid) == "failed" })
+        assertTrue(cases.all { fixture.outbox.items(it.appUuid).single().lastError == "DENIED" })
+    }
+
+    @Test
+    fun outboxFlushDeniesAGrantThatExpiresWhileTheHostRuns() {
+        val clock = SyncClock()
+        val appUuid = "fff11111-1111-4111-8111-111111111111"
+        val expiry = java.time.Instant.ofEpochMilli(clock.nowMs + 1_000).toString()
+        // The grant is live at sync time and carries its instant; the boot step of the same sync
+        // crosses that instant, so the flush at the end of that sync must refuse the item.
+        val fixture = flushFixture(clock, advanceMsDuringBoot = 2_000, cases = listOf(
+            QueuedOperation(appUuid, "backend.request",
+                listOf(grantRow(appUuid, "outbox", "allow"), grantRow(appUuid, "backend", "allow", expiresAt = expiry))),
+        ))
+        fixture.repo.sync()
+
+        assertEquals(0, fixture.api.replayed.size)
+        assertEquals("failed", fixture.statusOf(appUuid))
+        assertEquals("DENIED", fixture.outbox.items(appUuid).single().lastError)
+    }
+
+    @Test
+    fun outboxFlushReplaysAGrantThatIsStillLiveAtFlushTime() {
+        val clock = SyncClock()
+        val appUuid = "fff22222-2222-4222-8222-222222222222"
+        val expiry = java.time.Instant.ofEpochMilli(clock.nowMs + 60_000).toString()
+        val fixture = flushFixture(clock, advanceMsDuringBoot = 1_000, cases = listOf(
+            QueuedOperation(appUuid, "backend.request",
+                listOf(grantRow(appUuid, "outbox", "allow"), grantRow(appUuid, "backend", "allow", expiresAt = expiry))),
+        ))
+        fixture.repo.sync()
+
+        assertEquals(1, fixture.api.replayed.size)
+        assertEquals("sent", fixture.statusOf(appUuid))
+    }
+
+    @Test
+    fun outboxFlushDeniesAnOperationWhoseGrantWasRevokedByTheNextSync() {
+        val clock = SyncClock()
+        val appUuid = "eee11111-1111-4111-8111-111111111111"
+        val fixture = flushFixture(clock, advanceMsDuringBoot = 0, cases = listOf(
+            QueuedOperation(appUuid, "jobs.submit",
+                listOf(grantRow(appUuid, "outbox", "allow"), grantRow(appUuid, "jobs.submit", "allow"))),
+        ))
+        fixture.repo.sync()
+        assertEquals("sent", fixture.statusOf(appUuid))
+
+        // Revocation: the next sync replaces the allow with a deny, and a freshly queued item of the
+        // same operation is refused even though nothing else about the install changed.
+        fixture.outbox.enqueue(appUuid, OutboxPairing("srv-test-1", "dev-test-1"), 1, "jobs.submit",
+            """{"type":"t","input":{}}""", "idem-queue-revoked")
+        fixture.api.syncResponse = syncResponseJson(
+            listOf(appEntry(appUuid, 1, 1, signRelease(loadTestSigningKey(), "app.queue0", appUuid, 1, "// queued 0".toByteArray()))),
+            listOf(grantRow(appUuid, "outbox", "allow"), grantRow(appUuid, "jobs.submit", "deny")),
+        )
+        fixture.repo.sync()
+
+        assertEquals(1, fixture.api.replayed.size)
+        assertEquals(listOf("failed", "sent"), fixture.outbox.items(appUuid).map { it.status }.sorted())
+        assertEquals("DENIED", fixture.outbox.items(appUuid).single { it.status == "failed" }.lastError)
+    }
+
     // ---- per-install config cache (CFG-01, AC-28) ----
+
 
     @Test
     fun syncCachesAppConfigAndServesItToTheGuestOffline() {

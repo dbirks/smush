@@ -5,6 +5,7 @@ import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -57,7 +58,17 @@ internal data class HostDeps(
     val outbox: () -> Outbox,
     val generations: MutableMap<String, Long> = ConcurrentHashMap(),
     val bootTimeoutMs: Long = 2_000L,
+    /** Host clock for grant expiry (NATIVE-001); tests inject a controllable one. */
+    val clock: () -> Long = System::currentTimeMillis,
 )
+
+/** One live grant row of a `device/sync` response, for one app (NATIVE-001). */
+internal data class GrantRow(val capability: String, val denied: Boolean, val expiresAtMs: Long) {
+    /** Prefs token of a live allow: the bare capability, or `capability#<expiry epoch millis>`. */
+    fun token(): String =
+        if (expiresAtMs == HostRepository.EXPIRES_NEVER) capability
+        else "$capability${HostRepository.GRANT_EXPIRY_SEPARATOR}$expiresAtMs"
+}
 
 /** The trust root is pinned at enrollment, never replaced by the sync response. */
 class HostRepository internal constructor(
@@ -77,20 +88,89 @@ class HostRepository internal constructor(
         /** App id an outbox bridge belongs to, or null when it came from somewhere else. */
         internal fun installScope(bridge: OutboxBridge?): String? = bridge?.let { installScopes[it] }
 
-        internal fun parseGrants(grants: JsonArray): Map<String, Set<String>> {
-            val allowed = mutableMapOf<String, MutableSet<String>>()
-            val denied = mutableMapOf<String, MutableSet<String>>()
+        /** Separator between a capability and its expiry instant in a persisted grant token. */
+        internal const val GRANT_EXPIRY_SEPARATOR = '#'
+
+        /** Sentinel for a grant with no expiry instant. */
+        internal const val EXPIRES_NEVER = Long.MIN_VALUE
+
+        /** Longest capability name accepted as a grant, per protocol/schemas/device-sync.v1.json. */
+        private const val MAX_GRANT_NAME = 128
+
+        /**
+         * Reads one sync grant row against [nowMs] (P-01, SEC-03, NATIVE-001).
+         *
+         * Device-scoped rows only count for [deviceId]: a row naming another device never applies
+         * here and a scoped row cannot be honoured when this device does not know its own id.
+         * Revoked rows, unknown decisions and malformed or already-expired `expiresAt` values fail
+         * closed; a live time-limited allow survives as a token that carries its expiry, so users
+         * can re-check it later instead of trusting a decision frozen at sync time.
+         */
+        internal fun parseGrantRows(grants: JsonArray, deviceId: String?, nowMs: Long): Map<String, List<GrantRow>> {
+            val rows = linkedMapOf<String, MutableList<GrantRow>>()
             grants.forEach { value ->
-                val grant = value.jsonObject
-                val id = grant["appId"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val capability = grant["capability"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                when (grant["decision"]?.jsonPrimitive?.contentOrNull) {
-                    "allow" -> if (grant["expiresAt"]?.jsonPrimitive?.contentOrNull == null && grant["deviceId"]?.jsonPrimitive?.contentOrNull == null)
-                        allowed.getOrPut(id) { mutableSetOf() }.add(capability)
-                    "deny" -> denied.getOrPut(id) { mutableSetOf() }.add(capability)
+                val grant = value as? JsonObject ?: return@forEach
+                val id = grant.stringOrNull("appId") ?: return@forEach
+                val capability = grant.stringOrNull("capability") ?: return@forEach
+                if (!isGrantName(capability)) return@forEach
+                val scope = grant.stringOrNull("deviceId")
+                if (scope != null && scope.isNotEmpty() && scope != deviceId) return@forEach
+                if (grant.containsKey("revokedAt") && grant["revokedAt"] != JsonNull) return@forEach
+                when (grant.stringOrNull("decision")) {
+                    "allow" -> {
+                        val expiry = grant["expiresAt"].expiryMillis() ?: return@forEach
+                        if (expiry != EXPIRES_NEVER && expiry <= nowMs) return@forEach
+                        rows.getOrPut(id) { mutableListOf() }.add(GrantRow(capability, false, expiry))
+                    }
+                    "deny" -> rows.getOrPut(id) { mutableListOf() }.add(GrantRow(capability, true, EXPIRES_NEVER))
                 }
             }
-            return allowed.mapValues { (id, capabilities) -> capabilities - denied[id].orEmpty() }
+            return rows
+        }
+
+        /**
+         * Live allow grants per app of a sync response, as tokens persisted to the host prefs
+         * (NATIVE-001): a permanent allow is the bare capability, a time-limited one is
+         * `capability#<expiry epoch millis>`. Deny wins over any allow for the same capability.
+         * [HostRepository.grants] re-checks the expiry carried by these tokens on every read.
+         */
+        internal fun parseGrants(
+            grants: JsonArray,
+            deviceId: String? = null,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Map<String, Set<String>> = parseGrantRows(grants, deviceId, nowMs).mapValues { (id, rows) ->
+            val denied = rows.filter { it.denied }.mapTo(mutableSetOf()) { it.capability }
+            rows.filter { !it.denied && it.capability !in denied }.mapTo(linkedSetOf()) { it.token() }
+        }
+
+        /**
+         * Allow grants still live at [nowMs] (NATIVE-001): entries that carry an expiry stop
+         * applying the instant it passes, with no new sync in between. Blank, unknown or otherwise
+         * malformed entries fail closed, as does an expiry that is not a finite instant.
+         */
+        internal fun liveGrants(tokens: Set<String>, nowMs: Long): Set<String> = tokens.mapNotNull { token ->
+            val split = token.lastIndexOf(GRANT_EXPIRY_SEPARATOR)
+            if (split < 0) token.takeIf { isGrantName(it) }
+            else {
+                val capability = token.substring(0, split)
+                val expiry = token.substring(split + 1).toLongOrNull()
+                capability.takeIf { isGrantName(it) && expiry != null && nowMs < expiry && expiry != EXPIRES_NEVER }
+            }
+        }.toSet()
+
+        /** Grant names the host accepts: bounded ids with no token punctuation. */
+        private fun isGrantName(value: String): Boolean =
+            value.length in 1..MAX_GRANT_NAME && value.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }
+
+        private fun JsonPrimitive.stringOrNull(): String? = takeIf { it.isString }?.content
+
+        private fun JsonObject.stringOrNull(name: String): String? = (this[name] as? JsonPrimitive)?.stringOrNull()
+
+        /** `expiresAt` of a grant row: null when malformed, [EXPIRES_NEVER] when absent or null. */
+        private fun JsonElement?.expiryMillis(): Long? = when {
+            this == null || this is JsonNull -> EXPIRES_NEVER
+            this is JsonPrimitive && isString -> runCatching { Instant.parse(content).toEpochMilli() }.getOrNull()
+            else -> null
         }
         @Volatile private var sharedOutbox: Outbox? = null
         private val generations = ConcurrentHashMap<String, Long>()
@@ -250,7 +330,19 @@ class HostRepository internal constructor(
         val bundle = runCatching { cache(id, pinnedVerifier()).current() }.getOrNull() ?: return null
         return bundle.parent.resolve("assets").resolve(path).toFile().takeIf { it.isFile }?.readBytes()
     }
-    fun grants(id: String): Set<String> = prefs.getStringSet("$id.grants", emptySet())
+    /**
+     * Live allow grants of install [id] at the current host clock (NATIVE-001). This is the supplier
+     * every consumer is handed — the host bridge asks per dispatched request, the outbox flush asks
+     * per queued item — so a time-limited grant stops applying the instant it lapses, with no new
+     * sync and no restart.
+     */
+    fun grants(id: String): Set<String> = liveGrants(prefs.getStringSet("$id.grants", emptySet()), deps.clock())
+
+    /** This device's enrolled id, or null before pairing; scopes a `device/sync` grant row (NATIVE-001). */
+    private fun deviceId(): String? = runCatching {
+        Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
+            .getValue("credentials").jsonObject.stringOrNull("deviceId")
+    }.getOrNull()?.takeIf { it.isNotEmpty() }
     fun wipe(id: String) { deps.storageFactory(id).use { it.wipe() } }
 
     @Synchronized fun sync() {
@@ -299,11 +391,13 @@ class HostRepository internal constructor(
             credentials.write(JsonObject(saved + ("credentials" to tokens)).toString())
         }
         val verifier = ReleaseVerifier(rotatedKeys)
-        val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()))
+        val grantsByApp = parseGrants(response["grants"]?.jsonArray ?: JsonArray(emptyList()), deviceId(), deps.clock())
         val grantEditor = prefs.edit()
         prefs.allKeys().filter { it.endsWith(".grants") }.forEach { grantEditor.remove(it) }
         for (item in response.getValue("apps").jsonArray) {
             val id = runCatching { item.jsonObject.getValue("appUuid").jsonPrimitive.content }.getOrNull() ?: continue
+            // Live allows only, deny already subtracted, each carrying its own expiry instant so the
+            // grant stops applying at that instant without a new sync (deny wins, NATIVE-001).
             grantEditor.putStringSet("$id.grants", grantsByApp[id] ?: emptySet())
         }
         check(grantEditor.commit())
@@ -376,7 +470,11 @@ class HostRepository internal constructor(
           } catch (e: Exception) { errors.add(e) }
         }
         deps.outbox().flush(pairing(), ::generation, { id, operation ->
-            val grant = when (operation) { "connections.request" -> "connections"; else -> operation }
+            // An outbox operation needs the canonical grant of its registry record, not one named
+            // after the method: `backend.request` is gated by `backend` (NATIVE-010). Operations the
+            // canonical registry does not know stay denied (NATIVE-013), and `grants(id)` re-checks
+            // every expiry against the host clock, so a grant that lapsed since sync is DENIED here.
+            val grant = CapabilityRegistry.grantFor(operation) ?: return@flush false
             val allowed = grants(id)
             "outbox" in allowed && grant in allowed
         }) { item -> authorized { api.replay(it, item) } }
