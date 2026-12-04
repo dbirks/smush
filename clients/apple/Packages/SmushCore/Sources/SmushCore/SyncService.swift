@@ -179,13 +179,16 @@ public actor SyncService {
             await broker.setServerClient(makeServerCapabilityClient())
 
             // Retry any previously unsent terminal/healthy acks before short-circuiting on cached sequence state.
-            try await flushPendingAcks(
+            let closedAcks = try await flushPendingAcks(
                 forAppId: app.appId,
                 currentSequence: app.deployment.sequence,
                 deviceKey: deviceKey
             )
 
             // Reconcile durable observations even for terminal deployments, but do not install them.
+            if closedAcks.contains(where: { $0.sequence == app.deployment.sequence && $0.appUuid.caseInsensitiveCompare(app.appUuid) == .orderedSame }) {
+                continue
+            }
             if app.deployment.status == "failed" || app.deployment.status == "rolled_back" {
                 continue
             }
@@ -255,7 +258,7 @@ public actor SyncService {
                     detail: "Downloading generation \(app.deployment.desiredGeneration)"
                 )
                 if app.deployment.status != "activating" && app.deployment.status != "healthy" {
-                    try await sendAckBestEffort(downloadingAck, forAppId: app.appId, deviceKey: deviceKey)
+                    if try await sendAckBestEffort(downloadingAck, forAppId: app.appId, deviceKey: deviceKey) { continue }
                 }
 
                 // Verify Ed25519 signature over raw UTF-8 manifest bytes BEFORE parsing or downloading objects (A-03).
@@ -312,7 +315,7 @@ public actor SyncService {
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
                 if app.deployment.status != "healthy" {
-                    try await sendAckBestEffort(activatingAck, forAppId: app.appId, deviceKey: deviceKey)
+                    if try await sendAckBestEffort(activatingAck, forAppId: app.appId, deviceKey: deviceKey) { continue }
                 }
                 didStartActivating = true
 
@@ -716,6 +719,16 @@ public actor SyncService {
         return false
     }
 
+    private static func terminalConflict(_ error: Error, appId: String) -> Bool {
+        guard let apiError = error as? APIClientError,
+              case .httpError(_, let problem) = apiError,
+              case .string(let status)? = problem?.details?["currentStatus"] else {
+            logger.warning("Server is unsupported: acknowledgement conflict lacks currentStatus (ADR-0032), app \(appId, privacy: .private)")
+            return false
+        }
+        return status == "failed" || status == "rolled_back"
+    }
+
     private static func enqueueAck(_ ack: DeviceAckRequest, into queue: inout [DeviceAckRequest]) {
         let bounded = boundedAck(ack)
         let key = AckSequenceKey(bounded)
@@ -904,11 +917,12 @@ public actor SyncService {
 
     /// Throws when undelivered acknowledgements could not be made durable. Some earlier
     /// acknowledgements in the batch may already have been delivered when this happens.
+    @discardableResult
     func deliverOrQueueAcks(
         _ acks: [DeviceAckRequest],
         forAppId appId: String,
         deviceKey: DeviceKey
-    ) async throws {
+    ) async throws -> [DeviceAckRequest] {
         await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
         var previous = pendingAcksByAppId[appId] ?? []
@@ -934,13 +948,13 @@ public actor SyncService {
         }
         if acks.isEmpty {
             try await persistPendingAcks(forAppId: appId)
-            return
+            return []
         }
         if !loadedPendingAckAppIds.contains(appId) {
             var deferred = pendingAcksByAppId[appId] ?? []
             for ack in acks { Self.enqueueAck(ack, into: &deferred) }
             try await updatePendingAcks(deferred, forAppId: appId)
-            return
+            return []
         }
         // Make the staged batch durable before direct delivery when possible. A failed
         // write leaves it dirty in memory; delivery can still succeed.
@@ -952,6 +966,7 @@ public actor SyncService {
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
         var droppedStaleSequences: Set<AckSequenceKey> = []
+        var closedAcks: [DeviceAckRequest] = []
 
         for ack in acks {
             let bounded = Self.boundedAck(ack)
@@ -965,6 +980,7 @@ public actor SyncService {
             }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
+                if bounded.status == .failed || bounded.status == .rolledBack { closedAcks.append(bounded) }
             } catch {
                 if Self.isStaleOrMissingAckError(error) {
                     droppedStaleSequences.insert(seqKey)
@@ -972,7 +988,7 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    Self.logger.warning("Dropping conflicting acknowledgement for \(appId, privacy: .private) sequence \(bounded.sequence) status \(bounded.status.rawValue, privacy: .private)")
+                    if Self.terminalConflict(error, appId: appId) { closedAcks.append(bounded) }
                     continue
                 }
                 // Queue every transient failure so later transitions can be delivered in order.
@@ -992,34 +1008,37 @@ public actor SyncService {
                 Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
             }
         }
+        return closedAcks
     }
 
+    @discardableResult
     func flushPendingAcks(
         forAppId appId: String,
         currentSequence: Int?,
         deviceKey: DeviceKey
-    ) async throws {
+    ) async throws -> [DeviceAckRequest] {
         await acquireAckQueue(forAppId: appId)
         defer { releaseAckQueue(forAppId: appId) }
         await loadPendingAcksIfNeeded(forAppId: appId)
-        guard loadedPendingAckAppIds.contains(appId) else { return }
+        guard loadedPendingAckAppIds.contains(appId) else { return [] }
         do {
             try await persistPendingAcks(forAppId: appId)
         } catch {
             if !(pendingAcksByAppId[appId] ?? []).isEmpty { throw error }
             Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
-            return
+            return []
         }
-        guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
+        guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return [] }
         // Older persisted observations must be attempted before newer deployments.
         let queue = previous
         guard !queue.isEmpty else {
             try await updatePendingAcks([], forAppId: appId)
-            return
+            return []
         }
         var remaining: [DeviceAckRequest] = []
         var sendBlocked = false
         var droppedStaleSequences: Set<AckSequenceKey> = []
+        var closedAcks: [DeviceAckRequest] = []
 
         for ack in queue {
             let bounded = Self.boundedAck(ack)
@@ -1033,6 +1052,7 @@ public actor SyncService {
             }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
+                if bounded.status == .failed || bounded.status == .rolledBack { closedAcks.append(bounded) }
             } catch {
                 if Self.isStaleOrMissingAckError(error) {
                     droppedStaleSequences.insert(seqKey)
@@ -1040,7 +1060,7 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    Self.logger.warning("Dropping conflicting acknowledgement for \(appId, privacy: .private) sequence \(bounded.sequence) status \(bounded.status.rawValue, privacy: .private)")
+                    if Self.terminalConflict(error, appId: appId) { closedAcks.append(bounded) }
                     continue
                 }
                 if Self.isNonRetryableAckError(error) {
@@ -1058,15 +1078,18 @@ public actor SyncService {
                 Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
             }
         }
+        return closedAcks
     }
 
-    private func sendAckBestEffort(_ ack: DeviceAckRequest, forAppId appId: String, deviceKey: DeviceKey) async throws {
+    private func sendAckBestEffort(_ ack: DeviceAckRequest, forAppId appId: String, deviceKey: DeviceKey) async throws -> Bool {
         do {
-            try await deliverOrQueueAcks([ack], forAppId: appId, deviceKey: deviceKey)
+            let closed = try await deliverOrQueueAcks([ack], forAppId: appId, deviceKey: deviceKey)
+            return !closed.isEmpty
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             // A disk error must not abort activation; the in-memory queue is retained for retry.
+            return false
         }
     }
 

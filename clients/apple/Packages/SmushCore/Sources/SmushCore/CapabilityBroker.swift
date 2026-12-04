@@ -143,8 +143,14 @@ public actor CapabilityBroker {
         logRing
     }
 
+    /// Records one line in the app log ring (`log.*` text and host diagnostics alike).
+    ///
+    /// Guest text is arbitrary app payload, so `log.*` handlers sanitize it before calling this; the
+    /// entry is always clamped to the `log.json` message cap here, so no writer has to (`LogRing.append`
+    /// on Android, which clamps to a tighter host budget).
     public func appendHostLog(appId: String, level: String, message: String) {
-        logRing.append(LogEntry(appId: appId, level: level, message: message))
+        let text = LogSanitizer.truncateUtf8(message, maxBytes: LogSanitizer.maxMessageBytes)
+        logRing.append(LogEntry(appId: appId, level: level, message: text))
         if logRing.count > maxLogEntries {
             logRing.removeFirst(logRing.count - maxLogEntries)
         }
@@ -634,7 +640,9 @@ public actor CapabilityBroker {
               message.utf8.count <= 4096 else {
             return invalidArg(request.requestId, "Missing or invalid log message")
         }
-        appendHostLog(appId: context.appId, level: level, message: message)
+        // The message is guest-authored, so device tokens, Authorization values and JWTs in it are
+        // redacted before the ring keeps the line (log.json's "sanitized", audit F-1/F-5).
+        appendHostLog(appId: context.appId, level: level, message: LogSanitizer.sanitize(message))
         return .success(requestId: request.requestId, result: .object(["accepted": .bool(true)]))
     }
 

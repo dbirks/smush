@@ -63,6 +63,8 @@ private final class MockServerState: @unchecked Sendable {
     var acks: [DeviceAckRequest] = []
     var objects: [String: Data] = [:]
     var syncPayload: DeviceSyncResponse?
+    var liveStatus: String?
+    var objectRequests = 0
 
     func withLock<T>(_ body: (MockServerState) throws -> T) rethrows -> T {
         lock.lock()
@@ -530,6 +532,54 @@ final class SyncAndMockServerTests: XCTestCase {
         controller.instance(for: state.appId).stop()
     }
 
+    @MainActor
+    func testLiveConflictStatusReconcilesStaleSnapshotAndPendingRollback() async throws {
+        for (live, pending) in [("failed", false), ("activating", false), ("failed", true)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-live-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let state = MockServerState()
+            let bundle = Data(try TestResources.loadString(name: "counter", ext: "js").utf8)
+            let hash = "sha256:" + bundle.sha256Hex()
+            state.objects[hash] = bundle
+            let release = try makeSignedRelease(appId: state.appId, appUuid: state.appUuid, generation: 1, entryData: bundle, signer: state.signer)
+            let trust = TrustKey(keyId: ReleaseVerifier.keyId(for: state.signer.publicKey), publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(), status: "active")
+            state.syncPayload = DeviceSyncResponse(protocolVersion: 1, serverId: "srv-mock-1", serverTime: "2026-12-03T00:00:00Z", trustRoot: [trust], apps: [
+                DeviceSyncApp(appUuid: state.appUuid, appId: state.appId, name: "Counter", isLauncher: false,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, isRollback: false, status: "queued"),
+                    release: release, objects: [DeviceSyncObject(hash: hash, bytes: Int64(bundle.count), kind: "entry")])
+            ])
+            state.liveStatus = live
+            state.didForceRefresh = true
+            installMockRouter(state: state)
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MockURLProtocol.self]
+            let api = APIClient(configuration: config)
+            let store = ServerStore(inMemoryOnly: true)
+            try await store.save(ServerSession(serverURL: state.baseURL.absoluteString, serverId: "srv-mock-1", deviceId: "dev-mock-1", accessToken: state.currentAccessToken, refreshToken: state.currentRefreshToken, trustKeys: [trust]))
+            let cache = ReleaseCache(baseDirectory: root.appendingPathComponent("releases"))
+            if pending {
+                try await cache.setPendingAcks([
+                    DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed),
+                    DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .rolledBack, observedGeneration: 1, detail: "Retained previous release")
+                ], for: state.appId)
+            }
+            let controller = SmushHostController(profile: .watch, broker: CapabilityBroker(baseDirectory: root.appendingPathComponent("storage"), profile: .watch), releaseCache: cache, serverStore: store, apiClient: api, deviceKey: DeviceKey.ephemeralForTesting(), bootTimeout: .seconds(5))
+            let report = await controller.performSync()
+            let (status, requests, acks) = state.withLock { ($0.liveStatus, $0.objectRequests, $0.acks.map(\.status)) }
+            if live == "activating" {
+                XCTAssertEqual(status, "healthy")
+                XCTAssertEqual(report?.apps.first?.status, .activated(generation: 1))
+                XCTAssertEqual(acks, [.downloading, .activating, .healthy])
+            } else {
+                XCTAssertEqual(requests, 0)
+                XCTAssertNil(report?.apps.first)
+                XCTAssertEqual(status, pending ? "rolled_back" : "failed")
+                XCTAssertEqual(acks, pending ? [.failed, .rolledBack] : [.downloading])
+            }
+            controller.instance(for: state.appId).stop()
+        }
+    }
+
     private func installMockRouter(state: MockServerState) {
         MockServerRouter.shared.setHandler { request in
             let url = try XCTUnwrap(request.url)
@@ -683,11 +733,29 @@ final class SyncAndMockServerTests: XCTestCase {
 
             if method == "POST", path == "/api/v1/device/ack" {
                 let ack = try JSONDecoder().decode(DeviceAckRequest.self, from: bodyData)
-                state.withLock { $0.acks.append(ack) }
+                let conflict = state.withLock { s -> String? in
+                    s.acks.append(ack)
+                    guard let live = s.liveStatus else { return nil }
+                    let allowed: [String: [String]] = [
+                        "queued": ["downloading", "failed"],
+                        "downloading": ["downloading", "activating", "failed"],
+                        "activating": ["activating", "healthy", "failed"],
+                        "failed": ["failed", "rolled_back"],
+                        "healthy": ["healthy", "rolled_back"],
+                        "rolled_back": ["rolled_back"]
+                    ]
+                    guard allowed[live]?.contains(ack.status.rawValue) == true else { return live }
+                    s.liveStatus = ack.status.rawValue
+                    return nil
+                }
+                if let conflict {
+                    return try jsonResponse(409, ["error": ["code": "CONFLICT", "message": "invalid transition", "retryable": false, "details": ["currentStatus": conflict]]])
+                }
                 return try jsonResponse(200, ["status": ack.status.rawValue])
             }
 
             if method == "GET", path.hasPrefix("/api/v1/objects/") {
+                state.withLock { $0.objectRequests += 1 }
                 let rawHash = String(path.dropFirst("/api/v1/objects/".count))
                 let hash = rawHash.removingPercentEncoding ?? rawHash
                 if let objData = state.withLock({ $0.objects[hash] }) {

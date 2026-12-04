@@ -49,11 +49,17 @@ const knownSecrets = [password];
 const scrub = (value) => redact(String(value), knownSecrets);
 const results = [];
 let failed = 0;
+// Explicit check outcomes (N-08): callers branch on `.status`, never on the truthiness of a
+// value a check body happened to capture into an outer variable.
+const PASS = 'pass';
+const FAIL = 'fail';
+/** Run one check; resolves to { status: 'pass' } or { status: 'fail', error }. */
 async function check(label, run, failShot) {
   try {
     await run();
     results.push(`PASS ${label}`);
     console.log(`PASS ${label}`);
+    return { status: PASS };
   } catch (error) {
     failed += 1;
     const raw = scrub(error && error.message ? error.message : error);
@@ -65,6 +71,7 @@ async function check(label, run, failShot) {
     console.error(lines.slice(0, 10).join('\n'));
     // Login used to fail evidence-blind (L-01): any check given a shot path dumps too.
     if (failShot) await dumpFailure(failShot);
+    return { status: FAIL, error };
   }
 }
 
@@ -114,25 +121,54 @@ function appFrame() {
   return page.frameLocator('iframe[title="App preview"]');
 }
 
+/**
+ * GET /api/v1/auth/me with this context's session cookie. The response is always disposed
+ * (L-04) and the caller gets an explicit `{ status, body }` instead of a live response.
+ */
+async function authMe() {
+  const response = await context.request.get(`${origin}/api/v1/auth/me`);
+  try {
+    const status = response.status();
+    // An unauthenticated /auth/me is a 401 problem document; only parse JSON when served.
+    if (status !== 200) return { status, body: {} };
+    return { status, body: await response.json() };
+  } finally {
+    await response.dispose();
+  }
+}
+
+/** Fail unless GET /auth/me identified the signed-in administrator we expect (L-04). */
+function expectUsername(body, when) {
+  const who = typeof body?.username === 'string' ? body.username : '';
+  if (who !== user) {
+    throw new Error(`${when}: GET /auth/me returned username ${JSON.stringify(who)}, want ${JSON.stringify(user)}`);
+  }
+}
+
 async function login() {
   await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
   // Ask the server, not the DOM: an isVisible() probe before the SPA rendered skipped the
   // sign-in and every preview then hit the login page (flaky CI run 47315236912).
-  if ((await context.request.get(`${origin}/api/v1/auth/me`)).ok()) return;
+  const probe = await authMe();
+  if (probe.status === 200) {
+    expectUsername(probe.body, 'reused console session');
+    return;
+  }
   const signIn = page.getByRole('button', { name: 'Sign in' });
   await signIn.waitFor({ state: 'visible', timeout });
   await page.getByLabel('Username').fill(user);
   await page.getByLabel('Password').fill(password);
   await signIn.click();
   await page.locator('main.login-page').waitFor({ state: 'detached', timeout });
-  const me = await context.request.get(`${origin}/api/v1/auth/me`);
-  if (!me.ok()) throw new Error(`signed in but GET /auth/me -> ${me.status()}`);
+  const me = await authMe();
+  if (me.status !== 200) throw new Error(`signed in but GET /auth/me -> ${me.status}`);
+  expectUsername(me.body, 'signed in');
 }
 
 async function csrfToken() {
-  const me = await context.request.get(`${origin}/api/v1/auth/me`);
-  if (!me.ok()) throw new Error(`GET /auth/me -> ${me.status()}`);
-  return String((await me.json()).csrfToken ?? '');
+  const me = await authMe();
+  if (me.status !== 200) throw new Error(`GET /auth/me -> ${me.status}`);
+  return String(me.body.csrfToken ?? '');
 }
 
 async function simulate(session, args) {
@@ -140,7 +176,11 @@ async function simulate(session, args) {
     headers: { 'X-CSRF-Token': await csrfToken() },
     data: { command: 'simulate', args },
   });
-  if (!response.ok()) throw new Error(`simulate command -> ${response.status()} ${await response.text()}`);
+  try {
+    if (!response.ok()) throw new Error(`simulate command -> ${response.status()} ${await response.text()}`);
+  } finally {
+    await response.dispose();
+  }
 }
 
 async function openSession(session) {
@@ -166,10 +206,10 @@ for (const session of sessions) {
   // Attribute console errors to this session, not to an earlier passing one (L-07).
   consoleErrors.length = 0;
   let frame;
-  await check(`${label}: preview iframe loads`, async () => {
+  const loaded = await check(`${label}: preview iframe loads`, async () => {
     frame = await openSession(session);
   }, failShot);
-  if (!frame) continue;
+  if (loaded.status !== PASS) continue;
 
   if (session.check === 'hello') {
     await check(`${label}: text "Hello from Smush" visible`, async () => {

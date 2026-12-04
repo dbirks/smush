@@ -32,6 +32,13 @@ REDACT_SED='s/"(csrf[Tt]oken|cookie|authorization)"[[:space:]]*:[[:space:]]*"[^"
 T=$(mktemp -d)
 PID=""
 LOG=""
+# L-04: bind port 0 and read the addresses the server actually bound back from its log, so no
+# probed port is ever released and re-bound (the classic free_port TOCTOU race). Both origins
+# get their own ephemeral port; the server logs the real bound addresses and derives the
+# preview origin from them (internal/api/server.go logs adminLn/previewLn.Addr()).
+LISTEN_SPEC='127.0.0.1:0'
+PORT=''            # real admin port, filled in by start_server
+URL=''             # real admin origin, filled in by start_server
 PW=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-20)
 
 redact() { sed -E -e "$REDACT_SED"; }
@@ -96,36 +103,33 @@ stop_server() {
   PID=""
 }
 
-start_server() { # start_server <logfile>
+start_server() { # start_server <logfile>; sets PORT/URL from the bound admin address
   LOG=$1
   : >"$LOG"
   # AC-01: the server process must not need Node. PATH is rebuilt without it.
-  env PATH="$T/nonode" "$T/smush" serve --home "$T/home" --listen "127.0.0.1:$PORT" --no-open \
+  env PATH="$T/nonode" "$T/smush" serve --home "$T/home" \
+    --listen "$LISTEN_SPEC" --preview-listen "$LISTEN_SPEC" --no-open \
     >>"$LOG" 2>&1 &
   PID=$!
-  local i
+  local i line bound preview
   for ((i = 0; i < 120; i++)); do
     kill -0 "$PID" 2>/dev/null || die "server exited during startup"
     if grep -q 'server listening' "$LOG"; then
-      grep 'server listening' "$LOG" | tail -n 1 |
-        sed -nE 's/.*"previewListen":"([^"]*)".*/e2e-preview: preview origin \1/p' | redact
+      # Read the real ports from the JSON "server listening" record instead of assuming them.
+      line=$(grep 'server listening' "$LOG" | tail -n 1)
+      bound=$(printf '%s' "$line" | sed -nE 's/.+"listen":"([^"]*)".*/\1/p')
+      preview=$(printf '%s' "$line" | sed -nE 's/.+"previewListen":"([^"]*)".*/\1/p')
+      case "$bound" in '' | *:0) die "server did not report a bound admin address" ;; esac
+      case "$preview" in '' | *:0) die "server did not report a bound preview origin" ;; esac
+      PORT=${bound##*:}
+      URL="http://$bound"
+      # Anything printed from captured output is redacted (M9-002 discipline).
+      printf 'e2e-preview: admin origin %s (port %s); preview origin %s\n' "$URL" "$PORT" "$preview" | redact
       return 0
     fi
     sleep 0.5
   done
   die "server did not report 'server listening' within 60 s"
-}
-
-free_port() { # an unused loopback port in 9400-9499 whose +1 (preview origin) is free too
-  local p
-  for _ in $(seq 1 20); do
-    p=$((RANDOM % 99 + 9400))   # keep listen+1 (preview origin) inside 9400-9499
-    if ! { (exec 3<>"/dev/tcp/127.0.0.1/$p") && (exec 4<>"/dev/tcp/127.0.0.1/$((p + 1))"); } 2>/dev/null; then
-      echo "$p"
-      return 0
-    fi
-  done
-  return 1
 }
 
 say "build (make web + go build)"
@@ -165,9 +169,7 @@ for n in node nodejs npm npx pnpm corepack; do
   [ -e "$T/nonode/$n" ] && die "staged PATH still contains $n"
 done
 
-PORT=$(free_port) || die "no free port in 9400-9499"
-URL="http://127.0.0.1:$PORT"
-say "start server on $URL (Node-less PATH)"
+say "start server on $LISTEN_SPEC (ephemeral ports, Node-less PATH)"
 start_server "$T/serve1.log"
 
 say "bootstrap the CLI against the running server"
@@ -177,7 +179,10 @@ printf '%s\n' "$TOKEN" | "$T/smush" --home "$T/cli" --server "$URL" login --boot
 unset TOKEN
 
 # The browser signs in with the admin password; set-password is offline maintenance, so
-# stop the server first (the data-dir lock) and start it again afterwards.
+# stop the server first (the data-dir lock) and start it again afterwards. The restart binds
+# new ephemeral ports, so URL is refreshed by start_server before it is used again; the CLI
+# admin token is not bound to an origin (internal/cli stores it per home), and every preview
+# session below is created against the final origin.
 say "set the admin password and restart the server"
 stop_server
 printf '%s\n' "$PW" | "$T/smush" --home "$T/home" --server "$URL" admin set-password |

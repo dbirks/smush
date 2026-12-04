@@ -240,7 +240,9 @@ public final class AppInstance: ObservableObject {
 
             case .log(let level, let message):
                 let appId = currentContext?.appId ?? "unknown"
-                appendLog(appId: appId, level: level, message: message)
+                // `console.*` text is guest-authored, so it is redacted like the broker's `log.*`
+                // handler before it reaches this ring (log.json's "sanitized", audit F-1/F-5).
+                appendLog(appId: appId, level: level, message: LogSanitizer.sanitize(message))
 
             case .ready(let entryKind):
                 let appId = currentContext?.appId ?? "unknown"
@@ -261,8 +263,15 @@ public final class AppInstance: ObservableObject {
         }
     }
 
+    /// Appends one entry to this instance's log ring. Every writer goes through here, so the text is
+    /// clamped to the `log.json` message cap (`LogRing.append` on Android, which clamps to a tighter
+    /// host budget). Guest-authored `console.*` lines arrive redacted from the call site above;
+    /// host-side lines (`guest ready`, validation errors) keep their own text, and the fatal detail is
+    /// clamped but not redacted — exactly the Android host's split, where `fail()` records the guest
+    /// error text unsanitized (noted as a follow-up for both platforms).
     private func appendLog(appId: String, level: String, message: String) {
-        logs.append(CapabilityBroker.LogEntry(appId: appId, level: level, message: message))
+        let text = LogSanitizer.truncateUtf8(message, maxBytes: LogSanitizer.maxMessageBytes)
+        logs.append(CapabilityBroker.LogEntry(appId: appId, level: level, message: text))
         if logs.count > maxLogEntries {
             logs.removeFirst(logs.count - maxLogEntries)
         }
