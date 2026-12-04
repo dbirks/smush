@@ -48,6 +48,7 @@ public actor SyncService {
     private let nowProvider: @Sendable () -> Date
     private var pendingAcksByAppId: [String: [DeviceAckRequest]] = [:]
     private var loadedPendingAckAppIds: Set<String> = []
+    private var dirtyPendingAckAppIds: Set<String> = []
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<[DeviceAckRequest], Error>)] = [:]
 
     static let maxAckDetailScalars = 512
@@ -176,7 +177,7 @@ public actor SyncService {
             await broker.setPairing(outboxPairing)
 
             // Retry any previously unsent terminal/healthy acks before short-circuiting on cached sequence state.
-            await flushPendingAcks(
+            try await flushPendingAcks(
                 forAppId: app.appId,
                 currentSequence: app.deployment.sequence,
                 deviceKey: deviceKey
@@ -377,7 +378,7 @@ public actor SyncService {
                     ) {
                         rollbackAcks.append(rolledBackAck)
                     }
-                    await deliverOrQueueAcks(
+                    try await deliverOrQueueAcks(
                         rollbackAcks,
                         forAppId: app.appId,
                         deviceKey: deviceKey,
@@ -414,7 +415,7 @@ public actor SyncService {
                     observedGeneration: app.deployment.desiredGeneration,
                     detail: Self.boundedAckDetail(reason)
                 ) {
-                    await deliverOrQueueAcks(
+                    try await deliverOrQueueAcks(
                         [failedAck],
                         forAppId: app.appId,
                         deviceKey: deviceKey,
@@ -446,7 +447,7 @@ public actor SyncService {
                     observedGeneration: cached.manifest.generation,
                     detail: Self.boundedAckDetail("Healthy on generation \(cached.manifest.generation)")
                 ) {
-                    await deliverOrQueueAcks([healthyAck], forAppId: app.appId, deviceKey: deviceKey)
+                    try await deliverOrQueueAcks([healthyAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -473,7 +474,7 @@ public actor SyncService {
                 ) {
                     rollbackAcks.append(rolledBackAck)
                 }
-                await deliverOrQueueAcks(rollbackAcks, forAppId: app.appId, deviceKey: deviceKey)
+                try await deliverOrQueueAcks(rollbackAcks, forAppId: app.appId, deviceKey: deviceKey)
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
                     appUuid: app.appUuid,
@@ -491,7 +492,7 @@ public actor SyncService {
                     observedGeneration: failedGen,
                     detail: Self.boundedAckDetail(reason)
                 ) {
-                    await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
+                    try await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -506,7 +507,7 @@ public actor SyncService {
                     observedGeneration: app.deployment.desiredGeneration,
                     detail: "No runnable release after activation"
                 ) {
-                    await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
+                    try await deliverOrQueueAcks([failedAck], forAppId: app.appId, deviceKey: deviceKey)
                 }
                 outcomes.append(SyncAppOutcome(
                     appId: app.appId,
@@ -518,11 +519,11 @@ public actor SyncService {
         }
 
         let cachedAppIds = await releaseCache.listCachedApps()
-        let pendingCandidateIds = Set(pendingAcksByAppId.keys).union(
+        let pendingCandidateIds = Set(pendingAcksByAppId.keys).union(dirtyPendingAckAppIds).union(
             cachedAppIds.filter { !loadedPendingAckAppIds.contains($0) }
         )
         for pendingAppId in pendingCandidateIds.sorted() where !syncedAppIds.contains(pendingAppId) {
-            await flushPendingAcks(forAppId: pendingAppId, currentSequence: nil, deviceKey: deviceKey)
+            try await flushPendingAcks(forAppId: pendingAppId, currentSequence: nil, deviceKey: deviceKey)
         }
 
         // Ensure cached apps omitted from sync.apps also have their grants reconciled (default deny).
@@ -792,11 +793,12 @@ public actor SyncService {
         }
     }
 
-    private func updatePendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) async {
+    private func updatePendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) async throws {
         let normalized = Self.normalizedPendingAcks(acks)
         if loadedPendingAckAppIds.contains(appId) {
             setInMemoryPendingAcks(normalized, forAppId: appId)
-            try? await releaseCache.setPendingAcks(normalized, for: appId)
+            dirtyPendingAckAppIds.insert(appId)
+            try await persistPendingAcks(forAppId: appId)
             return
         }
 
@@ -820,10 +822,22 @@ public actor SyncService {
                 loadedPendingAckAppIds.insert(appId)
             }
             setInMemoryPendingAcks(finalQueue, forAppId: appId)
-            try? await releaseCache.setPendingAcks(finalQueue, for: appId)
         } catch {
             // Disk is still unreadable; keep in-memory updates without overwriting disk.
             setInMemoryPendingAcks(normalized, forAppId: appId)
+            dirtyPendingAckAppIds.insert(appId)
+            throw error
+        }
+        dirtyPendingAckAppIds.insert(appId)
+        try await persistPendingAcks(forAppId: appId)
+    }
+
+    private func persistPendingAcks(forAppId appId: String) async throws {
+        guard dirtyPendingAckAppIds.contains(appId), loadedPendingAckAppIds.contains(appId) else { return }
+        let snapshot = pendingAcksByAppId[appId] ?? []
+        try await releaseCache.setPendingAcks(snapshot, for: appId)
+        if (pendingAcksByAppId[appId] ?? []) == snapshot {
+            dirtyPendingAckAppIds.remove(appId)
         }
     }
 
@@ -837,9 +851,10 @@ public actor SyncService {
         forAppId appId: String,
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
-    ) async {
-        guard !acks.isEmpty else { return }
+    ) async throws {
         await loadPendingAcksIfNeeded(forAppId: appId)
+        try await persistPendingAcks(forAppId: appId)
+        guard !acks.isEmpty else { return }
         let previous = pendingAcksByAppId[appId] ?? []
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
@@ -871,7 +886,7 @@ public actor SyncService {
         }
 
         if remaining != previous {
-            await updatePendingAcks(remaining, forAppId: appId)
+            try await updatePendingAcks(remaining, forAppId: appId)
         }
     }
 
@@ -879,15 +894,16 @@ public actor SyncService {
         forAppId appId: String,
         currentSequence: Int?,
         deviceKey: DeviceKey
-    ) async {
+    ) async throws {
         await loadPendingAcksIfNeeded(forAppId: appId)
+        try await persistPendingAcks(forAppId: appId)
         guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
         var queue = previous
         if let currentSequence {
             queue.removeAll { $0.sequence < currentSequence }
         }
         guard !queue.isEmpty else {
-            await updatePendingAcks([], forAppId: appId)
+            try await updatePendingAcks([], forAppId: appId)
             return
         }
         var remaining: [DeviceAckRequest] = []
@@ -921,7 +937,7 @@ public actor SyncService {
         }
 
         if remaining != previous {
-            await updatePendingAcks(remaining, forAppId: appId)
+            try await updatePendingAcks(remaining, forAppId: appId)
         }
     }
 

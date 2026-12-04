@@ -75,6 +75,7 @@ private final class AckBoundsMockState: @unchecked Sendable {
 
 private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
     private let lock = NSLock()
+    private var pendingAckWriteFailures = 0
     private var readErrorsBySuffix: [String: (error: Error, remaining: Int)] = [:]
 
     static func eioError() -> NSError {
@@ -118,7 +119,21 @@ private final class AckFaultIO: ReleaseCacheIO, @unchecked Sendable {
         return try Data(contentsOf: url)
     }
 
+    func failNextPendingAckWrite() {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingAckWriteFailures = 1
+    }
+
     func write(_ data: Data, to url: URL) throws {
+        let shouldFail: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard url.lastPathComponent == "pending-acks.json", pendingAckWriteFailures > 0 else { return false }
+            pendingAckWriteFailures -= 1
+            return true
+        }()
+        if shouldFail { throw Self.eioError() }
         try data.write(to: url, options: .atomic)
     }
 
@@ -756,7 +771,7 @@ final class AckDetailBoundsTests: XCTestCase {
         XCTAssertTrue(pendingAfter409.isEmpty)
 
         state.withLock { $0.attemptedAcks.removeAll() }
-        await syncStale.deliverOrQueueAcks(
+        try await syncStale.deliverOrQueueAcks(
             [
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 12, status: .failed, observedGeneration: 12, detail: "failed 12"),
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 12, status: .rolledBack, observedGeneration: 11, detail: "rb 12")
@@ -794,14 +809,14 @@ final class AckDetailBoundsTests: XCTestCase {
             trustKey: trustKey
         )
 
-        await syncService.deliverOrQueueAcks(
+        try await syncService.deliverOrQueueAcks(
             [
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "first")
             ],
             forAppId: state.appId,
             deviceKey: deviceKey
         )
-        await syncService.deliverOrQueueAcks(
+        try await syncService.deliverOrQueueAcks(
             [
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "second"),
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .rolledBack, observedGeneration: 0, detail: "rb")
@@ -809,7 +824,7 @@ final class AckDetailBoundsTests: XCTestCase {
             forAppId: state.appId,
             deviceKey: deviceKey
         )
-        await syncService.deliverOrQueueAcks(
+        try await syncService.deliverOrQueueAcks(
             [
                 DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "latest")
             ],
@@ -823,7 +838,7 @@ final class AckDetailBoundsTests: XCTestCase {
         XCTAssertEqual(deduped.first?.detail, "latest")
 
         for seq in 2...21 {
-            await syncService.deliverOrQueueAcks(
+            try await syncService.deliverOrQueueAcks(
                 [
                     DeviceAckRequest(
                         appUuid: state.appUuid,
@@ -1083,7 +1098,12 @@ final class AckDetailBoundsTests: XCTestCase {
             releaseCacheIO: faultIOA
         )
 
-        await syncA.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyA)
+        do {
+            try await syncA.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyA)
+            XCTFail("Expected the unread pending ack queue to prevent persistence")
+        } catch {
+            XCTAssertEqual((error as NSError).code, Int(POSIXErrorCode.EIO.rawValue))
+        }
         let diskWhileFaulted = try await cleanCacheA.pendingAcks(for: state.appId)
         XCTAssertEqual(diskWhileFaulted, [ack1])
 
@@ -1110,11 +1130,50 @@ final class AckDetailBoundsTests: XCTestCase {
             releaseCacheIO: faultIOB
         )
 
-        await syncB.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyB)
+        try await syncB.deliverOrQueueAcks([ack2], forAppId: state.appId, deviceKey: deviceKeyB)
         let diskMerged = try await cleanCacheB.pendingAcks(for: state.appId)
         XCTAssertEqual(diskMerged, [ack1, ack2])
         let inMemoryMerged = await syncB.pendingAcks(forAppId: state.appId)
         XCTAssertEqual(inMemoryMerged, [ack1, ack2])
+    }
+
+    @MainActor
+    func testPendingAckWriteFailureIsRetriedAndSurvivesRestart() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-write-failure-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        state.withLock { s in
+            s.ackErrorOverride = { _ in (503, "UNAVAILABLE", "server down", true) }
+        }
+        let faultIO = AckFaultIO()
+        faultIO.failNextPendingAckWrite()
+        let (sync, _, deviceKey, _) = try await makeSyncService(
+            state: state, tempRoot: tempRoot, trustKey: trustKey, releaseCacheIO: faultIO
+        )
+        let ack = DeviceAckRequest(
+            appUuid: state.appUuid, sequence: 1, status: .failed,
+            observedGeneration: 1, detail: "pending"
+        )
+        do {
+            try await sync.deliverOrQueueAcks([ack], forAppId: state.appId, deviceKey: deviceKey)
+            XCTFail("Expected the pending ack write to fail")
+        } catch {
+            XCTAssertEqual((error as NSError).code, Int(POSIXErrorCode.EIO.rawValue))
+        }
+        let inMemory = await sync.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(inMemory, [ack])
+        try await sync.deliverOrQueueAcks([], forAppId: state.appId, deviceKey: deviceKey)
+        let (reopened, _, _, _) = try await makeSyncService(
+            state: state, tempRoot: tempRoot, trustKey: trustKey
+        )
+        let afterRestart = await reopened.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(afterRestart, [ack])
     }
 
     @MainActor
