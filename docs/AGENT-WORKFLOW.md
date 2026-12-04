@@ -585,9 +585,13 @@ Preview closed
 Preview storage is per session (the preview host keeps an in-memory store), so a
 new session starts the counter at `0` again; the tapped state above is the
 evidence that the **new** generation responds. `smush dev --project .` is the
-one-command form of deploy + preview start. It does not watch for changes, so
-re-run it, or the two commands, after every edit (see
-[Known gaps](#known-gaps-in-this-build)).
+one-command form of deploy + preview start. Like every server command it uses
+the `SMUSH_HOME` exported in step 0; without it, it reads the default home and
+fails the upload with `dial tcp 127.0.0.1:8080: connect: connection refused`
+(exit 7). It prints the deploy and preview results as one JSON object and does
+not watch for changes, so re-run it, or the two commands, after every edit (see
+[Known gaps](#known-gaps-in-this-build); verified against a real server in
+`docs/research/smush-dev-real-2026-12-04.md`).
 
 ## 11. Device deploy (only when a device exists)
 
