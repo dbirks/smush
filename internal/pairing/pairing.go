@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +60,10 @@ const (
 	MaxGlobalEnrollmentsPerWindow = 50
 	// rateWindow is the sliding window for the enrollment attempt limits.
 	rateWindow = 10 * time.Minute
+	// rateBucketSize is the granularity of persisted global attempt buckets
+	// (RR14-001), bounding live rows to rateBucketCount regardless of rate.
+	rateBucketSize  = time.Minute
+	rateBucketCount = int64(rateWindow / rateBucketSize)
 
 	// verificationHint tells the administrator how to approve the enrollment.
 	verificationHint = "Run: smush pair <phrase> or approve in the console"
@@ -130,31 +135,108 @@ func New(db *sql.DB, deviceService *devices.Service, trust TrustSource, now func
 	}
 }
 
-// allowEnrollment applies the global and per-client-IP sliding-window attempt
-// limits (M3-002) using the injected clock. Both counters record every attempt
-// (allowed or rejected) over the window, and it consumes one slot in each. It
-// returns the QUOTA problem when either limit is exhausted.
-func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time) error {
-	// The upsert is atomic across service instances. Count after recording so
-	// concurrent callers may reject conservatively, but cannot exceed the limit.
-	_, err := s.db.ExecContext(ctx, `INSERT INTO pairing_attempts (attempted_at, attempts) VALUES (?, 1)
-		ON CONFLICT(attempted_at) DO UPDATE SET attempts = attempts + 1`, now.UnixNano())
-	if err != nil {
-		return fmt.Errorf("pairing: record enrollment attempt: %w", err)
+// attemptBucket returns the fixed 1-minute UTC bucket key for t.
+func attemptBucket(t time.Time) int64 {
+	sec := int64(rateBucketSize / time.Second)
+	u := t.UTC().Unix()
+	if u < 0 {
+		return (u - sec + 1) / sec
 	}
+	return u / sec
+}
+
+// allowEnrollment applies the global and per-client-IP sliding-window attempt
+// limits (M3-002) using the injected clock. It checks the global bucket sum
+// before any write so an over-limit flood is rejected without adding rows or
+// writing to pairing_attempts (RR14-001). It returns the QUOTA problem when
+// either limit is exhausted.
+func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time) error {
+	curBucket := attemptBucket(now)
+	cutoffBucket := curBucket - rateBucketCount
+
+	// Fast read before taking a write lock or mutating the per-IP limiter: an
+	// over-limit flood is rejected with zero DB writes and zero bucket growth.
 	var count int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE attempted_at > ?`, now.Add(-rateWindow).UnixNano()).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket > ?`,
+		cutoffBucket).Scan(&count); err != nil {
 		return fmt.Errorf("pairing: count enrollment attempts: %w", err)
 	}
-	globalOK := count <= int64(s.globalLimit)
-	ipOK := s.perIPLimit.Allow(ip, now)
-	if !globalOK {
+	if count >= int64(s.globalLimit) {
 		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts, slow down")
 	}
-	if !ipOK {
+	if !s.perIPLimit.Allow(ip, now) {
 		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts from this client")
 	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("pairing: attempt conn: %w", err)
+	}
+	defer conn.Close()
+	if err := beginImmediate(ctx, conn); err != nil {
+		return store.MapError(fmt.Errorf("pairing: attempt begin: %w", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	// Re-check inside BEGIN IMMEDIATE so concurrent Service instances on the
+	// same DB cannot race past globalLimit.
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE bucket > ?`,
+		cutoffBucket).Scan(&count); err != nil {
+		return fmt.Errorf("pairing: count enrollment attempts: %w", err)
+	}
+	if count >= int64(s.globalLimit) {
+		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts, slow down")
+	}
+
+	if _, err := conn.ExecContext(ctx,
+		`DELETE FROM pairing_attempts WHERE bucket <= ?`, cutoffBucket); err != nil {
+		return fmt.Errorf("pairing: prune expired attempt buckets: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO pairing_attempts (bucket, attempts) VALUES (?, 1)
+		 ON CONFLICT(bucket) DO UPDATE SET attempts = attempts + 1`,
+		curBucket); err != nil {
+		return fmt.Errorf("pairing: record enrollment attempt: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("pairing: commit enrollment attempt: %w", err)
+	}
+	committed = true
 	return nil
+}
+
+func beginImmediate(ctx context.Context, conn *sql.Conn) error {
+	const attempts = 20
+	var last error
+	for attempt := 0; attempt < attempts; attempt++ {
+		_, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
+		if err == nil {
+			return nil
+		}
+		last = err
+		lower := strings.ToLower(err.Error())
+		if !strings.Contains(lower, "database is locked") && !strings.Contains(lower, "database table is busy") {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return last
 }
 
 // p256JWK is the normalized enrollment JWK stored in the database.

@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,6 +324,181 @@ func TestGlobalEnrollmentLimitAcrossRestart(t *testing.T) {
 	var rows int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pairing_attempts`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("attempt rows after purge: %d, %v", rows, err)
+	}
+}
+
+// TestGlobalEnrollmentFloodBounded verifies RR14-001 / M3-002:
+// (a) a 10,000-request over-limit flood keeps counter rows bounded by rateBucketCount
+//
+//	and rejects every request after the 50-attempt limit without writing;
+//
+// (b) restarting (new Service on the same DB) preserves the persisted bucket count;
+// (c) once the window passes, old buckets are purged and enrollment is allowed again.
+func TestGlobalEnrollmentFloodBounded(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+	ctx := context.Background()
+
+	// Fill the 50-attempt global limit evenly across all 10 one-minute buckets
+	// in rateWindow, denying each created enrollment so the pending cap (20)
+	// does not mask the global limit.
+	for b := 0; b < int(rateBucketCount); b++ {
+		if b > 0 {
+			clk.Advance(rateBucketSize)
+		}
+		for j := 0; j < MaxGlobalEnrollmentsPerWindow/int(rateBucketCount); j++ {
+			ip := fmt.Sprintf("10.50.%d.%d", b, j)
+			res, err := svc.CreateEnrollment(ctx, req, ip)
+			if err != nil {
+				t.Fatalf("seed bucket %d.%d: %v", b, j, err)
+			}
+			if _, err := svc.Deny(ctx, res.EnrollmentID, "admin"); err != nil {
+				t.Fatalf("deny seed %d.%d: %v", b, j, err)
+			}
+		}
+	}
+
+	// (a) Flood 10,000 over-limit enrollment attempts from distinct IPs.
+	const floodCount = 10000
+	for i := 0; i < floodCount; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", (i>>8)&0xff, i&0xff)
+		_, err := svc.CreateEnrollment(ctx, req, ip)
+		requireCode(t, err, httpx.CodeQuota)
+	}
+
+	var rows, total int64
+	if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&rows, &total); err != nil {
+		t.Fatal(err)
+	}
+	if rows > rateBucketCount {
+		t.Fatalf("pairing_attempts row count = %d, want <= %d", rows, rateBucketCount)
+	}
+	if total != MaxGlobalEnrollmentsPerWindow {
+		t.Fatalf("pairing_attempts sum = %d after flood, want %d (no writes once over limit)", total, MaxGlobalEnrollmentsPerWindow)
+	}
+
+	// (b) Restart: a new Service on the same DB preserves the global count.
+	svc = New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	_, err = svc.CreateEnrollment(ctx, req, "203.0.113.1")
+	requireCode(t, err, httpx.CodeQuota)
+
+	// (c) After the window passes, old buckets are purged and enrollment works again.
+	clk.Advance(rateWindow)
+	if _, err := Purge(ctx, db, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pairing_attempts`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("pairing_attempts rows after window purge = %d, want 0", rows)
+	}
+	if _, err := svc.CreateEnrollment(ctx, req, "203.0.113.2"); err != nil {
+		t.Fatalf("enrollment after window expired: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*), COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&rows, &total); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || total != 1 {
+		t.Fatalf("post-window rows=%d sum=%d, want 1 and 1", rows, total)
+	}
+}
+
+// TestGlobalEnrollmentConcurrentClients verifies RR14-001 (d): concurrent clients
+// running in parallel cannot race past the global limit.
+func TestGlobalEnrollmentConcurrentClients(t *testing.T) {
+	t.Parallel()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+
+	// Use a limit below MaxPendingEnrollments so every rejection comes from
+	// the global rate limiter rather than the pending cap.
+	const limit = 15
+	const clients = 48
+
+	t.Run("shared service", func(t *testing.T) {
+		t.Parallel()
+		db := testutil.DB(t)
+		clk := testutil.NewClock()
+		svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+		svc.globalLimit = limit
+
+		runConcurrentEnrollments(t, db, clients, limit, func(i int) error {
+			_, err := svc.CreateEnrollment(context.Background(), req, fmt.Sprintf("10.60.%d.%d", i/256, i%256))
+			return err
+		})
+	})
+
+	t.Run("multiple services on same db", func(t *testing.T) {
+		t.Parallel()
+		db := testutil.DB(t)
+		clk := testutil.NewClock()
+
+		runConcurrentEnrollments(t, db, clients, limit, func(i int) error {
+			svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+			svc.globalLimit = limit
+			_, err := svc.CreateEnrollment(context.Background(), req, fmt.Sprintf("10.61.%d.%d", i/256, i%256))
+			return err
+		})
+	})
+}
+
+func runConcurrentEnrollments(t *testing.T, db *sql.DB, clients, limit int, fn func(i int) error) {
+	t.Helper()
+	var succeeded, quotaRejected atomic.Int64
+	errs := make(chan error, clients)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(clients)
+	for i := 0; i < clients; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			err := fn(idx)
+			if err == nil {
+				succeeded.Add(1)
+				return
+			}
+			p, ok := err.(*httpx.Problem)
+			if ok && p.Code == httpx.CodeQuota {
+				quotaRejected.Add(1)
+				return
+			}
+			errs <- err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("unexpected error from concurrent CreateEnrollment: %v", err)
+	}
+	if got := succeeded.Load(); got != int64(limit) {
+		t.Fatalf("succeeded = %d, want %d", got, limit)
+	}
+	if got := quotaRejected.Load(); got != int64(clients-limit) {
+		t.Fatalf("quotaRejected = %d, want %d", got, clients-limit)
+	}
+	var rows, total int64
+	if err := db.QueryRow(`SELECT count(*), COALESCE(SUM(attempts), 0) FROM pairing_attempts`).Scan(&rows, &total); err != nil {
+		t.Fatal(err)
+	}
+	if rows > rateBucketCount {
+		t.Fatalf("pairing_attempts rows = %d, want <= %d", rows, rateBucketCount)
+	}
+	if total != int64(limit) {
+		t.Fatalf("pairing_attempts sum = %d, want %d", total, limit)
 	}
 }
 
