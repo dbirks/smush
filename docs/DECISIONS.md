@@ -618,10 +618,31 @@ alarm from a lost one. Exact alarms on Android 12+ need the special exact-alarm 
 access is user-granted, denied by default for new installs on Android 13+, and a policy-reviewed permission for store
 apps. A notification app does not qualify for `USE_EXACT_ALARM`.
 Decision: when `AlarmManager.canScheduleExactAlarms()` is true, schedule with `setExactAndAllowWhileIdle(RTC_WAKEUP, at, …)`;
-otherwise use `setWindow(RTC_WAKEUP, at, 10 min, …)`. Android 12+ enforces a 10-minute minimum window, so 10 minutes is
-the tightest bound available without the special access. Smush does not request exact-alarm access. Contract:
-on Android a scheduled notification is delivered **no earlier than `at` and normally within 10 minutes after it**, also
-after the host process dies. Delivery after a device reboot is still not re-armed (documented limitation in
+otherwise use `setWindow(RTC_WAKEUP, at, 10 min, …)`. From Android 12 apps should not pass a window under 10 minutes
+(the platform may widen shorter ones), so 10 minutes is the tightest permission-free bound. Smush does not request
+exact-alarm access. Contract: on Android a scheduled notification is delivered **no earlier than `at`**, also after the
+host process dies. When the device is awake and the app is not battery-restricted, delivery is within 10 minutes after
+`at`. In Doze, window alarms wait for the next maintenance window (possibly hours), and App Standby buckets cap alarm
+frequency. Exact alarms (`setExactAndAllowWhileIdle`, when access is granted) fire in Doze but are rate-limited. Doze
+delivery via `setAndAllowWhileIdle` was considered and rejected for now because it widens the awake bound to up to 1 h
+(docs/research/android-alarm-window.md). Delivery after a device reboot is still not re-armed (documented limitation in
 `AndroidHostUI.kt`). Apple (`UNCalendarNotificationTrigger`/`UNTimeIntervalNotificationTrigger`) is unaffected.
 `docs/sdk/devices.md` states the window. The CI test schedules ~20 s ahead and polls up to 12 minutes for the posted
 notification. Related: ADR-0028, RR12-003, rereview-14.
+
+## ADR-0030 Accept RR15-003: migration 009 truncates pre-1970 pairing-attempt timestamps instead of flooring them
+
+Status: accepted (2026-12-04). Context: `internal/store/migrations/009_pairing_attempt_buckets.sql:8` rebuckets existing
+`pairing_attempts` rows with SQLite integer division, which truncates toward zero, while live writes use
+`attemptBucket` (`internal/pairing/pairing.go`), which floors. The two disagree only for negative Unix timestamps:
+a row at -1 ns migrates to bucket 0 instead of -1 and is counted or retained for one extra minute (rereview-15
+RR15-003, Low). Rereview 16 kept it open because no formal acceptance had been recorded. Decision: accept the
+divergence and do not change migration 009. Reasons: (1) the server never writes pre-1970 timestamps (`time.Now` on
+the server; test clocks are post-epoch), so only a database written by a host with a clock before 1970 is affected;
+(2) the worst case is one extra counted attempt-minute in a 50-attempt global window, which makes the limiter
+stricter, never looser; (3) migration 009 is pushed and immutable (ARCHITECTURE: migrations are append-only), so an
+edit would not reach databases that already migrated and would give one schema version two bucketings. A
+corrective migration 010 is not worth its risk for unreachable data. Evidence: `TestMigration009Buckets`
+(`internal/store/migration_009_test.go`) runs an actual 008-to-009 migration over negative, zero, boundary and
+positive values and asserts the committed truncating behaviour, so a future change cannot alter it silently.
+Revisit if the server ever accepts client-supplied attempt timestamps. Related: RR14-001/M3-002, rereview-15, rereview-16.
