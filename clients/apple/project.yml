@@ -65,6 +65,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.smush.local.watch
         GENERATE_INFOPLIST_FILE: "NO"
         SKIP_INSTALL: "NO"
+      configs:
+        # RR7-001: keep the signed launcher fixture resources (test-only seeding inputs) out of
+        # Release builds. EXCLUDED_SOURCE_FILE_NAMES also filters the Copy Resources phase
+        # (glob matches the file path), so Release bundles ship without the fixtures.
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: "fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
     dependencies:
       - package: SmushCore
         product: SmushCore
@@ -112,6 +118,11 @@ targets:
         INFOPLIST_FILE: Phone/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: dev.smush.local.phone
         GENERATE_INFOPLIST_FILE: "NO"
+      configs:
+        # RR7-001: keep the signed launcher fixture resources (test-only seeding inputs) out of
+        # Release builds; see the same setting on SmushWatch.
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: "fixture-app-a.* fixture-app-b.* fixture-crash.* */Fixtures/launcher/*"
     dependencies:
       - package: SmushCore
         product: SmushCore

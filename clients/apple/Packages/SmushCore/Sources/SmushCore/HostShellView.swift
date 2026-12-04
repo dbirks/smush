@@ -32,20 +32,33 @@ public struct LaunchOptions: Sendable, Equatable {
         var outboxProbe = ""
 
         for idx in arguments.indices {
+            guard idx + 1 < arguments.count else { continue }
             let arg = arguments[idx]
-            if arg == "-SmushSafeMode", idx + 1 < arguments.count {
-                let val = arguments[idx + 1].uppercased()
+            let value = arguments[idx + 1]
+            if arg == "-SmushSafeMode" {
+                let val = value.uppercased()
                 safeMode = (val == "YES" || val == "TRUE" || val == "1")
-            } else if arg == "-SmushDemo", idx + 1 < arguments.count {
-                demoName = arguments[idx + 1]
-            } else if arg == "-SmushFixtureApps", idx + 1 < arguments.count {
-                fixtureApps = arguments[idx + 1]
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-            } else if arg == "-SmushOutboxProbe", idx + 1 < arguments.count {
-                outboxProbe = arguments[idx + 1]
+            } else if arg == "-SmushDemo" {
+                demoName = value
             }
+
+            // TEST-ONLY launch flags: parsed in DEBUG builds only; in Release builds the
+            // stored values always stay empty so a Release app cannot honour them.
+            // A value starting with "-" is treated as the next flag, not as a value.
+            #if DEBUG
+            if arg == "-SmushFixtureApps" {
+                if !value.hasPrefix("-") {
+                    fixtureApps = value
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                }
+            } else if arg == "-SmushOutboxProbe" {
+                if !value.hasPrefix("-") {
+                    outboxProbe = value
+                }
+            }
+            #endif
         }
         return LaunchOptions(
             safeMode: safeMode,
@@ -223,9 +236,11 @@ public final class SmushHostController: ObservableObject {
             return
         }
 
+        // TEST-ONLY bootstrap branches (DEBUG only; the flags never parse in Release):
+        // the outbox probe (NATIVE-011) and the launcher fixture path (AC-08) stop here so
+        // the probe label / native app list stays on screen instead of launching an app.
+        #if DEBUG
         if !options.outboxProbe.isEmpty {
-            // TEST-ONLY outbox process-kill probe (NATIVE-011): run the probe and stop there, so the
-            // probe label stays on screen instead of launching an app; no sync (see handleScenePhase).
             isSafeMode = false
             activeAppId = nil
             activeInstance = nil
@@ -239,8 +254,6 @@ public final class SmushHostController: ObservableObject {
         }
 
         if !options.fixtureApps.isEmpty {
-            // TEST-ONLY launcher navigation path (AC-08): install the fixture releases and stop there, so the
-            // native app list stays on screen as the launcher instead of auto-opening the first installed app.
             isSafeMode = false
             activeAppId = nil
             activeInstance = nil
@@ -250,6 +263,7 @@ public final class SmushHostController: ObservableObject {
             }
             return
         }
+        #endif
 
         Task {
             await refreshCachedApps()
@@ -445,6 +459,7 @@ public final class SmushHostController: ObservableObject {
 
     /// Logical fixture names accepted by `seedFixtureAppsForTesting`, mapped onto the `fixture-<name>.js` /
     /// `fixture-<name>.signed.json` pair copied into the app bundle (see clients/apple/Fixtures/launcher).
+    #if DEBUG
     static func fixtureResourceName(_ logical: String) -> String? {
         let name = logical.trimmingCharacters(in: .whitespacesAndNewlines)
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
@@ -454,25 +469,17 @@ public final class SmushHostController: ObservableObject {
         }
         return name
     }
+    #endif
 
-    /// TEST-ONLY (UI tests, AC-08 / P-12): installs the named signed fixture releases shipped in the app bundle
-    /// into the release cache, so the native launcher lists real installed apps. Envelopes are verified against
-    /// the same TEST ONLY trust key the counter demo uses before staging, and every step goes through the normal
-    /// `ReleaseCache` stage/boot path; nothing here runs without the `-SmushFixtureApps` launch flag.
+    /// TEST-ONLY (UI tests, AC-08 / P-12, DEBUG builds only): installs the named signed fixture releases shipped in
+    /// the app bundle into the release cache, so the native launcher lists real installed apps. Envelopes are
+    /// verified against the same TEST ONLY trust key the counter demo uses before staging, and every step goes
+    /// through the normal `ReleaseCache` stage/boot path; nothing here runs without the `-SmushFixtureApps` launch
+    /// flag, which only DEBUG builds parse.
+    #if DEBUG
     public func seedFixtureAppsForTesting(names: [String], bundle: Bundle = .main) async {
-        // Start from a completely clean slate so cached apps, active-app state, or failure journals from
-        // earlier tests on a shared simulator cannot leak into this launch.
-        debugSessionClient.invalidateRefs()
-        for instance in instances.values {
-            instance.stop()
-        }
-        instances.removeAll()
-        activeAppId = nil
-        activeInstance = nil
-        activeSheet = nil
-        isSafeMode = false
-        try? await broker.wipeAllStorage()
-        try? await releaseCache.wipeAll()
+        let expectedTarget = profile == .watch ? "watchos" : "ios"
+        let subdirectories: [String?] = [nil, "Resources", "launcher", "Fixtures/launcher"]
 
         let trustedKeys: [String: Curve25519.Signing.PublicKey]
         do {
@@ -482,9 +489,15 @@ public final class SmushHostController: ObservableObject {
             await refreshCachedApps()
             return
         }
-        let expectedTarget = profile == .watch ? "watchos" : "ios"
-        let subdirectories: [String?] = [nil, "Resources", "launcher", "Fixtures/launcher"]
 
+        // Validate every fixture name and load+verify every fixture resource and signature BEFORE wiping any
+        // local state: a bad name, missing file, or failing verification must never wipe the user's data.
+        struct VerifiedFixture {
+            let signedRelease: SignedRelease
+            let manifest: ReleaseManifest
+            let entryData: Data
+        }
+        var verified: [VerifiedFixture] = []
         for logical in names {
             guard let fixture = Self.fixtureResourceName(logical) else {
                 syncStatus = "Fixture seeding failed: rejected name '\(logical)'"
@@ -508,10 +521,40 @@ public final class SmushHostController: ObservableObject {
                     trustedKeys: trustedKeys,
                     expectedTarget: expectedTarget
                 )
-                try await releaseCache.wipeApp(appId: manifest.appId)
+                try ReleaseVerifier.verifyObject(
+                    data: entryData,
+                    expectedHash: manifest.entryObject,
+                    expectedBytes: manifest.entryBytes
+                )
+                verified.append(VerifiedFixture(signedRelease: signedRelease, manifest: manifest, entryData: entryData))
+            } catch {
+                syncStatus = "Fixture seeding failed: \(error.localizedDescription)"
+                await refreshCachedApps()
+                return
+            }
+        }
+
+        // Only now that every fixture verified: start from a completely clean slate so cached apps, active-app
+        // state, or failure journals from earlier tests on a shared simulator cannot leak into this launch.
+        debugSessionClient.invalidateRefs()
+        for instance in instances.values {
+            instance.stop()
+        }
+        instances.removeAll()
+        activeAppId = nil
+        activeInstance = nil
+        activeSheet = nil
+        isSafeMode = false
+        try? await broker.wipeAllStorage()
+        try? await releaseCache.wipeAll()
+
+        // Stage each verified fixture through the normal stage/boot path.
+        for fixture in verified {
+            do {
+                try await releaseCache.wipeApp(appId: fixture.manifest.appId)
                 try await releaseCache.stageAndActivate(
-                    signedRelease: signedRelease,
-                    objects: [manifest.entryObject: entryData],
+                    signedRelease: fixture.signedRelease,
+                    objects: [fixture.manifest.entryObject: fixture.entryData],
                     trustedKeys: trustedKeys,
                     expectedTarget: expectedTarget
                 )
@@ -523,12 +566,14 @@ public final class SmushHostController: ObservableObject {
         }
         await refreshCachedApps()
     }
+    #endif
 
-    /// TEST-ONLY (UI tests, NATIVE-011): exercises the app's real persistent outbox — the same
+    /// TEST-ONLY (UI tests, NATIVE-011, DEBUG builds only): exercises the app's real persistent outbox — the same
     /// `outbox.sqlite` the host's broker opens in `CapabilityBroker.resolveOutbox` — without
     /// contacting any server. `enqueue` appends one entry under a fixed idempotency key (so a
     /// repeated enqueue cannot grow the count); `count` reads the persisted pending count. Both
     /// publish `outbox-pending: N` for the `outbox-probe` label; nothing here syncs or launches apps.
+    #if DEBUG
     public func runOutboxProbeForTesting(mode: String) async {
         let appId = "dev.smush.outbox-probe"
         let pairing = OutboxPairing(serverId: "outbox-probe-server", deviceId: "outbox-probe-device")
@@ -557,6 +602,7 @@ public final class SmushHostController: ObservableObject {
             outboxProbeMode = "error: \(error.localizedDescription)"
         }
     }
+    #endif
 
     public func launchDemo(name: String, from bundle: Bundle = .main) {
         guard !isSafeMode else { return }
@@ -1020,9 +1066,21 @@ public struct TrustedHostRootView: View {
 
     @ViewBuilder
     private var mainContent: some View {
+        // TEST-ONLY probe screen (DEBUG only; `outboxProbeMode` is never set in Release).
+        #if DEBUG
         if controller.outboxProbeMode != nil {
             OutboxProbeView(mode: controller.outboxProbeMode ?? "", count: controller.outboxProbeCount)
-        } else if controller.isSafeMode {
+        } else {
+            hostContentView
+        }
+        #else
+        hostContentView
+        #endif
+    }
+
+    @ViewBuilder
+    private var hostContentView: some View {
+        if controller.isSafeMode {
             SafeModeAppsListView(controller: controller)
         } else if let instance = controller.activeInstance {
             ActiveAppContentView(controller: controller, appInstance: instance)
@@ -1569,7 +1627,8 @@ private struct VersionView: View {
 }
 
 /// TEST-ONLY (UI tests, NATIVE-011): surfaces the outbox process-kill probe result; shown only when
-/// the app is launched with `-SmushOutboxProbe`.
+/// the app is launched with `-SmushOutboxProbe` (DEBUG builds only).
+#if DEBUG
 @MainActor
 private struct OutboxProbeView: View {
     let mode: String
@@ -1589,6 +1648,7 @@ private struct OutboxProbeView: View {
         .navigationTitle("Outbox Probe")
     }
 }
+#endif
 
 private struct RemoteDebuggingBannerView: View {
     var body: some View {
