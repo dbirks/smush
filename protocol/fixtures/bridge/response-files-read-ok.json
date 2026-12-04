@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "requestId": "r2002",
+  "ok": true,
+  "result": {
+    "path": "notes/2026-02.txt",
+    "encoding": "utf8",
+    "data": "idea: retry bridge\n",
+    "sizeBytes": 19,
+    "modifiedAt": "2026-02-04T09:00:00Z"
+  }
+}

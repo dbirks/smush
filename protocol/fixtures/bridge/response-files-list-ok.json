@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "requestId": "r2003",
+  "ok": true,
+  "result": [
+    {
+      "path": "notes/2026-02.txt",
+      "kind": "file",
+      "sizeBytes": 19,
+      "modifiedAt": "2026-02-04T09:00:00Z"
+    }
+  ]
+}

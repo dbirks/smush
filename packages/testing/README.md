@@ -47,14 +47,21 @@ messages when a test needs to bypass that gate.
 
 ## In-memory capability fakes
 
-`memoryFakes(host, scriptOrOptions)` installs `storage.*`, `db.*`, `jobs.*`, `outbox.*` and `voice.*` and
-returns their live state (`storage`, `db`, `jobs`, `outbox`, `recordings`, `dictation`, `storageQuotaBytes`,
-`usedBytes()`) so tests can assert on it. Timestamps come from the mock host clock, ids are deterministic
+`memoryFakes(host, scriptOrOptions)` installs `storage.*`, `db.*`, `files.*`, `jobs.*`, `outbox.*` and
+`voice.*` and returns their live state (`storage`, `db`, `files`, `jobs`, `outbox`, `recordings`, `dictation`,
+`storageQuotaBytes`, `filesLimits`, `usedBytes()`, `filesUsedBytes()`) so tests can assert on it. Timestamps
+come from the mock host clock, ids are deterministic
 UUIDs, and budgets come from the registry (`maxPerHour`, `maxItems`, `maxCollections`, `maxOps`,
-`maxValueBytes`, `maxLimit`) unless an option overrides them.
+`maxValueBytes`, `maxLimit`, `maxFileBytes`, `maxAppBytes`) unless an option overrides them.
 
 - `storage` — byte quota (`QUOTA` on overflow, nothing applied), `keys` prefix/limit/cursor, atomic
   `storage.transaction`.
+- `files` — one in-memory app sandbox with the registry path grammar (`..`, absolute and empty-segment paths
+  are `INVALID_ARGUMENT`), `utf8`/`base64` round trips, atomic replace (`{path,sizeBytes,created}`),
+  deterministic `list` with synthetic directory rows and a 2000-entry limit, idempotent `remove`, `CONFLICT`
+  on file/directory component collisions, `QUOTA` at the 1 MiB file ceiling and the shared per-app budget
+  (prior content untouched), and `DENIED` ahead of every other answer when `storage.files` is not granted
+  (`filesGrants`, AC-27). `filesFakes()` stands alone if a test wants only this namespace.
 - `db` — typed collections, `createCollection`/`collections`/`insert`/`update`/`delete`, `query` with the
   `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `prefix` ops plus `orderBy`, `limit` and cursor pagination, and
   `db.transaction` that rolls every op back when one fails.

@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "requestId": "r2007",
+  "method": "files.write",
+  "methodVersion": 1,
+  "args": {
+    "path": "notes/over-budget.txt",
+    "data": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  }
+}

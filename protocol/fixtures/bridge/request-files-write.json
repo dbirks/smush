@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "requestId": "r2001",
+  "method": "files.write",
+  "methodVersion": 1,
+  "args": {
+    "path": "notes/2026-02.txt",
+    "data": "idea: retry bridge\n"
+  }
+}

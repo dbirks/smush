@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "requestId": "r2006",
+  "ok": false,
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "files.read: 'notes/1999-01.txt' not found",
+    "retryable": false,
+    "details": {
+      "method": "files.read"
+    }
+  }
+}

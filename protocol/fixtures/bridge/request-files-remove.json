@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r2004",
+  "method": "files.remove",
+  "methodVersion": 1,
+  "args": {
+    "path": "notes/2026-02.txt"
+  }
+}

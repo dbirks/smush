@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "requestId": "r2007",
+  "ok": false,
+  "error": {
+    "code": "QUOTA",
+    "message": "files.write: app file budget of 20971520 bytes exceeded",
+    "retryable": true,
+    "details": {
+      "method": "files.write",
+      "limit": 20971520
+    }
+  }
+}

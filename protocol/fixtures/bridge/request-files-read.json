@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "requestId": "r2002",
+  "method": "files.read",
+  "methodVersion": 1,
+  "args": {
+    "path": "notes/2026-02.txt",
+    "encoding": "utf8"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "requestId": "r2005",
+  "ok": false,
+  "error": {
+    "code": "INVALID_ARGUMENT",
+    "message": "files.read: invalid app-relative path",
+    "retryable": false,
+    "details": {
+      "method": "files.read"
+    }
+  }
+}

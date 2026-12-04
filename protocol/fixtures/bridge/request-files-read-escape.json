@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r2005",
+  "method": "files.read",
+  "methodVersion": 1,
+  "args": {
+    "path": "../../etc/passwd"
+  }
+}

@@ -202,11 +202,11 @@ async function deniedVsUnavailable(): Promise<void> {
       throw Object.assign(new Error("the user denied this app"), { code: "DENIED" });
     });
     await expectCode(call("storage.delete", { key: "k" }), "DENIED");
-    // `storage.delete` has a fake; `files.list` is registered but has none; `bogus.method` is not registered.
-    await expectCode(call("files.list", {}), "UNAVAILABLE", "files.list");
+    // `storage.delete` has a fake; `navigation.openApp` is registered but has none; `bogus.method` is not registered.
+    await expectCode(call("navigation.openApp", { appId: "other" }), "UNAVAILABLE", "navigation.openApp");
     await expectCode(call("bogus.method", {}), "UNAVAILABLE", "not in the capability registry");
     const denial = errorFor(host, "DENIED", "storage.delete");
-    const unavailable = errorFor(host, "UNAVAILABLE", "files.list");
+    const unavailable = errorFor(host, "UNAVAILABLE", "navigation.openApp");
     assert(denial !== undefined && unavailable !== undefined, "DENIED and UNAVAILABLE must be reported distinctly");
     if (denial === undefined || unavailable === undefined) return;
     assert(denial.message !== unavailable.message, "the two errors must not share a message");
@@ -254,7 +254,21 @@ async function memoryCapabilities(): Promise<void> {
     assert((await call<{ status: string }>("outbox.cancel", { id: enqueued.id })).status === "cancelled", "cancel must cancel");
     assert((await call<{ text?: string }>("voice.dictate", {})).text === "idea: bridge retry", "dictation must follow the script");
     assert((await call<{ cancelled?: boolean }>("voice.dictate", {})).cancelled === true, "an exhausted dictation script reports cancellation");
+    assert(
+      JSON.stringify(await call("files.write", { path: "notes/2026-02.txt", data: "idea: bridge retry" })) ===
+        '{"path":"notes/2026-02.txt","sizeBytes":18,"created":true}',
+      "files.write must answer the registry result shape",
+    );
+    assert((await call<{ data?: string }>("files.read", { path: "notes/2026-02.txt" })).data === "idea: bridge retry", "files.read must round-trip");
+    assert(
+      JSON.stringify(await call<{ path: string; kind: string }[]>("files.list", { dir: "notes" })) ===
+        '[{"path":"notes/2026-02.txt","kind":"file","sizeBytes":18,"modifiedAt":"1970-01-01T00:00:00.000Z"}]',
+      "files.list must list the sandbox deterministically",
+    );
+    assert((await call<{ deleted?: boolean }>("files.remove", { path: "notes/2026-02.txt" })).deleted === true, "files.remove must delete");
+    assert((await call<{ deleted?: boolean }>("files.remove", { path: "notes/2026-02.txt" })).deleted === false, "files.remove must be idempotent");
     assert(state.storage.get("a") !== undefined, "the mock storage map must be observable");
+    assert(state.files.size === 0, "the mock file sandbox must be observable");
   } finally {
     host.dispose();
   }

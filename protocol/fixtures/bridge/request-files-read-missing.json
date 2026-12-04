@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "requestId": "r2006",
+  "method": "files.read",
+  "methodVersion": 1,
+  "args": {
+    "path": "notes/1999-01.txt"
+  }
+}

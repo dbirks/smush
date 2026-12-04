@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "requestId": "r2003",
+  "method": "files.list",
+  "methodVersion": 1,
+  "args": {
+    "dir": "notes",
+    "limit": 200
+  }
+}

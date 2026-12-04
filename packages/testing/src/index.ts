@@ -7,9 +7,11 @@
 
 import { createMockHost } from "./host.js";
 import { dbFakes } from "./db.js";
+import { filesFakes } from "./files.js";
 import { jobsFakes, outboxFakes, storageFakes, voiceFakes } from "./fakes.js";
 import type { DictationEntry, JobRecord, OutboxRecord, Recording, VoiceOptions } from "./fakes.js";
 import type { MockCollection } from "./db.js";
+import type { MockFileEntry } from "./files.js";
 
 export { createMockHost, EVIDENCE_LEVEL, __smushTestingMarker } from "./host.js";
 export type { Fake, MockHost, MockOptions, IgnoredEvent, RecordedLog } from "./host.js";
@@ -18,6 +20,8 @@ export type { CapabilityRow } from "./registry.js";
 export { dbFakes, describe as describeCollection, jsonBytes } from "./db.js";
 export type { MockCollection, FieldDecl, DbState } from "./db.js";
 export { storageFakes, jobsFakes, outboxFakes, voiceFakes, fakeUuid } from "./fakes.js";
+export { filesFakes } from "./files.js";
+export type { FileEncoding, FilesFakesOptions, FilesState, MockFileEntry } from "./files.js";
 export type {
   DictationEntry,
   JobRecord,
@@ -40,6 +44,12 @@ export interface MemoryFakesOptions extends VoiceOptions {
   jobsMaxPerHour?: number;
   /** Override the registry `maxItems` capacity of the outbox (tests only). */
   outboxMaxItems?: number;
+  /** Override the registry 1 MiB per-file ceiling for `files.*` (tests only). */
+  filesMaxFileBytes?: number;
+  /** Override the registry 20 MiB per-app file budget for `files.*` (tests only). */
+  filesMaxAppBytes?: number;
+  /** Grants this mock app holds for `files.*`; omit it to keep `storage.files` (AC-27). */
+  filesGrants?: readonly string[];
 }
 
 /** Live state of the in-memory capability fakes, for assertions in tests. */
@@ -49,15 +59,21 @@ export interface MemoryFakes {
   jobs: JobRecord[];
   outbox: OutboxRecord[];
   recordings: Recording[];
+  /** Files in the mock app sandbox, keyed by app-relative path. */
+  files: Map<string, MockFileEntry>;
+  /** Registry limits the files fake budgets against. */
+  filesLimits: { maxFileBytes: number; maxAppBytes: number };
   /** Remaining scripted dictation entries (consumed by `voice.dictate`). */
   dictation: DictationEntry[];
   storageQuotaBytes: number;
   usedBytes(): number;
+  filesUsedBytes(): number;
 }
 
 /**
- * Install the offline memory fakes for `storage.*`, `db.*`, `jobs.*`, `outbox.*` and `voice.*` on a mock
- * host and hand back their live state. `dictation` (a plain array, for compatibility) scripts `voice.dictate`.
+ * Install the offline memory fakes for `storage.*`, `db.*`, `files.*`, `jobs.*`, `outbox.*` and `voice.*`
+ * on a mock host and hand back their live state. `dictation` (a plain array, for compatibility) scripts
+ * `voice.dictate`. File timestamps come from the mock host clock, so a test controls them with `host.advance()`.
  */
 export function memoryFakes(
   host: ReturnType<typeof createMockHost>,
@@ -66,10 +82,16 @@ export function memoryFakes(
   const options: MemoryFakesOptions = Array.isArray(scriptOrOptions) ? { dictation: scriptOrOptions } : scriptOrOptions;
   const storage = storageFakes({ quotaBytes: options.storageQuotaBytes });
   const db = dbFakes();
+  const files = filesFakes({
+    maxFileBytes: options.filesMaxFileBytes,
+    maxAppBytes: options.filesMaxAppBytes,
+    grants: options.filesGrants,
+    now: () => host.now(),
+  });
   const jobs = jobsFakes(() => host.now(), { maxPerHour: options.jobsMaxPerHour });
   const outbox = outboxFakes(() => host.now(), { maxItems: options.outboxMaxItems });
   const voice = voiceFakes({ dictation: options.dictation, recordings: options.recordings });
-  for (const group of [storage, db, jobs, outbox, voice]) {
+  for (const group of [storage, db, files, jobs, outbox, voice]) {
     for (const [method, fn] of Object.entries(group.fakes)) host.fake(method, fn);
   }
   return {
@@ -77,9 +99,12 @@ export function memoryFakes(
     db: db.state.collections,
     jobs: jobs.state.jobs,
     outbox: outbox.state.items,
+    files: files.state.files,
+    filesLimits: { maxFileBytes: files.state.maxFileBytes, maxAppBytes: files.state.maxAppBytes },
     recordings: voice.state.recordings,
     dictation: voice.state.dictationScript,
     storageQuotaBytes: storage.state.quotaBytes,
     usedBytes: () => storage.state.usedBytes(),
+    filesUsedBytes: () => files.state.usedBytes(),
   };
 }
