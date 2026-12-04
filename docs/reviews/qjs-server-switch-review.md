@@ -198,3 +198,9 @@ Re-reviewed against `HEAD` (`4f3d7a9`, commits `923d22e`, `e57a503`, `4f3d7a9`) 
 - `flock ~/.cache/pi-orch/smush/go.lock go test -race -count=1 ./internal/backend/wasm/`: **PASS**
 - `make test-engine`: **PASS** — `SUMMARY: 17 cases, 0 failed checks`
 - `go run third_party/qjs-wasm/check-exports.go internal/backend/wasm/qjs-0.18.0.wasm third_party/qjs-wasm/exports-target.txt`: **PASS** — `ABI OK: 127 manifest entries; memory min=20 max=none stack=1048576`
+
+## Fixes (fix-qjs-sw20)
+
+Patch 04 adds OOM guards to the six synchronous engine paths in QJS-SW-20. It has been checked against the pinned v0.18.0 source after patches 01–03 and syntax-checked in the pinned amalgamation; the server WASM has not been rebuilt or runtime-tested with patch 04. The SW-20 engine regression assertions skip specifically for the currently embedded SHA-256 `95a02d92da1131056a49dc4ddb320bc26362465e5ace94df717853cfe925e753`.
+
+The Go defence for QJS-SW-20 remains open: the embedded module can spin in a WASM call without invoking a host function, and wazero closes it at the deadline before Go can call `Smush_TakeOutOfMemory`. That export clears the flag, and the current ABI exposes neither a non-clearing read nor an OOM-aware interrupt callback. QJS-SW-22 likewise remains open: `Context.Exception` uses the context latch, but `Smush_TakeOutOfMemory` clears the engine flag before the guest unwinds. Its existing timing probes still document the unfixed behavior. QJS-SW-21's host read checks were committed separately.

@@ -1,0 +1,156 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8209,7 +8209,7 @@
+     int stack_trace_limit;
+ 
+     rt = ctx->rt;
+-    if (rt->in_build_stack_trace)
++    if (rt->smush_out_of_memory || rt->in_build_stack_trace)
+         return;
+     rt->in_build_stack_trace = true;
+     error_obj = js_dup(error_val);
+@@ -10962,6 +10962,8 @@
+         case JS_CLASS_FLOAT64_ARRAY:
+             if (JS_ToFloat64Free(ctx, &d, val)) {
+             ta_cvt_fail:
++                if (ctx->rt->smush_out_of_memory)
++                    return -1;
+                 if (flags & JS_PROP_REFLECT_DEFINE_PROPERTY) {
+                     JS_FreeValue(ctx, JS_GetException(ctx));
+                     return false;
+@@ -17098,6 +17100,8 @@
+     JSValue method, ret, ex_obj;
+     int res;
+ 
++    if (ctx->rt->smush_out_of_memory)
++        return -1;
+     if (is_exception_pending) {
+         ex_obj = ctx->rt->current_exception;
+         ctx->rt->current_exception = JS_UNINITIALIZED;
+@@ -19422,6 +19426,8 @@
+                 sf->cur_pc = pc;
+                 ret = JS_Call(ctx, method, val, 0, NULL);
+                 if (JS_IsException(ret)) {
++                    if (rt->smush_out_of_memory)
++                        goto exception;
+                     JSValue new_error = JS_GetException(ctx);
+                     if (!JS_IsUninitialized(error_state)) {
+                         JSValue se;
+@@ -54987,6 +54993,12 @@
+     for (i = ds->resource_count - 1; i >= 0; i--) {
+         JSDisposableResource *res = &ds->resources[i];
+         JSValue ret;
++        if (ctx->rt->smush_out_of_memory) {
++            JS_FreeValue(ctx, res->value);
++            JS_FreeValue(ctx, res->method);
++            res->value = res->method = JS_UNDEFINED;
++            continue;
++        }
+         if (JS_IsUndefined(res->method)) {
+             /* null/undefined resource, skip */
+             JS_FreeValue(ctx, res->value);
+@@ -55009,6 +55021,8 @@
+         res->value = JS_UNDEFINED;
+         res->method = JS_UNDEFINED;
+         if (JS_IsException(ret)) {
++            if (ctx->rt->smush_out_of_memory)
++                continue;
+             JSValue new_error = JS_GetException(ctx);
+             if (has_error) {
+                 JSValue suppressed = js_new_suppressed_error(ctx, new_error, error);
+@@ -55028,6 +55042,10 @@
+         }
+     }
+     ds->resource_count = 0;
++    if (ctx->rt->smush_out_of_memory) {
++        JS_FreeValue(ctx, error);
++        return -1;
++    }
+     if (has_error) {
+         JS_Throw(ctx, error);
+         return -1;
+@@ -56238,6 +56256,13 @@
+     if (JS_IsException(result_promise))
+         return result_promise;
+     ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
++    if (ctx->rt->smush_out_of_memory) {
++        JS_FreeValue(ctx, resolving_funcs[0]);
++        JS_FreeValue(ctx, resolving_funcs[1]);
++        JS_FreeValue(ctx, result_promise);
++        JS_FreeValue(ctx, ret);
++        return JS_EXCEPTION;
++    }
+     if (JS_IsException(ret)) {
+         is_reject = 1;
+         ret = JS_GetException(ctx);
+@@ -56372,6 +56397,8 @@
+     if (JS_IsException(iter)) {
+         JSValue error;
+     fail_reject:
++        if (ctx->rt->smush_out_of_memory)
++            goto fail;
+         error = JS_GetException(ctx);
+         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
+         JS_FreeValue(ctx, error);
+@@ -56513,6 +56540,8 @@
+     if (JS_IsException(iter)) {
+         JSValue error;
+     fail_reject:
++        if (ctx->rt->smush_out_of_memory)
++            goto fail;
+         error = JS_GetException(ctx);
+         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
+         JS_FreeValue(ctx, error);
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -4588,6 +4588,9 @@
+ 
+ /**********************************************************/
+ 
++/* Internal helper leaves the OOM flag for the embedder. */
++extern int Smush_HasOutOfMemory(JSRuntime *rt);
++
+ static JSValue js_print(JSContext *ctx, JSValueConst this_val,
+                         int argc, JSValueConst *argv)
+ {
+@@ -4604,12 +4607,20 @@
+     for(i = 0; i < argc; i++) {
+         v = argv[i];
+         s = JS_ToCString(ctx, v);
++        if (Smush_HasOutOfMemory(JS_GetRuntime(ctx)))
++            goto oom;
+         if (!s && JS_IsObject(v)) {
+             JS_FreeValue(ctx, JS_GetException(ctx));
+             JSValue t = JS_ToObjectString(ctx, v);
++            if (Smush_HasOutOfMemory(JS_GetRuntime(ctx))) {
++                JS_FreeValue(ctx, t);
++                goto oom;
++            }
+             s = JS_ToCString(ctx, t);
+             JS_FreeValue(ctx, t);
+         }
++        if (Smush_HasOutOfMemory(JS_GetRuntime(ctx)))
++            goto oom;
+         if (s) {
+             dbuf_printf(&b, "%s%s", &" "[!i], s);
+             JS_FreeCString(ctx, s);
+@@ -4645,6 +4656,9 @@
+ done:
+     dbuf_free(&b);
+     return JS_UNDEFINED;
++oom:
++    dbuf_free(&b);
++    return JS_EXCEPTION;
+ }
+ 
+ void js_std_add_helpers(JSContext *ctx, int argc, char **argv)
+@@ -4874,9 +4888,6 @@
+     }
+ }
+ 
+-/* Internal to the Smush build; the embedder consumes the flag later. */
+-extern int Smush_HasOutOfMemory(JSRuntime *rt);
+-
+ /* main loop which calls the user JS callbacks */
+ int js_std_loop(JSContext *ctx)
+ {

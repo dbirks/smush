@@ -4,7 +4,7 @@
      JSValue current_exception;
      /* true if inside an out of memory error, to avoid recursing */
      bool in_out_of_memory;
-+    /* Sticky until consumed by the embedder, even if throwing an error fails. */
++    /* Sticky for the runtime's lifetime, even if throwing an error fails. */
 +    bool smush_out_of_memory;
      /* true if inside build_backtrace, to avoid recursing */
      bool in_build_stack_trace;
@@ -17,12 +17,12 @@
      return JS_EXCEPTION;
  }
  
-+/* Consumed after a failed operation; does not allocate or touch the exception. */
++/* Read after a failed operation; does not allocate or touch the exception. Never
++   cleared: a Smush guest runtime is single-use, so once set the flag stays set and
++   patches 03/04 keep every later catch or callback from running guest code. */
 +JS_EXTERN int Smush_TakeOutOfMemory(JSContext *ctx)
 +{
-+    bool result = ctx->rt->smush_out_of_memory;
-+    ctx->rt->smush_out_of_memory = false;
-+    return result;
++    return ctx->rt->smush_out_of_memory;
 +}
 +
  static JSValue JS_ThrowStackOverflow(JSContext *ctx)

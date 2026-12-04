@@ -10,9 +10,9 @@
 +    return rt->smush_out_of_memory;
 +}
 +
- /* Consumed after a failed operation; does not allocate or touch the exception. */
- JS_EXTERN int Smush_TakeOutOfMemory(JSContext *ctx)
- {
+ /* Read after a failed operation; does not allocate or touch the exception. Never
+    cleared: a Smush guest runtime is single-use, so once set the flag stays set and
+    patches 03/04 keep every later catch or callback from running guest code. */
 --- a/quickjs-libc.c
 +++ b/quickjs-libc.c
 @@ -4874,6 +4874,9 @@
