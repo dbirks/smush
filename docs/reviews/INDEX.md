@@ -47,6 +47,7 @@ disposition text was written in the same commit that made the fix (independence 
 | `status-gap-audit.md` | `007adb1` 2026-12-03 | status-gap-audit | pi/agy (tag `(agy)`), model unknown | STATUS.md AC-01..31 / P-01..18 vs true state at `543704d` | No C/H code findings; gap classification only (superseded by status-refresh commits) |
 | `status-gap-audit-2.md` | `c4d2d0d` 2026-12-03 | status-gap-audit-2 | pi, model unknown | Per-row AC/P classification | No C/H code findings; flagged RR7-001 High not yet in STATUS/THREAT-MODEL |
 | `e2e-login-fix-review.md` ⚠ | `3a73b02` 2026-12-04 (review committed together with its fixes) | review-e2e-login-fix (fixes: fix-e2e-review) | pi (tag `(flash)`), model unknown | scripts/e2e-preview.{sh,mjs} login-race fix at `327cbb0` | No C/H (M-02/M-03 Medium, L-01..07 Low) → **Fixed in `3a73b02`**, re-confirmed closed (rereview-15 · `211b841`) |
+| `rereview-31.md` | pending (worker `rereview-31`) 2026-12-04 | rereview-31 | pi, model unknown | `0d06f63..00f78b1` (34 commits) except the QuickJS engine switches: audit/obs redaction, client log sanitization, Apple CI lanes + composite action, engine-build workflows, check-workflows rules 12/13, license-audit, verify.sh, outbox replay test, CLI `--version` | No C/H (7 Low RR31-001..007 + 1 Info RR31-008): Apple/Go-Android U+2028/2029/0085 Bearer/DPoP redaction gap + misleading test comments; audit case/JWT/blob/key-name best-effort residuals (pre-existing); `fetch-quickjs.sh` missing from Apple paths filter; replay test lacks status/shape assertions |
 
 ## Independence
 
