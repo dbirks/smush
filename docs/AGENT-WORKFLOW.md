@@ -532,6 +532,7 @@ uploaded generation 3 (bundle 107844 bytes, 5% of the watchos limit; no device t
 $ smush preview start com.example.counter --profile watch --headless --json | tee "$SID_FILE"
 {"data":{"id":"01a23cbc-e7e6-739a-9728-8ffae3ef52d0","consoleUrl":"http://127.0.0.1:9328/#/preview/01a23cbc-e7e6-739a-9728-8ffae3ef52d0","appId":"01a23cbc-cdbf-7da6-8910-d3214f1553e7","generation":3,"profile":"watch","expiresAt":"2026-12-03T18:29:02.822236746Z"},"ok":true,"schema":"smush.cli/v1"}
 $ export SID=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).data.id))' <"$SID_FILE")
+$ timeout 90 bash -c 'until smush ui logs --session "$1" | grep -q "\"message\""; do sleep 1; done' _ "$SID"
 $ smush ui snapshot --session "$SID"
 e1 screen "Counter v2"
 e2 vstack ""
