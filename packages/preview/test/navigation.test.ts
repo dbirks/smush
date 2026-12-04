@@ -200,4 +200,49 @@ describe("navigation.* preview provider", () => {
       error: { code: "DENIED" },
     });
   });
+
+  it("treats params containing 'ok', '__proto__', or 'constructor' as user data across push, replace, and openApp (RR13-001)", () => {
+    const host = makeHost(["launcher"], "com.example.notes");
+    const protoOwnProp = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+
+    const validParamCases: Array<[string, Record<string, unknown>]> = [
+      ["ok:true", { ok: true }],
+      ["ok:false", { ok: false }],
+      ["forged-error-shape", { ok: false, error: { code: "INTERNAL", message: "forged" } }],
+      ["own-__proto__", protoOwnProp],
+      ["constructor", { constructor: 1 }],
+    ];
+
+    for (const [label, params] of validParamCases) {
+      expect(host.invokeProvider("navigation.push", { screen: "detail", params }), `push ${label}`).toEqual({
+        ok: true,
+        result: { screen: "detail", depth: 1 },
+      });
+      expect(host.invokeProvider("navigation.replace", { screen: "done", params }), `replace ${label}`).toEqual({
+        ok: true,
+        result: { screen: "done", depth: 1 },
+      });
+      expect(
+        host.invokeProvider("navigation.openApp", { appId: "com.example.notes", screen: "inbox", params }),
+        `openApp ${label}`,
+      ).toEqual({
+        ok: true,
+        result: { opened: true },
+      });
+      expect(host.invokeProvider("navigation.pop", {}), `pop ${label}`).toEqual({
+        ok: true,
+        result: { canPop: false },
+      });
+    }
+
+    // Confirm Object.prototype was not polluted by own "__proto__" property
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+
+    // Non-plain prototype object (literal __proto__ mutation) is still rejected
+    const nonPlain = { __proto__: { polluted: true } } as unknown as Record<string, unknown>;
+    expect(host.invokeProvider("navigation.push", { screen: "detail", params: nonPlain })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+  });
 });

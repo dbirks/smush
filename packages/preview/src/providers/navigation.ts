@@ -71,36 +71,48 @@ export function createNavigationStack(): NavigationStack {
   };
 }
 
-function validateScreen(raw: unknown): string | ProviderResult {
+type ValidationResult<T> =
+  | { kind: "value"; value: T }
+  | { kind: "error"; result: ProviderResult };
+
+function validateScreen(raw: unknown): ValidationResult<string> {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_SCREEN_LEN || !SCREEN_RE.test(raw)) {
-    return fail("INVALID_ARGUMENT", "navigation screen must match ^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$ (<= 128 chars)");
+    return {
+      kind: "error",
+      result: fail("INVALID_ARGUMENT", "navigation screen must match ^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)*$ (<= 128 chars)"),
+    };
   }
-  return raw;
+  return { kind: "value", value: raw };
 }
 
-function validateParams(raw: unknown): Record<string, unknown> | undefined | ProviderResult {
-  if (raw === undefined) return undefined;
+function validateParams(raw: unknown): ValidationResult<Record<string, unknown> | undefined> {
+  if (raw === undefined) return { kind: "value", value: undefined };
   if (!isPlainObject(raw)) {
-    return fail("INVALID_ARGUMENT", "navigation params must be a plain object");
+    return {
+      kind: "error",
+      result: fail("INVALID_ARGUMENT", "navigation params must be a plain object"),
+    };
   }
   const keys = Object.keys(raw);
   if (keys.length > MAX_PARAMS_KEYS) {
-    return fail("INVALID_ARGUMENT", `navigation params cannot exceed ${MAX_PARAMS_KEYS} properties`);
+    return {
+      kind: "error",
+      result: fail("INVALID_ARGUMENT", `navigation params cannot exceed ${MAX_PARAMS_KEYS} properties`),
+    };
   }
   for (const key of keys) {
     if (key.length > MAX_PARAM_KEY_LEN) {
-      return fail("INVALID_ARGUMENT", `navigation param key '${key.slice(0, 32)}...' exceeds ${MAX_PARAM_KEY_LEN} chars`);
+      return {
+        kind: "error",
+        result: fail("INVALID_ARGUMENT", `navigation param key '${key.slice(0, 32)}...' exceeds ${MAX_PARAM_KEY_LEN} chars`),
+      };
     }
     const err = validateJsonValue(raw[key], `params.${key}`);
     if (err) {
-      return fail("INVALID_ARGUMENT", err);
+      return { kind: "error", result: fail("INVALID_ARGUMENT", err) };
     }
   }
-  return raw;
-}
-
-function isProviderResult(value: unknown): value is ProviderResult {
-  return typeof value === "object" && value !== null && "ok" in value;
+  return { kind: "value", value: raw };
 }
 
 export function createNavigationMethods(stack: NavigationStack = createNavigationStack()): MethodMetadata[] {
@@ -115,10 +127,10 @@ export function createNavigationMethods(stack: NavigationStack = createNavigatio
         const badKey = rejectUnexpectedKeys(args, PUSH_REPLACE_KEYS, "navigation.push");
         if (badKey) return badKey;
         const screen = validateScreen(args["screen"]);
-        if (typeof screen !== "string") return screen;
+        if (screen.kind === "error") return screen.result;
         const params = validateParams(args["params"]);
-        if (isProviderResult(params)) return params;
-        return stack.push(screen, params);
+        if (params.kind === "error") return params.result;
+        return stack.push(screen.value, params.value);
       },
     },
     {
@@ -143,10 +155,10 @@ export function createNavigationMethods(stack: NavigationStack = createNavigatio
         const badKey = rejectUnexpectedKeys(args, PUSH_REPLACE_KEYS, "navigation.replace");
         if (badKey) return badKey;
         const screen = validateScreen(args["screen"]);
-        if (typeof screen !== "string") return screen;
+        if (screen.kind === "error") return screen.result;
         const params = validateParams(args["params"]);
-        if (isProviderResult(params)) return params;
-        return stack.replace(screen, params);
+        if (params.kind === "error") return params.result;
+        return stack.replace(screen.value, params.value);
       },
     },
     {
@@ -165,11 +177,11 @@ export function createNavigationMethods(stack: NavigationStack = createNavigatio
         let screen: string | undefined;
         if (args["screen"] !== undefined) {
           const checked = validateScreen(args["screen"]);
-          if (typeof checked !== "string") return checked;
-          screen = checked;
+          if (checked.kind === "error") return checked.result;
+          screen = checked.value;
         }
         const params = validateParams(args["params"]);
-        if (isProviderResult(params)) return params;
+        if (params.kind === "error") return params.result;
 
         const isCurrentApp = typeof ctx.manifest.appId === "string" && ctx.manifest.appId === appId;
         const isInstalledFixture = Array.isArray(ctx.fixtures.apps) && ctx.fixtures.apps.some((a) => a.id === appId);

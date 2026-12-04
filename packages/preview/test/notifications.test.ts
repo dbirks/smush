@@ -6,6 +6,7 @@ import {
   createNotificationStore,
   MAX_BODY_BYTES,
   MAX_NOTIFICATIONS_PER_HOUR,
+  MAX_STORED_NOTIFICATIONS,
   MAX_TITLE_BYTES,
   UTC_RFC3339_RE,
 } from "../src/providers/notifications.js";
@@ -226,5 +227,49 @@ describe("notifications.* preview provider", () => {
 
     host.resetSession();
     expect(host.invokeProvider("notifications.request", { title: "Fresh", body: "y" }).ok).toBe(true);
+  });
+
+  it("bounds stored notifications to 64 independent of the hourly limiter, dropping delivered/expired entries first (RR13-003)", () => {
+    expect(MAX_STORED_NOTIFICATIONS).toBe(64);
+
+    // 1) Over 8 simulated hours (80 accepted notifications at 10/hour), the store stays bounded at 64
+    // while the hourly rate limiter continues accepting 10/hour independently.
+    const store = createNotificationStore();
+    let nowMs = T0;
+    for (let i = 0; i < 80; i++) {
+      if (i > 0 && i % MAX_NOTIFICATIONS_PER_HOUR === 0) {
+        nowMs += 3_600_000;
+      }
+      const scheduledAt = new Date(nowMs).toISOString();
+      const rec = store.schedule(`Title ${i}`, `Body ${i}`, scheduledAt, nowMs);
+      expect(rec, `notification ${i}`).not.toBeNull();
+    }
+    const itemsAfter80 = store.list();
+    expect(itemsAfter80).toHaveLength(MAX_STORED_NOTIFICATIONS);
+    expect(itemsAfter80[0]?.title).toBe("Title 16");
+    expect(itemsAfter80[MAX_STORED_NOTIFICATIONS - 1]?.title).toBe("Title 79");
+
+    // 2) Eviction drops already delivered/expired entries before still-pending future entries.
+    const mixedStore = createNotificationStore(100, 4);
+    const t = T0;
+    const futureFar = new Date(t + 10_000_000).toISOString();
+    const dueSoon = new Date(t + 1_000).toISOString();
+    mixedStore.schedule("Future 1", "keep", futureFar, t);
+    mixedStore.schedule("Due 1", "drop first", dueSoon, t);
+    mixedStore.schedule("Future 2", "keep", futureFar, t);
+    mixedStore.schedule("Immediate", "drop second", new Date(t).toISOString(), t);
+    expect(mixedStore.list()).toHaveLength(4);
+
+    // Advance past dueSoon (and Immediate), still before futureFar
+    const later = t + 5_000;
+    mixedStore.schedule("New 1", "arrives", futureFar, later);
+    expect(mixedStore.list().map((n) => n.title)).toEqual(["Future 1", "Future 2", "Immediate", "New 1"]);
+
+    mixedStore.schedule("New 2", "arrives", futureFar, later);
+    expect(mixedStore.list().map((n) => n.title)).toEqual(["Future 1", "Future 2", "New 1", "New 2"]);
+
+    // 3) When all stored entries are still future pending, oldest pending is dropped to stay bounded.
+    mixedStore.schedule("New 3", "evicts oldest pending", futureFar, later);
+    expect(mixedStore.list().map((n) => n.title)).toEqual(["Future 2", "New 1", "New 2", "New 3"]);
   });
 });

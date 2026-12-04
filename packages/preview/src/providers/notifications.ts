@@ -5,6 +5,7 @@ export const MAX_TITLE_BYTES = 192;
 export const MAX_BODY_BYTES = 1024;
 export const MAX_AT_LEN = 40;
 export const MAX_NOTIFICATIONS_PER_HOUR = 10;
+export const MAX_STORED_NOTIFICATIONS = 64;
 const HOUR_MS = 3_600_000;
 
 export const UTC_RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?Z$/;
@@ -30,14 +31,17 @@ function makeNotificationId(seq: number): string {
   return `3f2a1b6c-0d0e-4a5b-8c9d-${seq.toString(16).padStart(12, "0")}`;
 }
 
-export function createNotificationStore(maxPerHour = MAX_NOTIFICATIONS_PER_HOUR): NotificationStore {
-  const items: ScheduledNotification[] = [];
+export function createNotificationStore(
+  maxPerHour = MAX_NOTIFICATIONS_PER_HOUR,
+  maxItems = MAX_STORED_NOTIFICATIONS,
+): NotificationStore {
+  const items: Array<{ entry: ScheduledNotification; scheduledAtMs: number }> = [];
   const timestamps: number[] = [];
   let seq = 1;
 
   return {
     list() {
-      return items.map((entry) => ({ ...entry }));
+      return items.map(({ entry }) => ({ ...entry }));
     },
     schedule(title, body, scheduledAt, nowMs) {
       while (timestamps.length > 0 && nowMs - timestamps[0]! >= HOUR_MS) {
@@ -54,7 +58,21 @@ export function createNotificationStore(maxPerHour = MAX_NOTIFICATIONS_PER_HOUR)
         scheduledAt,
         requestedAt: new Date(nowMs).toISOString(),
       };
-      items.push(entry);
+      if (maxItems > 0) {
+        // Bound stored notifications independently of the hourly rate limiter,
+        // evicting already delivered/expired entries before still-pending ones.
+        while (items.length >= maxItems) {
+          const dueIndex = items.findIndex(
+            (item) => !Number.isFinite(item.scheduledAtMs) || item.scheduledAtMs <= nowMs,
+          );
+          if (dueIndex !== -1) {
+            items.splice(dueIndex, 1);
+          } else {
+            items.shift();
+          }
+        }
+        items.push({ entry, scheduledAtMs: Date.parse(scheduledAt) });
+      }
       return { ...entry };
     },
     reset() {
