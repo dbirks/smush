@@ -248,3 +248,51 @@ func TestConcurrentReservationAcrossConnections(t *testing.T) {
 		t.Fatal("the reservation winner must deliver the stored response")
 	}
 }
+
+func TestSettledWinnerBeforeLoserInsert(t *testing.T) {
+	db := testutil.DB(t)
+	var seq int
+	var name, path string
+	if err := db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	entered, release := make(chan struct{}), make(chan struct{})
+	beforeReserve = func(d *sql.DB) {
+		if d == db2 {
+			close(entered)
+			<-release
+		}
+	}
+	t.Cleanup(func() { beforeReserve = nil })
+	clock := testutil.NewClock()
+	var calls atomic.Int32
+	type outcome struct {
+		w   *httptest.ResponseRecorder
+		err error
+	}
+	run := func(d *sql.DB) outcome {
+		w := httptest.NewRecorder()
+		err := Execute(d, clock.Now, w, deviceRequest(context.Background(), "body", "k"), "/route", okHandler(&calls))
+		return outcome{w, err}
+	}
+	loser := make(chan outcome, 1)
+	go func() { loser <- run(db2) }()
+	<-entered
+	winner := run(db)
+	close(release)
+	result := <-loser
+	if winner.err != nil || winner.w.Code != http.StatusCreated {
+		t.Fatalf("winner: %d %v", winner.w.Code, winner.err)
+	}
+	if result.err != nil || result.w.Code != winner.w.Code || result.w.Body.String() != winner.w.Body.String() {
+		t.Fatalf("loser: %d %q %v", result.w.Code, result.w.Body.String(), result.err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls.Load())
+	}
+}

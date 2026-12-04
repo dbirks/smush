@@ -297,7 +297,7 @@ func operationHash(r SubmitRequest) (string, []byte, error) {
 	if len(r.Payload) > MaxPayloadBytes {
 		return "", nil, httpx.Errorf(httpx.CodeQuota, "payload exceeds %d bytes", MaxPayloadBytes)
 	}
-	_, compact, err := hashPayload(r.Payload)
+	legacyHash, compact, err := hashPayload(r.Payload)
 	if err != nil {
 		return "", nil, err
 	}
@@ -318,11 +318,12 @@ func operationHash(r SubmitRequest) (string, []byte, error) {
 		return "", nil, httpx.Errorf(httpx.CodeInvalidArgument, "canonical operation: %v", err)
 	}
 	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), compact, nil
+	return "op1:" + hex.EncodeToString(sum[:]) + ":" + legacyHash + ":" + r.Type, compact, nil
 }
 
 // OperationHashFor returns the canonical operation hash of r (M5-003). The
-// route layer uses it to answer idempotent resubmits before resolving the
+// It also carries the legacy payload hash and type for upgrade comparisons.
+// The route layer uses it to answer idempotent resubmits before resolving the
 // app's deployed backend.
 func (q *Queue) OperationHashFor(r SubmitRequest) (string, error) {
 	h, _, err := operationHash(r)
@@ -373,7 +374,7 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 		`INSERT INTO jobs (id, app_id, device_id, generation, type, idempotency_key, payload_hash, payload_json,
 			state, attempt, max_attempts, timeout_ms, scheduled_at, created_at, updated_at, safe_to_retry)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-		id, r.AppID, r.DeviceID, gen, r.Type, r.IdempotencyKey, opHash, string(compact),
+		id, r.AppID, r.DeviceID, gen, r.Type, r.IdempotencyKey, strings.SplitN(opHash, ":", 3)[0]+":"+strings.SplitN(opHash, ":", 3)[1], string(compact),
 		string(StateQueued), maxAttempts, timeoutMs, fmtTime(scheduled), fmtTime(now), fmtTime(now), r.SafeToRetry)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -416,7 +417,9 @@ func (q *Queue) sameOperationOrConflict(ctx context.Context, j *Job, hash string
 	if err != nil {
 		return err
 	}
-	if got != hash {
+	parts := strings.SplitN(hash, ":", 4)
+	matches := len(parts) == 4 && ((strings.HasPrefix(got, "op1:") && got == parts[0]+":"+parts[1]) || (!strings.Contains(got, ":") && got == parts[2] && j.Type == parts[3]))
+	if !matches {
 		return httpx.Errorf(httpx.CodeConflict,
 			"idempotency key %q already used with a different operation (type, generation, safeToRetry, limits, schedule or payload)", j.IdempotencyKey)
 	}

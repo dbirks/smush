@@ -136,12 +136,23 @@ func writeRecorded(w http.ResponseWriter, rec *httptest.ResponseRecorder) error 
 	return err
 }
 
+// beforeReserve is a test hook invoked after the initial receipt lookup.
+var beforeReserve func(*sql.DB)
+
+type reservationResult int
+
+const (
+	reservationRefused reservationResult = iota
+	reservationAcquired
+	reservationReplayed
+)
+
 // reserve atomically takes the key for a new attempt. An expired settled row
 // is flipped to in_progress with a conditional update so that only one of
 // several racing processes (separate connections, a restart) can win; the
 // losers re-read the row and either refuse with unknownOutcome or replay the
 // winner's settled response.
-func reserve(ctx context.Context, db *sql.DB, now func() time.Time, w http.ResponseWriter, actor *httpx.Actor, route, key, digest string) error {
+func reserve(ctx context.Context, db *sql.DB, now func() time.Time, w http.ResponseWriter, actor *httpx.Actor, route, key, digest string) (reservationResult, error) {
 	for {
 		at := now().UnixNano()
 		cutoff := at - int64(replayWindow)
@@ -152,35 +163,35 @@ func reserve(ctx context.Context, db *sql.DB, now func() time.Time, w http.Respo
 			   AND state = 'done' AND created_at <= ?`,
 			stateInProgress, digest, at, at, actor.Kind, actor.ID, route, key, cutoff)
 		if err != nil {
-			return err
+			return reservationRefused, err
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
-			return nil
+			return reservationAcquired, nil
 		}
 		_, err = db.ExecContext(ctx,
 			`INSERT INTO idempotency_receipts (actor_kind, actor_id, route, key, body_sha256, status, response, created_at, state, started_at)
 			   VALUES (?, ?, ?, ?, ?, 0, x'', ?, ?, ?)`,
 			actor.Kind, actor.ID, route, key, digest, at, stateInProgress, at)
 		if err == nil {
-			return nil
+			return reservationAcquired, nil
 		}
 		if !isUniqueViolation(err) {
-			return err
+			return reservationRefused, err
 		}
 		// Lost an insert race: classify against the winner's row.
 		stored, found, lerr := lookupReceipt(ctx, db, actor, route, key)
 		if lerr != nil {
-			return lerr
+			return reservationRefused, lerr
 		}
 		switch {
 		case !found:
 			// The row vanished between statements (no such path today); retry.
 		case stored.state == stateInProgress:
-			return unknownOutcome()
+			return reservationRefused, unknownOutcome()
 		case now().UnixNano()-stored.created < int64(replayWindow) && stored.bodyHash == digest:
-			return writeStored(w, stored)
+			return reservationReplayed, writeStored(w, stored)
 		case now().UnixNano()-stored.created < int64(replayWindow):
-			return bodyConflict()
+			return reservationRefused, bodyConflict()
 		default:
 			// Settled but expired: loop; the conditional update flips it.
 		}
@@ -234,7 +245,11 @@ func Execute(db *sql.DB, now func() time.Time, w http.ResponseWriter, r *http.Re
 		}
 		// No receipt, or one older than the window: reserve a new attempt.
 	}
-	if err := reserve(ctx, db, now, w, actor, route, key, digest); err != nil {
+	if beforeReserve != nil {
+		beforeReserve(db)
+	}
+	result, err := reserve(ctx, db, now, w, actor, route, key, digest)
+	if err != nil || result != reservationAcquired {
 		return err
 	}
 
