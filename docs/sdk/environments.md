@@ -100,7 +100,7 @@ export default routes.handle;
 
 ## Trusted admin (`@smush/client`)
 
-Node-side control-plane client for the admin/device API (`api/openapi.yaml`).
+Node-side control-plane client for the admin/device API (`api/openapi.json`).
 This is operator tooling, not an app dependency.
 
 ```ts

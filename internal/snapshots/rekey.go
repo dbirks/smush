@@ -61,14 +61,20 @@ func (s *Service) DependentBackups(ctx context.Context, keyID string) (int, erro
 }
 
 // CheckKeyRetirement verifies no stored backup still requires keyID before retiring that key file.
-// When any backup depends on keyID, it fails with FAILED_PRECONDITION naming the dependent count.
+// When any backup depends on keyID it fails with CONFLICT (409) naming the dependent count: the
+// request itself is fine, but the server's current state (backups still sealed under that key
+// version) blocks it, so the caller must re-encrypt backups and try again.
+//
+// The code must come from the httpx vocabulary that httpx.Status maps. This used to return the
+// string "FAILED_PRECONDITION", which is not one of them, so it fell through Status's default and
+// the client got a 500 shaped like a server bug for what is a retry-after-you-rekey conflict.
 func (s *Service) CheckKeyRetirement(ctx context.Context, keyID string) error {
 	count, err := s.DependentBackups(ctx, keyID)
 	if err != nil {
 		return err
 	}
 	if count > 0 {
-		p := httpx.Errorf("FAILED_PRECONDITION",
+		p := httpx.Errorf(httpx.CodeConflict,
 			"snapshots: cannot retire vault key %q: %d stored backup(s) still reference it; re-encrypt backups first",
 			redactID(keyID), count)
 		p.Details = map[string]any{"keyId": keyID, "dependentBackups": count}

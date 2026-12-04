@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,14 +155,14 @@ func TestRekeyBackupsAndKeyRetirement(t *testing.T) {
 	wantSnap2Bytes := readPlaintextBackupBytes(t, ve.svc, snap2)
 	wantPlainBytes := readPlaintextBackupBytes(t, ve.svc, plainSnap)
 
-	// Retiring v1 while 3 backups (2 data + 1 encrypted config) reference it must fail with FAILED_PRECONDITION.
+	// Retiring v1 while 3 backups (2 data + 1 encrypted config) reference it must fail with CONFLICT.
 	err = ve.svc.CheckKeyRetirement(ctx, "master")
 	if err == nil {
 		t.Fatal("CheckKeyRetirement(master) succeeded with 3 dependent backups")
 	}
 	var p *httpx.Problem
-	if !errors.As(err, &p) || p.Code != "FAILED_PRECONDITION" || !strings.Contains(p.Message, "3") {
-		t.Fatalf("CheckKeyRetirement(master) = %v, want FAILED_PRECONDITION mentioning count 3", err)
+	if !errors.As(err, &p) || p.Code != httpx.CodeConflict || !strings.Contains(p.Message, "3") {
+		t.Fatalf("CheckKeyRetirement(master) = %v, want CONFLICT mentioning count 3", err)
 	}
 
 	// Rotate vault key to v2 and create another encrypted backup under v2.
@@ -185,8 +187,8 @@ func TestRekeyBackupsAndKeyRetirement(t *testing.T) {
 	}
 	if err := ve.svc.CheckKeyRetirement(ctx, "master.v2"); err == nil {
 		t.Fatal("CheckKeyRetirement(master.v2) succeeded with dependent v2 backup")
-	} else if !errors.As(err, &p) || p.Code != "FAILED_PRECONDITION" || !strings.Contains(p.Message, "1") {
-		t.Fatalf("CheckKeyRetirement(master.v2) = %v, want FAILED_PRECONDITION mentioning count 1", err)
+	} else if !errors.As(err, &p) || p.Code != httpx.CodeConflict || !strings.Contains(p.Message, "1") {
+		t.Fatalf("CheckKeyRetirement(master.v2) = %v, want CONFLICT mentioning count 1", err)
 	}
 
 	// Re-encrypt older backups under the active key (master.v2).
@@ -468,6 +470,48 @@ func TestRekeyBackupsMultiRotation(t *testing.T) {
 		if got := readPlaintextBackupBytes(t, ve.svc, snap); !bytes.Equal(got, tc.want) {
 			t.Fatalf("backup %d payload mismatch after retiring v1 and v2", i+1)
 		}
+	}
+}
+
+// TestCheckKeyRetirementStatusIsNotInternalError renders the retirement-blocking error the way the
+// API middleware would do, passing the error to httpx.WriteError, to pin that dependents still on
+// the key surface as a mapped 409 CONFLICT. The code used to be the string "FAILED_PRECONDITION",
+// which httpx.Status does not know and therefore rendered as a 500 with an "internal error" body.
+func TestCheckKeyRetirementStatusIsNotInternalError(t *testing.T) {
+	ve := newVaultBackupEnv(t)
+	ctx := context.Background()
+
+	app := ve.app("com.example.retire.status")
+	ve.kv(app, "note/1", map[string]any{"body": "depends on v1"})
+	if _, err := ve.svc.CreateData(ctx, app, "tester", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ve.vaultSvc.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ve.svc.CheckKeyRetirement(ctx, "master")
+	p := asProblem(err)
+	if p.Code != httpx.CodeConflict {
+		t.Fatalf("CheckKeyRetirement(master) code = %q, want %q", p.Code, httpx.CodeConflict)
+	}
+	if status := httpx.Status(p.Code); status != http.StatusConflict {
+		t.Fatalf("httpx.Status(%s) = %d, want %d", p.Code, status, http.StatusConflict)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/backups/keys/master", nil)
+	req = req.WithContext(httpx.WithRequestID(req.Context(), "req-fake-1"))
+	httpx.WriteError(rec, req, err)
+
+	if rec.Code == http.StatusInternalServerError {
+		t.Fatalf("status = 500, want a mapped status; body %s", rec.Body.String())
+	}
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "CONFLICT") || !strings.Contains(body, "1 stored backup") {
+		t.Fatalf("body = %s, want CONFLICT problem naming the dependent count", body)
 	}
 }
 

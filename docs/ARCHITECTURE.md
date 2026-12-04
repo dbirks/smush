@@ -58,7 +58,7 @@ internal/
   scaffold/       embedded starter templates (examples/* copied in at build time), `smush init`
   skills/         embedded skills + `smush skills install`
   web/            go:embed of web/dist (built console) + preview origin assets
-api/openapi.yaml               control/device HTTP API (source of truth for routes)
+api/openapi.json               control/device HTTP API (source of truth for routes)
 protocol/
   schemas/*.json               wire schemas (JSON Schema 2020-12)          [orchestrator-owned]
   capabilities/*.json          capability registry, one file per namespace
@@ -81,7 +81,7 @@ scripts/                       fetch-quickjs.sh, secret-scan.sh, verify.sh …
 - DB access: each package queries only its own tables (see §5). Cross-package reads go through the other
   package's Service. `store.Tx(ctx, db, func(tx *sql.Tx) error)` for transactions.
 - IDs: UUIDv7 strings (`github.com/google/uuid` `uuid.NewV7()`); times: `time.Time` UTC, wire RFC 3339 with `Z`.
-- Errors: return `*httpx.Problem` (see `internal/httpx/problem.go`) for anything that reaches a client. Codes are
+- Errors: return `*httpx.Problem` (see `internal/httpx/httpx.go`) for anything that reaches a client. Codes are
   the SDK error codes (`UNAVAILABLE`, `DENIED`, `OFFLINE`, `QUOTA`, `TIMEOUT`, `INVALID_ARGUMENT`, `CONFLICT`,
   `STALE_REVISION`, `INCOMPATIBLE`, `INTERNAL`) plus control-plane codes `UNAUTHENTICATED`, `FORBIDDEN`,
   `NOT_FOUND`, `CANCELLED`.
@@ -112,7 +112,7 @@ trailing slash is preserved; query and fragment are stripped.
 
 Admin scopes: `admin` (all), `dev`, `deploy`, `logs.read`, `backend.admin`, `vault`, `devices`.
 
-Route ownership (package → routes) is listed in `api/openapi.yaml` with `x-smush-package`.
+Route ownership (package → routes) is listed in `api/openapi.json` with `x-smush-package`.
 
 ## 5. Control database (internal/store/migrations/001_init.sql)
 

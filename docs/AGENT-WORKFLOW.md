@@ -671,7 +671,7 @@ Verified against `bb0fd3a`; none of them block steps 1–13, and this document
 describes the working command in every case.
 
 - `smush dev --project .` panics (`nil` context into
-  `internal/build.bundle`, from `internal/cli/cmd_parity.go`); use
+  `Bundle` in `internal/build`, from `internal/cli/cmd_parity.go`); use
   `deploy` + `preview start`.
 - The `next:` hints `smush init` prints assume a kit is already cached: the
   literal `smush sdk install --project ./proj` needs `--kit`, `$SMUSH_SDK_KIT` or
@@ -696,7 +696,7 @@ describes the working command in every case.
 - Each example project's own `README.md` documents `pnpm --filter …` and the
   template's default `dev.smush.example.*` id; both are in-repo forms. `smush
   init` rewrites the id, and `--ignore-workspace` replaces the filter form.
-- The `counter` scaffold's `fixtures/preview.json` is a test fixture, not
+- The `counter` scaffold's `examples/counter/fixtures/preview.json` is a test fixture, not
   preview state; the preview always starts from the app's own empty storage.
 
 ## Cleanup

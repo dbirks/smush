@@ -66,7 +66,7 @@ that keeps an uploaded project from reading files outside its own directory.
 - Tests drive the app over the mock guest bridge (`@smush/testing`'s `createMockHost`
   + `memoryFakes`): real interactions, assertions on the committed UI tree and on
   the bridge calls. Mock answers are mock evidence — no hardware or simulator claims.
-- `fixtures/preview.json` holds the host answers the tests use (config values,
+- `<project>/fixtures/preview.json` holds the host answers the tests use (config values,
   dictation text, job outcomes), so preview and tests read from one place.
 - No Node builtins, no DOM, no `fetch`, no `Date.now()`-derived ids, no npm
   dependencies beyond the pinned workspace packages and React 19.3.1.
