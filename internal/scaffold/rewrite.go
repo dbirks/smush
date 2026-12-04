@@ -145,20 +145,42 @@ var depTables = map[string]bool{
 // standalone project whose template test script runs vitest (AC-25). Outside
 // the monorepo nothing supplies vitest, so the starter must declare it itself.
 // It must equal devDependencies.vitest in the repo root package.json —
-// TestStandaloneVitestVersionMatchesRootPackageJSON enforces that; exact
+// TestStandaloneVersionsMatchRootPackageJSON enforces that; exact
 // semver only, no ranges.
 const StandaloneVitestVersion = "5.1.2"
+
+// StandaloneTypescriptVersion is the exact typescript version injected into a
+// standalone project whose template scripts run tsc (AC-25). Every shipped
+// template declares `"typecheck": "tsc --noEmit"`, and inside the monorepo tsc
+// comes from the root workspace; outside it the starter must declare typescript
+// itself or `pnpm typecheck` dies with `tsc: command not found` (rc 127).
+// It must equal devDependencies.typescript in the repo root package.json.
+const StandaloneTypescriptVersion = "6.0.3"
+
+// StandaloneTypesNodeVersion is the exact @types/node version injected together
+// with typescript. Every template tsconfig.json sets `"types": ["node"]`, which
+// makes tsc demand that one type package (TS2688 otherwise), so injecting
+// typescript alone would leave `pnpm typecheck` failing on a scaffold. It must
+// equal devDependencies.@types/node in the repo root package.json; both
+// constants are guarded by TestStandaloneVersionsMatchRootPackageJSON and the
+// tsconfig invariant by TestStandaloneTemplatesAskForNodeTypes.
+const StandaloneTypesNodeVersion = "26.6.11"
 
 // vitestWordRe matches a bare `vitest` command word in a script body, so
 // "vitest run", "vitest --coverage" and "tsc -p . && vitest run" count, while
 // "vitest-config" or "my-vitest" do not.
 var vitestWordRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z_.-])vitest(?:$|[^0-9A-Za-z_.-])`)
 
+// tscWordRe is the same matcher for the `tsc` command word, so "tsc --noEmit"
+// and "tsc -p . && vitest run" count while "my-tsc" or "tsc-eslint" do not.
+var tscWordRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z_.-])tsc(?:$|[^0-9A-Za-z_.-])`)
+
 // RewritePackageJSON sets the package name and replaces workspace:* specs with
 // file: placeholders pointing at the SDK kit (smush sdk install --project DIR
 // drops the tarballs into vendor/smush-sdk/). A template whose test script runs
-// vitest also gets an exact vitest devDependency, because a standalone project
-// inherits nothing from the monorepo root (AC-25). Key order and 2-space
+// vitest also gets an exact vitest devDependency, and one whose scripts run tsc
+// gets exact typescript and @types/node devDependencies, because a standalone
+// project inherits nothing from the monorepo root (AC-25). Key order and 2-space
 // formatting are preserved; the result is canonical npm JSON.
 func RewritePackageJSON(data []byte, pkgName string) (out []byte, replaced []string, err error) {
 	nd, err := decodeJSON(data)
@@ -183,24 +205,24 @@ func RewritePackageJSON(data []byte, pkgName string) (out []byte, replaced []str
 			}
 		}
 	}
-	injectVitestDevDep(&nd)
+	injectStandaloneDevDeps(&nd)
 	var b bytes.Buffer
 	nd.encode(&b, "", "  ")
 	b.WriteByte('\n')
 	return b.Bytes(), replaced, nil
 }
 
-// injectVitestDevDep adds an exact-version `vitest` devDependency to a
-// standalone project that runs vitest from its `test` script but does not
-// declare vitest anywhere. It never touches an existing declaration and never
-// rewrites the script, so in-monorepo templates (which inherit vitest from the
-// workspace root) keep working; the templates themselves stay untouched so the
-// workspace lockfile does not change.
-func injectVitestDevDep(nd *node) bool {
-	if !testScriptRunsVitest(nd) || declaresDep(nd, "vitest") {
+// injectStandaloneDevDeps adds the exact-version devDependencies a standalone
+// project needs to run its own scripts (see standaloneDevDeps). It never
+// touches an existing declaration and never rewrites a script, so in-monorepo
+// templates (which inherit the tools from the workspace root) keep working and
+// the templates themselves stay untouched, which keeps the workspace lockfile
+// and the examples/ ↔ templates/ byte comparison unchanged.
+func injectStandaloneDevDeps(nd *node) bool {
+	deps := standaloneDevDeps(nd)
+	if len(deps) == 0 {
 		return false
 	}
-	vitest := member{key: "vitest", val: node{kind: 'v', tok: StandaloneVitestVersion}}
 	for i := range nd.obj {
 		if nd.obj[i].key != "devDependencies" {
 			continue
@@ -209,12 +231,50 @@ func injectVitestDevDep(nd *node) bool {
 			return false // not an object we may extend; leave the manifest alone
 		}
 		dev := nd.obj[i].val
-		dev.obj = append(dev.obj, vitest)
+		dev.obj = append(dev.obj, deps...)
 		nd.obj[i].val = dev
 		return true
 	}
-	nd.obj = append(nd.obj, member{key: "devDependencies", val: node{kind: 'o', obj: []member{vitest}}})
+	nd.obj = append(nd.obj, member{key: "devDependencies", val: node{kind: 'o', obj: deps}})
 	return true
+}
+
+// standaloneDevDeps lists the tools a standalone project runs but does not
+// declare: vitest for a test script that runs it, and typescript plus the
+// @types/node its tsconfig asks for for any script that runs tsc (`typecheck`
+// in every shipped template). Order is the append order: typescript, then
+// @types/node, then vitest.
+func standaloneDevDeps(nd *node) []member {
+	var out []member
+	if scriptsRunTsc(nd) && !declaresDep(nd, "typescript") {
+		out = append(out, devDep("typescript", StandaloneTypescriptVersion))
+		if !declaresDep(nd, "@types/node") {
+			out = append(out, devDep("@types/node", StandaloneTypesNodeVersion))
+		}
+	}
+	if testScriptRunsVitest(nd) && !declaresDep(nd, "vitest") {
+		out = append(out, devDep("vitest", StandaloneVitestVersion))
+	}
+	return out
+}
+
+func devDep(name, version string) member {
+	return member{key: name, val: node{kind: 'v', tok: version}}
+}
+
+// scriptsRunTsc reports whether any `scripts` command invokes tsc.
+func scriptsRunTsc(nd *node) bool {
+	for i := range nd.obj {
+		if nd.obj[i].key != "scripts" || nd.obj[i].val.kind != 'o' {
+			continue
+		}
+		for _, s := range nd.obj[i].val.obj {
+			if s.val.kind == 'v' && !s.val.num && tscWordRe.MatchString(s.val.tok) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // testScriptRunsVitest reports whether any `scripts.test` command invokes vitest.
