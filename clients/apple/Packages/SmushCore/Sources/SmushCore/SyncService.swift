@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 public struct SyncAppOutcome: Sendable, Equatable {
     public enum Status: Sendable, Equatable {
@@ -36,6 +37,7 @@ public struct SyncReport: Sendable, Equatable {
 }
 
 public actor SyncService {
+    private static let logger = Logger(subsystem: "dev.smush", category: "SyncService")
     private let apiClient: APIClient
     private let serverStore: ServerStore
     private let releaseCache: ReleaseCache
@@ -258,7 +260,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Downloading generation \(app.deployment.desiredGeneration)"
                 )
-                try await sendAckBestEffort(downloadingAck, deviceKey: deviceKey)
+                try await sendAckBestEffort(downloadingAck, forAppId: app.appId, deviceKey: deviceKey)
 
                 // Verify Ed25519 signature over raw UTF-8 manifest bytes BEFORE parsing or downloading objects (A-03).
                 let manifest = try ReleaseVerifier.verify(
@@ -313,7 +315,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
-                try await sendAckBestEffort(activatingAck, deviceKey: deviceKey)
+                try await sendAckBestEffort(activatingAck, forAppId: app.appId, deviceKey: deviceKey)
                 didStartActivating = true
 
                 try await releaseCache.stageAndActivate(
@@ -801,7 +803,7 @@ public actor SyncService {
             let acks = try await readPendingAcksFromDisk(forAppId: appId)
             mergeLoadedPendingAcks(acks, forAppId: appId)
         } catch {
-            // Non-decoding read error (e.g. EIO): leave appId unloaded so the next attempt retries.
+            Self.logger.error("Pending acknowledgement queue read failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)")
         }
     }
 
@@ -865,8 +867,14 @@ public actor SyncService {
         retryOnFailure: Bool = true
     ) async throws {
         await loadPendingAcksIfNeeded(forAppId: appId)
-        try await persistPendingAcks(forAppId: appId)
         guard !acks.isEmpty else { return }
+        if !loadedPendingAckAppIds.contains(appId) {
+            var deferred = pendingAcksByAppId[appId] ?? []
+            for ack in acks { Self.enqueueAck(ack, into: &deferred) }
+            try await updatePendingAcks(deferred, forAppId: appId)
+            return
+        }
+        try await persistPendingAcks(forAppId: appId)
         let previous = pendingAcksByAppId[appId] ?? []
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
@@ -902,12 +910,13 @@ public actor SyncService {
         }
     }
 
-    private func flushPendingAcks(
+    func flushPendingAcks(
         forAppId appId: String,
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async throws {
         await loadPendingAcksIfNeeded(forAppId: appId)
+        guard loadedPendingAckAppIds.contains(appId) else { return }
         try await persistPendingAcks(forAppId: appId)
         guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
         var queue = previous
@@ -953,8 +962,16 @@ public actor SyncService {
         }
     }
 
-    private func sendAckBestEffort(_ ack: DeviceAckRequest, deviceKey: DeviceKey) async throws {
+    private func sendAckBestEffort(_ ack: DeviceAckRequest, forAppId appId: String, deviceKey: DeviceKey) async throws {
         do {
+            await loadPendingAcksIfNeeded(forAppId: appId)
+            // RR17-003: an intermediate ack must never overtake older acks that are still queued or
+            // whose persisted queue could not be read. Intermediate acks are best-effort and are
+            // superseded by the terminal ack, so skip it rather than queue it.
+            if !loadedPendingAckAppIds.contains(appId) || !(pendingAcksByAppId[appId] ?? []).isEmpty {
+                Self.logger.debug("Skipping intermediate acknowledgement while older acknowledgements are pending")
+                return
+            }
             try await sendAck(ack, deviceKey: deviceKey)
         } catch is CancellationError {
             throw CancellationError()

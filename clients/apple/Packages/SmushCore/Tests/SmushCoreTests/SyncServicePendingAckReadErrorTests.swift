@@ -1,0 +1,103 @@
+import Foundation
+import XCTest
+@testable import SmushCore
+
+#if !os(watchOS)
+private final class PendingAckFaultIO: ReleaseCacheIO, @unchecked Sendable {
+    private let lock = NSLock()
+    private var failing = true
+
+    func recover() { lock.lock(); failing = false; lock.unlock() }
+    func read(from url: URL) throws -> Data {
+        lock.lock()
+        let shouldFail = failing && url.lastPathComponent == "pending-acks.json"
+        lock.unlock()
+        if shouldFail { throw NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXErrorCode.EIO.rawValue)) }
+        return try Data(contentsOf: url)
+    }
+    func write(_ data: Data, to url: URL) throws { try data.write(to: url, options: .atomic) }
+    func moveItem(at srcURL: URL, to dstURL: URL) throws { try FileManager.default.moveItem(at: srcURL, to: dstURL) }
+    func removeItem(at url: URL) throws { try FileManager.default.removeItem(at: url) }
+    func createDirectory(at url: URL, withIntermediateDirectories: Bool) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: withIntermediateDirectories)
+    }
+    func fileExists(atPath path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+    func contentsOfDirectory(atPath path: String) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: path) }
+    func contentsOfDirectory(at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?, options: FileManager.DirectoryEnumerationOptions) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: options)
+    }
+}
+
+private final class PendingAckRecorder: @unchecked Sendable {
+    static let shared = PendingAckRecorder()
+    private let lock = NSLock()
+    private var values: [DeviceAckRequest] = []
+    func reset() { lock.lock(); values = []; lock.unlock() }
+    func append(_ value: DeviceAckRequest) { lock.lock(); values.append(value); lock.unlock() }
+    func snapshot() -> [DeviceAckRequest] { lock.lock(); defer { lock.unlock() }; return values }
+}
+
+private final class PendingAckURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            let data: Data
+            if let body = request.httpBody { data = body }
+            else if let stream = request.httpBodyStream {
+                stream.open(); defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 1024)
+                var collected = Data()
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&bytes, maxLength: bytes.count)
+                    if count <= 0 { break }
+                    collected.append(contentsOf: bytes.prefix(count))
+                }
+                data = collected
+            } else { data = Data() }
+            PendingAckRecorder.shared.append(try JSONDecoder().decode(DeviceAckRequest.self, from: data))
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("{}".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+}
+
+final class SyncServicePendingAckReadErrorTests: XCTestCase {
+    func testUnreadQueueDefersNewAckEvenWhenNetworkWouldSucceed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        PendingAckRecorder.shared.reset()
+        let appId = "dev.smush.pending"
+        let appUuid = "11111111-2222-4333-8444-555555555555"
+        let older = DeviceAckRequest(appUuid: appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "older")
+        let newer = DeviceAckRequest(appUuid: appUuid, sequence: 1, status: .rolledBack, observedGeneration: 1, detail: "newer")
+        let clean = ReleaseCache(baseDirectory: root)
+        try await clean.setPendingAcks([older], for: appId)
+        let io = PendingAckFaultIO()
+        let cache = ReleaseCache(baseDirectory: root, io: io)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PendingAckURLProtocol.self]
+        let store = ServerStore(inMemoryOnly: true)
+        try await store.save(ServerSession(serverURL: "https://mock.smush.invalid:8443", serverId: "fake-server", deviceId: "fake-device", accessToken: "fake-access", refreshToken: "fake-refresh", trustKeys: []))
+        let key = DeviceKey.ephemeralForTesting()
+        let service = SyncService(apiClient: APIClient(configuration: config), serverStore: store, releaseCache: cache, deviceKey: key, profile: .watch)
+        do {
+            try await service.deliverOrQueueAcks([newer], forAppId: appId, deviceKey: key)
+            XCTFail("Expected the disk read error")
+        } catch {
+            XCTAssertEqual((error as NSError).code, Int(POSIXErrorCode.EIO.rawValue))
+        }
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot(), [])
+        let disk = try await clean.pendingAcks(for: appId)
+        XCTAssertEqual(disk, [older])
+        io.recover()
+        try await service.flushPendingAcks(forAppId: appId, currentSequence: nil, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot(), [older, newer])
+        let remaining = try await clean.pendingAcks(for: appId)
+        XCTAssertEqual(remaining, [])
+    }
+}
+#endif
