@@ -18,7 +18,9 @@ import (
 const configFormat = "smush-config-export-v1"
 
 // forbiddenConfigCols are column names never exported even if a query above changes: secret material,
-// credential hashes, key material, session state and revocation/expiry columns (G-03).
+// credential hashes, key material, session state and revocation columns (G-03). grants.expires_at
+// is allowed through only under its expiresAt alias, so a restore can preserve or fail closed on
+// a time limit (RR5-002); every other expiry/revocation column stays out.
 var forbiddenConfigCols = []string{
 	"password_hash", "token_hash", "csrf_token", "private_key", "private_ref", "public_key",
 	"phrase_hash", "device_code_hash", "public_jwk", "jwk_thumbprint", "project_path",
@@ -34,7 +36,9 @@ var credentialNameRe = regexp.MustCompile(`(?i)(secret|password|passwd|phrase|to
 // CreateConfig exports the control-plane rows that describe an app as JSON: the app record,
 // generation metadata, active grants, app configs and deployments. It deliberately excludes the
 // secret store, tokens, signing key material, audit events and revocation state; revoked grants are
-// left out entirely so a restore of a config export can never un-revoke anything.
+// left out entirely so a restore of a config export can never un-revoke anything, and already-
+// expired grants are left out so a restore cannot re-grant a lapsed capability (RR5-002). Live
+// grants carry their expiry as expiresAt so a time-limited grant stays time-limited.
 //
 // The rows are read inside one transaction, so the export is a consistent view.
 func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*Snapshot, error) {
@@ -65,11 +69,13 @@ func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*S
 		if err != nil {
 			return err
 		}
-		// Only live grants, and never their revocation or expiry columns. The device scope is
-		// exported so a restore cannot widen a device-scoped grant to all devices.
+		// Only live grants, never their revocation state. The expiry IS exported (as expiresAt)
+		// so a restore can preserve a time limit or fail closed (RR5-002); grants that have
+		// already expired at export time are left out. The device scope is exported so a restore
+		// cannot widen a device-scoped grant to all devices.
 		grants, err := queryRows(ctx, tx,
 			`SELECT id, capability, decision, constraints, COALESCE(device_id, '') AS device_id,
-				   created_by, created_at
+				   expires_at AS expiresAt, created_by, created_at
 			   FROM grants WHERE app_id = ? AND revoked_at IS NULL ORDER BY capability, id`, id)
 		if err != nil {
 			return err
@@ -79,6 +85,21 @@ func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*S
 			`SELECT count(*) FROM grants WHERE app_id = ? AND revoked_at IS NOT NULL`, id).Scan(&revokedGrants); err != nil {
 			return fmt.Errorf("snapshots: count revoked grants: %w", err)
 		}
+		// Drop grants that have already expired: re-granting a lapsed capability is exactly what a
+		// restore must not do (RR5-002).
+		live := make([]sqlRow, 0, len(grants))
+		var expiredGrants int
+		for _, g := range grants {
+			if exp, ok := g["expiresAt"].(string); ok {
+				t, perr := time.Parse(time.RFC3339Nano, exp)
+				if perr == nil && !t.After(s.now()) {
+					expiredGrants++
+					continue
+				}
+			}
+			live = append(live, g)
+		}
+		grants = live
 		configs, err := queryRows(ctx, tx,
 			`SELECT id, COALESCE(device_id, '') AS device_id, version, values_json, created_by, created_at
 			   FROM app_configs WHERE app_id = ? ORDER BY device_id, version, id`, id)
@@ -103,6 +124,7 @@ func (s *Service) CreateConfig(ctx context.Context, appID string, by string) (*S
 		counts["appConfigs"] = len(configs)
 		counts["deployments"] = len(deployments)
 		omitted["grantsSkipped"] = revokedGrants
+		omitted["expiredGrantsSkipped"] = expiredGrants
 		return nil
 	})
 	if err != nil {

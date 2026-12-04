@@ -12,6 +12,7 @@ import (
 
 	"github.com/dbirks/smush/internal/appdata"
 	"github.com/dbirks/smush/internal/audit"
+	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
 )
 
@@ -65,8 +66,9 @@ func (s *Service) PlanRestore(ctx context.Context, snapshotID string, keys []str
 // Restore applies the selected keys of a data snapshot. It refuses to run without confirm=true and,
 // before touching anything, creates a pre-restore snapshot of the live state (G-03, AC-09) so the
 // restore itself can be undone. Application happens in one transaction of the app's own database,
-// guarded by the kv revision of that pre-restore backup: a write that lands between the backup and
-// the apply aborts the restore with a conflict instead of replacing that write (M4-006).
+// guarded by the live kv revision observed while the plan was derived: a write that lands
+// anywhere between planning, the pre-restore backup and the apply aborts the restore with a
+// conflict instead of replacing that write (M4-006, RR5-003).
 //
 // Restore never touches the audit log, key material, tokens, revocation state or jobs.
 func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string, confirm bool, by string) (*RestorePlan, error) {
@@ -91,6 +93,14 @@ func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string,
 		deletes []string
 	)
 	err = s.withBackup(ctx, snap, sel, func(backup, live *appdata.DB) error {
+		// RR5-003: observe the live revision BEFORE the plan is derived. The apply guard below
+		// compares against THIS revision, so a write that lands between planning and apply —
+		// including before the pre-restore backup is taken — aborts the restore instead of being
+		// silently clobbered by an obsolete plan.
+		planRev, rerr := live.Revision(ctx)
+		if rerr != nil {
+			return rerr
+		}
 		var perr error
 		plan, perr = s.computePlan(ctx, snap, sel, keys, backup, live)
 		if perr != nil {
@@ -118,6 +128,14 @@ func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string,
 		slices.SortFunc(puts, func(a, b appdata.Entry) int { return strings.Compare(a.Key, b.Key) })
 		slices.Sort(deletes)
 
+		// Test hook: lets a test interleave a concurrent write in the exact window between
+		// planning and the pre-restore backup (RR5-003).
+		if restoreBeforeBackupHook != nil {
+			if herr := restoreBeforeBackupHook(ctx, live); herr != nil {
+				return herr
+			}
+		}
+
 		// The pre-restore snapshot is taken BEFORE any write. It is encrypted whenever a key source
 		// is configured (G-03: exports containing app data are encrypted by default), and its kv
 		// revision guards the apply below so a concurrent write cannot be lost (M4-006).
@@ -126,11 +144,29 @@ func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string,
 			return cerr
 		}
 		plan.PreRestoreBackup = pre.ID
-		wantRev := strAny(pre.Manifest["kvRevision"])
-		if wantRev == "" {
+		if strAny(pre.Manifest["kvRevision"]) == "" {
 			return errInternal("snapshots: pre-restore backup %s has no kv revision recorded", redactID(pre.ID))
 		}
-		written, deleted, aerr := live.ApplyIfRevision(ctx, puts, deletes, wantRev)
+		if len(puts) == 0 && len(deletes) == 0 {
+			// Nothing was planned: an empty apply returns success without inspecting the guard,
+			// which would report a clean restore over data that changed after the plan (RR5-003).
+			// Re-check the revision against the one observed at planning.
+			got, gerr := live.Revision(ctx)
+			if gerr != nil {
+				return gerr
+			}
+			if got != planRev {
+				s.auditEvent(ctx, "backup.restore", snap.ID, audit.Error, map[string]any{
+					"appId": snap.AppID, "preRestoreBackup": pre.ID,
+					"failure": "app data changed between planning and the pre-restore backup",
+				})
+				return httpx.Errorf(httpx.CodeConflict,
+					"snapshots: the app data changed after the restore plan was computed; the restore was not applied and no data was lost, re-run the restore")
+			}
+		}
+		// Guard against planRev, not the backup's revision: the backup is taken after the plan,
+		// so its revision would miss writes that landed in the planning window (RR5-003).
+		written, deleted, aerr := live.ApplyIfRevision(ctx, puts, deletes, planRev)
 		if aerr != nil {
 			// The pre-restore backup is kept either way: it is a valid recovery point even when the
 			// restore is aborted, and the failure is audited with its id.
@@ -154,6 +190,11 @@ func (s *Service) Restore(ctx context.Context, snapshotID string, keys []string,
 	s.sweepScratch()
 	return plan, nil
 }
+
+// restoreBeforeBackupHook, when non-nil, runs after the plan is derived and before the
+// pre-restore backup is taken. Tests use it to interleave a concurrent write deterministically
+// (RR5-003); production code never sets it.
+var restoreBeforeBackupHook func(ctx context.Context, live *appdata.DB) error
 
 // withBackup materialises a data snapshot's payload and hands the caller the backup and live handles.
 func (s *Service) withBackup(ctx context.Context, snap *Snapshot, sel *selector,

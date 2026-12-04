@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/objects"
@@ -20,6 +21,11 @@ import (
 // revocations made after the export stay in place and live rows win on any conflict. Key material,
 // tokens, sessions, audit events and device records are never part of the export and are never
 // touched here.
+//
+// Grant expiry is enforced, not dropped (RR5-002): an exported grant is restored only while its
+// expiry is in the future, and it keeps that original expiry. A grant exported without any
+// expiry information (a v1 export predating the expiresAt field) is never re-granted: the plan
+// reports it as skipped with reason "expiry unknown; re-grant required".
 
 // configExportDoc is the shape of a smush-config-export-v1 payload. Decoding is strict: an export
 // whose format added or renamed a section is refused rather than partially restored.
@@ -62,6 +68,30 @@ type configGenRow struct {
 	CreatedAt        string `json:"created_at"`
 }
 
+// expiryField is the exported grant expiry. It distinguishes an absent JSON field (a legacy v1
+// export predating the field, present=false) from an explicit null (the grant never expires,
+// present=true with an empty value): encoding/json decodes both into a nil pointer, which would
+// make a legacy export indistinguishable from a permanent grant (RR5-002).
+type expiryField struct {
+	present bool
+	value   string // "" when the field is null
+}
+
+// UnmarshalJSON marks the field present even when the value is null.
+func (f *expiryField) UnmarshalJSON(b []byte) error {
+	f.present = true
+	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		f.value = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	f.value = s
+	return nil
+}
+
 type configGrantRow struct {
 	ID          string `json:"id"`
 	Capability  string `json:"capability"`
@@ -70,6 +100,8 @@ type configGrantRow struct {
 	DeviceID    string `json:"device_id"`
 	CreatedBy   string `json:"created_by"`
 	CreatedAt   string `json:"created_at"`
+	// ExpiresAt is the grant's expiry as exported (null = the grant never expires).
+	ExpiresAt expiryField `json:"expiresAt"`
 }
 
 type configCfgRow struct {
@@ -96,7 +128,9 @@ type configDepRow struct {
 }
 
 // ConfigConflict is one exported row that a restore does not insert, with the reason: the row
-// already exists (live state wins, revocations included) or a reference it needs is absent.
+// already exists (live state wins, revocations included), a reference it needs is absent, or the
+// grant has lapsed or carries no expiry information (RR5-002), in which case a fresh grant is
+// required.
 type ConfigConflict struct {
 	Table  string `json:"table"`
 	ID     string `json:"id"`
@@ -254,6 +288,24 @@ func (s *Service) planConfigRows(ctx context.Context, doc *configExportDoc) ([]c
 			// The row exists — revoked or not — so a restore leaves it exactly as it is: this is
 			// how current revocations are preserved (G-03: never restore revocation state).
 			add("grants", g.ID, "already exists")
+			continue
+		}
+		if !g.ExpiresAt.present {
+			// No expiry information at all (a v1 export predating the field): the original time
+			// limit cannot be established, so the grant fails closed and needs re-authorization
+			// (RR5-002).
+			add("grants", g.ID, "expiry unknown; re-grant required")
+			continue
+		}
+		expires, perr := grantExpiry(g.ExpiresAt)
+		if perr != nil {
+			return nil, errIncompatible("snapshots: grant %s in the config export has unparseable expiresAt %q",
+				redactID(g.ID), g.ExpiresAt.value)
+		}
+		if expires != nil && !expires.After(s.now()) {
+			// Lapsed at restore time: re-granting it would extend the capability past its time
+			// limit (RR5-002).
+			add("grants", g.ID, "expired")
 			continue
 		}
 		if g.DeviceID != "" {
@@ -466,9 +518,11 @@ func (s *Service) insertConfigRow(ctx context.Context, tx *sql.Tx, r configRow, 
 				continue
 			}
 			res, err := tx.ExecContext(ctx,
-				`INSERT INTO grants (id, app_id, device_id, capability, decision, constraints, created_by, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-				g.ID, doc.AppUUID, nullStr(g.DeviceID), g.Capability, g.Decision, g.Constraints, g.CreatedBy, g.CreatedAt)
+				`INSERT INTO grants (id, app_id, device_id, capability, decision, constraints, expires_at,
+				 created_by, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+				g.ID, doc.AppUUID, nullStr(g.DeviceID), g.Capability, g.Decision, g.Constraints,
+				grantExpiryValue(g.ExpiresAt), g.CreatedBy, g.CreatedAt)
 			return affected(res, err, "grant row")
 		}
 	case "appConfigs":
@@ -497,6 +551,28 @@ func (s *Service) insertConfigRow(ctx context.Context, tx *sql.Tx, r configRow, 
 		}
 	}
 	return 0, errInternal("snapshots: no export rows for table %q", r.table)
+}
+
+// grantExpiry parses an exported expiry value: no value (JSON null) means the grant never
+// expires; anything else must parse as a timestamp.
+func grantExpiry(f expiryField) (*time.Time, error) {
+	if f.value == "" {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, f.value)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// grantExpiryValue turns an exported expiresAt into the stored column value (NULL for "no
+// expiry").
+func grantExpiryValue(f expiryField) any {
+	if f.value == "" {
+		return nil
+	}
+	return f.value
 }
 
 // affected reports RowsAffected, mapping driver errors to a problem.
