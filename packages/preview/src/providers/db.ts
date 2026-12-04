@@ -4,7 +4,8 @@ import { fail, ok, type MethodMetadata, type ProviderResult } from "./types.js";
  * In-memory `db.*` fake (K-01, K-03, Step 0 of docs/research/db-capability.md), driven by
  * `protocol/capabilities/db.json`. Behaviour the registry demands and preview skipped:
  * `db.transaction` accepts the declared `maxOps` (1..200); one per-app byte budget (20 MiB,
- * K-03) measured the way `providers/files.ts` measures files makes `QUOTA` reachable on the
+ * K-03) shared with the `files` and KV surfaces via `providers/quota.ts` and measured the way
+ * `providers/files.ts` measures files, which makes `QUOTA` reachable on the
  * four mutation surfaces that declare it and *only* there — `collections`/`delete`/`query`
  * have no `QUOTA` in their error sets (research R4); the declared collection bound answers
  * `QUOTA`; an identical re-declaration replays as `created: false` with the stored version
@@ -34,7 +35,7 @@ const MAX_QUERY_LIMIT = 500; // registry db.query limits.maxLimit
 const MAX_TRANSACTION_OPS = 200; // registry db.transaction limits.maxOps
 const MAX_COLLECTIONS = 64; // registry db.createCollection limits.maxCollections
 const MAX_FIELDS = 64; // registry db.createCollection limits.maxFields
-const MAX_APP_BYTES = 20_971_520; // K-03 initial watch quota (20 MiB per app)
+const MAX_APP_BYTES = 20_971_520; // K-03 initial watch quota (20 MiB per app), shared with files/KV
 
 export type FieldTypeName = "string" | "number" | "integer" | "boolean" | "json" | "datetime";
 export type DbErrorCode = "INVALID_ARGUMENT" | "NOT_FOUND" | "CONFLICT" | "QUOTA" | "INTERNAL";
@@ -70,9 +71,9 @@ export interface DbStoreLimits {
   /** K-03 per-app byte budget for the app's stored data. */
   maxAppBytes: number;
   /**
-   * Bytes this app already occupies on other device surfaces (KV, files). K-03 wants one
-   * budget across all of them; the preview providers keep their own counters today, so this
-   * seam defaults to nothing and lets a host wiring project the rest into the check.
+   * Bytes this app already occupies on the other device surfaces (KV, files). K-03 budgets the
+   * app, not the surface, so the preview registry projects the rest of the budget in here through
+   * `providers/quota.ts` (review RR10-003); a store built without one charges only its own bytes.
    */
   otherBytes?: () => number;
 }

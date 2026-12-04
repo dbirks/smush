@@ -1,4 +1,5 @@
 import { fail, ok, type MethodMetadata } from "./types.js";
+import { SHARED_BUDGET_BYTES } from "./quota.js";
 
 const KEY_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
 const PREFIX_RE = /^[A-Za-z0-9_.:-]{0,256}$/;
@@ -6,18 +7,46 @@ const MAX_VALUE_BYTES = 262144; // 256 KiB
 const MAX_SESSION_QUOTA_BYTES = 4 * 1024 * 1024; // 4 MiB
 const encoder = new TextEncoder();
 
+export interface StorageStoreLimits {
+  /**
+   * This store's own key/value cap. Preview-only: the registry declares no per-surface KV bound
+   * (`storage.set.limits` has just `maxValueBytes`), and it is *tighter* than the K-03 app budget,
+   * so it can only ever refuse earlier than a device would.
+   */
+  quotaBytes: number;
+  /** K-03 budget shared with the `db` and `files` surfaces (review RR10-003). */
+  maxAppBytes: number;
+  /**
+   * Bytes this app already occupies on the other storage surfaces (records, files). A write that
+   * would push the combined total past `maxAppBytes` is refused. Defaults to nothing.
+   */
+  otherBytes?: () => number;
+}
+
+export const STORAGE_LIMITS: StorageStoreLimits = {
+  quotaBytes: MAX_SESSION_QUOTA_BYTES,
+  maxAppBytes: SHARED_BUDGET_BYTES,
+};
+
 export interface StorageStore {
   get(key: string): { found: boolean; value?: unknown };
   set(key: string, value: unknown): { ok: true; sizeBytes: number } | { ok: false; code: "INVALID_ARGUMENT" | "QUOTA"; message: string };
   delete(key: string): boolean;
   keys(prefix?: string, limit?: number, cursor?: string): { keys: string[]; truncated: boolean; cursor?: string };
   transaction(ops: Array<{ op: string; key: string; value?: unknown }>): { ok: true; count: number } | { ok: false; code: "INVALID_ARGUMENT" | "QUOTA"; message: string };
+  /** Key/value payload bytes charged against the shared per-app budget. */
+  usedBytes(): number;
   reset(): void;
 }
 
-export function createStorageStore(quotaBytes = MAX_SESSION_QUOTA_BYTES): StorageStore {
+export function createStorageStore(limits: StorageStoreLimits = STORAGE_LIMITS): StorageStore {
   const map = new Map<string, { value: unknown; serialized: string; bytes: number }>();
   let usedBytes = 0;
+
+  /** K-03: the app budget covers this store plus the surfaces `otherBytes` projects. */
+  function overAppBudget(nextUsedBytes: number): boolean {
+    return nextUsedBytes + (limits.otherBytes?.() ?? 0) > limits.maxAppBytes;
+  }
 
   function serializeValue(val: unknown): { ok: true; serialized: string; bytes: number } | { ok: false; message: string } {
     if (val === undefined) return { ok: false, message: "value is required" };
@@ -52,7 +81,7 @@ export function createStorageStore(quotaBytes = MAX_SESSION_QUOTA_BYTES): Storag
       }
       const prevBytes = map.get(key)?.bytes ?? 0;
       const nextUsed = usedBytes - prevBytes + ser.bytes;
-      if (nextUsed > quotaBytes) {
+      if (nextUsed > limits.quotaBytes || overAppBudget(nextUsed)) {
         return { ok: false, code: "QUOTA", message: "storage quota exceeded" };
       }
       usedBytes = nextUsed;
@@ -100,7 +129,7 @@ export function createStorageStore(quotaBytes = MAX_SESSION_QUOTA_BYTES): Storag
           }
           const prev = staged.get(item.key)?.bytes ?? 0;
           const next = stagedBytes - prev + ser.bytes;
-          if (next > quotaBytes) {
+          if (next > limits.quotaBytes || overAppBudget(next)) {
             return { ok: false, code: "QUOTA", message: "storage quota exceeded" };
           }
           stagedBytes = next;
@@ -120,6 +149,10 @@ export function createStorageStore(quotaBytes = MAX_SESSION_QUOTA_BYTES): Storag
       usedBytes = stagedBytes;
       return { ok: true, count: ops.length };
     },
+    usedBytes() {
+      return usedBytes;
+    },
+
     reset() {
       map.clear();
       usedBytes = 0;

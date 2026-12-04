@@ -10,6 +10,11 @@ import { fail, ok, type MethodMetadata, type ProviderContext, type ProviderResul
  * `remove` that refuses directory paths with `NOT_FOUND`, and `QUOTA` failures that leave prior
  * content untouched. Grant `storage.files`
  * is enforced by the provider registry, like every other device method.
+ *
+ * The app budget is *shared* with the other storage surfaces (K-03, review RR10-003): the registry
+ * wires `otherBytes` to `providers/quota.ts`, so records and key/value data already stored by the
+ * app count against the 20 MiB this store measures itself. Left unwired (plain `FILE_LIMITS`) only
+ * this store's own bytes count, as before.
  */
 
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -31,6 +36,12 @@ export type FileEncoding = "utf8" | "base64";
 export interface FileStoreLimits {
   maxFileBytes: number;
   maxAppBytes: number;
+  /**
+   * Bytes this app already occupies on the other storage surfaces (records, key/value data).
+   * K-03 budgets the app, not the surface, so `write` refuses a file that would push the total
+   * past `maxAppBytes`. Defaults to nothing for a store wired without an accountant.
+   */
+  otherBytes?: () => number;
 }
 
 export interface FileError {
@@ -159,7 +170,7 @@ export function createFileStore(limits: FileStoreLimits = FILE_LIMITS, now: () =
       }
       const prev = files.get(path);
       const nextUsed = used - (prev?.bytes.byteLength ?? 0) + bytes.byteLength;
-      if (nextUsed > limits.maxAppBytes) {
+      if (nextUsed + (limits.otherBytes?.() ?? 0) > limits.maxAppBytes) {
         return { code: "QUOTA", message: `app storage budget of ${limits.maxAppBytes} bytes exceeded` };
       }
       files.set(path, { bytes, encoding, mtimeMs: atMs ?? now() });
