@@ -1,0 +1,83 @@
+{
+  "numTotalTestSuites": 2,
+  "numPassedTestSuites": 1,
+  "numFailedTestSuites": 1,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 6,
+  "numPassedTests": 3,
+  "numFailedTests": 1,
+  "numPendingTests": 2,
+  "numTodoTests": 0,
+  "startTime": 1700000000000,
+  "success": false,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": ["files.* preview provider (synthetic)"],
+          "fullName": "files.* preview provider (synthetic) rejects escaping and invalid paths with INVALID_ARGUMENT",
+          "status": "passed",
+          "title": "rejects escaping and invalid paths with INVALID_ARGUMENT",
+          "duration": 12,
+          "failureMessages": []
+        },
+        {
+          "ancestorTitles": ["files.* preview provider (synthetic)"],
+          "fullName": "files.* preview provider (synthetic) reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact",
+          "status": "failed",
+          "title": "reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact",
+          "duration": 31,
+          "failureMessages": [
+            "AssertionError: expected \"OK\" to be \"QUOTA\"\n    at files.test.ts:180:9\n    at processTicksAndRejections (node:internal/process/task_queues:95:5)"
+          ]
+        },
+        {
+          "ancestorTitles": ["files.* preview provider (synthetic)"],
+          "fullName": "files.* preview provider (synthetic) removes idempotently and updates the list",
+          "status": "skipped",
+          "title": "removes idempotently and updates the list",
+          "duration": 0,
+          "failureMessages": []
+        },
+        {
+          "ancestorTitles": ["storage fakes (synthetic)", "nested describe"],
+          "fullName": "storage fakes (synthetic) nested describe answers QUOTA when a write would pass the app byte quota, changing nothing",
+          "status": "passed",
+          "title": "answers QUOTA when a write would pass the app byte quota, changing nothing",
+          "duration": 3,
+          "failureMessages": []
+        }
+      ],
+      "startTime": 1700000000000,
+      "endTime": 1700000000060,
+      "status": "failed",
+      "message": "",
+      "name": "/ci/work/smush/packages/preview/test/files.test.ts"
+    },
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": ["preview vm (synthetic)"],
+          "fullName": "preview vm (synthetic) evaluates a script",
+          "status": "passed",
+          "title": "evaluates a script",
+          "duration": 5,
+          "failureMessages": []
+        },
+        {
+          "ancestorTitles": ["preview vm (synthetic)"],
+          "fullName": "preview vm (synthetic) is not run in this artefact",
+          "status": "todo",
+          "title": "is not run in this artefact",
+          "duration": 0,
+          "failureMessages": []
+        }
+      ],
+      "startTime": 1700000000000,
+      "endTime": 1700000000070,
+      "status": "passed",
+      "message": "",
+      "name": "packages/preview/test/vm.test.ts"
+    }
+  ]
+}

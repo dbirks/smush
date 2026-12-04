@@ -4,6 +4,7 @@
 //   node scripts/conformance-report.mjs \
 //     --cases fixtures/conformance/cases.json \
 //     --mock  .work-ac30/mock.xml \
+//     --preview .work-ac30/preview.json \
 //     --go    .work-ac30/go.json \
 //     --android 'clients/android/**/build/test-results/**/*.xml' \
 //     --apple build/SmushCoreTests.junit.xml \
@@ -13,6 +14,9 @@
 // runtime and printed as a markdown table: case × runtime → pass | fail | skip | missing | not-run | n/a.
 //
 //   --mock    Vitest `--reporter=junit` XML (the @smush/testing mock runtime).
+//   --preview Vitest `--reporter=json --outputFile=…` output from
+//             `pnpm --filter @smush/preview exec vitest run --reporter=json --outputFile=<file>`
+//             (the browser preview runtime). Preview evidence is preview evidence only, never native.
 //   --android Gradle JUnit XML; the value is a glob, several files are merged (JVM + instrumentation).
 //   --apple   a JUnit XML converted out of the .xcresult bundle, or `xcrun xcresulttool get
 //             test-results tests --format json` output (a .json file).
@@ -22,6 +26,7 @@
 //   * A runtime with no input file is `not-run`. It is never `pass`, and it never cancels a case.
 //   * An identifier listed for a runtime whose results were supplied but not found is `missing`.
 //   * A case with no identifier for a runtime is `n/a` (that runtime simply does not cover it).
+//   * `mock` and `preview` are non-native evidence classes: they never stand in for a device run.
 //   * Exit code: 0 fine, 1 something wrong (a test failed, a listed test was missing, or a required
 //     runtime column is missing/not-run), 2 usage/IO error. `--allow-missing` downgrades `missing`.
 import fs from 'node:fs';
@@ -30,7 +35,9 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const RUNTIME_ORDER = ['mock', 'android', 'apple', 'go'];
+const RUNTIME_ORDER = ['mock', 'preview', 'android', 'apple', 'go'];
+// Evidence classes that are produced off-device: they are labelled as such in the report (AC-30).
+const NON_NATIVE_EVIDENCE = new Set(['mock', 'preview']);
 // Worst first: the cell reports the worst result among a case's identifiers for that runtime.
 const SEVERITY = ['fail', 'missing', 'skip', 'not-run', 'pass', 'n/a'];
 
@@ -40,6 +47,7 @@ function usage() {
   return `usage: node scripts/conformance-report.mjs [options]
   --cases <file>        case list (default fixtures/conformance/cases.json)
   --mock <file>         Vitest JUnit XML for the mock runtime
+  --preview <file...>   Vitest JSON reporter output for the browser preview runtime (glob/multi)
   --android <glob>      Gradle JUnit XML file(s) for Android (glob allowed, merged)
   --apple <file...>     Apple results: converted JUnit XML, or xcresulttool test-results JSON (glob/multi)
   --go <file>           go test -json output (NDJSON)
@@ -80,6 +88,7 @@ export function parseArgs(argv) {
     switch (arg) {
       case '--cases': opts.cases = next(); break;
       case '--mock': addInput('mock'); break;
+      case '--preview': addInput('preview'); break;
       case '--android': addInput('android'); break;
       case '--apple': addInput('apple'); break;
       case '--go': addInput('go'); break;
@@ -212,6 +221,51 @@ export function parseGoTestJSON(text) {
   return out;
 }
 
+/**
+ * Vitest `--reporter=json` output (`{testResults: [{name, assertionResults: [...]}]}`) →
+ * JUnit-shaped cases for the browser preview runtime. A case is addressed
+ * `<file> > <describe…> > <test>`, exactly like the mock runtime's JUnit names, so the same
+ * case-list identifier style matches. Anything vitest did not report as passed is never a pass.
+ */
+export function parseVitestJSON(text, source = 'vitest json') {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${source}: not vitest json (${err.message})`);
+  }
+  const suites = doc?.testResults;
+  if (!Array.isArray(suites)) throw new Error(`${source}: vitest json has no testResults array`);
+  const cases = [];
+  for (const suite of suites) {
+    if (!suite || typeof suite !== 'object') continue;
+    const classname = vitestFile(suite);
+    for (const assertion of suite.assertionResults ?? []) {
+      if (!assertion || typeof assertion !== 'object') continue;
+      const titles = Array.isArray(assertion.ancestorTitles) ? assertion.ancestorTitles.filter((t) => typeof t === 'string' && t !== '') : [];
+      const name = [...titles, String(assertion.title ?? '(unnamed)')].join(' > ');
+      const raw = String(assertion.status ?? '');
+      const status = raw === 'passed' ? 'pass' : raw === 'failed' ? 'fail' : 'skip';
+      const failures = Array.isArray(assertion.failureMessages) ? assertion.failureMessages.filter((m) => typeof m === 'string') : [];
+      cases.push({
+        classname,
+        name,
+        status,
+        detail: status === 'fail' ? failures.map(firstLine).find((line) => line) ?? '' : '',
+      });
+    }
+  }
+  return cases;
+}
+
+/** The test file a vitest json suite refers to, made repo-relative when it lives in this repo. */
+function vitestFile(suite) {
+  const raw = String(suite?.name ?? suite?.file ?? 'unknown');
+  if (!path.isAbsolute(raw)) return raw;
+  const rel = path.relative(REPO_ROOT, raw).split(path.sep).join('/');
+  return rel && !rel.startsWith('..') ? rel : raw;
+}
+
 const RUN_NODE_TYPES = new Set(['Repetition', 'Test Case Run']);
 const BRANCH_NODE_TYPES = new Set(['Arguments', 'Device']);
 const SUITE_NODE_TYPES = new Set(['Unit test bundle', 'UI test bundle', 'Test Suite', 'Suite']);
@@ -324,7 +378,9 @@ export function loadResults(runtime, spec) {
     const text = readIf(abs);
     if (text === null) continue;
     found = true;
-    if (runtime === 'apple' && abs.endsWith('.json')) {
+    if (runtime === 'preview') {
+      parsed.push(...parseVitestJSON(text, abs));
+    } else if (runtime === 'apple' && abs.endsWith('.json')) {
       parsed.push(...parseXcresulttool(text));
     } else if (runtime === 'go' && abs.endsWith('.json')) {
       parsed.push(...parseGoTestJSON(text));
@@ -435,8 +491,17 @@ export function render(casesDoc, matrix, meta) {
   lines.push('');
   lines.push(`Generated by \`${path.relative(REPO_ROOT, fileURLToPath(import.meta.url))}\` against \`${path.relative(REPO_ROOT, meta.casesPath)}\` (${matrix.rows.length} cases).`);
   lines.push('');
-  lines.push(`AC-30 requires mock and native evidence to be distinguishable: the **mock** column is @smush/testing mock`);
-  lines.push('evidence only and never stands in for a device or simulator run; the other columns come from test artefacts.');
+  const soft = matrix.runtimes.filter((id) => NON_NATIVE_EVIDENCE.has(id));
+  if (soft.length > 0) {
+    const list = soft.map((id) => `**${label(id)}**`);
+    const joined = list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`;
+    lines.push(`AC-30 requires mock and native evidence to be distinguishable: the ${joined} ${list.length === 1 ? 'column is' : 'columns are'}`);
+    lines.push('non-native evidence only, never standing in for a device or simulator run; a column whose');
+    lines.push('evidence class is `native` comes from a device or simulator test artefact.');
+  } else {
+    lines.push('AC-30 requires mock and native evidence to be distinguishable: every column of this report is');
+    lines.push('native evidence from a device or simulator artefact.');
+  }
   if (meta.notes.length) {
     lines.push('');
     for (const note of meta.notes) lines.push(`> ${note}`);

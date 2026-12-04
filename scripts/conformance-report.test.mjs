@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildMatrix, loadResults, parseArgs, parseGoTestJSON, parseJUnit, parseXcresulttool, render, report } from './conformance-report.mjs';
+import { buildMatrix, loadResults, parseArgs, parseGoTestJSON, parseJUnit, parseVitestJSON, parseXcresulttool, render, report, REPO_ROOT } from './conformance-report.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(HERE, 'testdata', 'conformance');
@@ -14,6 +14,7 @@ const CASES = {
   ac: 'AC-30',
   runtimes: [
     { id: 'mock', label: 'Mock runtime', evidence: 'mock' },
+    { id: 'preview', label: 'Browser preview', evidence: 'preview' },
     { id: 'android', label: 'Android', evidence: 'native' },
     { id: 'apple', label: 'Apple', evidence: 'native' },
     { id: 'go', label: 'Go server wasm', evidence: 'native' },
@@ -25,6 +26,7 @@ const CASES = {
       title: 'An infinite loop is interrupted',
       tests: {
         mock: ['packages/testing/test/host.test.ts > host event dispatch and staleness (AC-30) > ignores events addressed to another instance'],
+        preview: ['packages/preview/test/vm.test.ts > preview vm (synthetic) > evaluates a script'],
         android: ['com.smush.quickjs.QuickJsEngineTest#interruptsInfiniteLoop'],
         apple: ['EngineTests/testInfiniteLoopIsInterrupted'],
         go: ['internal/backend/wasm.TestLoopTerminates'],
@@ -35,6 +37,10 @@ const CASES = {
       title: 'Storage quota',
       tests: {
         mock: ['packages/testing/test/fakes.test.ts > storage fakes > answers QUOTA when a write would pass the app byte quota, changing nothing'],
+        preview: [
+          'packages/preview/test/files.test.ts > files.* preview provider (synthetic) > rejects escaping and invalid paths with INVALID_ARGUMENT',
+          'packages/preview/test/files.test.ts > files.* preview provider (synthetic) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact',
+        ],
         apple: ['EngineTests/testWatchMemoryLimitTriggersOutOfMemoryAndDisposesEngine'],
       },
     },
@@ -43,6 +49,7 @@ const CASES = {
       title: 'Queued work cancels',
       tests: {
         mock: ['packages/testing/test/host.test.ts > registry-driven defaults (SDK-03) > answers a method that is not in the registry with UNAVAILABLE'],
+        preview: ['packages/preview/test/files.test.ts > storage fakes (synthetic) > nested describe > answers QUOTA when a write would pass the app byte quota, changing nothing'],
         android: ['com.smush.quickjs.QuickJsEngineTest#commitsCounterAndHandlesEvent'],
         apple: ['ReleaseCacheTests/testBootWatchdogCancellationResolvesWithoutHanging'],
         go: ['internal/backend/wasm.TestMemBombContained'],
@@ -57,6 +64,11 @@ const CASES = {
       },
     },
     { id: 'no-coverage-here', title: 'Only the mock runtime covers this', tests: {} },
+    {
+      id: 'preview-only',
+      title: 'A case the browser preview covers on its own',
+      tests: { preview: ['packages/preview/test/files.test.ts > files.* preview provider (synthetic) > removes idempotently and updates the list'] },
+    },
     {
       id: 'renamed-away',
       title: 'A test that no longer exists',
@@ -85,6 +97,34 @@ test('parseJUnit reads pass, failure and skipped cases from Gradle/Vitest XML', 
   // A Vitest suite name carries the describe path inside the test name, entities decoded.
   assert.ok(mock.some((c) => c.name === 'host event dispatch and staleness (AC-30) > ignores events addressed to another instance'));
   assert.equal(mock.find((c) => c.name.includes('QUOTA')).status, 'fail');
+});
+
+test('parseVitestJSON turns the vitest json reporter into mock-style <file> > <suite> > <test> cases', () => {
+  const preview = parseVitestJSON(read('preview.json'));
+  assert.equal(preview.length, 6);
+  const byName = Object.fromEntries(preview.map((c) => [c.name, c]));
+
+  // ancestorTitles + title rebuild the vitest junit name, so mock identifiers keep matching.
+  assert.equal(byName['files.* preview provider (synthetic) > rejects escaping and invalid paths with INVALID_ARGUMENT'].status, 'pass');
+  assert.equal(byName['files.* preview provider (synthetic) > rejects escaping and invalid paths with INVALID_ARGUMENT'].classname, '/ci/work/smush/packages/preview/test/files.test.ts');
+  // Nested describes join with ' > ' too.
+  assert.equal(byName['storage fakes (synthetic) > nested describe > answers QUOTA when a write would pass the app byte quota, changing nothing'].status, 'pass');
+  // A failed assertion is a fail with the first line of the failure message as detail.
+  const failed = byName['files.* preview provider (synthetic) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact'];
+  assert.equal(failed.status, 'fail');
+  assert.equal(failed.detail, 'AssertionError: expected "OK" to be "QUOTA"');
+  // Skipped and todo tests are skip, never a pass.
+  assert.equal(byName['files.* preview provider (synthetic) > removes idempotently and updates the list'].status, 'skip');
+  assert.equal(byName['preview vm (synthetic) > is not run in this artefact'].status, 'skip');
+  // A relative file name is kept as reported.
+  assert.equal(byName['preview vm (synthetic) > evaluates a script'].classname, 'packages/preview/test/vm.test.ts');
+});
+
+test('parseVitestJSON makes an in-repo absolute file path repo-relative and rejects junk', () => {
+  const doc = { testResults: [{ name: path.join(REPO_ROOT, 'packages/preview/test/files.test.ts'), status: 'passed', assertionResults: [{ ancestorTitles: ['s'], title: 't', status: 'passed', failureMessages: [] }] }] };
+  assert.deepEqual(parseVitestJSON(JSON.stringify(doc)), [{ classname: 'packages/preview/test/files.test.ts', name: 's > t', status: 'pass', detail: '' }]);
+  assert.throws(() => parseVitestJSON('{not json', 'preview.json'), /preview\.json: not vitest json/);
+  assert.throws(() => parseVitestJSON('{"ok":true}', 'preview.json'), /preview\.json: vitest json has no testResults array/);
 });
 
 test('parseGoTestJSON aggregates subtests and keeps the package as the classname', () => {
@@ -121,12 +161,22 @@ test('loadResults returns null when the file is absent, never an empty pass', ()
 test('the matrix crosses every case with every runtime', () => {
   const results = {
     mock: loadResults('mock', path.join(DATA, 'mock-pass.xml')),
+    preview: loadResults('preview', path.join(DATA, 'preview.json')),
     android: loadResults('android', path.join(DATA, 'android*.xml')),
     apple: loadResults('apple', path.join(DATA, 'apple-junit.xml')),
     go: loadResults('go', path.join(DATA, 'go.json')),
   };
   const built = matrix(results);
   const cells = Object.fromEntries(built.rows.map((row) => [row.id, row.cells]));
+
+  // The preview column sits between mock and the native columns.
+  assert.deepEqual(built.runtimes, ['mock', 'preview', 'android', 'apple', 'go']);
+  assert.equal(cells['timeout-interrupts-runaway-script'].preview.status, 'pass'); // vitest json identifier matched
+  assert.equal(cells['storage-quota-budget'].preview.status, 'fail'); // one failed assertion in the listed pair
+  assert.equal(cells['queued-work-cancel'].preview.status, 'pass'); // nested describe matched through ' > '
+  assert.equal(cells['preview-only'].preview.status, 'skip'); // vitest reported it skipped, so it is not a pass
+  assert.equal(cells['preview-only'].mock.status, 'n/a'); // the case names no mock test
+  assert.equal(cells['no-coverage-here'].preview.status, 'n/a'); // preview artefact supplied, no preview id
 
   assert.equal(cells['timeout-interrupts-runaway-script'].mock.status, 'pass'); // long mock identifier matched by suffix
   assert.equal(cells['timeout-interrupts-runaway-script'].android.status, 'fail');
@@ -149,12 +199,21 @@ test('a runtime with no results file is not-run, not pass', () => {
   const built = matrix({ mock: loadResults('mock', path.join(DATA, 'mock-pass.xml')) });
   const row = built.rows.find((r) => r.id === 'timeout-interrupts-runaway-script');
   assert.equal(row.cells.mock.status, 'pass');
-  for (const runtime of ['android', 'apple', 'go']) assert.equal(row.cells[runtime].status, 'not-run', runtime);
+  for (const runtime of ['preview', 'android', 'apple', 'go']) assert.equal(row.cells[runtime].status, 'not-run', runtime);
+});
+
+test('a listed preview test absent from the supplied vitest json is missing, not a silent pass', () => {
+  const built = matrix({ preview: loadResults('preview', path.join(DATA, 'preview.json')) });
+  const doc = { ...CASES, cases: [{ id: 'gone', title: 'renamed away', tests: { preview: ['packages/preview/test/files.test.ts > files.* preview provider (synthetic) > nobody wrote this test'] } }] };
+  assert.equal(buildMatrix(doc, { preview: loadResults('preview', path.join(DATA, 'preview.json')) }).rows[0].cells.preview.status, 'missing');
+  assert.equal(built.rows.find((r) => r.id === 'preview-only').cells.preview.status, 'skip');
+  assert.equal(buildMatrix(CASES, { preview: loadResults('preview', path.join(DATA, 'no-such-preview.json')) }).rows[0].cells.preview.status, 'not-run');
 });
 
 test('the rendered markdown shows the status, the inputs and the problems', () => {
   const results = {
     mock: loadResults('mock', path.join(DATA, 'mock-pass.xml')),
+    preview: loadResults('preview', path.join(DATA, 'preview.json')),
     android: loadResults('android', path.join(DATA, 'android*.xml')),
     apple: loadResults('apple', path.join(DATA, 'apple-junit.xml')),
     go: loadResults('go', path.join(DATA, 'go.json')),
@@ -164,12 +223,17 @@ test('the rendered markdown shows the status, the inputs and the problems', () =
     title: 'Conformance Test',
     notes: ['built from synthetic fixtures'],
     casesPath: path.join(DATA, 'cases.json'),
-    sources: { mock: 'mock-pass.xml', android: 'android*.xml' },
-    counts: { mock: 3, android: 5 },
+    sources: { mock: 'mock-pass.xml', preview: 'preview.json', android: 'android*.xml' },
+    counts: { mock: 3, preview: 6, android: 5 },
     require: ['apple'],
     missingRequired: ['apple'],
   });
   assert.match(markdown, /^# Conformance Test$/m);
+  // Preview sits between the mock and the native columns, and is labelled non-native evidence.
+  assert.ok(markdown.includes('| Case | Mock runtime | Browser preview | Android | Apple | Go server wasm |'));
+  assert.match(markdown, /\*\*Mock runtime\*\* and \*\*Browser preview\*\* columns are/);
+  assert.ok(markdown.includes('| Browser preview | preview | `preview.json` | 6 |'));
+  assert.ok(markdown.includes('| Apple | native | *not-run: no artefact supplied*'));
   assert.ok(markdown.includes('| `timeout-interrupts-runaway-script`'));
   assert.ok(markdown.includes('**fail**'));
   assert.ok(markdown.includes('not-run'));
@@ -186,7 +250,12 @@ test('report() decides the exit code: failures and missing required columns are 
   assert.equal(notRun.exitCode, 1); // required mock column absent
   assert.ok(notRun.markdown.includes('not-run'));
 
-  const failing = report({ ...base, inputs: { mock: path.join(DATA, 'mock-pass.xml'), go: path.join(DATA, 'go.json'), android: path.join(DATA, 'android*.xml'), apple: path.join(DATA, 'apple-junit.xml') } });
+  const previewNotRun = report({ ...base, require: ['preview'], inputs: { mock: path.join(DATA, 'mock-clean.xml') } });
+  assert.equal(previewNotRun.exitCode, 1); // a required preview column with no artefact is fatal
+  assert.match(previewNotRun.markdown, /preview is a required column/);
+  assert.ok(previewNotRun.markdown.includes('| preview | ? | *not-run: no artefact supplied* | 0 | - |'));
+
+  const failing = report({ ...base, inputs: { mock: path.join(DATA, 'mock-pass.xml'), preview: path.join(DATA, 'preview.json'), go: path.join(DATA, 'go.json'), android: path.join(DATA, 'android*.xml'), apple: path.join(DATA, 'apple-junit.xml') } });
   assert.equal(failing.exitCode, 1); // a failing test is fatal even with all columns present
   assert.ok(failing.markdown.includes('**fail**'));
 
@@ -206,8 +275,8 @@ test('report() decides the exit code: failures and missing required columns are 
 });
 
 test('parseArgs accepts the documented flags', () => {
-  const opts = parseArgs(['--android', 'a/*.xml', '--apple', 'x.json', '--go', 'g.json', '--mock', 'm.xml', '--require', 'go,mock', '--allow-missing', '--out', 'docs/CONFORMANCE.md', '--note', 'hello']);
-  assert.deepEqual(opts.inputs, { android: 'a/*.xml', apple: 'x.json', go: 'g.json', mock: 'm.xml' });
+  const opts = parseArgs(['--android', 'a/*.xml', '--apple', 'x.json', '--go', 'g.json', '--mock', 'm.xml', '--preview', 'p.json', '--require', 'go,mock', '--allow-missing', '--out', 'docs/CONFORMANCE.md', '--note', 'hello']);
+  assert.deepEqual(opts.inputs, { android: 'a/*.xml', apple: 'x.json', go: 'g.json', mock: 'm.xml', preview: 'p.json' });
   assert.deepEqual(opts.require, ['go', 'mock']);
   assert.equal(opts.allowMissing, true);
   assert.equal(opts.out, 'docs/CONFORMANCE.md');
@@ -237,6 +306,73 @@ test('JSON output contains the same matrix as markdown', async () => {
     assert.ok(doc.rows.some((r) => r.cells.android.status === 'not-run'));
     assert.equal(doc.exitCode, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the CLI crosses a preview vitest json artefact with a preview case list', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smush-conformance-preview-'));
+  try {
+    const casesPath = path.join(dir, 'cases.json');
+    fs.writeFileSync(
+      casesPath,
+      `${JSON.stringify({
+        ac: 'AC-30',
+        runtimes: [
+          { id: 'mock', label: 'Mock runtime', evidence: 'mock' },
+          { id: 'preview', label: 'Browser preview', evidence: 'preview' },
+          { id: 'go', label: 'Go server wasm', evidence: 'native' },
+        ],
+        required: ['preview'],
+        cases: [
+          { id: 'p-pass', title: 'preview passes', tests: { preview: ['packages/preview/test/files.test.ts > files.* preview provider (synthetic) > rejects escaping and invalid paths with INVALID_ARGUMENT'] } },
+          { id: 'p-fail', title: 'preview fails', tests: { preview: ['packages/preview/test/files.test.ts > files.* preview provider (synthetic) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact'] } },
+          { id: 'p-skip', title: 'preview skipped', tests: { preview: ['packages/preview/test/files.test.ts > files.* preview provider (synthetic) > removes idempotently and updates the list'] } },
+          { id: 'p-na', title: 'no preview coverage', tests: { go: ['internal/backend/wasm.TestLoopTerminates'] } },
+        ],
+      }, null, 2)}\n`,
+    );
+    const out = path.join(dir, 'report.json');
+    let exitCode = 0;
+    let stdout = '';
+    try {
+      stdout = execFileSync(process.execPath, [
+        path.join(HERE, 'conformance-report.mjs'),
+        '--cases', casesPath,
+        '--preview', path.join(DATA, 'preview.json'),
+        '--json-out', out,
+      ], { encoding: 'utf8' });
+    } catch (err) {
+      exitCode = err.status;
+      stdout = err.stdout ?? '';
+    }
+    assert.equal(exitCode, 1); // a failing listed preview test is fatal
+    const doc = JSON.parse(fs.readFileSync(out, 'utf8'));
+    const byId = Object.fromEntries(doc.rows.map((r) => [r.id, r.cells]));
+    assert.deepEqual(doc.runtimes, ['mock', 'preview', 'go']);
+    assert.equal(byId['p-pass'].preview.status, 'pass');
+    assert.equal(byId['p-fail'].preview.status, 'fail');
+    assert.equal(byId['p-skip'].preview.status, 'skip');
+    assert.equal(byId['p-na'].preview.status, 'n/a');
+    assert.equal(byId['p-na'].go.status, 'not-run'); // no go artefact supplied
+    assert.equal(doc.counts.preview, 6);
+    assert.match(stdout, /\| Case \| Mock runtime \| Browser preview \| Go server wasm \|/);
+    assert.match(stdout, /\*\*Mock runtime\*\* and \*\*Browser preview\*\* columns are/); // both soft columns named
+    // An artefact path that does not exist leaves the column not-run rather than a silent pass.
+    const missing = path.join(dir, 'absent.json');
+    let secondRun = 1;
+    try {
+      execFileSync(process.execPath, [path.join(HERE, 'conformance-report.mjs'), '--cases', casesPath, '--preview', missing]);
+      secondRun = 0;
+    } catch (err) {
+      secondRun = err.status;
+    }
+    assert.equal(secondRun, 1); // required preview column with no artefact
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('parseArgs accepts multiple files after --preview', () => {
+  assert.deepEqual(parseArgs(['--preview', 'preview.json', 'preview-e2e.json']).inputs.preview, ['preview.json', 'preview-e2e.json']);
 });
 
 test('parseArgs accepts multiple files after --apple', () => {

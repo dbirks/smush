@@ -3,19 +3,21 @@
     "AC-30 shared cross-platform conformance case list.",
     "Each case names, per runtime, the real test identifier that covers it. The identifier formats are:",
     "  mock    '<file> > <test name>' as reported by `vitest run --reporter=junit` (packages/testing)",
+    "  preview '<file> > <describe> > <test name>' as reported by `vitest run --reporter=json` (packages/preview)",
     "  android '<fully.qualified.Class>#<method>' from Gradle JUnit XML (JVM tests and instrumentation XML)",
     "  apple   '<Suite>/<method>' from a JUnit XML converted out of the .xcresult bundle, or from",
     "          `xcrun xcresulttool get test-results tests --format json` output (extension .json)",
     "  go      '<package path>.<TestName>' from `go test -json` (subtests aggregate under the parent test)",
     "A runtime may list several identifiers; the cell reports the worst result. A case with no identifier",
     "for a runtime renders 'n/a': that runtime has no coverage for the case (never a pass).",
-    "Mock cells are mock evidence only; they never substitute for a native run (AC-30, SDK-07).",
-    "The report has no 'preview' runtime, so the browser preview's files.* tests in",
-    "packages/preview/test/files.test.ts (see docs/CONFORMANCE.md) are recorded there rather than in a cell."
+    "Mock cells are mock evidence only and preview cells are browser-preview evidence only: neither",
+    "substitutes for a native run (AC-30, SDK-07).",
+    "Preview input: `pnpm --filter @smush/preview exec vitest run --reporter=json --outputFile=<file>`."
   ],
   "ac": "AC-30",
   "runtimes": [
     { "id": "mock", "label": "Mock runtime", "evidence": "mock", "kind": "@smush/testing mock host in Node (vitest)" },
+    { "id": "preview", "label": "Browser preview", "evidence": "preview", "kind": "@smush/preview QuickJS-NG browser host under vitest (node/jsdom)" },
     { "id": "android", "label": "Android", "evidence": "native", "kind": "QuickJS-NG JNI engine, Gradle JVM + instrumentation tests" },
     { "id": "apple", "label": "Apple", "evidence": "native", "kind": "CQuickJS shim, SmushCoreTests on the iOS/watchOS simulators" },
     { "id": "go", "label": "Go server wasm", "evidence": "native", "kind": "wazero QuickJS-NG wasm backend, go test -json" }
@@ -159,6 +161,7 @@
       "id": "files-sandboxed-per-app",
       "title": "One app's files.* surface cannot read, list or delete another app's files",
       "tests": {
+        "preview": ["packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > resets state when the preview session is reconfigured"],
         "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
@@ -167,6 +170,7 @@
       "id": "files-path-escape-refused",
       "title": "Escaping, absolute and symlinked files.* paths are refused and never leak another app's bytes",
       "tests": {
+        "preview": ["packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > rejects escaping and invalid paths with INVALID_ARGUMENT"],
         "android": ["com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall", "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
       }
@@ -175,8 +179,32 @@
       "id": "files-per-file-limit",
       "title": "A file over the per-file limit is refused with QUOTA and the previous content stays intact",
       "tests": {
+        "preview": ["packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact"],
         "android": ["com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation"],
         "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp"]
+      }
+    },
+    {
+      "id": "files-sandbox-isolation",
+      "title": "files.* stays inside the app sandbox: escapes refused, cross-app data unreachable, grant and quotas enforced",
+      "tests": {
+        "mock": [
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > rejects escaping and invalid app-relative paths with INVALID_ARGUMENT",
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > reports QUOTA at 1 MiB per file and at the per-app budget, leaving prior content intact",
+          "packages/testing/test/files.test.ts > files fakes (AC-09 mock evidence) > answers DENIED without the storage.files grant, distinctly from UNAVAILABLE"
+        ],
+        "preview": [
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > rejects escaping and invalid paths with INVALID_ARGUMENT",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > returns NOT_FOUND for missing files, missing dirs and dirs-as-files",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > reports QUOTA at 1 MiB per file and at the 20 MiB app budget, leaving prior content intact",
+          "packages/preview/test/files.test.ts > files.* preview provider (Step 0 of docs/research/files-capability.md) > gates on the storage.files permission and reports status honestly"
+        ],
+        "android": [
+          "com.smush.core.AppDataIsolationTest#escapingGuestPathsAreRefusedAndNeverLeakAnotherInstall",
+          "com.smush.core.AppDataIsolationTest#fileStorageSurvivesRestartAndEnforcesQuotaAndIsolation",
+          "com.smush.app.AppDataIsolationInstrumentedTest#guestCannotReachAnotherInstallsDataThroughTheBridge"
+        ],
+        "apple": ["AppDataIsolationTests/testFilesAreSandboxedPerApp", "CapabilityBrokerStorageTests/testRegistryGrantParity"]
       }
     },
     {
