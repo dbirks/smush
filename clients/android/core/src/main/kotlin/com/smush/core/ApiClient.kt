@@ -1,12 +1,19 @@
 package com.smush.core
 
+import java.io.IOException
+import java.net.IDN
+import java.net.URI
 import java.security.KeyPair
 import java.security.MessageDigest
 import java.security.interfaces.ECPublicKey
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Base64
+import java.util.Locale
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.math.abs
 import kotlinx.serialization.json.*
+import okhttp3.CertificatePinner
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,9 +21,39 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 class ApiException(val status: Int, val code: String, val state: String?, message: String) : Exception(message)
 
-/** A client is bound to one HTTPS origin and one device key. */
+/**
+ * The server's TLS certificate chain contains no certificate whose SubjectPublicKeyInfo matches the
+ * SPKI pin learned at pairing (NATIVE-002). Not an [ApiException]: there is no trustworthy response
+ * body, and the host must stop using this origin until the device is paired again against a QR that
+ * carries the new pin.
+ */
+class ServerPinMismatchException(val hostname: String, message: String, cause: Throwable?) : Exception(message, cause)
+
+/** Validates the HTTPS origin and returns the host OkHttp matches pins against. */
+private fun parseServerHost(base: String): String {
+    val uri = URI(base)
+    require(
+        uri.scheme == "https" &&
+            uri.host != null &&
+            uri.userInfo == null &&
+            uri.query == null &&
+            uri.fragment == null &&
+            (uri.path.isNullOrEmpty() || uri.path == "/")
+    ) { "Invalid base URL" }
+    val host = uri.host!!.lowercase(Locale.ROOT)
+    // OkHttp compares pins against the ASCII host it puts on the wire, so international hosts are punycoded.
+    return if (host.all { it.code < 0x80 }) host else IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES)
+}
+
+/** A client is bound to one HTTPS origin, one device key, and optionally one pinned server SPKI. */
 class ApiClient internal constructor(private val base: String, private val key: KeyPair, private val client: OkHttpClient, private val nowSeconds: () -> Long) {
-    constructor(base: String, key: KeyPair) : this(base, key, OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build(), { System.currentTimeMillis() / 1000 })
+    constructor(base: String, key: KeyPair) : this(base, key, defaultClient(base, null), { System.currentTimeMillis() / 1000 })
+
+    /** Bind to [base] and require its certificate chain to present the SPKI [spkiPin] (see [normalizeSpkiPin]). */
+    constructor(base: String, key: KeyPair, spkiPin: String?) : this(base, key, defaultClient(base, spkiPin), { System.currentTimeMillis() / 1000 })
+
+    /** Validated host of [base]; also the CertificatePinner pattern when the client is pinned. */
+    private val host: String = parseServerHost(base)
     @Volatile private var clockOffsetSeconds = 0L
     @Volatile private var dpopNonce: String? = null
 
@@ -54,10 +91,34 @@ class ApiClient internal constructor(private val base: String, private val key: 
             details["reason"]?.jsonPrimitive?.contentOrNull.equals("use_dpop_nonce", ignoreCase = true)
     }
 
+    /**
+     * OkHttp reports a pin mismatch as an SSLPeerUnverifiedException, but on a dual-stack host the
+     * per-route failures are aggregated into a ConnectException with the TLS failure attached as a
+     * suppressed exception, so both the cause chain and the suppressed list are searched.
+     */
+    private fun pinMismatch(failure: Throwable): Throwable? {
+        val pending = ArrayDeque(listOf(failure))
+        var seen = 0
+        while (pending.isNotEmpty() && seen < 16) {
+            val node = pending.removeFirst()
+            seen++
+            if (node is SSLPeerUnverifiedException) {
+                return ServerPinMismatchException(host, "Server certificate does not match the pinned server SPKI for $host", failure)
+            }
+            node.cause?.let { if (it !== node) pending.add(it) }
+            node.suppressed.forEach { pending.add(it) }
+        }
+        return null
+    }
+
     private fun execute(builder: Request.Builder, method: String, url: String, token: String?, proof: Boolean): okhttp3.Response {
         fun send(nonce: String?): okhttp3.Response {
             if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, nowSeconds() + clockOffsetSeconds, nonce))
-            return client.newCall(builder.build()).execute()
+            return try {
+                client.newCall(builder.build()).execute()
+            } catch (failure: IOException) {
+                throw (pinMismatch(failure) ?: failure)
+            }
         }
         val first = send(dpopNonce)
         try {
@@ -81,10 +142,6 @@ class ApiClient internal constructor(private val base: String, private val key: 
             }
             return first
         } catch (e: Exception) { first.close(); throw e }
-    }
-    init {
-        val uri = java.net.URI(base)
-        require(uri.scheme == "https" && uri.host != null && uri.userInfo == null && uri.query == null && uri.fragment == null && (uri.path.isNullOrEmpty() || uri.path == "/"))
     }
     private fun request(
         path: String,
@@ -218,5 +275,70 @@ class ApiClient internal constructor(private val base: String, private val key: 
             require(bytes.size.toLong() == expectedBytes && hash == "sha256:$digest") { "Object integrity check failed" }
             return bytes
         }
+    }
+
+    companion object {
+        /**
+         * Factory for the host app. Same client as `ApiClient(base, key)`, plus server SPKI pinning when
+         * the pairing record carries a pin: every request to [base]'s host then fails with
+         * [ServerPinMismatchException] unless the presented chain matches [spkiPin]. A null or blank pin
+         * keeps today's behaviour (platform trust only, HTTPS still required).
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun create(base: String, key: KeyPair, spkiPin: String? = null): ApiClient =
+            ApiClient(base, key, defaultClient(base, spkiPin), { System.currentTimeMillis() / 1000 })
+
+        /**
+         * [client] reconfigured with OkHttp's `CertificatePinner` for [base]'s host. Returned unchanged
+         * when [spkiPin] is null or blank, so a caller that configured its own client (timeouts, proxy,
+         * test trust manager) keeps everything else it set. Redirects are never re-enabled here.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun pinnedClient(base: String, spkiPin: String?, client: OkHttpClient = defaultClient(base, null)): OkHttpClient {
+            val pin = normalizeSpkiPin(spkiPin) ?: return client
+            return client.newBuilder()
+                .certificatePinner(CertificatePinner.Builder().add(parseServerHost(base), pin).build())
+                .build()
+        }
+
+        /**
+         * Normalise a server SPKI pin to the `sha256/<base64>` form OkHttp requires. Accepts the pin as it
+         * travels in the pairing QR `spki=` field (unpadded base64url of the SHA-256 of the leaf's
+         * SubjectPublicKeyInfo, see internal/pairing/qr.go), padded standard base64, an optional `sha256:`
+         * or `sha256/` prefix, and 64 hex digits - the same inputs Apple's `CertificateSPKI.digest(fromPin:)`
+         * takes. Null or blank input means "no pin" and returns null; anything that is not 32 bytes throws.
+         */
+        @JvmStatic
+        fun normalizeSpkiPin(raw: String?): String? {
+            var value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            for (prefix in listOf("sha256:", "sha256/")) {
+                if (value.length > prefix.length && value.substring(0, prefix.length).equals(prefix, ignoreCase = true)) {
+                    value = value.substring(prefix.length).trim()
+                }
+            }
+            val bytes = decodeHex32(value) ?: decodeBase64Variants(value)
+                ?: throw IllegalArgumentException("SPKI pin must be the base64, base64url, or hex SHA-256 of the server's SubjectPublicKeyInfo")
+            require(bytes.size == 32) { "SPKI pin must be 32 bytes (SHA-256 of the server's SubjectPublicKeyInfo)" }
+            return "sha256/" + Base64.getEncoder().encodeToString(bytes)
+        }
+
+        private fun decodeHex32(value: String): ByteArray? {
+            if (value.length != 64 || !value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+            return ByteArray(32) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        }
+
+        private fun decodeBase64Variants(value: String): ByteArray? {
+            val unpadded = value.trimEnd('=')
+            return runCatching { Base64.getUrlDecoder().decode(unpadded) }.getOrNull()
+                ?: runCatching { Base64.getDecoder().decode(unpadded) }.getOrNull()
+        }
+
+        private fun defaultClient(base: String, spkiPin: String?): OkHttpClient = pinnedClient(
+            base,
+            spkiPin,
+            OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build(),
+        )
     }
 }
