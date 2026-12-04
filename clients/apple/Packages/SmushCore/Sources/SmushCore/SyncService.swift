@@ -867,6 +867,8 @@ public actor SyncService {
         retryOnFailure: Bool = true
     ) async throws {
         await loadPendingAcksIfNeeded(forAppId: appId)
+        // Retry a previously failed write first (no-op while the disk queue is unread).
+        try await persistPendingAcks(forAppId: appId)
         guard !acks.isEmpty else { return }
         if !loadedPendingAckAppIds.contains(appId) {
             var deferred = pendingAcksByAppId[appId] ?? []
@@ -874,7 +876,6 @@ public actor SyncService {
             try await updatePendingAcks(deferred, forAppId: appId)
             return
         }
-        try await persistPendingAcks(forAppId: appId)
         let previous = pendingAcksByAppId[appId] ?? []
         var remaining = previous
         var sendBlocked = !remaining.isEmpty
