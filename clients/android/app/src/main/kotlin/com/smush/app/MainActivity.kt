@@ -97,7 +97,11 @@ class MainActivity : ComponentActivity() {
                 val result = runCatching { repository.sync() }
                 runOnUiThread {
                     apps = repository.installedWithRoles()
-                    syncStatus = result.exceptionOrNull()?.message ?: "Sync complete"
+                    // A pin failure has no trustworthy response to describe, so it is named instead of
+                    // echoing whatever the transport layer produced (NATIVE-002).
+                    val failure = result.exceptionOrNull()
+                    syncStatus = if (failure != null && hasPinMismatch(failure)) PairingLink.PIN_MISMATCH_MESSAGE
+                        else failure?.message ?: "Sync complete"
                     syncing = false
                     // One recomposition here refreshes `apps`; the running app below re-keys on
                     // (appId, bundle source) only, so a promoted generation switches it exactly once
@@ -241,9 +245,16 @@ class MainActivity : ComponentActivity() {
                 val address = url.trim()
                 thread {
                     fun update(message: String) { if (active.get()) runOnUiThread { status = message } }
+                    // Either form the console offers: a `smush://pair?v=1&url=…&spki=…` link, or a bare
+                    // HTTPS URL, which pins nothing (NATIVE-002).
+                    val link = runCatching { PairingLink.parse(address) }.getOrElse {
+                        update("Pairing failed: ${it.message ?: "unusable pairing link"}")
+                        if (active.get()) runOnUiThread { busy = false }
+                        return@thread
+                    }
                     try {
                         val pair = DeviceKey.getOrCreate("smush.device").pair
-                        val api = ApiClient(address, pair)
+                        val api = ApiClient.create(link.server, pair, link.spkiPin)
                         val enrollment = api.enroll(android.os.Build.MODEL.take(64).ifEmpty { "Android" }, UUID.randomUUID().toString())
                         val phrase = enrollment.getValue("userPhrase").jsonPrimitive.content
                         val fingerprint = Dpop.thumbprint(pair.public as ECPublicKey).take(16).chunked(4).joinToString("-")
@@ -254,7 +265,15 @@ class MainActivity : ComponentActivity() {
                             Thread.sleep(interval * 1000L)
                             try {
                                 val tokens = api.poll(code)
-                                val saved = buildJsonObject { put("server", address); put("credentials", tokens) }
+                                // The pin is stored next to the server URL it belongs to, in the one
+                                // pairing record the app keeps, and only when this pairing carried
+                                // one: the record is replaced as a whole, so a re-pair from a plain URL
+                                // cannot leave the previous server's pin in force (NATIVE-002).
+                                val saved = buildJsonObject {
+                                    put("server", link.server)
+                                    if (link.spkiPin != null) put("spkiPin", link.spkiPin)
+                                    put("credentials", tokens)
+                                }
                                 CredentialStore(this@MainActivity).write(saved.toString())
                                 update("Paired successfully")
                                 break
@@ -267,7 +286,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                    } catch (e: Exception) { update("Pairing failed: ${e.message ?: "request error"}") }
+                    } catch (e: Exception) {
+                        update(if (hasPinMismatch(e)) PairingLink.PIN_MISMATCH_MESSAGE else "Pairing failed: ${e.message ?: "request error"}")
+                    }
                     if (active.get()) runOnUiThread { busy = false }
                 }
             }) { Text("Start pairing") }

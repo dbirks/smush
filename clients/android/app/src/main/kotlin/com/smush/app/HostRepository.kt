@@ -52,7 +52,11 @@ internal data class HostDeps(
     val credentials: CredentialStorage,
     val prefs: HostPrefs,
     val filesDir: () -> Path,
-    val apiFactory: (server: String) -> HostApi,
+    /**
+     * Client for one paired server. [spkiPin] is the pin the pairing record carries, normalised to the
+     * `sha256/<base64>` form OkHttp requires, or null for a pairing that never carried one (NATIVE-002).
+     */
+    val apiFactory: (server: String, spkiPin: String?) -> HostApi,
     val engineFactory: (onPost: (String) -> Unit) -> JsEngine,
     val storageFactory: (appId: String) -> AppKeyValueStorage,
     val outbox: () -> Outbox,
@@ -60,6 +64,19 @@ internal data class HostDeps(
     val bootTimeoutMs: Long = 2_000L,
     /** Host clock for grant expiry (NATIVE-001); tests inject a controllable one. */
     val clock: () -> Long = System::currentTimeMillis,
+    /**
+     * Host-side diagnostics that must never depend on a guest (`log.*` is a guest capability). The
+     * default tolerates a host with no logger — JVM unit tests leave `android.util.Log` as a throwing
+     * stub — so refusing a config can never fail a sync by reporting itself.
+     */
+    val hostLog: (String) -> Unit = { message ->
+        try {
+            android.util.Log.w("SmushHost", message)
+            Unit
+        } catch (_: Exception) {
+            Unit
+        }
+    },
 )
 
 /** One live grant row of a `device/sync` response, for one app (NATIVE-001). */
@@ -202,8 +219,8 @@ class HostRepository internal constructor(
                     }
                 },
                 filesDir = { context.filesDir.toPath() },
-                apiFactory = { server ->
-                    val client = ApiClient(server, DeviceKey.getOrCreate("smush.device").pair)
+                apiFactory = { server, spkiPin ->
+                    val client = ApiClient.create(server, DeviceKey.getOrCreate("smush.device").pair, spkiPin)
                     object : HostApi {
                         override fun refresh(refreshToken: String) = client.refresh(refreshToken)
                         override fun sync(accessToken: String) = client.sync(accessToken)
@@ -233,6 +250,18 @@ class HostRepository internal constructor(
                 generations = generations,
             )
         }
+
+        /**
+         * The server SPKI pin of a pairing record (NATIVE-002), normalised for `ApiClient`, or null
+         * when the device paired from a plain URL. The pin travels as a sibling of `server` in the one
+         * record [CredentialStore] holds, so it can never outlive the server it belongs to: pairing
+         * writes the record as a whole, and wiping credentials wipes the pin with it. A pin that will
+         * not normalise (a hand-edited record) counts as no pin and the TLS handshake is judged by the
+         * system trust store alone — never by a half-parsed one.
+         */
+        internal fun pinOf(record: JsonObject): String? = runCatching {
+            ApiClient.normalizeSpkiPin((record["spkiPin"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
+        }.getOrNull()
     }
     private fun pairing(): OutboxPairing {
         val stored = Json.parseToJsonElement(requireNotNull(credentials.read())).jsonObject
@@ -253,6 +282,8 @@ class HostRepository internal constructor(
     private val prefs = deps.prefs
     private val credentials = deps.credentials
     private val generations = deps.generations
+    /** Installs whose pushed config was refused; keeps the host log to one line per install. */
+    private val rejectedConfigs = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private fun cache(app: String, verifier: ReleaseVerifier): ReleaseCache =
         ReleaseCache(AppConfigCache.releaseDir(deps.filesDir(), app), verifier, appId = app)
     private fun pinnedVerifier(): ReleaseVerifier {
@@ -288,11 +319,67 @@ class HostRepository internal constructor(
     private fun rolePath(id: String): Path =
         AppConfigCache.releaseDir(deps.filesDir(), id).resolve("launcher-journal.json")
 
-    /** Cache [config] for [id]; an invalid payload is ignored and the previous compatible file stays. */
-    private fun cacheConfig(id: String, config: JsonElement?) {
+    /**
+     * Cache [config] for [id] when its `values` satisfy [schema], the `configSchema` of the release
+     * that is active for that install (CFG-01, AC-28). A payload that fails the check leaves the
+     * previous compatible cache in place: the release keeps running with the configuration it was
+     * validated against, and the rejection is logged once per install rather than on every sync.
+     *
+     * [schema] null or JSON null means the active release declares no configuration at all, matching
+     * Apple's `ReleaseCache.updateConfig` (`clients/apple/Packages/SmushCore/Sources/SmushCore/ReleaseCache.swift`),
+     * where a nil `manifest.configSchema` returns before the cache is touched: an empty `values`
+     * object is all an app without a schema can ever be served, so that — and nothing else — may reach
+     * the cache.
+     */
+    private fun cacheConfig(id: String, config: JsonElement?, schema: JsonElement?) {
         if (config == null || config is JsonNull) return
+        if (!configMatchesSchema(config, schema)) {
+            logRejectedConfig(id, schema)
+            return
+        }
         runCatching { AppConfigCache.write(deps.filesDir(), id, config) }
     }
+
+    /** `values` of a config payload against the active release's `configSchema` (see [cacheConfig]). */
+    private fun configMatchesSchema(config: JsonElement, schema: JsonElement?): Boolean {
+        val fields = config as? JsonObject ?: return false
+        val values = fields["values"] as? JsonObject ?: return false
+        if (schema == null || schema is JsonNull) {
+            // No schema declared: an empty config is the only thing this install may serve, and a
+            // payload that still carries connection aliases is not that.
+            val aliases = fields["aliases"]
+            return values.isEmpty() &&
+                (aliases == null || aliases is JsonNull || (aliases as? JsonObject)?.isEmpty() == true)
+        }
+        return ConfigSchema.matches(values, schema)
+    }
+
+    /** First rejection per install only; the guest-facing symptom (the old config) repeats silently. */
+    private fun logRejectedConfig(id: String, schema: JsonElement?) {
+        if (!rejectedConfigs.add(id)) return
+        val reason = if (schema == null || schema is JsonNull) {
+            // Null also covers an active manifest that will not verify, which fails closed the same way.
+            "the active release declares no configSchema of its own"
+        } else {
+            "its values violate the active release's configSchema"
+        }
+        try {
+            deps.hostLog("Dropped the configuration pushed for install $id: $reason; keeping the previously cached one.")
+        } catch (_: Exception) {
+            // A diagnostic is never worth a failed sync.
+        }
+    }
+
+    /**
+     * `configSchema` of the release that is currently active for one install, or null when no release
+     * is active, it cannot be verified, or it declares no configuration. `current()` is the pointer
+     * the guest actually runs, so a push validated here can never be judged by a candidate's schema.
+     */
+    private fun activeConfigSchema(active: Path, verifier: ReleaseVerifier): JsonElement? = runCatching {
+        val release = Json.decodeFromString<SignedRelease>(active.parent.resolve("release.json").toFile().readText())
+        verifier.verify(release).configSchema
+    }.getOrNull()
+
     private fun saveLauncherRole(id: String, isLauncher: Boolean) {
         val path = rolePath(id)
         java.nio.file.Files.createDirectories(path.parent)
@@ -350,7 +437,9 @@ class HostRepository internal constructor(
         val saved = Json.parseToJsonElement(requireNotNull(credentials.read()) { "Pair a server first" }).jsonObject
         val initial = saved.getValue("credentials").jsonObject
         var tokens = initial
-        val api = deps.apiFactory(saved.getValue("server").jsonPrimitive.content)
+        // The pin the device was paired with, read from the same record as the server URL, so every
+        // client this repository builds is bound to the paired certificate (NATIVE-002).
+        val api = deps.apiFactory(saved.getValue("server").jsonPrimitive.content, pinOf(saved))
         fun access() = tokens.getValue("accessToken").jsonPrimitive.content
         fun <T> authorized(call: (String) -> T): T = try { call(access()) } catch (e: ApiException) {
             if (e.status != 401) throw e
@@ -412,8 +501,11 @@ class HostRepository internal constructor(
             val releaseCache = cache(id, verifier)
             val isLauncher = app["isLauncher"]?.jsonPrimitive?.booleanOrNull ?: false
             // Config travels with every app entry (CFG-01): cache it on receipt so `config.get`
-            // answers offline, and only for an install that already has an active release.
-            if (releaseCache.current() != null) cacheConfig(id, app["config"])
+            // answers offline, but only for an install that already has an active release, and only
+            // when its values match that release's schema. The first-boot config is held here and
+            // cached below, once this deployment activates.
+            val activeRelease = releaseCache.current()
+            if (activeRelease != null) cacheConfig(id, app["config"], activeConfigSchema(activeRelease, verifier))
             if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
                 if (releaseCache.current() != null) saveLauncherRole(id, isLauncher)
                 continue
@@ -456,7 +548,9 @@ class HostRepository internal constructor(
                     check(health.await(deadline - System.nanoTime())) { "App did not render a valid UI within 2 seconds" }
                     releaseCache.ready(sequence, manifest.displayName ?: manifest.appId)
                 saveLauncherRole(id, isLauncher)
-                    cacheConfig(id, app["config"])
+                // The release this config was delivered for is now the active one, so its schema is
+                // the one to validate against (a first-boot config reaches the cache here).
+                cacheConfig(id, app["config"], manifest.configSchema)
                     generations[id] = generation
                 } finally { dispatcher.close(); engine.close(); storage.close() }
             } catch (e: Exception) {

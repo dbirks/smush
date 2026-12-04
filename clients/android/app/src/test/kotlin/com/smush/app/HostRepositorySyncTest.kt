@@ -30,6 +30,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -107,6 +108,7 @@ class HostRepositorySyncTest {
         bundle: ByteArray,
         displayName: String = appId,
         assets: List<Pair<String, ByteArray>> = emptyList(),
+        configSchema: JsonElement? = null,
     ): SignedRelease {
         val manifest = Manifest(
             schemaVersion = 1,
@@ -125,6 +127,7 @@ class HostRepositorySyncTest {
             assets = assets.map { (path, bytes) -> Asset(path, sha256Ref(bytes), bytes.size.toLong()) },
             requestedCapabilities = emptyList(),
             storageSchemaVersion = 0,
+            configSchema = configSchema,
             createdAt = "2026-12-03T00:00:00Z",
         )
         val manifestJson = Json.encodeToString(Manifest.serializer(), manifest)
@@ -260,6 +263,9 @@ class HostRepositorySyncTest {
     ) : JsEngine {
         private var evaluatedSource: String = ""
 
+        /** Every message the host delivered back to this guest, in order. */
+        val delivered = mutableListOf<String>()
+
         override fun eval(source: String): CompletableFuture<Unit> {
             evaluatedSource = source
             return CompletableFuture.completedFuture(Unit)
@@ -269,15 +275,24 @@ class HostRepositorySyncTest {
             onStart(evaluatedSource, onPost)
         }
 
-        override fun deliver(json: String): CompletableFuture<Unit> = CompletableFuture.completedFuture(Unit)
+        override fun deliver(json: String): CompletableFuture<Unit> {
+            synchronized(delivered) { delivered.add(json) }
+            return CompletableFuture.completedFuture(Unit)
+        }
 
         override fun close() = Unit
     }
 
-    private fun enrolledCredentialsJson(key: TestKeyFixture, serverId: String = "srv-test-1", deviceId: String = "dev-test-1"): String =
+    private fun enrolledCredentialsJson(
+        key: TestKeyFixture,
+        serverId: String = "srv-test-1",
+        deviceId: String = "dev-test-1",
+        spkiPin: String? = null,
+    ): String =
         buildJsonObject {
             put("server", "https://smush.test")
             put("serverId", serverId)
+            if (spkiPin != null) put("spkiPin", spkiPin)
             put("credentials", buildJsonObject {
                 put("accessToken", "fake-access-token")
                 put("refreshToken", "fake-refresh-token")
@@ -333,6 +348,38 @@ class HostRepositorySyncTest {
     private fun appConfig(values: String, aliases: String = "{}", version: Int = 3): JsonElement =
         Json.parseToJsonElement("""{"version":$version,"values":$values,"aliases":$aliases}""")
 
+    /** A release's `configSchema` (CFG-01) as a signed manifest carries it. */
+    private fun schema(json: String): JsonElement = Json.parseToJsonElement(json)
+
+    /** Test schema: a required string `units` and an optional integer `reminderHour`. */
+    private fun unitsSchema(): JsonElement =
+        schema("""{"type":"object","properties":{"units":{"type":"string"},"reminderHour":{"type":"integer"}},"required":["units"]}""")
+
+    /** Guest-side `config.get` request; the host answers it from the install's cache, no grant needed. */
+    private fun configGetRequest(id: String = "cfg-boot"): String =
+        """{"type":"bridge.request","request":{"v":1,"requestId":"$id","method":"config.get","methodVersion":1,"args":{}}}"""
+
+    /** `values` of the first `config.get` response the host delivered to a guest, or null for none. */
+    private fun deliveredConfigValues(engine: FakeJsEngine): JsonObject? {
+        val snapshot = synchronized(engine.delivered) { engine.delivered.toList() }
+        return snapshot.firstNotNullOfOrNull { json ->
+            val message = runCatching { Json.parseToJsonElement(json).jsonObject }.getOrNull()
+            val response = message?.get("response")?.jsonObject ?: return@firstNotNullOfOrNull null
+            if (response["ok"]?.jsonPrimitive?.booleanOrNull != true) return@firstNotNullOfOrNull null
+            response["result"]?.jsonObject?.get("values")?.jsonObject
+        }
+    }
+
+    /** Waits for the guest's `config.get` to be answered, so a boot-time read is not a race. */
+    private fun awaitDeliveredConfigValues(engine: FakeJsEngine, timeoutMs: Long = 2_000): JsonObject {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            deliveredConfigValues(engine)?.let { return it }
+            Thread.sleep(5)
+        }
+        error("guest received no config.get response within ${timeoutMs}ms")
+    }
+
     private fun configPath(appUuid: String): Path {
         val slug = MessageDigest.getInstance("SHA-256").digest(appUuid.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
@@ -364,18 +411,23 @@ class HostRepositorySyncTest {
         outbox: Outbox = Outbox(InMemoryOutboxStore()),
         bootTimeoutMs: Long = 200L,
         clock: () -> Long = System::currentTimeMillis,
+        apiPins: MutableList<String?> = mutableListOf(),
+        credentials: String = enrolledCredentialsJson(key),
+        engines: MutableList<FakeJsEngine> = mutableListOf(),
+        hostLog: (String) -> Unit = {},
         engineBehavior: (source: String, post: (String) -> Unit) -> Unit,
     ): HostDeps = HostDeps(
-        credentials = FakeCredentials(enrolledCredentialsJson(key)),
+        credentials = FakeCredentials(credentials),
         prefs = prefs,
         filesDir = { tempDir },
-        apiFactory = { api },
-        engineFactory = { onPost -> FakeJsEngine(onPost, engineBehavior) },
+        apiFactory = { _, pin -> api.also { apiPins.add(pin) } },
+        engineFactory = { onPost -> FakeJsEngine(onPost, engineBehavior).also { engines.add(it) } },
         storageFactory = { FakeAppStorage() },
         outbox = { outbox },
         generations = ConcurrentHashMap(),
         bootTimeoutMs = bootTimeoutMs,
         clock = clock,
+        hostLog = hostLog,
     )
 
     // ---- Tests ----
@@ -868,30 +920,34 @@ class HostRepositorySyncTest {
     @Test
     fun syncCachesAppConfigAndServesItToTheGuestOffline() {
         val key = loadTestSigningKey()
-        val (counterRelease, counterBundle) = loadCounterBundleFixture()
-        val manifest = ReleaseVerifier(mapOf(key.keyId to key.publicKeyBytes)).verify(counterRelease)
+        val appUuid = "77777777-7777-4777-8777-777777777777"
+        val bundle = "// config cache".toByteArray()
+        val release = signRelease(
+            key, "com.example.config.cache", appUuid, generation = 1, bundle = bundle,
+            displayName = "Config Cache", configSchema = unitsSchema(),
+        )
 
         val api = FakeHostApi(
             syncResponseJson(
                 apps = listOf(
                     appEntry(
-                        manifest.appUuid,
+                        appUuid,
                         sequence = 1,
-                        desiredGeneration = manifest.generation,
-                        release = counterRelease,
+                        desiredGeneration = 1,
+                        release = release,
                         config = appConfig("""{"reminderHour":7,"units":"metric"}""", """{"weather":"OpenWeather connection"}"""),
                     )
                 )
             )
-        ).apply { objects[manifest.entryObject] = counterBundle }
+        ).apply { objects[sha256Ref(bundle)] = bundle }
 
         val repo = HostRepository(
-            makeDeps(key, api) { _, post -> post(validUiCommitMessage("Counter")) }
+            makeDeps(key, api) { _, post -> post(validUiCommitMessage("Config Cache")) }
         ) { _, rendered -> rendered() }
 
         repo.sync()
 
-        val file = configPath(manifest.appUuid)
+        val file = configPath(appUuid)
         assertTrue("cached config written next to the release journal", Files.isRegularFile(file))
         val stored = Json.parseToJsonElement(String(Files.readAllBytes(file), Charsets.UTF_8)).jsonObject
         assertEquals(3, stored.getValue("version").jsonPrimitive.int)
@@ -899,7 +955,7 @@ class HostRepositorySyncTest {
 
         // Offline: the guest is answered from the cache, with no grant and no second sync.
         val syncs = api.syncCalls
-        val result = configGet(repo, manifest.appUuid)
+        val result = configGet(repo, appUuid)
         assertEquals(setOf("values", "aliases"), result.keys)
         assertEquals(7, result.getValue("values").jsonObject.getValue("reminderHour").jsonPrimitive.int)
         assertEquals("OpenWeather connection", result.getValue("aliases").jsonObject.getValue("weather").jsonPrimitive.content)
@@ -912,9 +968,9 @@ class HostRepositorySyncTest {
         val appId = "com.example.config"
         val appUuid = "88888888-8888-4888-8888-888888888888"
         val bundleV1 = "// config v1".toByteArray()
-        val releaseV1 = signRelease(key, appId, appUuid, generation = 1, bundle = bundleV1, displayName = "Config V1")
+        val releaseV1 = signRelease(key, appId, appUuid, generation = 1, bundle = bundleV1, displayName = "Config V1", configSchema = unitsSchema())
         val bundleV2 = "// config v2".toByteArray()
-        val releaseV2 = signRelease(key, appId, appUuid, generation = 2, bundle = bundleV2, displayName = "Config V2")
+        val releaseV2 = signRelease(key, appId, appUuid, generation = 2, bundle = bundleV2, displayName = "Config V2", configSchema = unitsSchema())
 
         val api = FakeHostApi(
             syncResponseJson(apps = listOf(
@@ -962,7 +1018,6 @@ class HostRepositorySyncTest {
         repo.sync()
         assertEquals("metric", repo.cachedConfig(appUuid).getValue("values").jsonObject.getValue("units").jsonPrimitive.content)
     }
-
     @Test
     fun appConfigIsServedOnlyToItsOwnInstall() {
         val key = loadTestSigningKey()
@@ -970,8 +1025,8 @@ class HostRepositorySyncTest {
         val appB = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         val bundleA = "// config app A".toByteArray()
         val bundleB = "// config app B".toByteArray()
-        val releaseA = signRelease(key, "app.config.a", appA, 1, bundleA)
-        val releaseB = signRelease(key, "app.config.b", appB, 1, bundleB)
+        val releaseA = signRelease(key, "app.config.a", appA, 1, bundleA, configSchema = schema("""{"type":"object","properties":{"shared":{"type":"string"},"units":{"type":"string"}}}"""))
+        val releaseB = signRelease(key, "app.config.b", appB, 1, bundleB, configSchema = schema("""{"type":"object","properties":{"shared":{"type":"string"}}}"""))
 
         val api = FakeHostApi(
             syncResponseJson(apps = listOf(
@@ -1000,5 +1055,145 @@ class HostRepositorySyncTest {
         assertEquals(JsonObject(emptyMap()), outsider.getValue("values"))
         assertEquals(JsonObject(emptyMap()), outsider.getValue("aliases"))
         assertEquals(JsonObject(emptyMap()), repo.cachedConfig("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").getValue("values"))
+    }
+
+    // ---- config judged by the active release's configSchema (AC-28, CFG-01) ----
+
+    /** Single string value of a cached config, or null when the install caches none. */
+    private fun cachedUnits(repo: HostRepository, appUuid: String): String? =
+        repo.cachedConfig(appUuid).getValue("values").jsonObject["units"]?.jsonPrimitive?.content
+
+    @Test
+    fun appConfigMatchingTheActiveSchemaIsCachedAndAViolationKeepsTheOldOne() {
+        val key = loadTestSigningKey()
+        val appUuid = "66666666-6666-4666-8666-666666666666"
+        val bundle = "// schema checked config".toByteArray()
+        val release = signRelease(key, "com.example.schema", appUuid, 1, bundle, configSchema = unitsSchema())
+        val api = FakeHostApi(
+            syncResponseJson(apps = listOf(appEntry(appUuid, 1, 1, release, appConfig("""{"units":"metric"}"""))))
+        ).apply { objects[sha256Ref(bundle)] = bundle }
+        val logs = mutableListOf<String>()
+        val repo = HostRepository(
+            makeDeps(key, api, hostLog = { logs.add(it) }) { _, post -> post(validUiCommitMessage()) }
+        ) { _, rendered -> rendered() }
+        repo.sync()
+        assertEquals("metric", cachedUnits(repo, appUuid))
+
+        // The config travels with every app entry; this one satisfies the active release's schema, so
+        // the cache follows it even though nothing new deploys.
+        api.syncResponse = syncResponseJson(
+            apps = listOf(appEntry(appUuid, 1, 1, release, appConfig("""{"units":"imperial","reminderHour":7}""")))
+        )
+        repo.sync()
+        assertEquals("imperial", cachedUnits(repo, appUuid))
+
+        // Values the schema rejects: wrong type, undeclared key, missing required key. Each is a
+        // contract-valid `config.get` result, so only the release schema can refuse it.
+        for (values in listOf("""{"units":7}""", """{"units":"metric","volume":"loud"}""", """{"reminderHour":7}""")) {
+            api.syncResponse = syncResponseJson(apps = listOf(appEntry(appUuid, 1, 1, release, appConfig(values))))
+            repo.sync()
+            assertEquals("$values must not displace the cache", "imperial", cachedUnits(repo, appUuid))
+        }
+        assertEquals("one host log line per install: $logs", 1, logs.size)
+        assertTrue(logs.single().contains(appUuid))
+    }
+
+    @Test
+    fun firstBootHoldsThePushedConfigUntilTheReleaseActivates() {
+        val key = loadTestSigningKey()
+        val appUuid = "55555555-5555-4555-8555-555555555555"
+        val bundle = "// first boot config".toByteArray()
+        val release = signRelease(key, "com.example.firstboot", appUuid, 1, bundle, configSchema = unitsSchema())
+        val api = FakeHostApi(
+            syncResponseJson(apps = listOf(appEntry(appUuid, 1, 1, release, appConfig("""{"units":"metric"}"""))))
+        ).apply { objects[sha256Ref(bundle)] = bundle }
+        val engines = mutableListOf<FakeJsEngine>()
+        val valuesDuringBoot = mutableListOf<JsonObject>()
+        val repo = HostRepository(
+            makeDeps(key, api, bootTimeoutMs = 2_000, engines = engines) { _, post ->
+                post(configGetRequest("boot-read"))
+                valuesDuringBoot.add(awaitDeliveredConfigValues(engines.last()))
+                post(validUiCommitMessage("First boot"))
+            }
+        ) { _, rendered -> rendered() }
+
+        repo.sync()
+
+        assertEquals(
+            "the candidate must not see a config of a release that is not active yet",
+            JsonObject(emptyMap()), valuesDuringBoot.single(),
+        )
+        assertEquals("metric", cachedUnits(repo, appUuid))
+    }
+
+    @Test
+    fun appConfigForAReleaseWithoutASchemaIsNotCached() {
+        val key = loadTestSigningKey()
+        val appUuid = "44444444-4444-4444-8444-444444444444"
+        val bundle = "// release without configSchema".toByteArray()
+        val release = signRelease(key, "com.example.noschema", appUuid, 1, bundle)
+        val api = FakeHostApi(
+            syncResponseJson(apps = listOf(
+                appEntry(appUuid, 1, 1, release, appConfig("""{"units":"metric"}""", """{"weather":"connection"}""")),
+            ))
+        ).apply { objects[sha256Ref(bundle)] = bundle }
+        val logs = mutableListOf<String>()
+        val repo = HostRepository(
+            makeDeps(key, api, hostLog = { logs.add(it) }) { _, post -> post(validUiCommitMessage()) }
+        ) { _, rendered -> rendered() }
+
+        repo.sync()
+
+        assertEquals(JsonObject(emptyMap()), repo.cachedConfig(appUuid).getValue("values"))
+        assertEquals(JsonObject(emptyMap()), repo.cachedConfig(appUuid).getValue("aliases"))
+        assertFalse("a refused payload never reaches the cache file", Files.isRegularFile(configPath(appUuid)))
+        assertEquals(1, logs.size)
+
+        // An empty config is all such an install may hold; writing it changes nothing the guest sees.
+        api.syncResponse = syncResponseJson(apps = listOf(appEntry(appUuid, 2, 1, release, appConfig("{}"))))
+        repo.sync()
+        assertTrue(Files.isRegularFile(configPath(appUuid)))
+        assertEquals(JsonObject(emptyMap()), repo.cachedConfig(appUuid).getValue("values"))
+        assertEquals(1, logs.size)
+    }
+
+    // ---- pairing SPKI pin reaches the client (NATIVE-002) ----
+
+    @Test
+    fun theStoredPairingPinReachesTheClientTheRepositoryBuilds() {
+        val key = loadTestSigningKey()
+        val pinBytes = ByteArray(32) { it.toByte() }
+        // The QR carries unpadded base64url; the client is handed OkHttp's `sha256/<base64>` form.
+        val qrPin = Base64.getUrlEncoder().withoutPadding().encodeToString(pinBytes)
+        val normalised = "sha256/" + Base64.getEncoder().encodeToString(pinBytes)
+        val api = FakeHostApi(syncResponseJson(emptyList()))
+
+        val pins = mutableListOf<String?>()
+        HostRepository(
+            makeDeps(key, api, apiPins = pins, credentials = enrolledCredentialsJson(key, spkiPin = qrPin)) { _, post ->
+                post(validUiCommitMessage())
+            }
+        ) { _, rendered -> rendered() }.sync()
+        assertEquals(listOf<String?>(normalised), pins)
+
+        // A pairing record without a pin keeps the unpinned client: TOFU is out of scope, so it must
+        // not silently become one.
+        val plain = mutableListOf<String?>()
+        HostRepository(makeDeps(key, api, apiPins = plain) { _, post -> post(validUiCommitMessage()) }) { _, rendered -> rendered() }.sync()
+        assertEquals(listOf<String?>(null), plain)
+    }
+
+    @Test
+    fun pairingRecordPinIsNormalisedOrIgnored() {
+        fun record(value: String) = Json.parseToJsonElement("""{"server":"https://smush.test","spkiPin":$value}""").jsonObject
+        val pin = ByteArray(32) { (it * 7).toByte() }
+        val normalised = "sha256/" + Base64.getEncoder().encodeToString(pin)
+        assertEquals(normalised, HostRepository.pinOf(record("\"${Base64.getUrlEncoder().withoutPadding().encodeToString(pin)}\"")))
+        assertEquals(normalised, HostRepository.pinOf(record("\"${Base64.getEncoder().encodeToString(pin)}\"")))
+        assertEquals(normalised, HostRepository.pinOf(record("\"sha256:${pin.joinToString("") { "%02x".format(it) }}\"")))
+        assertNull(HostRepository.pinOf(Json.parseToJsonElement("""{"server":"https://smush.test"}""").jsonObject))
+        assertNull(HostRepository.pinOf(record("null")))
+        assertNull(HostRepository.pinOf(record("7")))
+        assertNull(HostRepository.pinOf(record("\"not a pin\"")))
     }
 }

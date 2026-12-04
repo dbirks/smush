@@ -71,7 +71,7 @@ class HostRepositoryGrantTest {
         credentials = credentials,
         prefs = prefs,
         filesDir = { tempDir },
-        apiFactory = { error("no api in a grant test") },
+        apiFactory = { _, _ -> error("no api in a grant test") },
         engineFactory = { error("no engine in a grant test") },
         storageFactory = { error("no storage in a grant test") },
         outbox = { error("no outbox in a grant test") },
