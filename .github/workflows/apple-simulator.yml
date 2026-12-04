@@ -10,8 +10,17 @@ on:
       - 'protocol/**'
       - 'scripts/testserver/**'
       - 'internal/**'
+      # The replay server (scripts/testserver) and the live TLS server (scripts/livetls) are
+      # built from the Go module: a go.mod/go.sum change can change the server binary the
+      # simulator tests talk to (docs/research/apple-ci-speed.md P7 hole). The wasm engine
+      # sources come from third_party (fastschema-qjs / qjs-wasm).
+      - 'go.mod'
+      - 'go.sum'
+      - 'third_party/fastschema-qjs/**'
+      - 'third_party/qjs-wasm/**'
       - 'scripts/conformance-report.mjs'
       - 'fixtures/conformance/**'
+      - '.github/actions/**'
       - '.github/workflows/apple-simulator.yml'
   workflow_dispatch:
 
@@ -19,62 +28,36 @@ permissions:
   contents: read
 
 # WF-02: one run per ref on the expensive macos-26 runner. cancel-in-progress stays false
-# on purpose: the xcresult/screenshot evidence a superseded main run uploads (this file's
+# on purpose: the xcresult/screenshot evidence a superseded main run uploads (the lanes'
 # last steps) is exactly what a red run is investigated with, and cancelling can destroy it.
+# The group stays at workflow level, so its "one run per ref, no cancel-in-progress"
+# evidence protection still applies to all three lanes together
+# (docs/research/apple-ci-speed.md P1).
 concurrency:
   group: apple-simulator-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# P1 (docs/research/apple-ci-speed.md §3): the single serial `apple-simulators` job is split
+# into three parallel lanes — ios, watch and release — so a green run's wall time is the slowest
+# lane (~21–25 min) instead of the whole serial job (41–56 min). Shared setup lives in the
+# composite action .github/actions/apple-setup (pinned by SHA). Artifact names get a lane
+# suffix so they stay unique; the conformance follower job reassembles the `conformance-apple`
+# report from the per-lane JSON artifacts. Per-lane timeout-minutes per §5 (ios/watch 45,
+# release 25; the old 75-min single-job cap had only ~35 % headroom over the worst run).
 jobs:
-  apple-simulators:
+  ios:
+    name: iOS simulator
     runs-on: macos-26
-    # Hosted runners default to a 6 h job limit; a wedged simulator must not hold one that long (healthy runs are ~15 min).
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
+      # A local action is only resolvable after the repository is checked out.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Select pinned Xcode
-        run: |
-          sudo xcode-select -s /Applications/Xcode_26.6.app
-          xcodebuild -version
-          swift --version
-
-      - name: Fetch QuickJS-NG and sync Apple engine sources
-        run: |
-          ./scripts/fetch-quickjs.sh
-          ./clients/apple/scripts/sync-engine.sh
-
-      - name: Install pinned XcodeGen 2.49.0
-        env:
-          # Pinned release archive, verified by sha256 before it is unpacked or executed
-          # (WF-04, mirroring the gitleaks pin in security.yml). The digest is the one GitHub
-          # publishes for the asset: `gh api /repos/yonaskolb/XcodeGen/releases/tags/2.49.0
-          # --jq '.assets[] | select(.name=="xcodegen.zip") | .digest'`. Update it together
-          # with the version in the URL below (license-audit-native.mjs reads that URL).
-          XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          curl -fsSL --retry 3 -o "$tmp/xcodegen.zip" \
-            "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
-          printf '%s  %s\n' "$XCODEGEN_SHA256" "$tmp/xcodegen.zip" | shasum -a 256 -c -
-          unzip -q "$tmp/xcodegen.zip" -d "$tmp/xcodegen"
-          xg_bin="$(find "$tmp/xcodegen" -path '*/bin/xcodegen' -type f | head -n 1)"
-          if [ -z "$xg_bin" ]; then
-            echo "xcodegen binary not found inside release archive" >&2
-            exit 1
-          fi
-          mkdir -p "$HOME/.local/xcodegen"
-          cp -R "$(dirname "$(dirname "$xg_bin")")/." "$HOME/.local/xcodegen/"
-          echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/xcodegen/bin/xcodegen" --version
-
-      - name: Generate Xcode project
-        working-directory: clients/apple
-        run: xcodegen generate
+      - name: Shared Apple setup
+        uses: ./.github/actions/apple-setup
 
       - name: Discover available iOS and watchOS simulators
         run: |
@@ -255,6 +238,11 @@ jobs:
           TEST_RUNNER_SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
           TEST_RUNNER_SMUSH_TESTSERVER_DESCRIPTOR: ${{ env.SMUSH_TESTSERVER_DESCRIPTOR }}
         run: |
+          # P4 (docs/research/apple-ci-speed.md §3): pre-boot the iPhone simulator before
+          # xcodebuild; a cold boot inside xcodebuild times out launching the app on hosted
+          # runners (docs/research/macos-sim-launch-timeouts.md). Mirrors the watch step.
+          xcrun simctl boot "${IOS_SIM_UDID}" || true
+          xcrun simctl bootstatus "${IOS_SIM_UDID}" -b
           mkdir -p build
           xcodebuild test \
             -project Smush.xcodeproj \
@@ -264,100 +252,61 @@ jobs:
             -resultBundlePath build/SmushCoreTests.xcresult \
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
-      # SmushCoreTests on watchOS, except the seven classes that drive SmushCore through a URLProtocol mock
-      # HTTP server: watchOS does not route URLSession traffic through custom URLProtocol subclasses
-      # (https://developer.apple.com/documentation/foundation/urlprotocol), so those requests go to real
-      # DNS and fail with "hostname could not be found". The same classes run against the same SmushCore
-      # code in the iOS SmushCoreTests step above. LiveTLSTests runs here against the live local TLS server.
-      - name: Run SmushCoreTests on watchOS Simulator (minus URLProtocol-mock network classes)
-        working-directory: clients/apple/Packages/SmushCore
-        env:
-          TEST_RUNNER_SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
-        run: |
-          xcrun simctl boot "${WATCH_SIM_UDID}" || true
-          xcrun simctl bootstatus "${WATCH_SIM_UDID}" -b
-          xcodebuild test \
-            -scheme SmushCore \
-            -retry-tests-on-failure -test-iterations 2 \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
-            -only-testing:SmushCoreTests \
-            -skip-testing:SmushCoreTests/DebugSessionClientTests \
-            -skip-testing:SmushCoreTests/OutboxTests \
-            -skip-testing:SmushCoreTests/OutboxReplayContractTests \
-            -skip-testing:SmushCoreTests/SecurityHardeningTests \
-            -skip-testing:SmushCoreTests/SyncAndMockServerTests \
-            -skip-testing:SmushCoreTests/DPoPRecoveryTests \
-            -skip-testing:SmushCoreTests/OutboxLostResponseTests \
-            -skip-testing:SmushCoreTests/RealServerReplayTests \
-            -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
-            -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
-            CODE_SIGNING_ALLOWED=NO  # package tests have no host app; SwiftPM resource bundles cannot be ad-hoc signed (CI 47269650407)
-
-      # The real-server phases avoid URLProtocol mocks. The regular watch suite
-      # skips RealServerReplayTests and does not supply its server descriptor;
-      # OutboxLostResponseTests uses mocks that watchOS does not route.
-      - name: Verify outbox recovery after process kill on Phone and Watch
+      # The real-server phase avoids URLProtocol mocks. OutboxProcessKillTests needs the real
+      # replay server (its KillEnv XCTSkips without SMUSH_TESTSERVER_DESCRIPTOR); the phone
+      # half of the old combined kill step runs here, the watch half in the watch lane.
+      - name: Verify outbox recovery after process kill on Phone
         working-directory: clients/apple
         env:
           TEST_RUNNER_SMUSH_TESTSERVER_DESCRIPTOR: ${{ env.SMUSH_TESTSERVER_DESCRIPTOR }}
         run: |
           set -euo pipefail
-          for target in phone watch; do
-            kill_dir="$(mktemp -d /tmp/smush-kill-${target}.XXXXXX)"
-            build_pid=""
-            trap 'if [ -n "$build_pid" ]; then kill "$build_pid" 2>/dev/null || true; wait "$build_pid" 2>/dev/null || true; fi; rm -rf "$kill_dir"' EXIT
-            export TEST_RUNNER_SMUSH_PROCESS_KILL_DIR="$kill_dir"
-            if [ "$target" = phone ]; then
-              args=(-project Smush.xcodeproj -scheme SmushPhone
-                -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}"
-                CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
-            else
-              args=(-scheme SmushCore -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}"
-                CODE_SIGNING_ALLOWED=NO)
-              cd Packages/SmushCore
-            fi
-            phase1="$kill_dir/phase1.xcresult"
-            phase2="$kill_dir/phase2.xcresult"
-            TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
-              -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase1EnqueueSendThenDie \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
-              -resultBundlePath "$phase1" > "$kill_dir/phase1.log" 2>&1 &
-            build_pid=$!
-            for _ in $(seq 1 600); do
-              [ -s "$kill_dir/killed.marker" ] && break
-              kill -0 "$build_pid" 2>/dev/null || break
-              sleep 1
-            done
-            test -s "$kill_dir/killed.marker" || { cat "$kill_dir/phase1.log"; echo "Phase 1 did not reach the kill handshake" >&2; exit 1; }
-            host_pid="$(cat "$kill_dir/killed.marker")"
-            case "$host_pid" in ''|*[!0-9]*|0|1) echo "Invalid test host PID" >&2; exit 1;; esac
-            kill -9 "$host_pid" || { echo "Could not SIGKILL test host $host_pid" >&2; exit 1; }
-            if wait "$build_pid"; then
-              echo "Phase 1 unexpectedly succeeded" >&2
-              build_pid=""
-              exit 1
-            fi
-            build_pid=""
-            cat "$kill_dir/phase1.log"
-            grep -Eiq 'Restarting after unexpected exit, crash, or test timeout|terminated (by|with|due to) signal 9' "$kill_dir/phase1.log" || { echo "Phase 1 did not report a test host crash" >&2; exit 1; }
-            if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.log"; then
-              echo "Phase 1 reached its post-kill failure" >&2; exit 1
-            fi
-            xcrun xcresulttool get test-results tests --path "$phase1" > "$kill_dir/phase1.json"
-            jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase1EnqueueSendThenDie")))] | length == 1 and .[0].result == "Failed"' "$kill_dir/phase1.json" >/dev/null || { echo "Phase 1 test was not recorded as failed" >&2; exit 1; }
-            if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.json"; then
-              echo "Phase 1 result contains its post-kill failure" >&2; exit 1
-            fi
-            TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=2 xcodebuild test "${args[@]}" \
-              -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase2RecoverAfterKill \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
-              -resultBundlePath "$phase2"
-            xcrun xcresulttool get test-results tests --path "$phase2" > "$kill_dir/phase2.json"
-            jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase2RecoverAfterKill")))] | length == 1 and .[0].result == "Passed" and ([.[0] | .. | objects | select(.nodeType? == "Repetition")] | length <= 1) and ([.[0] | .. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run") | select(.result? != "Passed")] | length == 0)' "$kill_dir/phase2.json" >/dev/null || { echo "Phase 2 recovery test did not run exactly once and pass" >&2; exit 1; }
-            if [ "$target" = watch ]; then cd "$GITHUB_WORKSPACE/clients/apple"; fi
-            rm -rf "$kill_dir"
-            trap - EXIT
+          kill_dir="$(mktemp -d /tmp/smush-kill-phone.XXXXXX)"
+          build_pid=""
+          trap 'if [ -n "$build_pid" ]; then kill "$build_pid" 2>/dev/null || true; wait "$build_pid" 2>/dev/null || true; fi; rm -rf "$kill_dir"' EXIT
+          export TEST_RUNNER_SMUSH_PROCESS_KILL_DIR="$kill_dir"
+          args=(-project Smush.xcodeproj -scheme SmushPhone
+            -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}"
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+          phase1="$kill_dir/phase1.xcresult"
+          phase2="$kill_dir/phase2.xcresult"
+          TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
+            -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase1EnqueueSendThenDie \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -resultBundlePath "$phase1" > "$kill_dir/phase1.log" 2>&1 &
+          build_pid=$!
+          for _ in $(seq 1 600); do
+            [ -s "$kill_dir/killed.marker" ] && break
+            kill -0 "$build_pid" 2>/dev/null || break
+            sleep 1
           done
+          test -s "$kill_dir/killed.marker" || { cat "$kill_dir/phase1.log"; echo "Phase 1 did not reach the kill handshake" >&2; exit 1; }
+          host_pid="$(cat "$kill_dir/killed.marker")"
+          case "$host_pid" in ''|*[!0-9]*|0|1) echo "Invalid test host PID" >&2; exit 1;; esac
+          kill -9 "$host_pid" || { echo "Could not SIGKILL test host $host_pid" >&2; exit 1; }
+          if wait "$build_pid"; then
+            echo "Phase 1 unexpectedly succeeded" >&2
+            build_pid=""
+            exit 1
+          fi
+          build_pid=""
+          cat "$kill_dir/phase1.log"
+          grep -Eiq 'Restarting after unexpected exit, crash, or test timeout|terminated (by|with|due to) signal 9' "$kill_dir/phase1.log" || { echo "Phase 1 did not report a test host crash" >&2; exit 1; }
+          if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.log"; then
+            echo "Phase 1 reached its post-kill failure" >&2; exit 1
+          fi
+          xcrun xcresulttool get test-results tests --path "$phase1" > "$kill_dir/phase1.json"
+          jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase1EnqueueSendThenDie")))] | length == 1 and .[0].result == "Failed"' "$kill_dir/phase1.json" >/dev/null || { echo "Phase 1 test was not recorded as failed" >&2; exit 1; }
+          if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.json"; then
+            echo "Phase 1 result contains its post-kill failure" >&2; exit 1
+          fi
+          TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=2 xcodebuild test "${args[@]}" \
+            -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase2RecoverAfterKill \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -resultBundlePath "$phase2"
+          xcrun xcresulttool get test-results tests --path "$phase2" > "$kill_dir/phase2.json"
+          jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase2RecoverAfterKill")))] | length == 1 and .[0].result == "Passed" and ([.[0] | .. | objects | select(.nodeType? == "Repetition")] | length <= 1) and ([.[0] | .. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run") | select(.result? != "Passed")] | length == 0)' "$kill_dir/phase2.json" >/dev/null || { echo "Phase 2 recovery test did not run exactly once and pass" >&2; exit 1; }
+          rm -rf "$kill_dir"
 
       - name: Stop real replay test server
         if: always()
@@ -385,23 +334,6 @@ jobs:
             rm -rf "$SMUSH_TLS_DIR"
           fi
 
-      - name: Run SmushWatchUITests on watchOS Simulator
-        working-directory: clients/apple
-        # UI steps retry a failed test once: hosted simulators intermittently time out launching the app
-        # ("Timed out while launching application via Xcode"). Every attempt stays in the .xcresult bundle.
-        run: |
-          mkdir -p build
-          # Never let a stale bundle from an earlier attempt feed the flaky-test report below.
-          rm -rf build/SmushWatchUITests.xcresult
-          xcodebuild test \
-            -project Smush.xcodeproj \
-            -scheme SmushWatch -only-testing:SmushWatchUITests \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
-            -retry-tests-on-failure -test-iterations 2 \
-            -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
-            -resultBundlePath build/SmushWatchUITests.xcresult \
-            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
-
       - name: Run SmushPhoneUITests on iOS Simulator
         working-directory: clients/apple
         run: |
@@ -409,7 +341,9 @@ jobs:
           # Never let a stale bundle from an earlier attempt feed the flaky-test report below.
           rm -rf build/SmushPhoneUITests.xcresult
           # Free runner resources and pre-boot the iPhone simulator: a cold boot inside xcodebuild
-          # times out launching the app on hosted runners.
+          # times out launching the app on hosted runners. The watch sim is never booted on this
+          # dedicated lane, so the shutdown below is a kept no-op (the UI step body is unchanged
+          # from the old combined job).
           xcrun simctl shutdown "${WATCH_SIM_UDID}" || true
           xcrun simctl boot "${IOS_SIM_UDID}" || true
           xcrun simctl bootstatus "${IOS_SIM_UDID}" -b
@@ -422,55 +356,10 @@ jobs:
             -resultBundlePath build/SmushPhoneUITests.xcresult \
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
-      - name: Build Release apps and verify test-only fixtures and flags are excluded
-        working-directory: clients/apple
-        run: |
-          set -euo pipefail
-          rm -rf build/release
-          xcodebuild build \
-            -project Smush.xcodeproj \
-            -scheme SmushPhone \
-            -configuration Release \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath build/release \
-            CODE_SIGNING_ALLOWED=NO
-          xcodebuild build \
-            -project Smush.xcodeproj \
-            -scheme SmushWatch \
-            -configuration Release \
-            -destination 'generic/platform=watchOS Simulator' \
-            -derivedDataPath build/release \
-            CODE_SIGNING_ALLOWED=NO
-
-          for product in "Release-iphonesimulator/SmushPhone.app" "Release-watchsimulator/SmushWatch.app"; do
-            app_dir="build/release/Build/Products/$product"
-            if [ ! -d "$app_dir" ]; then
-              echo "Expected Release app bundle missing: $app_dir" >&2
-              exit 1
-            fi
-            fixtures="$(find "$app_dir" -name 'fixture-*' -print)"
-            if [ -n "$fixtures" ]; then
-              echo "Unexpected test-only fixture resources in $app_dir:" >&2
-              printf '%s\n' "$fixtures" >&2
-              exit 1
-            fi
-            app_name="$(basename "$app_dir" .app)"
-            bin_path="$app_dir/$app_name"
-            if [ ! -f "$bin_path" ]; then
-              echo "Expected Release app binary missing: $bin_path" >&2
-              exit 1
-            fi
-            for flag in -SmushFixtureApps -SmushOutboxProbe; do
-              if strings "$bin_path" | grep -Fq -- "$flag" || grep -aFq -- "$flag" "$bin_path"; then
-                echo "Unexpected debug-only flag $flag found in Release binary $bin_path" >&2
-                exit 1
-              fi
-            done
-          done
-
       # A test that passes on its retry exits 0 and can therefore go unnoticed while it decays.
       # The bundle keeps one "Repetition" node per attempt under the test's "Test Case" node; list
       # exactly the tests that failed at least once and only then passed (docs/research/xcresult-attempts.md §5a).
+      # On this lane only the iOS bundles exist; the loop skips the absent watch bundles.
       - name: Report retried (flaky) UI tests
         if: always()
         # Reporting only: this step must never fail the job, whatever the bundle or the tooling does.
@@ -529,6 +418,7 @@ jobs:
                       print("::warning title=Flaky UI test (passed only after retry)::%s :: %s" % (name, line))
           PY
           else
+          # shellcheck disable=SC2016 # single quotes are intentional: the jq program must not be shell-expanded
           FLAKY_JQ='def runs: [.. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run")];
           [ .. | objects | select(.nodeType? == "Test Case")
             | . as $t | ($t | runs) as $r
@@ -574,6 +464,8 @@ jobs:
             fi
           done
 
+      # On this lane only the iOS bundles exist; the loop skips the absent watch bundles.
+      # The JSON files are uploaded per lane and reassembled by the conformance job.
       - name: Export xcresult test results to JSON
         if: always()
         continue-on-error: true
@@ -600,11 +492,588 @@ jobs:
           done
           exit 0
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         continue-on-error: true
         with:
+          name: conformance-apple-ios
+          path: clients/apple/build/conformance/
+          if-no-files-found: warn
+
+      - name: Upload test results and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-simulator-results-ios
+          path: |
+            clients/apple/build/*.xcresult
+            clients/apple/build/screenshots
+          if-no-files-found: warn
+
+  watch:
+    name: watchOS simulator
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      # A local action is only resolvable after the repository is checked out.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shared Apple setup
+        uses: ./.github/actions/apple-setup
+
+      - name: Discover available iOS and watchOS simulators
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          devices_by_runtime = data.get("devices", {})
+
+          def pick_device(platform_token, preferred_names):
+              candidates = []
+              for runtime, devs in devices_by_runtime.items():
+                  if platform_token not in runtime:
+                      continue
+                  for dev in devs:
+                      if dev.get("isAvailable"):
+                          candidates.append((runtime, dev))
+              if not candidates:
+                  return None
+              # Prefer newest runtime string, then preferred device model names.
+              candidates.sort(key=lambda item: item[0], reverse=True)
+              top_runtime = candidates[0][0]
+              top_devs = [d for rt, d in candidates if rt == top_runtime]
+              for pref in preferred_names:
+                  for d in top_devs:
+                      if pref in d.get("name", ""):
+                          return (top_runtime, d)
+              return (top_runtime, top_devs[0])
+
+          watch = pick_device("watchOS", ["Series 11", "Series 10", "SE 3", "Ultra", "Apple Watch"])
+          if not watch:
+              print("BLOCKED: no watchOS simulator runtime on runner", file=sys.stderr)
+              sys.exit(1)
+
+          ios = pick_device("iOS", ["iPhone 17", "iPhone 16", "iPhone"])
+          if not ios:
+              print("BLOCKED: no iOS simulator runtime on runner", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Selected watchOS simulator: {watch[1]['name']} ({watch[1]['udid']}) [{watch[0]}]")
+          print(f"Selected iOS simulator: {ios[1]['name']} ({ios[1]['udid']}) [{ios[0]}]")
+
+          env_path = os.environ["GITHUB_ENV"]
+          with open(env_path, "a", encoding="utf-8") as fh:
+              fh.write(f"WATCH_SIM_UDID={watch[1]['udid']}\n")
+              fh.write(f"IOS_SIM_UDID={ios[1]['udid']}\n")
+          PY
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Start live TLS test server
+        run: |
+          set -euo pipefail
+          tls_dir="$RUNNER_TEMP/livetls"
+          mkdir -p "$tls_dir"
+          {
+            echo "SMUSH_TLS_DIR=$tls_dir"
+            echo "SMUSH_TLS_DESCRIPTOR=$tls_dir/descriptor.json"
+          } >> "$GITHUB_ENV"
+
+          cat > "$tls_dir/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = req_distinguished_name
+          x509_extensions = v3_req
+          prompt = no
+
+          [req_distinguished_name]
+          CN = smush-live-tls-test
+
+          [v3_req]
+          basicConstraints = critical,CA:FALSE
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = serverAuth
+          subjectAltName = @alt_names
+
+          [alt_names]
+          IP.1 = 127.0.0.1
+          EOF
+
+          for name in a b; do
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+              -keyout "$tls_dir/leaf-${name}.key" \
+              -out "$tls_dir/leaf-${name}.crt" \
+              -days 1 -sha256 \
+              -config "$tls_dir/san.cnf" -extensions v3_req
+          done
+
+          pin_a="sha256:$(openssl x509 -in "$tls_dir/leaf-a.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+          pin_b="sha256:$(openssl x509 -in "$tls_dir/leaf-b.crt" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+
+          go build -o "$tls_dir/livetls-server" ./scripts/livetls
+          "$tls_dir/livetls-server" \
+            -cert-a "$tls_dir/leaf-a.crt" -key-a "$tls_dir/leaf-a.key" \
+            -cert-b "$tls_dir/leaf-b.crt" -key-b "$tls_dir/leaf-b.key" \
+            -descriptor "$tls_dir/descriptor.json" \
+            >"$tls_dir/server.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$tls_dir/server.pid"
+
+          for _ in $(seq 1 100); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$tls_dir/server.log" >&2 || true
+              exit 1
+            fi
+            if [ -s "$tls_dir/descriptor.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+
+          if [ ! -s "$tls_dir/descriptor.json" ]; then
+            cat "$tls_dir/server.log" >&2 || true
+            exit 1
+          fi
+
+          # WF-06: read the two ports out of the descriptor instead of `eval`ing the
+          # helper's output, so nothing read off disk can become shell source.
+          port_line="$(python3 - "$tls_dir/descriptor.json" "$pin_a" "$pin_b" <<'PY'
+          import json, sys
+
+          desc = json.load(open(sys.argv[1], encoding="utf-8"))
+          want_a, want_b = sys.argv[2], sys.argv[3]
+          assert desc["pinA"] == want_a, f"pinA mismatch: {desc['pinA']} != {want_a}"
+          assert desc["pinB"] == want_b, f"pinB mismatch: {desc['pinB']} != {want_b}"
+          assert desc["pinA"] != desc["pinB"], "expected distinct pins"
+          print(desc["portA"], desc["portB"])
+          PY
+          )"
+          read -r port_a port_b <<< "$port_line"
+          for port in "$port_a" "$port_b"; do
+            case "$port" in ''|*[!0-9]*) echo "descriptor port is not numeric: ${port:-<empty>}" >&2; exit 1;; esac
+          done
+          PORT_A="$port_a"
+          PORT_B="$port_b"
+
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ping" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ready" >/dev/null
+          curl -fsS --cacert "$tls_dir/leaf-b.crt" "https://127.0.0.1:${PORT_B}/ping" >/dev/null
+
+      - name: Start real replay test server
+        run: |
+          set -euo pipefail
+          replay_dir="$RUNNER_TEMP/smush-replay"
+          mkdir -p "$replay_dir"
+          echo "SMUSH_REPLAY_DIR=$replay_dir" >> "$GITHUB_ENV"
+          echo "SMUSH_TESTSERVER_DESCRIPTOR=$replay_dir/descriptor.json" >> "$GITHUB_ENV"
+          go build -o "$replay_dir/testserver" ./scripts/testserver
+          "$replay_dir/testserver" -out "$replay_dir/descriptor.json" >"$replay_dir/server.log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$replay_dir/server.pid"
+          # Wait the full bounded startup budget: childReadyTimeout (5 min) + warm-up +
+          # fixture setup (RR17-002). 4200 x 0.1 s = 420 s.
+          for _ in $(seq 1 4200); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$replay_dir/server.log" >&2
+              exit 1
+            fi
+            [ -s "$replay_dir/descriptor.json" ] && break
+            sleep 0.1
+          done
+          if [ ! -s "$replay_dir/descriptor.json" ]; then
+            cat "$replay_dir/server.log" >&2
+            exit 1
+          fi
+
+      # SmushCoreTests on watchOS, except the seven classes that drive SmushCore through a URLProtocol mock
+      # HTTP server: watchOS does not route URLSession traffic through custom URLProtocol subclasses
+      # (https://developer.apple.com/documentation/foundation/urlprotocol), so those requests go to real
+      # DNS and fail with "hostname could not be found". The same classes run against the same SmushCore
+      # code in the iOS SmushCoreTests step of the ios lane. LiveTLSTests runs here against the live
+      # local TLS server.
+      - name: Run SmushCoreTests on watchOS Simulator (minus URLProtocol-mock network classes)
+        working-directory: clients/apple/Packages/SmushCore
+        env:
+          TEST_RUNNER_SMUSH_TLS_DESCRIPTOR: ${{ env.SMUSH_TLS_DESCRIPTOR }}
+        run: |
+          xcrun simctl boot "${WATCH_SIM_UDID}" || true
+          xcrun simctl bootstatus "${WATCH_SIM_UDID}" -b
+          xcodebuild test \
+            -scheme SmushCore \
+            -retry-tests-on-failure -test-iterations 2 \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -only-testing:SmushCoreTests \
+            -skip-testing:SmushCoreTests/DebugSessionClientTests \
+            -skip-testing:SmushCoreTests/OutboxTests \
+            -skip-testing:SmushCoreTests/OutboxReplayContractTests \
+            -skip-testing:SmushCoreTests/SecurityHardeningTests \
+            -skip-testing:SmushCoreTests/SyncAndMockServerTests \
+            -skip-testing:SmushCoreTests/DPoPRecoveryTests \
+            -skip-testing:SmushCoreTests/OutboxLostResponseTests \
+            -skip-testing:SmushCoreTests/RealServerReplayTests \
+            -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
+            -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO  # package tests have no host app; SwiftPM resource bundles cannot be ad-hoc signed (CI 47269650407)
+
+      # The real-server phase avoids URLProtocol mocks. The regular watch suite
+      # skips RealServerReplayTests; OutboxLostResponseTests uses mocks that watchOS does not
+      # route. The watch kill half runs here; like the phone half it needs the real replay
+      # server descriptor (OutboxProcessKillTests.XCTSkip without it).
+      - name: Verify outbox recovery after process kill on Watch
+        working-directory: clients/apple
+        env:
+          TEST_RUNNER_SMUSH_TESTSERVER_DESCRIPTOR: ${{ env.SMUSH_TESTSERVER_DESCRIPTOR }}
+        run: |
+          set -euo pipefail
+          kill_dir="$(mktemp -d /tmp/smush-kill-watch.XXXXXX)"
+          build_pid=""
+          trap 'if [ -n "$build_pid" ]; then kill "$build_pid" 2>/dev/null || true; wait "$build_pid" 2>/dev/null || true; fi; rm -rf "$kill_dir"' EXIT
+          export TEST_RUNNER_SMUSH_PROCESS_KILL_DIR="$kill_dir"
+          args=(-scheme SmushCore -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}"
+            CODE_SIGNING_ALLOWED=NO)
+          cd Packages/SmushCore
+          phase1="$kill_dir/phase1.xcresult"
+          phase2="$kill_dir/phase2.xcresult"
+          TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=1 xcodebuild test "${args[@]}" \
+            -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase1EnqueueSendThenDie \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -resultBundlePath "$phase1" > "$kill_dir/phase1.log" 2>&1 &
+          build_pid=$!
+          for _ in $(seq 1 600); do
+            [ -s "$kill_dir/killed.marker" ] && break
+            kill -0 "$build_pid" 2>/dev/null || break
+            sleep 1
+          done
+          test -s "$kill_dir/killed.marker" || { cat "$kill_dir/phase1.log"; echo "Phase 1 did not reach the kill handshake" >&2; exit 1; }
+          host_pid="$(cat "$kill_dir/killed.marker")"
+          case "$host_pid" in ''|*[!0-9]*|0|1) echo "Invalid test host PID" >&2; exit 1;; esac
+          kill -9 "$host_pid" || { echo "Could not SIGKILL test host $host_pid" >&2; exit 1; }
+          if wait "$build_pid"; then
+            echo "Phase 1 unexpectedly succeeded" >&2
+            build_pid=""
+            exit 1
+          fi
+          build_pid=""
+          cat "$kill_dir/phase1.log"
+          grep -Eiq 'Restarting after unexpected exit, crash, or test timeout|terminated (by|with|due to) signal 9' "$kill_dir/phase1.log" || { echo "Phase 1 did not report a test host crash" >&2; exit 1; }
+          if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.log"; then
+            echo "Phase 1 reached its post-kill failure" >&2; exit 1
+          fi
+          xcrun xcresulttool get test-results tests --path "$phase1" > "$kill_dir/phase1.json"
+          jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase1EnqueueSendThenDie")))] | length == 1 and .[0].result == "Failed"' "$kill_dir/phase1.json" >/dev/null || { echo "Phase 1 test was not recorded as failed" >&2; exit 1; }
+          if grep -Fq 'Expected SIGKILL' "$kill_dir/phase1.json"; then
+            echo "Phase 1 result contains its post-kill failure" >&2; exit 1
+          fi
+          TEST_RUNNER_SMUSH_PROCESS_KILL_PHASE=2 xcodebuild test "${args[@]}" \
+            -only-testing:SmushCoreTests/OutboxProcessKillTests/testPhase2RecoverAfterKill \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -resultBundlePath "$phase2"
+          xcrun xcresulttool get test-results tests --path "$phase2" > "$kill_dir/phase2.json"
+          jq -e '[.. | objects | select(.nodeType? == "Test Case" and ((.nodeIdentifier? // "") | contains("OutboxProcessKillTests/testPhase2RecoverAfterKill")))] | length == 1 and .[0].result == "Passed" and ([.[0] | .. | objects | select(.nodeType? == "Repetition")] | length <= 1) and ([.[0] | .. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run") | select(.result? != "Passed")] | length == 0)' "$kill_dir/phase2.json" >/dev/null || { echo "Phase 2 recovery test did not run exactly once and pass" >&2; exit 1; }
+          rm -rf "$kill_dir"
+
+      - name: Stop real replay test server
+        if: always()
+        run: |
+          if [ -n "${SMUSH_REPLAY_DIR:-}" ] && [ -f "$SMUSH_REPLAY_DIR/server.pid" ]; then
+            pid="$(cat "$SMUSH_REPLAY_DIR/server.pid")"
+            kill "$pid" 2>/dev/null || true
+          fi
+
+      - name: Stop live TLS test server and remove throwaway certs
+        if: always()
+        run: |
+          if [ -n "${SMUSH_TLS_DIR:-}" ]; then
+            if [ -f "$SMUSH_TLS_DIR/server.pid" ]; then
+              pid="$(cat "$SMUSH_TLS_DIR/server.pid")"
+              if [ -n "$pid" ]; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 20); do
+                  kill -0 "$pid" 2>/dev/null || break
+                  sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$SMUSH_TLS_DIR"
+          fi
+
+      - name: Run SmushWatchUITests on watchOS Simulator
+        working-directory: clients/apple
+        # UI steps retry a failed test once: hosted simulators intermittently time out launching the app
+        # ("Timed out while launching application via Xcode"). Every attempt stays in the .xcresult bundle.
+        run: |
+          mkdir -p build
+          # Never let a stale bundle from an earlier attempt feed the flaky-test report below.
+          rm -rf build/SmushWatchUITests.xcresult
+          xcodebuild test \
+            -project Smush.xcodeproj \
+            -scheme SmushWatch -only-testing:SmushWatchUITests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 \
+            -retry-tests-on-failure -test-iterations 2 \
+            -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
+            -resultBundlePath build/SmushWatchUITests.xcresult \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
+
+      # On this lane only the watch bundles exist; the loop skips the absent iOS bundles.
+      - name: Report retried (flaky) UI tests
+        if: always()
+        # Reporting only: this step must never fail the job, whatever the bundle or the tooling does.
+        working-directory: clients/apple
+        run: |
+          set +e
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "jq is not on this runner; using the python3 fallback (docs/research/xcresult-attempts.md §5b)"
+            python3 - <<'PY'
+          import json, os, subprocess
+          RUN = {"Repetition", "Test Case Run"}
+          def attempts(node):
+              kids = node.get("children") or []
+              out = [c for c in kids if c.get("nodeType") in RUN]
+              out += [r for c in kids if c.get("nodeType") not in RUN for r in attempts(c)]
+              return out
+          def cases(node):
+              if node.get("nodeType") == "Test Case":
+                  yield node
+              for c in node.get("children") or []:
+                  yield from cases(c)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          for bundle in ("build/SmushCoreWatchTests.xcresult", "build/SmushWatchUITests.xcresult", "build/SmushPhoneUITests.xcresult"):
+              if not os.path.isdir(bundle):
+                  continue
+              name = os.path.basename(bundle)[: -len(".xcresult")]
+              raw = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "tests",
+                                    "--path", bundle], capture_output=True, text=True)
+              if raw.returncode != 0:
+                  print("::warning::%s: xcresulttool could not read the bundle" % name)
+                  continue
+              try:
+                  data = json.loads(raw.stdout)
+              except Exception:
+                  print("::warning::%s: xcresulttool output was not JSON" % name)
+                  continue
+              flaky = []
+              final_failed = 0
+              for top in data.get("testNodes") or []:
+                  for t in cases(top):
+                      r = attempts(t)
+                      f = [a for a in r if a.get("result") == "Failed"]
+                      last = r[-1].get("result") if r else t.get("result")
+                      if f and last == "Passed":
+                          flaky.append("%s (%d attempts, %d failed)" % (t.get("nodeIdentifier") or t.get("name"), len(r), len(f)))
+                      if last == "Failed":
+                          final_failed += 1
+              print("%s: %d test(s) failed for good" % (name, final_failed))
+              if flaky:
+                  if summary_path:
+                      with open(summary_path, "a", encoding="utf-8") as fh:
+                          fh.write("### Flaky UI tests: %s\n" % name)
+                          for line in flaky:
+                              fh.write("- %s\n" % line)
+                  for line in flaky:
+                      print("::warning title=Flaky UI test (passed only after retry)::%s :: %s" % (name, line))
+          PY
+          else
+          # shellcheck disable=SC2016 # single quotes are intentional: the jq program must not be shell-expanded
+          FLAKY_JQ='def runs: [.. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run")];
+          [ .. | objects | select(.nodeType? == "Test Case")
+            | . as $t | ($t | runs) as $r
+            | select(($r | length) > 0)
+            | select([$r[] | select(.result? == "Failed")] | length > 0)
+            | select(($r[-1].result? // "u") == "Passed")
+            | "\(.nodeIdentifier // .name) (\($r | length) attempts, \([$r[] | select(.result? == "Failed")] | length) failed)" ]
+          | .[]'
+          for bundle in build/SmushCoreWatchTests.xcresult build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+            [ -d "$bundle" ] || continue
+            name="$(basename "$bundle" .xcresult)"
+            json="$(xcrun xcresulttool get test-results tests --path "$bundle")" \
+              || { echo "::warning::$name: xcresulttool could not read the bundle"; continue; }
+            final_failed="$(printf '%s' "$json" | jq -r '
+              def runs: [.. | objects | select(.nodeType? == "Repetition" or .nodeType? == "Test Case Run")];
+              [ .. | objects | select(.nodeType? == "Test Case")
+                | . as $t | ($t | runs) as $r
+                | select((if ($r | length) > 0 then ($r[-1].result? // "u") else (.result? // "u") end) == "Failed") ]
+              | length' 2>/dev/null || echo '?')"
+            flaky="$(printf '%s' "$json" | jq -r "$FLAKY_JQ" 2>/dev/null || true)"
+            echo "$name: $final_failed test(s) failed for good"
+            if [ -n "$flaky" ]; then
+              { echo "### Flaky UI tests: $name"
+                printf '%s\n' "$flaky" | sed 's/^/- /'
+              } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              printf '%s\n' "$flaky" \
+                | sed "s/^/::warning title=Flaky UI test (passed only after retry)::$name :: /"
+            fi
+          done
+          fi
+          exit 0
+
+      - name: Export simulator screenshots from xcresult bundles
+        if: always()
+        working-directory: clients/apple
+        run: |
+          mkdir -p build/screenshots
+          for bundle in build/SmushCoreWatchTests.xcresult build/SmushWatchUITests.xcresult build/SmushPhoneUITests.xcresult; do
+            if [ -d "$bundle" ]; then
+              name="$(basename "$bundle" .xcresult)"
+              mkdir -p "build/screenshots/$name"
+              xcrun xcresulttool export attachments --path "$bundle" --output-path "build/screenshots/$name" || true
+            fi
+          done
+
+      # The JSON files are uploaded per lane and reassembled by the conformance job.
+      - name: Export xcresult test results to JSON
+        if: always()
+        continue-on-error: true
+        working-directory: clients/apple
+        run: |
+          set +e
+          mkdir -p build/conformance
+          rm -f build/conformance/*.json build/conformance/*.json.tmp
+          for bundle in \
+            build/SmushCoreTests.xcresult \
+            build/SmushCoreWatchTests.xcresult \
+            build/SmushWatchUITests.xcresult \
+            build/SmushPhoneUITests.xcresult; do
+            [ -d "$bundle" ] || continue
+            name="$(basename "$bundle" .xcresult)"
+            tmp="build/conformance/${name}.json.tmp"
+            out="build/conformance/${name}.json"
+            if xcrun xcresulttool get test-results tests --path "$bundle" > "$tmp"; then
+              mv "$tmp" "$out"
+            else
+              echo "::warning::${name}: xcresulttool get test-results tests failed"
+              rm -f "$tmp"
+            fi
+          done
+          exit 0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: conformance-apple-watch
+          path: clients/apple/build/conformance/
+          if-no-files-found: warn
+
+      - name: Upload test results and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-simulator-results-watch
+          path: |
+            clients/apple/build/*.xcresult
+            clients/apple/build/screenshots
+          if-no-files-found: warn
+
+  release:
+    name: Release build and static audit
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      # A local action is only resolvable after the repository is checked out.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shared Apple setup
+        uses: ./.github/actions/apple-setup
+
+      - name: Build Release apps and verify test-only fixtures and flags are excluded
+        working-directory: clients/apple
+        run: |
+          set -euo pipefail
+          rm -rf build/release
+          xcodebuild build \
+            -project Smush.xcodeproj \
+            -scheme SmushPhone \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/release \
+            CODE_SIGNING_ALLOWED=NO
+          xcodebuild build \
+            -project Smush.xcodeproj \
+            -scheme SmushWatch \
+            -configuration Release \
+            -destination 'generic/platform=watchOS Simulator' \
+            -derivedDataPath build/release \
+            CODE_SIGNING_ALLOWED=NO
+
+          for product in "Release-iphonesimulator/SmushPhone.app" "Release-watchsimulator/SmushWatch.app"; do
+            app_dir="build/release/Build/Products/$product"
+            if [ ! -d "$app_dir" ]; then
+              echo "Expected Release app bundle missing: $app_dir" >&2
+              exit 1
+            fi
+            fixtures="$(find "$app_dir" -name 'fixture-*' -print)"
+            if [ -n "$fixtures" ]; then
+              echo "Unexpected test-only fixture resources in $app_dir:" >&2
+              printf '%s\n' "$fixtures" >&2
+              exit 1
+            fi
+            app_name="$(basename "$app_dir" .app)"
+            bin_path="$app_dir/$app_name"
+            if [ ! -f "$bin_path" ]; then
+              echo "Expected Release app binary missing: $bin_path" >&2
+              exit 1
+            fi
+            for flag in -SmushFixtureApps -SmushOutboxProbe; do
+              if strings "$bin_path" | grep -Fq -- "$flag" || grep -aFq -- "$flag" "$bin_path"; then
+                echo "Unexpected debug-only flag $flag found in Release binary $bin_path" >&2
+                exit 1
+              fi
+            done
+          done
+
+  # Follower job (docs/research/apple-ci-speed.md P1): the old job's `conformance-apple` report
+  # consumed the four xcresult JSONs from one working tree; with the lanes on separate runners
+  # the per-lane JSONs are reassembled here from the conformance-apple-ios /
+  # conformance-apple-watch artifacts. It always runs so a red lane still gets a (partial)
+  # report, mirroring the old job's always-on report steps.
+  conformance:
+    name: Apple conformance report
+    runs-on: ubuntu-24.04
+    needs: [ios, watch]
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
           node-version: '26'
+
+      - name: Download iOS lane conformance results
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-apple-ios
+          path: conformance-inputs/ios
+
+      - name: Download watchOS lane conformance results
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-apple-watch
+          path: conformance-inputs/watch
 
       - name: Generate Apple conformance report
         if: always()
@@ -612,7 +1081,7 @@ jobs:
         run: |
           set +e
           files=()
-          for f in clients/apple/build/conformance/*.json; do
+          for f in conformance-inputs/ios/*.json conformance-inputs/watch/*.json; do
             [ -f "$f" ] && files+=("$f")
           done
           if [ "${#files[@]}" -gt 0 ]; then
@@ -634,14 +1103,4 @@ jobs:
           path: |
             conformance-apple.json
             conformance-apple.md
-          if-no-files-found: warn
-
-      - name: Upload test results and screenshots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: apple-simulator-results
-          path: |
-            clients/apple/build/*.xcresult
-            clients/apple/build/screenshots
           if-no-files-found: warn

@@ -1,0 +1,55 @@
+# Shared setup for the apple-simulator.yml lanes (docs/research/apple-ci-speed.md P1: the
+# single serial job was split into ios / watch / release lanes; this is the duplicated shared
+# setup the doc calls for). Every external action stays pinned by commit SHA, and every
+# download still verifies a pinned sha256 digest before unpacking (WF-04).
+name: Apple setup
+description: >-
+  Pinned Xcode 26.6 (the caller checks out first), QuickJS-NG fetch + Apple engine sync, pinned XcodeGen 2.49.0
+  and Xcode project generation, shared by all apple-simulator.yml lanes.
+
+runs:
+  using: composite
+  steps:
+    - name: Select pinned Xcode
+      shell: bash
+      run: |
+        sudo xcode-select -s /Applications/Xcode_26.6.app
+        xcodebuild -version
+        swift --version
+
+    - name: Fetch QuickJS-NG and sync Apple engine sources
+      shell: bash
+      run: |
+        ./scripts/fetch-quickjs.sh
+        ./clients/apple/scripts/sync-engine.sh
+
+    - name: Install pinned XcodeGen 2.49.0
+      env:
+        # Pinned release archive, verified by sha256 before it is unpacked or executed
+        # (WF-04, mirroring the gitleaks pin in security.yml). The digest is the one GitHub
+        # publishes for the asset: `gh api /repos/yonaskolb/XcodeGen/releases/tags/2.49.0
+        # --jq '.assets[] | select(.name=="xcodegen.zip") | .digest'`. Update it together
+        # with the version in the URL below (license-audit-native.mjs reads that URL).
+        XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+      shell: bash
+      run: |
+        set -euo pipefail
+        tmp="$(mktemp -d)"
+        curl -fsSL --retry 3 -o "$tmp/xcodegen.zip" \
+          "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
+        printf '%s  %s\n' "$XCODEGEN_SHA256" "$tmp/xcodegen.zip" | shasum -a 256 -c -
+        unzip -q "$tmp/xcodegen.zip" -d "$tmp/xcodegen"
+        xg_bin="$(find "$tmp/xcodegen" -path '*/bin/xcodegen' -type f | head -n 1)"
+        if [ -z "$xg_bin" ]; then
+          echo "xcodegen binary not found inside release archive" >&2
+          exit 1
+        fi
+        mkdir -p "$HOME/.local/xcodegen"
+        cp -R "$(dirname "$(dirname "$xg_bin")")/." "$HOME/.local/xcodegen/"
+        echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/xcodegen/bin/xcodegen" --version
+
+    - name: Generate Xcode project
+      working-directory: clients/apple
+      shell: bash
+      run: xcodegen generate
