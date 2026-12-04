@@ -6903,6 +6903,118 @@
           }
         }
       }
+    },
+    "/admin/backups/keys": {
+      "get": {
+        "operationId": "listBackupKeys",
+        "summary": "List backup key dependencies, including legacy envelopes.",
+        "tags": [
+          "admin"
+        ],
+        "x-smush-package": "snapshots",
+        "x-smush-auth": "admin",
+        "x-smush-scope": "admin",
+        "security": [
+          {
+            "adminBearer": []
+          },
+          {
+            "adminSession": []
+          }
+        ],
+        "x-smush-error-codes": [
+          "UNAUTHENTICATED",
+          "FORBIDDEN",
+          "UNAVAILABLE",
+          "INTERNAL"
+        ],
+        "responses": {
+          "200": {
+            "description": "Backup key inventory."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/backups/rekey": {
+      "post": {
+        "operationId": "rekeyBackups",
+        "summary": "Preview or confirm re-encryption of backups.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "confirm": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "admin"
+        ],
+        "x-smush-package": "snapshots",
+        "x-smush-auth": "admin",
+        "x-smush-scope": "admin",
+        "security": [
+          {
+            "adminBearer": []
+          },
+          {
+            "adminSession": []
+          }
+        ],
+        "x-smush-error-codes": [
+          "UNAUTHENTICATED",
+          "FORBIDDEN",
+          "UNAVAILABLE",
+          "INTERNAL",
+          "INVALID_ARGUMENT"
+        ],
+        "responses": {
+          "200": {
+            "description": "Rekey counts."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
     }
   },
   "components": {

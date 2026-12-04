@@ -304,3 +304,52 @@ func (s *Service) listAllSnapshots(ctx context.Context) ([]*Snapshot, error) {
 	}
 	return out, nil
 }
+
+// backupKeyCounts inventories the active and referenced key versions. Missing
+// legacy manifest key IDs are read from the envelope before counting.
+func (s *Service) backupKeyCounts(ctx context.Context) (string, map[string]int, error) {
+	if s.keys == nil {
+		return "", nil, errUnavailable("snapshots: no key source is configured")
+	}
+	active, key, err := s.keys.CurrentKey(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	zero(key)
+	ids := map[string]int{active: 0}
+	if version, err := versionForKeyID(active); err == nil {
+		for i := 1; i <= version; i++ {
+			ids[keyIDForVersion(i)] = 0
+		}
+	}
+	snaps, err := s.listAllSnapshots(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, snap := range snaps {
+		if !snap.Encrypted() {
+			continue
+		}
+		id := snap.KeyID()
+		if id == "" {
+			raw, err := s.objs.ReadAll(ctx, snap.ObjectHash, s.maxObject)
+			if err != nil {
+				return "", nil, err
+			}
+			h, _, err := parseHeader(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			id = h.keyID
+		}
+		ids[id] = 0
+	}
+	for id := range ids {
+		count, err := s.DependentBackups(ctx, id)
+		if err != nil {
+			return "", nil, err
+		}
+		ids[id] = count
+	}
+	return active, ids, nil
+}

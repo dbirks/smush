@@ -3,9 +3,11 @@ package snapshots
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/objects"
 )
@@ -17,6 +19,8 @@ const MaxExtractBody = 4 << 20
 // admin-scope; reading generation sources is dev-scope.
 func (s *Service) Routes() []httpx.Route {
 	routes := []httpx.Route{
+		{Method: http.MethodGet, Pattern: "/admin/backups/keys", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleBackupKeys},
+		{Method: http.MethodPost, Pattern: "/admin/backups/rekey", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handleBackupRekey},
 		{Method: http.MethodPost, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 4096, Handler: s.handleCreate},
 		{Method: http.MethodGet, Pattern: "/apps/{id}/backups", Auth: httpx.AuthAdmin, Scope: "admin", Handler: s.handleList},
 		{Method: http.MethodPost, Pattern: "/backups/{id}/restore", Auth: httpx.AuthAdmin, Scope: "admin", MaxBody: 1 << 20, Handler: s.handleRestore},
@@ -313,4 +317,71 @@ func detectJSONOrText(b []byte) string {
 		return "application/json; charset=utf-8"
 	}
 	return "text/plain; charset=utf-8"
+}
+
+// The keyring operations span all apps, so app-restricted tokens cannot use them.
+func requireGlobalBackupAdmin(r *http.Request) error {
+	if actor := httpx.ActorFrom(r.Context()); actor == nil || len(actor.AppIDs) != 0 {
+		return errForbidden("an unrestricted admin token is required")
+	}
+	return nil
+}
+
+func (s *Service) handleBackupKeys(w http.ResponseWriter, r *http.Request) error {
+	if err := requireGlobalBackupAdmin(r); err != nil {
+		return err
+	}
+	active, counts, err := s.backupKeyCounts(r.Context())
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(counts))
+	for id := range counts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	items := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		items = append(items, map[string]any{"keyId": id, "active": id == active, "dependentBackups": counts[id]})
+	}
+	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Service) handleBackupRekey(w http.ResponseWriter, r *http.Request) error {
+	if err := requireGlobalBackupAdmin(r); err != nil {
+		return err
+	}
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		return err
+	}
+	if !req.Confirm {
+		active, _, err := s.backupKeyCounts(r.Context())
+		if err != nil {
+			return err
+		}
+		snaps, err := s.listAllSnapshots(r.Context())
+		if err != nil {
+			return err
+		}
+		pending := 0
+		for _, snap := range snaps {
+			if snap.Encrypted() && snap.KeyID() != active {
+				pending++
+			}
+		}
+		return httpx.WriteJSON(w, http.StatusOK, map[string]any{"dryRun": true, "activeKeyId": active, "checked": len(snaps), "rekeyed": 0, "wouldRekey": pending, "skipped": len(snaps) - pending})
+	}
+	result, err := s.RekeyBackups(r.Context())
+	outcome := audit.OK
+	if err != nil {
+		outcome = audit.Error
+	}
+	s.auditEvent(r.Context(), "backup.rekey-run", "backups", outcome, map[string]any{"actor": actorLabel(r)})
+	if err != nil {
+		return err
+	}
+	return httpx.WriteJSON(w, http.StatusOK, result)
 }

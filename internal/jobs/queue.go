@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -318,7 +319,7 @@ func operationHash(r SubmitRequest) (string, []byte, error) {
 		return "", nil, httpx.Errorf(httpx.CodeInvalidArgument, "canonical operation: %v", err)
 	}
 	sum := sha256.Sum256(b)
-	return "op1:" + hex.EncodeToString(sum[:]) + ":" + legacyHash + ":" + r.Type, compact, nil
+	return "op1:" + hex.EncodeToString(sum[:]) + ":" + legacyHash + ":" + r.Type + ":" + base64.RawURLEncoding.EncodeToString(b), compact, nil
 }
 
 // OperationHashFor returns the canonical operation hash of r (M5-003). The
@@ -417,8 +418,19 @@ func (q *Queue) sameOperationOrConflict(ctx context.Context, j *Job, hash string
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(hash, ":", 4)
-	matches := len(parts) == 4 && ((strings.HasPrefix(got, "op1:") && got == parts[0]+":"+parts[1]) || (!strings.Contains(got, ":") && got == parts[2] && j.Type == parts[3]))
+	parts := strings.SplitN(hash, ":", 5)
+	matches := len(parts) == 5 && strings.HasPrefix(got, "op1:") && got == parts[0]+":"+parts[1]
+	if len(parts) == 5 && !strings.Contains(got, ":") && got == parts[2] && j.Type == parts[3] {
+		var op canonicalOp
+		encoded, err := base64.RawURLEncoding.DecodeString(parts[4])
+		if err == nil && json.Unmarshal(encoded, &op) == nil {
+			schedule := j.CreatedAt
+			if op.ScheduledAt != "" {
+				schedule, err = parseTime(op.ScheduledAt)
+			}
+			matches = err == nil && j.MaxAttempts == op.MaxAttempts && j.TimeoutMs == op.TimeoutMs && j.ScheduledAt.Equal(schedule)
+		}
+	}
 	if !matches {
 		return httpx.Errorf(httpx.CodeConflict,
 			"idempotency key %q already used with a different operation (type, generation, safeToRetry, limits, schedule or payload)", j.IdempotencyKey)

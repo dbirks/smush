@@ -56,25 +56,16 @@ unreadable (`UNAVAILABLE` on restore). Follow this sequence instead:
    in your offline key backup in case an external/archived snapshot still relies on them).
 2. **Verify the active key version** in `<dataDir>/keys/VERSION` (for example `2`, corresponding
    to `<dataDir>/keys/master.v2.key` with mode `0600`).
-3. **Re-encrypt all stored backups onto the active version** by running
-   `snapshots.Service.RekeyBackups` (which re-wraps every encrypted `data` and `config` backup
-   from older key versions under the active key, writing/fsyncing/renaming each new object file
-   and updating `snapshots` + `objects` refcounts atomically per backup; safe to rerun after a
-   crash).
-4. **Verify zero dependent backups remain** for the key id you intend to retire (`"master"` for v1,
-   `"master.v<N>"` for vN):
-   - Programmatically: `snapshots.Service.CheckKeyRetirement(ctx, keyID)` returns `nil` only when
-     `DependentBackups` is `0` (otherwise `FAILED_PRECONDITION` with the dependent count).
-   - Or inspect the control DB directly before deleting the file:
-     ```bash
-     sqlite3 "$SMUSH_DATA_DIR/control.db" \
-       "SELECT id, app_id, kind, json_extract(manifest_json, '$.keyId') AS key_id
-        FROM snapshots
-        WHERE json_extract(manifest_json, '$.encrypted') = 1
-          AND json_extract(manifest_json, '$.keyId') = 'master';"
-     ```
-     Proceed only when this query returns zero rows (and confirm no unmigrated secrets remain in
-     `secrets WHERE key_version = 1`).
+3. **Re-encrypt stored backups onto the active version.** Preview the counts, then confirm:
+   ```bash
+   curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{}' "$BASE_URL/admin/backups/rekey"
+   curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"confirm":true}' "$BASE_URL/admin/backups/rekey"
+   ```
+   The operation is safe to rerun after a crash.
+4. **Verify zero dependent backups remain** for the key id you intend to retire using
+   `curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE_URL/admin/backups/keys"`.
+   This check reads legacy envelope headers when necessary. Proceed only when the key's
+   `dependentBackups` count is zero and no unmigrated secrets still depend on the key.
 5. **Retire the old key file** from `<dataDir>/keys/` (`rm <dataDir>/keys/master.key` or
    `master.v<N>.key`), then verify representative backups with a dry-run restore:
    ```bash

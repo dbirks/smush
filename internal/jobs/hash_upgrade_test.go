@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/testutil"
@@ -28,6 +29,22 @@ func TestLegacyHashUpgradeReplay(t *testing.T) {
 	if err != nil || created || job == nil || job.ID != "legacy-job" {
 		t.Fatalf("replay: job=%+v created=%v err=%v", job, created, err)
 	}
+	req.TimeoutMs = DefaultTimeoutMs + 1
+	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
+		t.Fatalf("timeout conflict: %v", err)
+	}
+	req.TimeoutMs = 0
+	req.MaxAttempts = DefaultMaxAttempts + 1
+	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
+		t.Fatalf("attempts conflict: %v", err)
+	}
+	req.MaxAttempts = 0
+	later := clock.Now().Add(time.Minute)
+	req.ScheduledAt = &later
+	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
+		t.Fatalf("schedule conflict: %v", err)
+	}
+	req.ScheduledAt = nil
 	req.Payload = json.RawMessage(`{"a":2}`)
 	if _, _, err = q.Submit(context.Background(), req); codeOf(err) != httpx.CodeConflict {
 		t.Fatalf("payload conflict: %v", err)
