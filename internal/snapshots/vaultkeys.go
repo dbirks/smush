@@ -19,6 +19,10 @@ import (
 // with the key version they recorded: rotation keeps the old key files, and this source can read
 // any of them by the id stored in the envelope.
 //
+// After a rotation, Service.RekeyBackups re-wraps older backups under the active key version and
+// Service.CheckKeyRetirement verifies no stored backup still references a historical key id before
+// its key file is removed.
+//
 // The keyring is re-read on every call, so a rotation takes effect without a restart and a
 // restarted server finds both the active and the retained historical keys. SMUSH_MASTER_KEY_FILE
 // pins the source to version 1 of the named file, exactly as internal/vault does.
@@ -33,6 +37,15 @@ func NewVaultKeySource(dataDir string) (*VaultKeySource, error) {
 		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "snapshots: key data dir is required")
 	}
 	return &VaultKeySource{dataDir: dataDir}, nil
+}
+
+// KeyIDForVersion maps a vault key version (>= 1) to its backup envelope key id.
+// Version 1 is "master" (the pre-rotation layout); later versions are "master.v<N>".
+func KeyIDForVersion(n int) (string, error) {
+	if n < 1 || n > 1_000_000 {
+		return "", httpx.Errorf(httpx.CodeInvalidArgument, "snapshots: invalid vault key version %d", n)
+	}
+	return keyIDForVersion(n), nil
 }
 
 // keyIDForVersion maps a vault key version to the key id recorded in backup envelopes: version 1
