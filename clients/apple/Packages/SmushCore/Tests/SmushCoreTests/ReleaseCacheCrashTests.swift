@@ -12,6 +12,8 @@ final class ReleaseCacheCrashTests: XCTestCase {
         private var _readErrorsBySuffix: [String: Error] = [:]
         private var _writeErrorsBySuffix: [String: Error] = [:]
         private var _moveErrorsByDestinationSuffix: [String: Error] = [:]
+        private var _moveErrorsByDestinationNameFragment: [String: Error] = [:]
+        private var _oneShotMoveSuffixes: Set<String> = []
 
         init(stepError: NSError = FaultIO.enospcError()) {
             self._stepError = stepError
@@ -61,10 +63,20 @@ final class ReleaseCacheCrashTests: XCTestCase {
             _writeErrorsBySuffix[suffix] = error
         }
 
-        func setMoveError(_ error: Error?, forDestinationSuffix suffix: String) {
+        /// With `once`, the error fires on the first matching move only (a rename that failed for lack of
+        /// space does not keep failing for the rollback rename that follows it).
+        func setMoveError(_ error: Error?, forDestinationSuffix suffix: String, once: Bool = false) {
             lock.lock()
             defer { lock.unlock() }
             _moveErrorsByDestinationSuffix[suffix] = error
+            if once { _oneShotMoveSuffixes.insert(suffix) } else { _oneShotMoveSuffixes.remove(suffix) }
+        }
+
+        /// Quarantine names end in a timestamp and UUID, so match a fragment of the last path component.
+        func setMoveError(_ error: Error?, forDestinationNameContaining fragment: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            _moveErrorsByDestinationNameFragment[fragment] = error
         }
 
         private func step(readSuffixURL: URL? = nil, writeSuffixURL: URL? = nil, moveDestURL: URL? = nil) throws {
@@ -83,6 +95,12 @@ final class ReleaseCacheCrashTests: XCTestCase {
                 }
                 if let url = moveDestURL {
                     for (suffix, err) in _moveErrorsByDestinationSuffix where url.path.hasSuffix(suffix) {
+                        if _oneShotMoveSuffixes.remove(suffix) != nil {
+                            _moveErrorsByDestinationSuffix[suffix] = nil
+                        }
+                        return err
+                    }
+                    for (fragment, err) in _moveErrorsByDestinationNameFragment where url.lastPathComponent.contains(fragment) {
                         return err
                     }
                 }
@@ -546,7 +564,7 @@ final class ReleaseCacheCrashTests: XCTestCase {
         )
 
         let io = FaultIO(stepError: FaultIO.enospcError())
-        io.setMoveError(FaultIO.enospcError(), forDestinationSuffix: "generations/1")
+        io.setMoveError(FaultIO.enospcError(), forDestinationSuffix: "generations/1", once: true)
         let faultCache = ReleaseCache(baseDirectory: root, io: io)
         do {
             try await stageAndActivate(
@@ -769,7 +787,7 @@ final class ReleaseCacheCrashTests: XCTestCase {
             // If moving state.json to quarantine fails with ENOSPC, beginBoot throws and leaves state.json
             // intact so a subsequent boot attempt still quarantines and recovers.
             let failQuarantineIO = FaultIO()
-            failQuarantineIO.setMoveError(FaultIO.enospcError(), forDestinationSuffix: ".corrupt-")
+            failQuarantineIO.setMoveError(FaultIO.enospcError(), forDestinationNameContaining: "state.json.corrupt-")
             do {
                 _ = try await ReleaseCache(baseDirectory: root, io: failQuarantineIO).beginBoot(
                     appId: appId,

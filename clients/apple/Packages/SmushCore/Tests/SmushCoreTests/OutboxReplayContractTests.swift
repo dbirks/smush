@@ -50,13 +50,31 @@ private final class ReplayURLProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        ReplayCapture.shared.append(request)
+        // URLSession hands a URLProtocol the body as `httpBodyStream`, not `httpBody`: keep a copy with the bytes.
+        var captured = request
+        if captured.httpBody == nil, let stream = request.httpBodyStream {
+            captured.httpBody = Self.drain(stream)
+        }
+        ReplayCapture.shared.append(captured)
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data("{}".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
+
+    private static func drain(_ stream: InputStream) -> Data {
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
+    }
 }
 
 final class OutboxReplayContractTests: XCTestCase {
