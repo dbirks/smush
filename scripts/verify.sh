@@ -122,6 +122,7 @@ third_party_fresh() { # docs/THIRD-PARTY.md must match the dependency tree (same
 
 step fmt           check_gofmt
 step test-redaction bash scripts/test-verify-redaction.sh
+step python-lock   bash scripts/check-python-lock.sh
 step third-party   third_party_fresh
 step test-go       make test-go
 step test-ts       make test-ts
