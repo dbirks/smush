@@ -53,7 +53,11 @@ final class EngineTests: XCTestCase {
     func testCounterEventRoundtrip() throws {
         let source = try TestResources.loadString(name: "counter", ext: "js")
         let posted = LockedMessages()
-        let engine = try Engine(limits: .defaults(for: .watch)) { json in
+        // Functional round trip, not a slice-limit test (those set their own slices below): a loaded hosted
+        // simulator overran the 100 ms watch slice during eval (CI 47268052848), as CounterParityTests notes.
+        var limits = EngineLimits.defaults(for: .watch)
+        limits.sliceMs = 2_000
+        let engine = try Engine(limits: limits) { json in
             posted.append(json)
         }
         defer { engine.disposeSync() }
