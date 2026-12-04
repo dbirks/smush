@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Preview } from './Preview';
 
 // The preview iframe host is a separate origin; the panel only needs the controller it hands back.
@@ -54,7 +54,11 @@ afterEach(() => {
 async function renderPanel() {
   mockServer();
   render(<Preview id="sess-1" />);
-  return screen.findByRole('group', { name: 'Simulate' });
+  const group = await screen.findByRole('group', { name: 'Simulate' });
+  // The panel can paint before the effect that creates the preview controller has run (seen on a loaded CI
+  // runner): wait for the controller, or an early click goes to a null controller and is dropped.
+  await waitFor(() => expect(controller.onReady).toHaveBeenCalled());
+  return group;
 }
 
 describe('Preview simulate panel (W-02)', () => {
