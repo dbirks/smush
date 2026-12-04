@@ -173,32 +173,56 @@ func Tx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) (err error) 
 // converge on one row; the id is stable across restarts.
 func EnsureServer(ctx context.Context, db *sql.DB, now time.Time) (string, error) {
 	var id string
-	err := Tx(ctx, db, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id); err != nil {
-			if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("store: read server id: %w", err)
-			}
-			u, err := uuid.NewV7()
-			if err != nil {
-				return fmt.Errorf("store: generate server id: %w", err)
-			}
-			id = u.String()
-			const q = `INSERT INTO servers (id, protocol_version, created_at)
-			        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers)`
-			if _, err := tx.ExecContext(ctx, q, id, ProtocolVersion, FormatTime(now)); err != nil {
-				return MapError(fmt.Errorf("store: insert server: %w", err))
-			}
-			// A concurrent writer may have inserted its row first; keep the first row.
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id); err != nil {
-				return fmt.Errorf("store: re-read server id: %w", err)
-			}
-			return nil
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
+	err := db.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id)
+	if err == nil {
+		return id, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", MapError(fmt.Errorf("store: read server id: %w", err))
+	}
+
+	// Take the write lock up front so concurrent callers on pools opened without
+	// _txlock=immediate (e.g. testutil.DB) cannot fail with SQLITE_BUSY_SNAPSHOT
+	// when upgrading from the initial SELECT.
+	conn, err := connBusy(ctx, db)
+	if err != nil {
+		return "", MapError(fmt.Errorf("store: server id conn: %w", err))
+	}
+	defer conn.Close()
+	if err := beginImmediate(ctx, conn); err != nil {
+		return "", MapError(fmt.Errorf("store: server id begin: %w", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	err = conn.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", MapError(fmt.Errorf("store: read server id: %w", err))
+		}
+		u, err := uuid.NewV7()
+		if err != nil {
+			return "", fmt.Errorf("store: generate server id: %w", err)
+		}
+		id = u.String()
+		const q = `INSERT INTO servers (id, protocol_version, created_at)
+			SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers)`
+		if _, err := conn.ExecContext(ctx, q, id, ProtocolVersion, FormatTime(now)); err != nil {
+			return "", MapError(fmt.Errorf("store: insert server: %w", err))
+		}
+		// A concurrent writer may have inserted its row first; keep the first row.
+		if err := conn.QueryRowContext(ctx, `SELECT id FROM servers ORDER BY created_at, id LIMIT 1`).Scan(&id); err != nil {
+			return "", MapError(fmt.Errorf("store: re-read server id: %w", err))
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return "", MapError(fmt.Errorf("store: server id commit: %w", err))
+	}
+	committed = true
 	return id, nil
 }
 
