@@ -66,7 +66,7 @@ class OutboxDiskFullTest {
             val a = box.enqueue(APP_ID, pairing, 1, "jobs.submit", "a".repeat(SEED_PAYLOAD_BYTES), SEED_KEY_1)
             clock += 1000
             val b = box.enqueue(APP_ID, pairing, 1, "jobs.submit", "b".repeat(SEED_PAYLOAD_BYTES), SEED_KEY_2)
-            assertEquals(listOf(a.id, b.id), box.items(APP_ID).map { it.id }.sorted())
+            assertEquals(listOf(a.id, b.id).sorted(), box.items(APP_ID).map { it.id }.sorted())
 
             val db = store.writableDatabase
             // 2. Force the storage-full condition: no new page may be allocated.
