@@ -258,17 +258,17 @@ class AppDataIsolationInstrumentedTest {
             val chunk = "q".repeat(250_000)
             val bigBody = (1..16).joinToString(",") { "\"f$it\":\"$chunk\"" }
             var insertedCount = 0
-            var quotaErr: CapabilityException? = null
+            var bulkFailure: Throwable? = null
             for (i in 1..30) {
                 val res = runCatching { a.collections.insert("bulk", Json.parseToJsonElement("""{"id":"b-$i",$bigBody}""").jsonObject) }
                 if (res.isFailure) {
-                    quotaErr = res.exceptionOrNull() as? CapabilityException
+                    bulkFailure = res.exceptionOrNull()
                     break
                 }
                 insertedCount++
             }
-            assertTrue("expected multiple bulk records before 100 MiB quota", insertedCount >= 20)
-            assertEquals("QUOTA", quotaErr?.code)
+            assertTrue("expected multiple bulk records before 100 MiB quota, got $insertedCount then $bulkFailure", insertedCount >= 20)
+            assertEquals("bulk insert #${insertedCount + 1} failed with $bulkFailure", "QUOTA", (bulkFailure as? CapabilityException)?.code)
             assertEquals("QUOTA", (runCatching { a.set("kv-over", chunk) }.exceptionOrNull() as? CapabilityException)?.code)
             assertEquals("QUOTA", (runCatching { a.files.call("files.write", Json.parseToJsonElement("""{"path":"over.txt","data":"$chunk"}""").jsonObject) }.exceptionOrNull() as? CapabilityException)?.code)
             // Reads and deletes still work when budget is exhausted (R4), and delete frees room.

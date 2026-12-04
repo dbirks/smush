@@ -237,13 +237,16 @@ class JvmFileStorage(
         }
     }
 
-    /** Count only regular files and refuse links rather than following them. */
+    /**
+     * Count only regular files. Links are never followed (Files.walk does not follow them by default) and
+     * count as zero, matching Apple's no-follow quota scan: a link planted in the sandbox must not turn
+     * every quota-checked write (KV, db, files) into DENIED. files.* still refuse to open through links.
+     */
     fun usedBytes(): Long = synchronized(lock) {
         checked(base)
         if (!Files.exists(base, NOFOLLOW_LINKS)) return@synchronized 0L
         Files.walk(base).use { paths ->
             paths.mapToLong { path ->
-                if (Files.isSymbolicLink(path)) throw CapabilityException("DENIED", "symbolic link in file sandbox")
                 if (Files.isRegularFile(path, NOFOLLOW_LINKS)) Files.size(path) else 0L
             }.sum()
         }

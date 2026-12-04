@@ -66,8 +66,9 @@ class AppFilesToctouTest {
                 }
                 assertEquals("DENIED must be raised by $method", "DENIED", error.code)
             }
-            // Quota accounting also refuses to walk through the planted link.
-            assertEquals("DENIED", assertThrows(CapabilityException::class.java) { storage.usedBytes() }.code)
+            // Quota accounting never follows the planted link: the 17 bytes outside are not counted, and the
+            // link itself does not make quota-checked writes fail (it counts as zero, like Apple's scan).
+            assertEquals(0L, storage.usedBytes())
 
             assertEquals(before, namesIn(outside))
             assertEquals("victim", String(Files.readAllBytes(outside.resolve("victim.txt"))))
