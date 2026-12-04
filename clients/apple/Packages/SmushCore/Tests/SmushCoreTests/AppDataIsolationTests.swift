@@ -660,7 +660,8 @@ final class AppDataIsolationTests: XCTestCase {
         XCTAssertEqual(symWrite?.error?.code, .DENIED)
 
         let symList = await broker?.handle(
-            BridgeRequest(requestId: "sym-l", method: "files.list"),
+            // List the directory that holds the planted link (listing the root only shows the real `notes` dir).
+            BridgeRequest(requestId: "sym-l", method: "files.list", args: ["dir": "notes"]),
             context: context(for: Self.appA, grants: grantsA)
         )
         XCTAssertEqual(symList?.ok, false)
