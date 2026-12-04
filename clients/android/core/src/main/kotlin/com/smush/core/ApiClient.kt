@@ -10,9 +10,12 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.math.abs
 import kotlinx.serialization.json.*
+import okhttp3.Call
 import okhttp3.CertificatePinner
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -111,13 +114,25 @@ class ApiClient internal constructor(private val base: String, private val key: 
         return null
     }
 
-    private fun execute(builder: Request.Builder, method: String, url: String, token: String?, proof: Boolean): okhttp3.Response {
+    private fun execute(
+        builder: Request.Builder,
+        method: String,
+        url: String,
+        token: String?,
+        proof: Boolean,
+        httpClient: OkHttpClient = client,
+        activeCall: AtomicReference<Call?>? = null,
+    ): okhttp3.Response {
         fun send(nonce: String?): okhttp3.Response {
             if (proof) builder.header("DPoP", Dpop.proof(key, method, url, token, nowSeconds() + clockOffsetSeconds, nonce))
+            val call = httpClient.newCall(builder.build())
+            activeCall?.set(call)
             return try {
-                client.newCall(builder.build()).execute()
+                call.execute()
             } catch (failure: IOException) {
                 throw (pinMismatch(failure) ?: failure)
+            } finally {
+                activeCall?.compareAndSet(call, null)
             }
         }
         val first = send(dpopNonce)
@@ -150,6 +165,8 @@ class ApiClient internal constructor(private val base: String, private val key: 
         proof: Boolean = true,
         method: String = if (body == null) "GET" else "POST",
         headers: Map<String, String> = emptyMap(),
+        httpClient: OkHttpClient = client,
+        activeCall: AtomicReference<Call?>? = null,
     ): JsonObject {
         val url = base.trimEnd('/') + "/api/v1" + path
         val upperMethod = method.uppercase()
@@ -163,7 +180,7 @@ class ApiClient internal constructor(private val base: String, private val key: 
         builder.method(upperMethod, reqBody)
         if (token != null) builder.header("Authorization", "DPoP $token")
         headers.forEach { (k, v) -> builder.header(k, v) }
-        execute(builder, upperMethod, url, token, proof).use { response ->
+        execute(builder, upperMethod, url, token, proof, httpClient, activeCall).use { response ->
             val text = response.body.string()
             val json = if (text.isBlank()) null else runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
             if (!response.isSuccessful) {
@@ -185,6 +202,54 @@ class ApiClient internal constructor(private val base: String, private val key: 
     fun refresh(refreshToken: String): JsonObject = request("/auth/refresh", buildJsonObject { put("refreshToken", refreshToken) })
     fun sync(accessToken: String): JsonObject = request("/device/sync", token = accessToken)
     fun ack(accessToken: String, body: JsonObject): JsonObject = request("/device/ack", body, accessToken)
+
+    @JvmOverloads
+    fun nextDebugCommand(
+        accessToken: String,
+        waitSeconds: Int? = null,
+    ): DebugCommandEnvelope? = nextDebugCommand(accessToken, waitSeconds, activeCall = null)
+
+    internal fun nextDebugCommand(
+        accessToken: String,
+        waitSeconds: Int? = null,
+        activeCall: AtomicReference<Call?>? = null,
+    ): DebugCommandEnvelope? {
+        val bounded = waitSeconds?.coerceIn(0, 25)
+        val path = if (bounded != null) "/device/debug/next?wait=$bounded" else "/device/debug/next"
+        val minReadTimeoutMs = ((bounded ?: 0) + 10L) * 1000L
+        val pollClient = if (client.readTimeoutMillis.toLong() >= minReadTimeoutMs) {
+            client
+        } else {
+            client.newBuilder().readTimeout(minReadTimeoutMs, TimeUnit.MILLISECONDS).build()
+        }
+        val json = try {
+            request(path, token = accessToken, httpClient = pollClient, activeCall = activeCall)
+        } catch (e: ApiException) {
+            if (e.status == 404) return null
+            throw e
+        }
+        return DebugJson.decodeFromJsonElement<DebugCommandEnvelope>(json)
+    }
+
+    fun postDebugCommandResult(
+        accessToken: String,
+        sessionId: String,
+        payload: DebugCommandResultPayload,
+    ): DebugResultAcceptedResponse {
+        require(
+            sessionId.isNotEmpty() &&
+                sessionId.length <= 128 &&
+                !sessionId.contains("..") &&
+                sessionId.matches(Regex("[A-Za-z0-9._-]+"))
+        ) { "Invalid sessionId" }
+        val body = DebugJson.encodeToJsonElement(payload).jsonObject
+        val encodedBytes = body.toString().toByteArray(Charsets.UTF_8)
+        if (encodedBytes.size > DebugProtocol.MAX_RESULT_BODY_BYTES) {
+            throw ApiException(413, DebugErrorCode.QUOTA, null, "Debug result exceeds 2 MiB limit")
+        }
+        val json = request("/debug/sessions/$sessionId/results", body = body, token = accessToken, method = "POST")
+        return DebugJson.decodeFromJsonElement<DebugResultAcceptedResponse>(json)
+    }
 
     @JvmOverloads
     fun replay(accessToken: String, item: OutboxItem, appUuid: String? = null) {

@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.rememberScrollState
@@ -15,18 +16,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.smush.core.*
 import com.smush.quickjs.QuickJsEngine
 import kotlinx.serialization.json.*
+import java.lang.ref.WeakReference
 import java.security.interfaces.ECPublicKey
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -57,11 +65,32 @@ class MainActivity : ComponentActivity() {
         runOnUiThread { healthCandidates.value = candidateSlot.publish(tree, rendered) }
     }
 
+    internal lateinit var remoteDebuggingStore: RemoteDebuggingStore
+        private set
+    internal lateinit var debugSessionStore: DebugSessionStore
+        private set
+    internal lateinit var screenshotCapture: WindowScreenshotCapture
+        private set
+    internal lateinit var debugSessionClient: DebugSessionClient
+        private set
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (recovered.compareAndSet(false, true)) HostRepository(this).recoverOnStartup()
         val safe = intent.getBooleanExtra("smush.safeMode", false)
         val demo = intent.getStringExtra("smush.demo")?.takeIf { it == "hello" || it == "counter" }
+        DebugTargets.isSafeMode = safe
+        DebugTargets.activityRef = WeakReference(this)
+        remoteDebuggingStore = SharedPrefsRemoteDebuggingStore(this)
+        debugSessionStore = CredentialDebugSessionStore(this)
+        screenshotCapture = WindowScreenshotCapture({ DebugTargets.activityRef?.get() })
+        debugSessionClient = DebugSessionClient(
+            sessionStore = debugSessionStore,
+            deviceKeyProvider = { runCatching { DeviceKey.getOrCreate("smush.device").pair }.getOrNull() },
+            targetProvider = { DebugTargets.targetState() },
+            screenshotSource = screenshotCapture,
+            logSource = DebugTargets.logRing,
+        )
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -69,6 +98,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (::debugSessionClient.isInitialized) {
+            debugSessionClient.setEnabled(false)
+        }
+        if (DebugTargets.activityRef?.get() === this) {
+            DebugTargets.activityRef = null
+        }
+        super.onDestroy()
     }
     @Composable fun Shell(safe: Boolean, demo: String?) {
         var screen by remember { mutableStateOf(if (safe) "Safe mode" else if (demo != null) "Demo" else "Apps") }
@@ -84,6 +123,54 @@ class MainActivity : ComponentActivity() {
         var selected by remember { mutableStateOf<String?>(null) }
         var syncStatus by remember { mutableStateOf("") }
         var syncing by remember { mutableStateOf(false) }
+        val inSafeMode = safe || screen == "Safe mode"
+        var debugSessionActive by remember { mutableStateOf(debugSessionClient.isEnabled) }
+        var remoteDebuggingEnabled by remember { mutableStateOf(false) }
+        var pairedSession by remember { mutableStateOf(debugSessionStore.load()) }
+        DisposableEffect(debugSessionClient) {
+            val unsubscribe = debugSessionClient.addStateListener {
+                runOnUiThread { debugSessionActive = debugSessionClient.isEnabled }
+            }
+            onDispose { unsubscribe() }
+        }
+        fun refreshDebugPreference() {
+            val session = debugSessionStore.load()
+            pairedSession = session
+            if (session == null || !session.isPaired) {
+                remoteDebuggingEnabled = false
+                debugSessionClient.setEnabled(false)
+                return
+            }
+            val key = DebugSessionClient.serverKey(session)
+            val saved = remoteDebuggingStore.isEnabled(key)
+            remoteDebuggingEnabled = saved
+            if (saved && !inSafeMode) {
+                debugSessionClient.resumeAfterForeground()
+            } else {
+                debugSessionClient.setEnabled(false)
+            }
+        }
+        fun setRemoteDebuggingEnabled(enabled: Boolean) {
+            val session = debugSessionStore.load()
+            pairedSession = session
+            if (session == null || !session.isPaired) {
+                remoteDebuggingEnabled = false
+                debugSessionClient.setEnabled(false)
+                return
+            }
+            val key = DebugSessionClient.serverKey(session)
+            remoteDebuggingStore.setEnabled(enabled, key)
+            remoteDebuggingEnabled = enabled
+            if (enabled && !inSafeMode) {
+                debugSessionClient.startSession(explicit = true)
+            } else {
+                debugSessionClient.setEnabled(false)
+            }
+        }
+        LaunchedEffect(inSafeMode) {
+            DebugTargets.isSafeMode = inSafeMode
+            refreshDebugPreference()
+        }
         val launcher = apps.firstOrNull { it.isLauncher }
         fun openLauncherOrApps() {
             if (launcher != null && recovery.mayAutoLaunch) { selected = launcher.id; screen = "App" }
@@ -113,7 +200,14 @@ class MainActivity : ComponentActivity() {
         }
         val owner = LocalLifecycleOwner.current
         DisposableEffect(owner) {
-            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && CredentialStore(this@MainActivity).read() != null) sync() }
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> refreshDebugPreference()
+                    Lifecycle.Event.ON_RESUME -> if (CredentialStore(this@MainActivity).read() != null) sync()
+                    Lifecycle.Event.ON_STOP -> debugSessionClient.closeForBackground()
+                    else -> Unit
+                }
+            }
             owner.lifecycle.addObserver(observer)
             onDispose { owner.lifecycle.removeObserver(observer) }
         }
@@ -122,13 +216,41 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize()) {
             candidate?.let { HealthCandidateSurface(it) }
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                if (debugSessionActive && !inSafeMode) {
+                    DebugSessionBanner()
+                }
                 Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Button(onClick = { menu = true }) { Text("Menu") }
+                    Button(onClick = { pairedSession = debugSessionStore.load(); menu = true }) { Text("Menu") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         listOf("Apps", "Safe mode", "Pair server", "Sync", "Wipe app data", "Diagnostics", "Version").forEach { name -> DropdownMenuItem(text = { Text(name) }, onClick = { screen = name; menu = false }) }
+                        HorizontalDivider()
+                        val canToggleDebug = !inSafeMode && pairedSession?.isPaired == true
+                        DropdownMenuItem(
+                            text = { Text("Remote debugging") },
+                            trailingIcon = { Text(if (remoteDebuggingEnabled) "On" else "Off") },
+                            enabled = canToggleDebug,
+                            modifier = Modifier.testTag("menu-remote-debugging"),
+                            onClick = {
+                                menu = false
+                                setRemoteDebuggingEnabled(!remoteDebuggingEnabled)
+                            },
+                        )
                     }
                 }
-                Box(Modifier.fillMaxWidth().weight(1f)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInWindow()
+                            DebugTargets.surfaceRectInWindow = android.graphics.Rect(
+                                b.left.roundToInt(),
+                                b.top.roundToInt(),
+                                b.right.roundToInt(),
+                                b.bottom.roundToInt(),
+                            )
+                        }
+                ) {
                     when (screen) {
                         "Demo" -> if (demo != null) Demo(demo)
                         "Apps" -> ShellColumn {
@@ -223,6 +345,23 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    @Composable private fun DebugSessionBanner() {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFFEF6C00))
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+                .testTag("debug-session-active"),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Remote debugging on",
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
     @Composable private fun ShellColumn(content: @Composable ColumnScope.() -> Unit) {
         Column(
             modifier = Modifier
@@ -314,9 +453,15 @@ class MainActivity : ComponentActivity() {
         onBoot: (() -> Unit)?, onHealthy: (() -> Unit)?, onFailure: ((Boolean) -> Boolean)?, onRecovery: () -> Unit) {
         var tree by remember { mutableStateOf<UiTree?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
+        val latestTree = remember(appId, source) { AtomicReference<UiTree?>(null) }
+        val latestError = remember(appId, source) { AtomicReference<String?>(null) }
         val active = remember { AtomicBoolean(true) }
         val activity = this
-        fun fail(message: String) { activity.runOnUiThread { if (active.get() && error == null) error = message } }
+        fun fail(message: String) {
+            latestError.compareAndSet(null, message)
+            DebugTargets.logRing.append(appId, "error", message)
+            activity.runOnUiThread { if (active.get() && error == null) error = message }
+        }
         val storage = remember(appId) { AppStorage(this, appId) }
         val repository = remember(appId) { HostRepository(this) }
         lateinit var dispatcher: HostBridge
@@ -329,13 +474,31 @@ class MainActivity : ComponentActivity() {
                     "ui.commit" -> {
                         val candidate = decodeUiCommit(obj)
                         require(TreeValidator.validate(candidate)) { "Invalid UI tree" }
+                        if (active.get() && latestError.get() == null) {
+                            latestTree.set(candidate)
+                        }
                         activity.runOnUiThread { if (active.get() && error == null) tree = candidate }
                     }
                 }
             } catch (e: Exception) { fail(e.message ?: "Invalid guest message") }
         } }
         dispatcher = remember(engine) { HostBridge(storage, { repository.grants(appId) }, repository.outboxBridge(appId)) { response -> runCatching { engine.deliver(response) } } }
+        val debugTarget = remember(appId, engine) {
+            AppDebugTarget(
+                appId = appId,
+                instanceToken = engine,
+                treeProvider = { if (active.get() && latestError.get() == null) latestTree.get() else null },
+                dispatcher = { uiEvent ->
+                    if (active.get() && latestError.get() == null) {
+                        val encoded = encodeUiEvent(uiEvent)
+                        runCatching { engine.deliver(encoded.toString()).exceptionally { fail(it.message ?: "App event failed"); null } }
+                            .onFailure { fail(it.message ?: "App event failed") }
+                    }
+                },
+            )
+        }
         DisposableEffect(engine) {
+            DebugTargets.activeTarget = debugTarget
             onBoot?.invoke()
             engine.setSliceMs(QuickJsEngine.STARTUP_SLICE_MS)
                 .thenCompose { engine.eval(source) }
@@ -343,7 +506,15 @@ class MainActivity : ComponentActivity() {
                 .handle { _, failure -> failure }
                 .thenCompose { failure -> engine.setSliceMs(0).handle { _, resetFailure -> failure ?: resetFailure } }
                 .thenAccept { failure -> if (failure != null) fail(failure.message ?: "App failed to start") }
-            onDispose { active.set(false); dispatcher.close(); engine.close(); storage.close() }
+            onDispose {
+                active.set(false)
+                if (DebugTargets.activeTarget === debugTarget) {
+                    DebugTargets.activeTarget = null
+                }
+                latestTree.set(null)
+                debugSessionClient.invalidateRefs()
+                dispatcher.close(); engine.close(); storage.close()
+            }
         }
         LaunchedEffect(engine) {
             delay(2000)

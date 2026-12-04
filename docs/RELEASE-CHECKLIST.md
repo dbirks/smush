@@ -440,7 +440,20 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
 3. Record whether the screenshot was app-owned (never a system/other-app surface), whether the session closed when
    the app was backgrounded, and every SDK/platform restriction that blocked a command; `AC-23` is explicitly
    "if the SDK permits", so a documented refusal is valid evidence and a silent skip is not.
-4. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
+4. **Android physical-device sub-steps** (in addition to steps 1–3 above):
+   - Confirm remote debugging is disabled by default (`Menu` → `Remote debugging` is off and no indicator banner is
+     shown), and verify that **Safe mode** disables the toggle and hides the banner (`debug-session-active`).
+   - Enable `Menu` → `Remote debugging` and record that the orange `Remote debugging on` banner appears above the
+     app surface while the session is active, and disappears when toggled off.
+   - Issue `snapshot`, `tap`, `screenshot`, and `logs` commands against a deployed app and confirm the `PixelCopy`
+     PNG captures only the app surface (excluding the `Menu` bar, other apps, and system status/navigation bars).
+   - Background the app (`Home` or `Recents`), verify queued/in-flight commands are refused with `UNAVAILABLE`, and
+     confirm returning to the foreground does **not** silently resume the session until the user toggles it again
+     (or pairs with a different server).
+   - Record platform-boundary findings explicitly: confirm whether an open `Modal` (`Dialog` window) was absent from
+     the activity-window `PixelCopy` capture (expected first-cut limitation), and whether `FLAG_SECURE` or a
+     managed-profile `DevicePolicyManager.setScreenCaptureDisabled` policy blocked capture with `UNAVAILABLE`.
+5. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
    generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256 and
-   where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission
-   behaviour observed.
+   where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission/banner/
+   modal/`FLAG_SECURE`/device-policy findings observed.
