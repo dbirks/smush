@@ -17,6 +17,7 @@ import (
 	"github.com/dbirks/smush/internal/api"
 	"github.com/dbirks/smush/internal/config"
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/obs"
 	"github.com/dbirks/smush/internal/version"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
@@ -98,7 +99,7 @@ func addServe(root *cobra.Command, app *App) {
 			if err := lvl.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 				lvl = slog.LevelInfo
 			}
-			logger := slog.New(slog.NewJSONHandler(app.Err, &slog.HandlerOptions{Level: lvl}))
+			logger := serveLogger(app.Err, lvl)
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -122,10 +123,7 @@ func addServe(root *cobra.Command, app *App) {
 				return err
 			}
 			if created && (isLoopbackListen(cfg.Listen) || isOutTTY(app.Out)) {
-				fmt.Fprintf(app.Err,
-					"First run: redeem this one-time token within 15 minutes:\n"+
-						"  smush login --bootstrap   (paste token)\n"+
-						"Token: %s\n", tok)
+				printBootstrapToken(app.Err, tok)
 			}
 
 			dashURL := dashboardURLForServer(cfg)
@@ -178,6 +176,25 @@ func addServe(root *cobra.Command, app *App) {
 	}
 	dashCmd.Flags().BoolVar(&dashNoOpen, "no-open", false, "Do not open the URL in a browser")
 	root.AddCommand(dashCmd)
+}
+
+// serveLogger builds the logger `smush serve` writes to stderr. It is the redacting obs handler
+// (M9-002, docs/reviews/e2e-login-fix-review.md M-02), not a plain JSON handler: request and panic
+// records may carry cookie, authorization or CSRF values, and the operator bootstrap token is never
+// logged (it is printed outside the logging pipeline by printBootstrapToken). obs.NewLogger keeps
+// the JSON line format that docs/AGENT-WORKFLOW.md and scripts/e2e-preview.sh parse.
+func serveLogger(w io.Writer, level slog.Level) *slog.Logger {
+	return obs.NewLogger(w, level)
+}
+
+// printBootstrapToken prints the one-time bootstrap token for the operator. It is deliberately a
+// plain write to stderr, outside the logging pipeline, so nothing masks the value the operator has
+// to paste into `smush login --bootstrap` (scripts/e2e-preview.sh greps the exact "Token: " line).
+func printBootstrapToken(w io.Writer, tok string) {
+	fmt.Fprintf(w,
+		"First run: redeem this one-time token within 15 minutes:\n"+
+			"  smush login --bootstrap   (paste token)\n"+
+			"Token: %s\n", tok)
 }
 
 func isOutTTY(w io.Writer) bool {
