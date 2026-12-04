@@ -54,6 +54,9 @@ func Purge(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("pairing: purge enrollments: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM pairing_attempts WHERE attempted_at <= ?`, now.UTC().Add(-rateWindow).UnixNano()); err != nil {
+		return 0, fmt.Errorf("pairing: purge attempts: %w", err)
+	}
 	return n, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -98,12 +99,11 @@ type Service struct {
 	// wiring when the server sits behind a trusted proxy.
 	TrustProxy bool
 
-	// Enrollment attempt limits (M3-002): global (all clients) and per-client-IP,
-	// each a sliding window over attempts (allowed or rejected). In-memory and
-	// bounded (rateLimitMaxKeys tracked clients): they reset on restart, while the
-	// DB-backed pending cap below survives it.
-	globalLimit *slidingLimiter
+	// The global limit persists in the control DB; the bounded per-IP limiter
+	// is process-local and resets on restart.
+	globalLimit int
 	perIPLimit  *slidingLimiter
+	verifyProof func(context.Context, *sql.DB, time.Time, string, string, string, string) (string, error)
 
 	// lastPurge is when the lazy retention sweep (lazyPurge) last ran, from the
 	// service clock; it throttles the sweep to lazyPurgeInterval per process
@@ -115,16 +115,17 @@ type Service struct {
 
 // New returns a pairing service. devices is the key-bound token issuer used at
 // redemption; trust supplies the trust root; now is an injectable clock.
-func New(db *sql.DB, devices *devices.Service, trust TrustSource, now func() time.Time) *Service {
+func New(db *sql.DB, deviceService *devices.Service, trust TrustSource, now func() time.Time) *Service {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
 		db:          db,
-		devices:     devices,
+		devices:     deviceService,
 		trust:       trust,
 		now:         now,
-		globalLimit: newSlidingLimiter(MaxGlobalEnrollmentsPerWindow, rateWindow, rateLimitMaxKeys),
+		globalLimit: MaxGlobalEnrollmentsPerWindow,
+		verifyProof: devices.VerifyProof,
 		perIPLimit:  newSlidingLimiter(MaxEnrollmentsPerIP, rateWindow, rateLimitMaxKeys),
 	}
 }
@@ -133,8 +134,19 @@ func New(db *sql.DB, devices *devices.Service, trust TrustSource, now func() tim
 // limits (M3-002) using the injected clock. Both counters record every attempt
 // (allowed or rejected) over the window, and it consumes one slot in each. It
 // returns the QUOTA problem when either limit is exhausted.
-func (s *Service) allowEnrollment(ip string, now time.Time) error {
-	globalOK := s.globalLimit.Allow("global", now)
+func (s *Service) allowEnrollment(ctx context.Context, ip string, now time.Time) error {
+	// The upsert is atomic across service instances. Count after recording so
+	// concurrent callers may reject conservatively, but cannot exceed the limit.
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pairing_attempts (attempted_at, attempts) VALUES (?, 1)
+		ON CONFLICT(attempted_at) DO UPDATE SET attempts = attempts + 1`, now.UnixNano())
+	if err != nil {
+		return fmt.Errorf("pairing: record enrollment attempt: %w", err)
+	}
+	var count int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(attempts), 0) FROM pairing_attempts WHERE attempted_at > ?`, now.Add(-rateWindow).UnixNano()).Scan(&count); err != nil {
+		return fmt.Errorf("pairing: count enrollment attempts: %w", err)
+	}
+	globalOK := count <= int64(s.globalLimit)
 	ipOK := s.perIPLimit.Allow(ip, now)
 	if !globalOK {
 		return httpx.Errorf(httpx.CodeQuota, "too many enrollment attempts, slow down")
@@ -243,13 +255,13 @@ func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequ
 	defer s.createMu.Unlock()
 	// Attempt limits first (M3-002): they count attempts over a sliding window,
 	// not pending rows, so a flood cannot refill the pending slots repeatedly.
-	if err := s.allowEnrollment(clientIP, now); err != nil {
+	s.lazyPurge(ctx, now)
+	if err := s.allowEnrollment(ctx, clientIP, now); err != nil {
 		return nil, err
 	}
 	// Bounded retention (RR8-002): finished rows are deleted once they are
 	// EnrollmentRetention past expiry, so the table cannot grow without bound
 	// across refill windows. Best effort and throttled; see lazyPurge.
-	s.lazyPurge(ctx, now)
 	var pending int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM enrollments WHERE state = ? AND expires_at > ?`,
@@ -330,23 +342,23 @@ func (s *Service) Poll(ctx context.Context, deviceCode, proof, method, htu strin
 	now := s.now().UTC()
 	// Verify the proof first (M3-003): every poll, known code or not, pays the
 	// same proof verification before the answer is chosen.
-	thumbprint, err := devices.VerifyProof(ctx, s.db, now, proof, method, htu, "")
-	if err != nil {
-		if _, ok := devices.NonceChallenge(err); ok {
-			// A nonce challenge is a protocol retry signal (401 use_dpop_nonce),
-			// identical for every code: pass it through unchanged.
-			return nil, err
-		}
-		return nil, invalidPoll()
+	thumbprint, proofErr := s.verifyProof(ctx, s.db, now, proof, method, htu, "")
+	if _, ok := devices.NonceChallenge(proofErr); ok {
+		return nil, proofErr
 	}
 	enr, err := s.getEnrollmentByCode(ctx, sha256hex(deviceCode))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, invalidPoll()
-	}
-	if err != nil {
+	unknown := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !unknown {
 		return nil, fmt.Errorf("pairing: look up enrollment: %w", err)
 	}
-	if thumbprint != enr.JWKThumbprint {
+	// A fixed dummy thumbprint makes unknown codes take the same comparison
+	// path as a known enrollment, even when proof verification failed.
+	expected := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if !unknown {
+		expected = enr.JWKThumbprint
+	}
+	match := subtle.ConstantTimeCompare([]byte(thumbprint), []byte(expected))
+	if unknown || proofErr != nil || match != 1 {
 		return nil, invalidPoll()
 	}
 

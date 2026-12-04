@@ -170,6 +170,12 @@ func TestPollUniformError(t *testing.T) {
 	ctx := context.Background()
 	htu := "https://example.test/api/v1/enrollments/poll"
 
+	verifications := 0
+	verify := svc.verifyProof
+	svc.verifyProof = func(ctx context.Context, db *sql.DB, now time.Time, proof, method, htu, token string) (string, error) {
+		verifications++
+		return verify(ctx, db, now, proof, method, htu, token)
+	}
 	// unknown device code, with a valid proof signed by the enrollment key
 	_, errUnknown := svc.Poll(ctx, "not-a-real-device-code", testProof(t, key, clk.Now(), "u-1"), "POST", htu)
 	// known code, proof signed by the wrong key
@@ -180,6 +186,10 @@ func TestPollUniformError(t *testing.T) {
 		testProofHTU(t, key, clk.Now(), "u-3", "https://evil.test/api/v1/enrollments/poll"), "POST", htu)
 	// known code, garbage proof
 	_, errGarbage := svc.Poll(ctx, created.DeviceCode, "garbage", "POST", htu)
+
+	if verifications != 4 {
+		t.Fatalf("got %d proof verifications, want 4", verifications)
+	}
 
 	for name, err := range map[string]error{
 		"unknown code":  errUnknown,
@@ -217,7 +227,7 @@ func TestEnrollmentGlobalRateLimit(t *testing.T) {
 	ip := func(i int) string { return fmt.Sprintf("10.9.%d.%d", i/256, i%256) }
 
 	// Small global window for the test: 4 attempts per rateWindow, all clients.
-	svc.globalLimit = newSlidingLimiter(4, rateWindow, 64)
+	svc.globalLimit = 4
 
 	// 4 attempts from 4 distinct IPs: within the global limit.
 	for i := 0; i < 4; i++ {
@@ -239,8 +249,7 @@ func TestEnrollmentGlobalRateLimit(t *testing.T) {
 	}
 }
 
-// TestEnrollmentLimitsAcrossRestart (M3-002): the attempt limiters are in-memory
-// and reset on restart; the DB-backed pending cap survives it.
+// TestEnrollmentLimitsAcrossRestart checks the process-local per-IP limit and persistent pending cap.
 func TestEnrollmentLimitsAcrossRestart(t *testing.T) {
 	db := testutil.DB(t)
 	clk := testutil.NewClock()
@@ -280,6 +289,40 @@ func TestEnrollmentLimitsAcrossRestart(t *testing.T) {
 	// Pending cap holds across the restart.
 	_, err = svc2.CreateEnrollment(ctx, req, "10.20.255.255")
 	requireCode(t, err, httpx.CodeQuota)
+}
+
+func TestGlobalEnrollmentLimitAcrossRestart(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	svc.globalLimit = 4
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		if _, err := svc.CreateEnrollment(ctx, req, fmt.Sprintf("client-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc = New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	svc.globalLimit = 4
+	_, err = svc.CreateEnrollment(ctx, req, "new-client")
+	requireCode(t, err, httpx.CodeQuota)
+	clk.Advance(rateWindow + time.Second)
+	if _, err := svc.CreateEnrollment(ctx, req, "new-client"); err != nil {
+		t.Fatalf("after window: %v", err)
+	}
+	if _, err := Purge(ctx, db, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pairing_attempts`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("attempt rows after purge: %d, %v", rows, err)
+	}
 }
 
 // TestSlidingLimiter unit-tests the bounded sliding-window limiter: window

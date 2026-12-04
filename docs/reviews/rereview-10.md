@@ -64,3 +64,8 @@ Reviewed the requested server, CLI and TypeScript changes through `32a0b45`, the
         Tests  58 passed (58)
   ```
 - `git diff --check -- docs/reviews/rereview-10.md` → no output (the review file was untracked).
+
+## Dispositions
+
+- **M3-002:** Global enrollment attempts now persist across service restarts in a sliding SQLite window; retention removes expired attempts. The bounded per-IP limiter remains in memory.
+- **M3-003:** Unknown codes and invalid proofs both invoke proof verification, perform code lookup, and compare against an enrollment or fixed dummy thumbprint before returning the uniform error. Tests count verifier calls.
