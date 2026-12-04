@@ -52,9 +52,27 @@ if [ -z "$scheduled_pid" ]; then
   echo 'Target process missing before am kill' >&2
   exit 1
 fi
-adb shell am kill com.smush.app
+# am kill only kills processes the system considers background; right after the
+# instrumentation finishes the process can still count as active for a moment, so
+# retry briefly, then fall back to SIGKILL through run-as (debug build). Plain
+# process death keeps registered alarms; only force-stop clears them.
+killed=0
+for _ in $(seq 1 10); do
+  adb shell input keyevent KEYCODE_HOME
+  adb shell am kill com.smush.app
+  sleep 1
+  if [ "$(adb shell pidof com.smush.app | tr -d '\r')" != "$scheduled_pid" ]; then
+    killed=1
+    break
+  fi
+done
+if [ "$killed" != 1 ]; then
+  echo "am kill did not stop $scheduled_pid within 10 s; sending SIGKILL via run-as" >&2
+  adb shell run-as com.smush.app kill -9 "$scheduled_pid" || true
+  sleep 1
+fi
 if [ "$(adb shell pidof com.smush.app | tr -d '\r')" = "$scheduled_pid" ]; then
-  echo 'am kill did not stop the scheduling process' >&2
+  echo 'could not stop the scheduling process' >&2
   exit 1
 fi
 # Allow 20 seconds until the requested time and 12 minutes after it. Poll outside
