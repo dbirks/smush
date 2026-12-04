@@ -54,6 +54,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
+internal enum class AlarmPlan { EXACT, WINDOW }
+
+internal fun alarmPlan(apiLevel: Int, canExact: Boolean): AlarmPlan =
+    if (apiLevel < 31 || canExact) AlarmPlan.EXACT else AlarmPlan.WINDOW
+
 internal data class HostToastState(
     val id: Long,
     val appId: String,
@@ -315,6 +320,7 @@ internal class AndroidHostUI(
     /**
      * Post an immediate notification or schedule a future one via [AlarmManager] and
      * [ScheduledNotificationReceiver] so it survives process death (RR12-003).
+     * Scheduled delivery is no earlier than the requested time and normally within ten minutes.
      *
      * Limitation: [AlarmManager] alarms do not survive device reboot; re-arming on `BOOT_COMPLETED`
      * is intentionally not implemented.
@@ -374,7 +380,11 @@ internal class AndroidHostUI(
             throw CapabilityException("INTERNAL", "Unable to schedule notification")
         }
         try {
-            alarmManager.set(AlarmManager.RTC_WAKEUP, atMillis, pendingIntent)
+            val canExact = Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()
+            when (alarmPlan(Build.VERSION.SDK_INT, canExact)) {
+                AlarmPlan.EXACT -> alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pendingIntent)
+                AlarmPlan.WINDOW -> alarmManager.setWindow(AlarmManager.RTC_WAKEUP, atMillis, 10 * 60_000L, pendingIntent)
+            }
         } catch (_: Exception) {
             runCatching { pendingIntent.cancel() }
             runCatching { store.remove(notificationId) }

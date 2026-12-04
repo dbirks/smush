@@ -3,16 +3,17 @@
 # path (AndroidHostUI.postNotification -> ScheduledNotificationStore + AlarmManager ->
 # ScheduledNotificationReceiver) is delivered after the host process dies.
 #
-# Phase "schedule" arms an OS alarm ~20 s out and writes the allocated id to a marker in
-# the app's filesDir; `am kill` (NOT force-stop, which cancels pending alarms) drops the
-# host process; phase "verify" runs in a fresh instrumentation process and asserts the
-# receiver posted the notification, then cancels it.
+# Both phases attach without restarting the target: normal instrumentation startup and
+# teardown force-stop it. Kill the background process explicitly and wait for the receiver
+# to post before starting the verify process.
 #
 # Called from ci-emulator-test.sh after connectedDebugAndroidTest, so the app and test
 # APKs are already installed; nothing is rebuilt or reinstalled here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/outputs/androidTest-results
+adb logcat -c || true
+trap 'adb logcat -d -v time > build/outputs/androidTest-results/scheduled-pd-logcat.txt || true' EXIT
 component=$(adb shell pm list instrumentation | tr -d '\r' | sed -n 's#^instrumentation:\(com.smush.app.test/[^ ]*\) (target=com.smush.app).*#\1#p' | head -n 1)
 if [ -z "$component" ]; then
   echo 'Instrumentation component not found' >&2
@@ -26,7 +27,7 @@ adb shell dumpsys deviceidle whitelist +com.smush.app || true
 run_phase() {
   local phase=$1
   local log="build/outputs/androidTest-results/scheduled-pd-$phase.log"
-  if ! timeout 600 adb shell am instrument -w -r -e class "com.smush.app.ScheduledNotificationProcessDeathTest#${phase}Phase" -e smushPhase "$phase" "$component" > "$log" 2>&1; then
+  if ! timeout 600 adb shell am instrument --no-restart -w -r -e class "com.smush.app.ScheduledNotificationProcessDeathTest#${phase}Phase" -e smushPhase "$phase" "$component" > "$log" 2>&1; then
     cat "$log"
     return 1
   fi
@@ -38,15 +39,35 @@ run_phase() {
     grep -Eq 'OK \([0-9]+ tests?\)' "$log.normalized" &&
     ! grep -Eq 'INSTRUMENTATION_STATUS_CODE: -[1-4]|INSTRUMENTATION_RESULT: (shortMsg|longMsg)=|FAILURES!!!' "$log.normalized"
 }
+# --no-restart requires a running target process.
+adb shell am start -W -n com.smush.app/.MainActivity > /dev/null
+adb shell input keyevent KEYCODE_HOME
 if ! run_phase schedule; then
   echo 'ScheduledNotificationProcessDeathTest schedule phase failed' >&2
   exit 1
 fi
-# NOT force-stop: force-stop cancels pending alarms. `am kill` drops the background host
-# process while the OS alarm survives; the ~35 s sleep lets the alarm fire (~20 s out)
-# well after the kill, before the verify phase polls for the posted notification.
+adb shell dumpsys alarm | grep -A3 -i smush > build/outputs/androidTest-results/scheduled-pd-alarm.txt || true
+scheduled_pid=$(adb shell pidof com.smush.app | tr -d '\r')
+if [ -z "$scheduled_pid" ]; then
+  echo 'Target process missing before am kill' >&2
+  exit 1
+fi
 adb shell am kill com.smush.app
-sleep 35
+if [ "$(adb shell pidof com.smush.app | tr -d '\r')" = "$scheduled_pid" ]; then
+  echo 'am kill did not stop the scheduling process' >&2
+  exit 1
+fi
+# Allow 20 seconds until the requested time and 12 minutes after it. Poll outside
+# the app so the alarm must start the receiver in a fresh process.
+deadline=$((SECONDS + 740))
+while ! adb shell dumpsys notification --noredact | grep 'RR12-003 scheduled notification' > /dev/null; do
+  if (( SECONDS >= deadline )); then
+    echo 'Timed out waiting for scheduled notification' >&2
+    exit 1
+  fi
+  sleep 5
+done
+adb shell am start -W -n com.smush.app/.MainActivity > /dev/null
 if ! run_phase verify; then
   echo 'ScheduledNotificationProcessDeathTest verify phase failed' >&2
   exit 1

@@ -131,6 +131,7 @@ still applies on both hosts (no registry record → `UNAVAILABLE`; registered bu
 without a host UI, server-located methods answer `UNAVAILABLE` before pairing, and
 `voice.*` / `notifications.*` / `haptics.play` depend on OS permission and device class. Ask
 `capabilities.status()` at runtime instead of assuming.
+On Android, scheduled notifications arrive no earlier than the requested time and normally within 10 minutes afterward.
 
 Both hosts implement AC-23 remote debug sessions (`DebugSessionClient.swift` /
 `DebugSessionClient.kt`), including app-window screenshots — captured via

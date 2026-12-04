@@ -9,6 +9,14 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ScheduledNotificationStoreTest {
+    @Test fun alarmPlanUsesExactWhenAvailableAndWindowOtherwise() {
+        assertEquals(AlarmPlan.EXACT, alarmPlan(30, false))
+        assertEquals(AlarmPlan.EXACT, alarmPlan(31, true))
+        assertEquals(AlarmPlan.WINDOW, alarmPlan(31, false))
+        assertEquals(AlarmPlan.WINDOW, alarmPlan(35, false))
+        assertEquals(AlarmPlan.EXACT, alarmPlan(35, true))
+    }
+
     private class InMemoryNotificationPrefs(var failWrites: Boolean = false) : ScheduledNotificationPrefs {
         val ints = ConcurrentHashMap<String, Int>()
         val strings = ConcurrentHashMap<String, String>()

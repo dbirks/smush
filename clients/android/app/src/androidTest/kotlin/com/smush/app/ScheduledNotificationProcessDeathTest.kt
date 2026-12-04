@@ -28,10 +28,9 @@ import org.junit.runner.RunWith
  * - `schedule`: schedules a notification ~20 s in the future through
  *   [AndroidHostUI.postNotification] (durable [ScheduledNotificationStore] record +
  *   `AlarmManager` alarm targeting [ScheduledNotificationReceiver]) and writes the allocated id
- *   to a marker file in the app's `filesDir`. When the instrumentation run ends and CI kills the
- *   host with `am kill`, the OS alarm must still fire.
- * - `verify`: runs later in a fresh process (CI used `am kill`, not `force-stop`, because
- *   force-stop cancels pending alarms) and asserts the receiver actually posted the notification
+ *   to a marker file in the app's `filesDir`. CI attaches without restarting the target, kills
+ *   the background process with `am kill`, and waits for the OS alarm to fire.
+ * - `verify`: attaches later to a fresh process and asserts the receiver posted the notification
  *   (`NotificationManager.getActiveNotifications` contains the id and the durable record was
  *   consumed), then cancels it.
  */
