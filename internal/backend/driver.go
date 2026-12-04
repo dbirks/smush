@@ -104,3 +104,23 @@ type Driver interface {
 	// Cleanup releases all driver state for the app.
 	Cleanup(ctx context.Context, appID string) error
 }
+
+// JobInvocation identifies a job and its pinned backend generation.
+type JobInvocation struct {
+	AppID, DeviceID, JobID, Type string
+	Generation                   int64
+	Attempt                      int
+	Payload                      json.RawMessage
+}
+
+// JobRequest is the job data passed to a backend driver.
+type JobRequest struct {
+	ID, Type string
+	Attempt  int
+	Payload  json.RawMessage
+}
+
+// JobDriver optionally supports app job handlers.
+type JobDriver interface {
+	InvokeJob(context.Context, Context, JobRequest) (json.RawMessage, error)
+}

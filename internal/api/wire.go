@@ -79,6 +79,46 @@ func (s *Server) routeGroups() []routeGroup {
 		}
 		return dep.DesiredGeneration, true, nil
 	}
+	s.jobRunner.Fallback = func(ctx context.Context, j *jobs.Job) (json.RawMessage, error) {
+		return backendMgr.RunJob(ctx, backend.JobInvocation{AppID: j.AppID, DeviceID: j.DeviceID, JobID: j.ID, Type: j.Type, Generation: j.Generation, Attempt: j.Attempt, Payload: j.Payload})
+	}
+	resolveJobs := func(ctx context.Context, appID string, actor *httpx.Actor) (int64, map[string]bool, error) {
+		var gen *releases.Generation
+		var err error
+		if actor.Kind == httpx.ActorDevice {
+			var number int64
+			var ok bool
+			number, ok, err = deviceGeneration(ctx, actor.ID, appID)
+			if err != nil {
+				return 0, nil, err
+			}
+			if !ok {
+				return 0, nil, nil
+			}
+			gen, err = gens.Get(ctx, appID, number)
+		} else {
+			gen, err = gens.Latest(ctx, appID)
+		}
+		var p *httpx.Problem
+		if errors.As(err, &p) && p.Code == httpx.CodeNotFound {
+			return 0, nil, nil
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		var manifest releases.Manifest
+		if err := json.Unmarshal([]byte(gen.ManifestJSON), &manifest); err != nil {
+			return 0, nil, err
+		}
+		if manifest.Backend == nil || manifest.Backend.Kind == "" || manifest.Backend.Kind == "none" {
+			return 0, nil, nil
+		}
+		kinds := make(map[string]bool)
+		for _, job := range manifest.Backend.Jobs {
+			kinds[job.Type] = job.SafeToRetry
+		}
+		return gen.Generation, kinds, nil
+	}
 	devicePlatform := func(ctx context.Context, deviceID string) (string, error) {
 		d, err := deviceSvc.Get(ctx, deviceID)
 		if err != nil {
@@ -113,7 +153,7 @@ func (s *Server) routeGroups() []routeGroup {
 		{owner: "connections", routes: connections.Routes(s.connectionsReg, s.connectionsBroker, connections.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "providers", routes: providers.Routes(s.providersReg, s.providers, providers.RouteDeps{Authorizer: s.permissions, Requested: s.lookupRequested, Deployments: deployed})},
 		{owner: "appconfig", routes: appconfig.Routes(s.appConfig, s.lookupAppSchema)},
-		{owner: "jobs", routes: jobs.Routes(s.jobsQueue)},
+		{owner: "jobs", routes: jobs.Routes(s.jobsQueue, jobs.RouteDeps{Resolve: resolveJobs})},
 		{owner: "permissions", routes: permissions.Routes(s.permissions, s.lookupRequested)},
 		{owner: "snapshots", routes: s.snapshots.Routes()},
 		{owner: "pairing", routes: pairingSvc.Routes()},

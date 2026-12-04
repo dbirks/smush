@@ -48,14 +48,6 @@ func TestWiredServicesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.db.Exec(`INSERT INTO signing_keys (key_id,public_key,private_ref,status,created_at) VALUES ('test-key','fake','fake','active',?)`, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.db.Exec(`INSERT INTO generations (id,app_id,generation,manifest_json,manifest_hash,signature,key_id,bundle_object,created_by,created_at) VALUES ('gen',?,1,?, 'fake','fake','test-key','fake','test',?)`, app, `{"requestedCapabilities":["ai.chat"],"configSchema":{"type":"object"}}`, now)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err = s.providersReg.Upsert(ctx, providers.Provider{Alias: "fake", Kind: "llm", Driver: "fake", Model: "test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +64,11 @@ func TestWiredServicesIntegration(t *testing.T) {
 	}()
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
+	adminToken, err := s.auth.CreateToken(ctx, adminID, "jobs-deploy", []string{"admin"}, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadJobsGeneration(t, ts.Client(), ts.URL, adminToken, app, "example.test", "test", []byte(`globalThis.__smushBackend = {jobs:{test: () => null}};`))
 	request := func(method, path, body, token string, cookie *http.Cookie, csrf string) (int, []byte, []*http.Cookie) {
 		t.Helper()
 		req, err := http.NewRequest(method, ts.URL+"/api/v1"+path, strings.NewReader(body))

@@ -397,6 +397,10 @@ func (g *guest) handleOK() (bool, error) {
 // one more explicit await round runs; a still-pending result is a contract
 // violation that must not hang the host.
 func (g *guest) callHandle(req, ctxObj *qjs.Value) (result *qjs.Value, err error) {
+	return g.callExpression(req, ctxObj, "globalThis.__smushBackend.handle(__SMUSH_REQ__, __SMUSH_CTX__)")
+}
+
+func (g *guest) callExpression(req, ctxObj *qjs.Value, expression string) (result *qjs.Value, err error) {
 	global := g.ctx.Global()
 	global.SetPropertyStr("__SMUSH_REQ__", req)
 	global.SetPropertyStr("__SMUSH_CTX__", ctxObj)
@@ -405,7 +409,7 @@ func (g *guest) callHandle(req, ctxObj *qjs.Value) (result *qjs.Value, err error
 		global.DeleteProperty("__SMUSH_CTX__")
 	})
 
-	v, err := g.eval("handle-call", "globalThis.__smushBackend.handle(__SMUSH_REQ__, __SMUSH_CTX__)")
+	v, err := g.eval("handle-call", expression)
 	if err != nil {
 		return nil, err
 	}

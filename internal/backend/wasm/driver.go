@@ -375,6 +375,101 @@ func (d *Driver) Invoke(ctx context.Context, bctx backend.Context, req backend.R
 	return resp, err
 }
 
+func (d *Driver) InvokeJob(ctx context.Context, bctx backend.Context, job backend.JobRequest) (resp json.RawMessage, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, httpx.Errorf(httpx.CodeCancelled, "%s", err)
+	}
+	if !d.isActive(bctx.AppID, bctx.Generation) {
+		return nil, httpx.Errorf(httpx.CodeUnavailable, "backend %s generation %d not active", bctx.AppID, bctx.Generation)
+	}
+	if len(job.Payload) > d.limits.MaxRequestBytes || (len(job.Payload) > 0 && !json.Valid(job.Payload)) {
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "invalid job payload")
+	}
+
+	d.mu.RLock()
+	p := d.prepared[prepKey(bctx.AppID, bctx.Generation)]
+	d.mu.RUnlock()
+	if p == nil {
+		return nil, httpx.Errorf(httpx.CodeUnavailable, "backend %s generation %d not prepared", bctx.AppID, bctx.Generation)
+	}
+
+	if err := d.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.release()
+
+	ring := d.ringFor(bctx.AppID)
+
+	// Wall-time budget: the context deadline closes the guest module
+	// (wazero WithCloseOnContextDone), terminating infinite loops.
+	callCtx, cancel := context.WithTimeout(ctx, d.limits.WallTime)
+	defer cancel()
+
+	g, err := newGuest(callCtx, guestConfig{
+		denyDir:     d.denyDir,
+		memoryBytes: d.limits.MemoryBytes,
+		log:         d.log,
+	})
+	if err != nil {
+		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+	}
+	defer g.close()
+
+	if err := g.lockdown(); err != nil {
+		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+	}
+	if err := g.installHost(bctx, func(level, msg string) {
+		ring.append(level + ": " + msg)
+	}); err != nil {
+		return nil, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes)
+	}
+	if err := g.loadBundle(p); err != nil {
+		return nil, asProblem(err, httpx.Errorf(httpx.CodeInternal, "backend bundle failed to load: %s", sanitize(err)))
+	}
+	payload := job.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage("null")
+	}
+	reqVal := g.ctx.ParseJSON(string(payload))
+	ctxVal := g.buildGuestContext(bctx, "")
+	jobVal := g.ctx.NewObject()
+	jobVal.SetPropertyStr("id", g.ctx.NewString(job.ID))
+	jobVal.SetPropertyStr("type", g.ctx.NewString(job.Type))
+	jobVal.SetPropertyStr("attempt", g.ctx.NewInt64(int64(job.Attempt)))
+	ctxVal.SetPropertyStr("job", jobVal)
+	result, err := g.callExpression(reqVal, ctxVal, `(async () => {
+        const handler = globalThis.__smushBackend?.jobs?.[__SMUSH_CTX__.job.type];
+        if (typeof handler !== "function") return JSON.stringify({missing:true});
+        try { const value = await handler(__SMUSH_REQ__, __SMUSH_CTX__); return JSON.stringify({value: value === undefined ? null : value}); }
+        catch (e) { return JSON.stringify({thrown: true, error: String(e), retryable: !(e && e.retryable === false)}); }
+    })()`)
+	if err != nil {
+		return nil, asProblem(err, classifyGuestFault("invoke", err.Error(), d.limits.MemoryBytes))
+	}
+	defer g.freeSafe(result)
+	d.guestLog(ring, g)
+	var envelope struct {
+		Thrown    bool            `json:"thrown"`
+		Missing   bool            `json:"missing"`
+		Error     string          `json:"error"`
+		Retryable bool            `json:"retryable"`
+		Value     json.RawMessage `json:"value"`
+	}
+	if result == nil || !result.IsString() || json.Unmarshal([]byte(result.String()), &envelope) != nil {
+		return nil, httpx.Errorf(httpx.CodeInternal, "job result is not JSON-serializable")
+	}
+	if envelope.Missing {
+		return nil, &httpx.Problem{Code: httpx.CodeUnavailable, Message: "job handler unavailable"}
+	}
+	if envelope.Thrown {
+		return nil, &httpx.Problem{Code: httpx.CodeInternal, Message: envelope.Error, Retryable: envelope.Retryable}
+	}
+	if len(envelope.Value) > d.limits.MaxResponseBytes {
+		return nil, &httpx.Problem{Code: httpx.CodeQuota, Message: "job result exceeds response limit"}
+	}
+	return envelope.Value, nil
+}
+
 // guestLog appends captured guest stdout/stderr to the app log ring.
 func (d *Driver) guestLog(ring *logRing, g *guest) {
 	if g.out == nil {

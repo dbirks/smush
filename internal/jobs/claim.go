@@ -94,17 +94,17 @@ func (q *Queue) auditHook() func(context.Context, *sql.Tx, LeaseSettle) {
 }
 
 // safeTypeGuard renders the SQL boolean "this row's kind may be replayed". With no
-// registered kinds it is the constant false, so reconciliation fails closed.
+// registered kinds, only jobs declared safe on their row may be replayed.
 func safeTypeGuard(safe []string) (string, []any) {
 	if len(safe) == 0 {
-		return "0", nil
+		return "safe_to_retry = 1", nil
 	}
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(safe)), ",")
 	args := make([]any, len(safe))
 	for i, t := range safe {
 		args[i] = t
 	}
-	return "type IN (" + ph + ")", args
+	return "(safe_to_retry = 1 OR type IN (" + ph + "))", args
 }
 
 // expiredWhere matches attempts whose lease ran out.

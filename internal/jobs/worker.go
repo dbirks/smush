@@ -38,6 +38,7 @@ type Runner struct {
 	Lease       time.Duration // default 30s
 	Poll        time.Duration // default 500ms
 	Log         *slog.Logger
+	Fallback    Handler
 
 	mu       sync.Mutex
 	handlers map[string]Handler
@@ -201,6 +202,9 @@ func (r *Runner) execute(runCtx context.Context, job *Job, lease time.Duration) 
 
 	h, ok := r.lookup(job.Type)
 	if !ok {
+		h = r.Fallback
+	}
+	if h == nil {
 		p := &httpx.Problem{
 			Code:      httpx.CodeUnavailable,
 			Message:   "no handler registered for job type " + job.Type,

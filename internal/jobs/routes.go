@@ -5,6 +5,7 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -62,8 +63,13 @@ func viewJobs(js []Job) []jobView {
 	return out
 }
 
+// RouteDeps resolves the deployed generation and its declared job policies.
+type RouteDeps struct {
+	Resolve func(context.Context, string, *httpx.Actor) (int64, map[string]bool, error)
+}
+
 // Routes returns the job endpoints, mounted under /api/v1.
-func Routes(q *Queue) []httpx.Route {
+func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 	submit := func(w http.ResponseWriter, r *http.Request) error {
 		appID := r.PathValue("id")
 		actor, err := authorize(r, appID)
@@ -78,8 +84,41 @@ func Routes(q *Queue) []httpx.Route {
 		if actor.Kind == httpx.ActorDevice {
 			deviceID = actor.ID
 		}
+		existing, found, err := q.lookupIdempotent(r.Context(), appID, deviceID, body.IdempotencyKey)
+		if err != nil {
+			return err
+		}
+		if found {
+			hash, _, err := hashPayload(body.Payload)
+			if err != nil {
+				return err
+			}
+			if err := q.samePayloadOrConflict(r.Context(), existing, hash); err != nil {
+				return err
+			}
+			return httpx.WriteJSON(w, http.StatusOK, viewJob(existing))
+		}
+		var generation int64
+		var safe bool
+		if deps.Resolve != nil {
+			var kinds map[string]bool
+			generation, kinds, err = deps.Resolve(r.Context(), appID, actor)
+			if err != nil {
+				return err
+			}
+			if generation == 0 {
+				return httpx.Errorf(httpx.CodeUnavailable, "app has no deployed backend")
+			}
+			var declared bool
+			safe, declared = kinds[body.Type]
+			if !declared {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "job type %q is not declared in smush.toml [[backend.jobs]]", body.Type)
+			}
+		}
 		job, created, err := q.Submit(r.Context(), SubmitRequest{
 			AppID:          appID,
+			Generation:     generation,
+			SafeToRetry:    safe,
 			DeviceID:       deviceID,
 			Type:           body.Type,
 			IdempotencyKey: body.IdempotencyKey,

@@ -564,3 +564,38 @@ func problemCode(t *testing.T, err error) string {
 	}
 	return p.Code
 }
+
+type jobSpyDriver struct {
+	spyDriver
+	context backend.Context
+	request backend.JobRequest
+}
+
+func (d *jobSpyDriver) InvokeJob(_ context.Context, ctx backend.Context, req backend.JobRequest) (json.RawMessage, error) {
+	d.context, d.request = ctx, req
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func TestManagerRunJobPinnedGeneration(t *testing.T) {
+	ctx := context.Background()
+	const app = "app-job"
+	resolver := &fakeGenResolver{apps: map[string]*backend.AppInfo{app: {UUID: app, Status: "active"}}, gens: map[string]map[int64]*backend.GenerationMeta{app: {1: {AppUUID: app, Generation: 1, BackendKind: "wasm-js", BackendObject: "one"}, 2: {AppUUID: app, Generation: 2, BackendKind: "wasm-js", BackendObject: "two"}, 3: {AppUUID: app, Generation: 3, BackendKind: "oci", BackendImage: "fake"}}}}
+	driver := &jobSpyDriver{spyDriver: spyDriver{kind: "wasm-js"}}
+	mgr := backend.NewManager(backend.ManagerOptions{Apps: resolver, Generations: resolver, Objects: mapObjects{"one": []byte("one"), "two": []byte("two")}, Drivers: map[string]backend.Driver{"wasm-js": driver, "oci": &spyDriver{kind: "oci"}}})
+	got, err := mgr.RunJob(ctx, backend.JobInvocation{AppID: app, Generation: 1, DeviceID: "device", JobID: "job", Type: "research", Attempt: 2, Payload: json.RawMessage(`{"x":1}`)})
+	if err != nil || string(got) != `{"ok":true}` {
+		t.Fatalf("RunJob: %s %v", got, err)
+	}
+	if driver.context.Generation != 1 || driver.context.AppID != app || driver.context.DeviceID != "device" || driver.request.ID != "job" || driver.request.Type != "research" || driver.request.Attempt != 2 || string(driver.request.Payload) != `{"x":1}` {
+		t.Fatalf("invocation: %+v %+v", driver.context, driver.request)
+	}
+	if len(driver.started) != 1 || driver.started[0] != app+":1" {
+		t.Fatalf("started: %v", driver.started)
+	}
+	if _, err = mgr.RunJob(ctx, backend.JobInvocation{AppID: app, Generation: 99}); problemCode(t, err) != httpx.CodeNotFound {
+		t.Fatalf("missing generation: %v", err)
+	}
+	if _, err = mgr.RunJob(ctx, backend.JobInvocation{AppID: app, Generation: 3}); problemCode(t, err) != httpx.CodeUnavailable {
+		t.Fatalf("unsupported driver: %v", err)
+	}
+}

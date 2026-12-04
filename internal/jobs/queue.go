@@ -80,6 +80,7 @@ type Job struct {
 	AppID          string
 	DeviceID       string
 	Generation     int64
+	SafeToRetry    bool
 	Type           string
 	IdempotencyKey string
 	Payload        json.RawMessage
@@ -109,6 +110,7 @@ type SubmitRequest struct {
 	AppID          string
 	DeviceID       string
 	Generation     int64
+	SafeToRetry    bool
 	Type           string
 	IdempotencyKey string
 	Payload        json.RawMessage
@@ -119,7 +121,7 @@ type SubmitRequest struct {
 
 const jobCols = `id, app_id, device_id, generation, type, idempotency_key, payload_json, state, attempt,
 	max_attempts, timeout_ms, lease_owner, lease_expires_at, scheduled_at, result_json, result_object,
-	error_json, created_at, updated_at, finished_at`
+	error_json, created_at, updated_at, finished_at, safe_to_retry`
 
 const jobSelect = `SELECT ` + jobCols + ` FROM jobs`
 
@@ -143,7 +145,7 @@ func scanJob(row scannable) (*Job, error) {
 	)
 	err := row.Scan(&j.ID, &j.AppID, &deviceID, &generation, &j.Type, &j.IdempotencyKey, &payload, &state,
 		&j.Attempt, &j.MaxAttempts, &j.TimeoutMs, &j.leaseOwner, &leaseExpires, &scheduledAt, &resultJSON,
-		&resultObject, &errorJSON, &createdAt, &updatedAt, &finishedAt)
+		&resultObject, &errorJSON, &createdAt, &updatedAt, &finishedAt, &j.SafeToRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -311,10 +313,10 @@ func (q *Queue) Submit(ctx context.Context, r SubmitRequest) (*Job, bool, error)
 	}
 	res, err := q.db.ExecContext(ctx,
 		`INSERT INTO jobs (id, app_id, device_id, generation, type, idempotency_key, payload_hash, payload_json,
-			state, attempt, max_attempts, timeout_ms, scheduled_at, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+			state, attempt, max_attempts, timeout_ms, scheduled_at, created_at, updated_at, safe_to_retry)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
 		id, r.AppID, r.DeviceID, gen, r.Type, r.IdempotencyKey, hash, string(compact),
-		string(StateQueued), maxAttempts, timeoutMs, fmtTime(scheduled), fmtTime(now), fmtTime(now))
+		string(StateQueued), maxAttempts, timeoutMs, fmtTime(scheduled), fmtTime(now), fmtTime(now), r.SafeToRetry)
 	if err != nil {
 		if isUniqueViolation(err) {
 			existing, ok, lerr := q.lookupIdempotent(ctx, r.AppID, r.DeviceID, r.IdempotencyKey)

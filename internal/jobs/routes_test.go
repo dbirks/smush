@@ -15,7 +15,7 @@ import (
 // newHandler mounts Routes exactly like the api mux does (minus auth middleware).
 func newHandler(q *Queue) http.Handler {
 	mux := http.NewServeMux()
-	for _, rt := range Routes(q) {
+	for _, rt := range Routes(q, RouteDeps{}) {
 		handler := rt.Handler
 		mux.HandleFunc(rt.Method+" "+rt.Pattern, func(w http.ResponseWriter, r *http.Request) {
 			if rt.MaxBody > 0 && r.Body != nil {
@@ -198,7 +198,7 @@ func TestRoutesAuthAndValidation(t *testing.T) {
 		t.Fatalf("unknown app cancel status=%d", code)
 	}
 	// Routes carry the expected auth and scope metadata.
-	for _, rt := range Routes(q) {
+	for _, rt := range Routes(q, RouteDeps{}) {
 		if rt.Auth != httpx.AuthAny || rt.Scope != "dev" {
 			t.Errorf("route %s %s: auth=%v scope=%q", rt.Method, rt.Pattern, rt.Auth, rt.Scope)
 		}

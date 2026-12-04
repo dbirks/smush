@@ -196,7 +196,7 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 
 	var upload bytes.Buffer
 	mw := multipart.NewWriter(&upload)
-	if err := mw.WriteField("manifestDraft", `{"appId":"com.example.jobsrestart","runtimeRange":">=1.0.0","sdkVersion":"1.0.0","targets":["watchos"],"entryKind":"script","storageSchemaVersion":1}`); err != nil {
+	if err := mw.WriteField("manifestDraft", `{"appId":"com.example.jobsrestart","runtimeRange":">=1.0.0","sdkVersion":"1.0.0","targets":["watchos"],"entryKind":"script","storageSchemaVersion":1,"backend":{"kind":"wasm-js","jobs":[{"type":"restart.safe","safeToRetry":true}]}}`); err != nil {
 		t.Fatal(err)
 	}
 	part, err := mw.CreateFormFile("bundle", "entry.js")
@@ -204,6 +204,13 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := part.Write(bundleRes.Bundle); err != nil {
+		t.Fatal(err)
+	}
+	backendPart, err := mw.CreateFormFile("backend", "backend.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backendPart.Write([]byte(`globalThis.__smushBackend = {jobs:{"restart.safe": () => null}};`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := mw.Close(); err != nil {
@@ -277,10 +284,12 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	adminCall(adminURL1, http.MethodPost, "/apps/"+app.ID+"/deployments", map[string]any{
-		"deviceId":   devTokens.DeviceID,
-		"generation": 1,
-	}, http.StatusCreated)
+	var dep struct {
+		Sequence int64 `json:"sequence"`
+	}
+	if err := json.Unmarshal(adminCall(adminURL1, http.MethodPost, "/apps/"+app.ID+"/deployments", map[string]any{"deviceId": devTokens.DeviceID, "generation": 1}, http.StatusCreated), &dep); err != nil {
+		t.Fatal(err)
+	}
 
 	deviceCall := func(baseURL, method, path string, body any, want int) []byte {
 		t.Helper()
@@ -295,6 +304,14 @@ func TestJobsRestartReclaimsInFlightAndIdempotency(t *testing.T) {
 			"Authorization": "DPoP " + devTokens.AccessToken,
 			"DPoP":          makeProof(baseURL, method, path, devTokens.AccessToken),
 		}, want)
+	}
+
+	for _, status := range []string{"downloading", "activating", "healthy"} {
+		body := map[string]any{"appUuid": app.ID, "sequence": dep.Sequence, "status": status}
+		if status == "healthy" {
+			body["observedGeneration"] = 1
+		}
+		deviceCall(adminURL1, http.MethodPost, "/device/ack", body, http.StatusOK)
 	}
 
 	// Device submits a job with a stable idempotencyKey.

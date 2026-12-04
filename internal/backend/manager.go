@@ -694,3 +694,33 @@ func metaFromGeneration(g *releases.Generation) (*GenerationMeta, error) {
 	}
 	return meta, nil
 }
+
+// RunJob invokes a job against its pinned generation.
+func (m *Manager) RunJob(ctx context.Context, job JobInvocation) (json.RawMessage, error) {
+	app, err := m.ResolveApp(ctx, job.AppID)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := m.GetGeneration(ctx, app.UUID, job.Generation)
+	if err != nil {
+		return nil, err
+	}
+	drv, err := m.EnsureStarted(ctx, meta)
+	if err != nil {
+		return nil, err
+	}
+	jd, ok := drv.(JobDriver)
+	if !ok {
+		return nil, &httpx.Problem{Code: httpx.CodeUnavailable, Message: "backend driver does not support jobs"}
+	}
+	db, err := m.openAppDB(app.UUID)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer m.release()
+	bctx := Context{AppID: app.UUID, DeviceID: job.DeviceID, Generation: job.Generation, DB: db, Log: func(level, msg string) { m.recordLog(ctx, app.UUID, job.DeviceID, level, msg) }}
+	return jd.InvokeJob(ctx, bctx, JobRequest{ID: job.JobID, Type: job.Type, Attempt: job.Attempt, Payload: job.Payload})
+}
