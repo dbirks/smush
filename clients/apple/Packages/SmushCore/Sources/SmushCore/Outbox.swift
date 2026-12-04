@@ -358,8 +358,22 @@ public actor Outbox {
             }
 
             attempted += 1
+            // Only the send itself is classified as terminal or retryable. The mark-`.sent`
+            // settle write below is handled separately so a store fault (e.g. SQLite
+            // `INTERNAL` from a full disk) can never terminalise an already-delivered row.
             do {
                 try await send(itemToSend)
+            } catch {
+                if let terminalCode = Self.terminalFailureCode(for: error) {
+                    try recordTerminalFailure(item: itemToSend, lastError: terminalCode)
+                } else {
+                    try recordRetryableFailure(item: itemToSend, lastError: "delivery failed")
+                }
+                failed += 1
+                continue
+            }
+
+            do {
                 _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
                     var updated = current
                     updated.status = .sent
@@ -368,29 +382,11 @@ public actor Outbox {
                 }
                 delivered += 1
             } catch {
-                if let terminalCode = Self.terminalFailureCode(for: error) {
-                    _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
-                        var updated = current
-                        updated.attempts = current.attempts + 1
-                        updated.status = .failed
-                        updated.nextAttemptAtMs = 0
-                        updated.lastError = terminalCode
-                        return updated
-                    }
-                } else {
-                    let failureTime = nowMs()
-                    let jitterValue = jitter()
-                    _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
-                        let attempts = current.attempts + 1
-                        let delayMs = Self.backoffDelayMs(attempt: attempts, jitterFactor: jitterValue)
-                        var updated = current
-                        updated.attempts = attempts
-                        updated.status = attempts >= Self.maxAttempts ? .failed : .pending
-                        updated.nextAttemptAtMs = failureTime + delayMs
-                        updated.lastError = "delivery failed"
-                        return updated
-                    }
-                }
+                // The server accepted the item; a refused settle write keeps the row
+                // retryable regardless of how `terminalFailureCode` would read the store
+                // error (Android parity: core Outbox.kt's generic catch). Replaying is safe
+                // because the server dedupes by the item's idempotency key.
+                try recordRetryableFailure(item: itemToSend, lastError: "mark-sent write failed after delivery")
                 failed += 1
             }
         }
@@ -403,6 +399,36 @@ public actor Outbox {
             skippedOtherServer: skippedOtherServer,
             deferredBackoff: deferredBackoff
         )
+    }
+
+    /// Commits an exhausted attempt: the row is terminal and must never be replayed.
+    /// `item` carries the attempted identity; the write applies to the current stored row.
+    private func recordTerminalFailure(item: OutboxItem, lastError: String) throws {
+        _ = try change(appId: item.appId, id: item.id) { current in
+            var updated = current
+            updated.attempts = current.attempts + 1
+            updated.status = .failed
+            updated.nextAttemptAtMs = 0
+            updated.lastError = lastError
+            return updated
+        }
+    }
+
+    /// Requeues a row for another attempt after exponential backoff, terminalising it only
+    /// once `maxAttempts` is reached.
+    private func recordRetryableFailure(item: OutboxItem, lastError: String) throws {
+        let failureTime = nowMs()
+        let jitterValue = jitter()
+        _ = try change(appId: item.appId, id: item.id) { current in
+            let attempts = current.attempts + 1
+            let delayMs = Self.backoffDelayMs(attempt: attempts, jitterFactor: jitterValue)
+            var updated = current
+            updated.attempts = attempts
+            updated.status = attempts >= Self.maxAttempts ? .failed : .pending
+            updated.nextAttemptAtMs = failureTime + delayMs
+            updated.lastError = lastError
+            return updated
+        }
     }
 
     private func change(

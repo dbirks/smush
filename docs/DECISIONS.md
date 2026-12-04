@@ -24,6 +24,9 @@ embeds it in a sandboxed iframe and talks over validated postMessage. QuickJS-NG
 Status: accepted. Context: R-01 asks for identical engine semantics where practical. Decision: QuickJS-NG on
 Apple/Android (C amalgamation, sha256-pinned, fetched not committed), browser (`@jitl/quickjs-ng-wasmfile-release-sync`)
 and server (fastschema/qjs embeds QuickJS-NG). Consequences: one set of semantics; we track NG security releases.
+Update (2026-12-04): read the title as one engine *family* everywhere, with **v0.18.0 as the native pin only** — the browser
+WASM surface is pinned at 0.12.1 and the server's embedded `qjs.wasm` at 0.10.1 (`fixtures/engine-versions.json`). That drift
+is accepted, recorded and pin-guarded by ADR-0019; this ADR's "one set of semantics" holds only where the versions agree.
 
 ## ADR-0005 Apple project generated with XcodeGen in CI
 Status: accepted. Context: no local Mac (P-09). Decision: commit `clients/apple/project.yml`; CI installs a pinned
@@ -44,6 +47,10 @@ Status: amended (2026-12-03, see the amendment at the end of this ADR). Context:
 `@smush/testing` is never trusted (M2-003). Consequences: examples build in-repo and out-of-repo the same way; a malicious package cannot
 pose as first-party by directory name alone because the package name is checked, but a tampered first-party package on disk is trusted
 (lockfile integrity, M2-002, is the control for that).
+Update (2026-12-04): the first amendment below supersedes the trusted-root list in the Decision paragraph — the
+`node_modules/@smush/<name>` `{sdk, ui, react, runtime, protocol}` set is not current policy; the first-party name set lives in
+the packer (`tooling/src/pack.ts:13-21`, which packs `server` and `testing` too) and containment trust is name/version-driven
+via the kit manifest.
 Amendment: the trusted-workspace-symlink root was not implemented. Containment trusts only the project directory and
 `vendor/smush-sdk`; pnpm workspace links that resolve to `packages/*` are rejected. Apps (including the examples, for end-to-end checks)
 are built the supported way: `smush sdk pack` → `smush sdk install --kit` → `pnpm install --ignore-workspace` → build, which keeps
@@ -93,7 +100,9 @@ manifest as `backend.jobs: [{type, safeToRetry}]`, so the declaration belongs to
 (`POST /apps/{id}/jobs`) answers an idempotent replay first, then resolves the generation — the device's healthy one for a
 device actor, else the latest for admin/dev — returns UNAVAILABLE without a backend, rejects an undeclared type with
 INVALID_ARGUMENT, and persists `generation` + `safe_to_retry` (migration `006_job_kind_policy.sql`). Claim replay is
-`(safe_to_retry = 1 OR type IN (<registered safe kinds>))`; an expired lease on an unsafe kind settles `unknown_outcome`.
+`(safe_to_retry = 1 OR ((generation IS NULL OR generation = 0) AND type IN (<registered safe kinds>)))` (amended 2026-12-04:
+`internal/jobs/claim.go:107` — a `RegisterKind` safe kind replays only *server-internal* rows, never an app-pinned one; the
+looser wording here is also still in `docs/ARCHITECTURE.md` §12); an expired lease on an unsafe kind settles `unknown_outcome`.
 `jobs.Runner.Fallback` runs any claimed kind with no registered handler through `backend.Manager.RunJob` → the driver's
 `InvokeJob`; `wasm.Driver.InvokeJob` calls `__smushBackend.jobs[type](input, ctx)`. `@smush/server` exports
 `JobContext`/`JobHandler`/`defineJobs`. Rejected alternatives: one global `RegisterKind` per app kind (kinds are per app
@@ -102,7 +111,9 @@ attempt of a kind that is not idempotent).
 Consequences: a deploy cannot silently change job semantics for an in-flight outbox item (the replay short-circuits before
 validation); server-internal kinds keep `RegisterKind`; `RouteDeps.Resolve` is nil only in unit tests, `internal/api/wire.go`
 always sets it. Idea Inbox's deterministic `research` kind (`safe_to_retry = true`) is the reference app. Review 4 (db03750)
-still lists J-01-002: the submit route does not require the `jobs.submit` grant.
+listed J-01-002: the submit route does not require the `jobs.submit` grant. Update (2026-12-04): J-01-002 is closed — the
+submit route authorizes `jobs.submit` (`internal/jobs/routes.go:83`), recorded Fixed in `docs/reviews/rereview-5.md` in
+`276a0cb`.
 Evidence: commits d9f6017 (contract + schemas), 3e766e6 (§12), c05413d (`releases.Backend.Jobs`), b2fb0b1 (build/deploy/SDK/
 example), 6fac274 (runtime), 0272f9d (real-server SIGKILL test). Code: `internal/build/project.go`,
 `internal/cli/cmd_deploy.go`, `internal/releases/{manifest.go,deploy_routes.go}`, `protocol/schemas/manifest.v1.json`,
@@ -139,7 +150,9 @@ and the device must not silently learn to trust whatever it meets first.
 Decision: the pairing QR payload `smush://pair?v=1&url=…&spki=<base64url sha256>` carries the SHA-256 of the leaf
 certificate's SubjectPublicKeyInfo (`internal/pairing/qr.go`; absent when the server has no TLS keypair). Both native hosts
 pin it: Apple extracts the SPKI DER from the leaf, compares the digest per origin and rejects a mismatch outright
-(`CertificateSPKI`/`ServerTrustEvaluator` in `clients/apple/Packages/SmushCore/Sources/SmushCore/APIClient.swift`); Android
+(`CertificateSPKI` and `APIClient.defaultPlatformTrustEvaluator` in
+`clients/apple/Packages/SmushCore/Sources/SmushCore/APIClient.swift`; amended 2026-12-04 — the closure parameter is
+`platformTrustEvaluator`, and the `ServerTrustEvaluator` symbol named here originally does not exist); Android
 installs it into OkHttp's `CertificatePinner` and maps the failure to `ServerPinMismatchException`, normalising base64url,
 padded base64, `sha256/`-prefixed and 64-hex inputs to the same form the server emits
 (`ApiClient.normalizeSpkiPin`). A bare HTTPS URL still pairs, but with **no** pin: Android never adopts one afterwards
@@ -169,7 +182,9 @@ Decision: one set of JSON fixtures in `protocol/fixtures/outbox-replay` (`jobs.s
 `backend.request`), each holding an `OutboxItem` (payload included), a synthetic app UUID and the expected request; the
 placeholder `{{appUuid}}` is filled per platform. The Go test drives every fixture against the real wired server and asserts
 first submit, stored replay with **no second** upstream call, and 409 on a changed body; the Android JVM test asserts
-`ApiClient.replay` produces byte-for-byte that request; the Apple test asserts the same from a copy inside the test bundle,
+`ApiClient.replay` produces that request (structurally: method, path, query and headers by name/value, body as parsed JSON —
+amended 2026-12-04, the earlier "byte-for-byte" overstated it, see the comparison rule below); the Apple test asserts the same
+from a copy inside the test bundle,
 and a Go drift test fails if the copy ever differs from the canonical directory.
 Consequences: three implementations cannot drift silently, and adding an outbox operation means adding one fixture that all
 three are then held to. The Apple copy is a copy because the SwiftPM test bundle cannot read `../../protocol`; the drift test
@@ -236,7 +251,10 @@ additionally bounded by the binding's own constraints (ADR-0002 records the waze
 keeps `fastschema/qjs` on `v1.11.0`).
 Decision: accept the drift as the cost of using distributor-shipped WASM builds, record it once in
 `fixtures/engine-versions.json` (machine-readable) and `docs/ENGINE-VERSIONS.md` (human-readable, including the ten
-upstream releases between the pins and the four behaviour changes that actually matter to us), and make the drift
+upstream releases between the pins and the behaviour changes that actually matter to us; amended 2026-12-04 — the list in
+`docs/ENGINE-VERSIONS.md` §"What differs between 0.10.1 and 0.18.0 that matters to Smush" is **six** behaviour/containment
+bullets (interrupt-handler signature, 0.16.2 array interrupt checks, uncatchable OOM, memory-limit accounting, the 0.16.0
+`Error.stack` accessor, and the bytecode/wire format), not four; cite that list rather than a count here), and make the drift
 loud rather than silent with `scripts/check-engine-versions.mjs`: it reads every version back from its own source of
 truth — the native `tag=` pin, the server's `enginePinnedVersion` Go const, and the **preview version extracted out of
 the shipped `emscripten-module.wasm` bytes** (the engine's own NUL-delimited rodata string, not the npm version, so a
@@ -244,8 +262,8 @@ distributor that swaps the vendored engine without bumping its package version s
 any pin moves without the fixture and this ADR moving with it. The script holds no version literals and cross-reads
 `go.mod` and `packages/preview/package.json` against their lockfiles, so a pin and its lock cannot drift apart. Wired
 into `scripts/verify.sh` as `step engine-versions`.
-Consequences: guest semantics are *not* identical across surfaces today, and three recorded divergences are accepted
-rather than fixed — the 0.18.0 interrupt-handler signature (our `engines/quickjs/shim/smush_engine.c` cannot compile
+Consequences: guest semantics are *not* identical across surfaces today, and three of those six divergences are named here as
+accepted rather than fixed — the 0.18.0 interrupt-handler signature (our `engines/quickjs/shim/smush_engine.c` cannot compile
 against an older engine), 0.16.2's interrupt checks inside `Array.prototype` methods (an array-heavy guest on 0.12.1 /
 0.10.1 can overrun its deadline because the engine never calls back), and 0.18.0's uncatchable OOM (`SMUSH_ERR_OOM`
 vs. a guest-catchable `InternalError`). Cross-runtime equivalence is therefore asserted behaviourally by the shared
@@ -255,7 +273,7 @@ string. Every bump is a deliberate act caught in `make verify`; the drift closes
 `docs/research/qjs-wasm-upgrade.md` tracks.
 Evidence: commit 4fe31a3. Code/docs: `scripts/check-engine-versions.mjs`, `fixtures/engine-versions.json`,
 `docs/ENGINE-VERSIONS.md`, `engines/quickjs/VERSION`, `internal/backend/wasm/engine.go` (`enginePinnedVersion`,
-`enginePinnedSHA256`), `packages/preview/package.json`, `scripts/verify.sh:127`. Tests:
+`enginePinnedSHA256`), `packages/preview/package.json`, `scripts/verify.sh:137` (refreshed 2026-12-04 from `:127`). Tests:
 `scripts/check-engine-versions.test.mjs` (`engineVersionFromBinary reads the lone version string out of engine bytes`,
 `parseFixture requires the three versions and a drift sentence`,
 `compare reports per-engine mismatches with a fix hint and passes when aligned`,
@@ -340,22 +358,33 @@ Evidence: commit 611aa8b. Code: `internal/snapshots/config.go` (export records e
 `internal/snapshots/restore_planning_guard_test.go` (`TestRestoreAbortsWhenDataChangedBetweenPlanningAndBackup`) for
 the sibling `RR5-003`. Review trail: `docs/reviews/rereview-5.md` §RR5-002, `rereview-6.md`, `rereview-7.md`,
 `status-gap-audit-2.md`.
+Update (2026-12-04): both follow-ups named above are delivered, not open. `docs/OPERATIONS.md:107` now carries
+"## Configuration restore and skipped grants" — including the age limit (`:136`), how to read skipped grants (`:156`) and the
+post-restore re-grant instruction (`:177`) — so this ADR is no longer the only written record of the check; and `RR5-002` is
+recorded **closed** in the `docs/STATUS.md` header (`RR5-002 closed in 62b2714` bullet; delivered by `62b2714`, the tombstone
+mechanism of ADR-0024). The body above is kept as the historical acceptance of the limitation.
 
 ## ADR-0022 CI workflow policy is enforced by a lint in verify.sh, not by review
 Status: accepted (2026-12-04). Context: P-18 says the project does not publish packages, images, source, apps or
 release artefacts externally without separate authorisation, and CI must hold no signing or publishing secrets
 (ADR-0011). Until now that was a human review convention: a future PR could add `permissions: contents: write` or a
 release action to any workflow and nothing would notice.
-Decision: `scripts/check-workflows.mjs` (fee9d50) lints every `.github/workflows/*.yml` on five rules — (1) every
+Decision: `scripts/check-workflows.mjs` (fee9d50) lints every `.github/workflows/*.yml` on eleven rules (amended 2026-12-04:
+originally five; rules 6-11 were added for the WF-05 gaps in `docs/research/workflow-perms-2026-12-04.md`) — (1) every
 `uses:` is pinned to a full 40-hex commit SHA, with local `./` actions and digest-pinned `docker://` images accepted,
 job-level reusable-workflow calls included, and a 39/41-hex ref rejected; (2) a top-level `permissions:` block exists
 and nothing grants `write` unless the exact `<workflow-file>:<job>:<permission>` triple is in `WRITE_ALLOWLIST`, which
 is **empty by design** — all current workflows are `contents: read`; (3) no `run:` body contains a publish/push
 command, matched over the whole body including comments; (4) no `uses:` names a known publishing action
 (`softprops/action-gh-release`, `docker/build-push-action`, `pypa/gh-action-pypi-publish`, …) even when pinned;
-(5) the only secret referenced is `secrets.GITHUB_TOKEN` (`SECRET_ALLOWLIST`). It is wired into
-`scripts/verify.sh:126` as `step workflows`, running its own unit tests first, so `make verify` and `linux-core.yml` fail on
-a violation.
+(5) the only secret referenced is `secrets.GITHUB_TOKEN` (`SECRET_ALLOWLIST`); (6) a top-level `concurrency:` block sets
+`group` and an explicit `cancel-in-progress`; (7) every `actions/checkout` step sets `persist-credentials: false`; (8) no
+`pull_request_target`/`workflow_run`/`issue_comment` trigger; (9) no `${{ }}` expression interpolated inside a `run:` body;
+(10) a job-level `permissions:` block may narrow but never widen a scope the top-level block does not list; (11) every job
+declaring `steps:` sets a positive `timeout-minutes` (policy list: `scripts/check-workflows.mjs:10-23`; rule tests:
+`scripts/check-workflows.test.mjs:246,266,284,299,306,321`). It is wired into
+`scripts/verify.sh:136` (refreshed 2026-12-04 from `:126`) as `step workflows`, running its own unit tests first, so
+`make verify` and `linux-core.yml` fail on a violation.
 Consequences: publishing capability has to be argued for in the allowlist with a comment naming the reason, which is
 where a future authorisation decision becomes visible in review; the checker carries its own minimal YAML-subset
 parser (no dependency added) and **fails closed** — anything outside the supported subset is reported as a finding,
@@ -397,14 +426,24 @@ offline unit coverage; ADR-0016's fixtures remain the shape contract. Emulator/s
 bec1c72 was compiled but not run on an emulator locally, and the Apple Swift was not compiled locally.
 Evidence: commits 8246bd7 (Android replay + testserver), bccfb96 (Apple replay, ios manifest target),
 a0946c0 (Apple process kill via `-SmushOutboxProbe`), bec1c72 (Android in-flight SIGKILL + force-stop phase pair).
-Code/tests: `scripts/testserver/{main.go,main_test.go}`, `.github/workflows/android.yml:26-38`,
-`.github/workflows/apple-simulator.yml` (start/stop replay server steps, `:259` watchOS skip),
+Code/tests: `scripts/testserver/{main.go,main_test.go,child.go}`, `.github/workflows/android.yml:41-61`,
+`.github/workflows/apple-simulator.yml` (start/stop replay server steps, `:284-291` watchOS skip list),
 `clients/android/core/src/test/kotlin/com/smush/core/RealServerReplayTest.kt`
 (`persistedOutboxReplaysAgainstRealServer`),
 `clients/apple/Packages/SmushCore/Tests/SmushCoreTests/RealServerReplayTests.swift`
 (`testPersistedOutboxReplaysAgainstRealServer`),
 `clients/android/app/src/androidTest/kotlin/com/smush/app/{OutboxProcessDeathTest.kt,OutboxInFlightKillTest.kt}`
 (`writeThenVerifyAfterForceStop`, `replaysSendingRowAfterProcessKill`).
+Update (2026-12-04): "in-process on a loopback `httptest` listener" no longer describes the mechanism. `scripts/testserver` is
+now a **supervisor/child** pair: the supervisor owns the fixture dir, the stable TLS listener with the test hooks and the mock
+upstream, and re-executes itself as `-child` so the real wired `internal/api` server runs in a **separate OS process** on a
+loopback `net.Listen("tcp", "127.0.0.1:0")` + TLS listener (`scripts/testserver/main.go:186-217,285-300`,
+`scripts/testserver/child.go:152-170`), with `Pdeathsig=SIGKILL` armed on Linux so a dead supervisor takes the child with it
+(`scripts/testserver/child_linux.go:8-18`). `POST /__testserver/restart` really SIGTERMs/SIGKILLs the child and starts a fresh
+one on the same address, which is what RR16-001 needed; the descriptor gained `childPid`. Added by `fd46fcb` (RR16-001) and
+`455d80d` (RR17-001/002). The only remaining `httptest.Server` in the binary is the mock **upstream** (`main.go:472`). Read the
+decision above as "a real Go server on a loopback listener, in a supervised child process"; the line references in Evidence
+were refreshed in the same pass.
 
 ## ADR-0024 Permanent grant revocation evidence for config restores
 Status: accepted. Supersedes ADR-0021. Config restore uses permanent grant-id tombstones kept in the control database, outside configuration and data exports. Revocation writes the grant update and tombstone in one transaction. Restore consults this evidence in both the plan and apply transaction; when tracking was absent at snapshot creation or its marker is missing, it skips the grant and requires a fresh grant. The pre-existing expiry and live-row checks remain in force. Configuration snapshots older than the configured maximum age (30 days by default) are refused unless the operator explicitly sets `allowOld`. Operators should inspect skipped grant reasons before devices sync.
@@ -419,15 +458,16 @@ embedded in a *signed* binary. So `DeviceKey.loadOrCreate` got OSStatus **-34018
 `SecItemAdd` on the hosted simulators, the launcher showed the "Identity Key Error" banner, and the UI tests could not
 seed fixture apps — the A-01 device identity key was simply untestable on iOS/watchOS simulators
 (`docs/research/sim-keychain.md`).
-Decision: ad-hoc sign the simulator *test* invocations only. The three host-app test steps in
-`.github/workflows/apple-simulator.yml` — iOS `SmushCoreTests` hosted in `SmushPhone` (`:238`), `SmushWatchUITests`
-(`:310`), `SmushPhoneUITests` (`:330`) — pass
+Decision: ad-hoc sign the simulator *test* invocations only. The host-app test steps in
+`.github/workflows/apple-simulator.yml` — iOS `SmushCoreTests` hosted in `SmushPhone` (`:265`), the Phone half of
+"Verify outbox recovery after process kill" (`:313`, the fourth signed invocation; added 2026-12-04, this text originally
+counted three), `SmushWatchUITests` (`:403`), `SmushPhoneUITests` (`:423`) — pass
 `CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`. Identity `-` is the
 "Sign to Run Locally" pseudo-identity: no certificate, no private key, no provisioning profile, no Apple account, no
 team, no Actions secret (`DEVELOPMENT_TEAM=""` just suppresses team lookup). Everything else stays unsigned: the watchOS
-`SmushCore` SwiftPM package test step keeps `CODE_SIGNING_ALLOWED=NO` because a package test has no host app and its
+`SmushCore` SwiftPM package test step keeps `CODE_SIGNING_ALLOWED=NO` (`:294`) because a package test has no host app and its
 SwiftPM resource bundle cannot be ad-hoc signed (CI run 47269650407, `e5550f4`); the Release compile check keeps
-`CODE_SIGNING_ALLOWED=NO` (`:343`, `:350`) since it never runs the app; and `clients/apple/project.yml:11-14` keeps the
+`CODE_SIGNING_ALLOWED=NO` (`:436`, `:443`) since it never runs the app; and `clients/apple/project.yml:11-14` keeps the
 `NO`/empty-identity base settings, so local `make test-apple` and owner Xcode builds are unchanged — the override is
 CLI-only and lives in the workflow. The alternative considered and rejected was a DEBUG-only in-memory keychain fallback
 behind a launch argument: it would have skipped the real A-01 path, made the recorded `storageKind` untrue, lost the key
@@ -445,9 +485,12 @@ keychain items are scoped to the signing identity, a local Mac that previously r
 runners are ephemeral, so it never applies there).
 Evidence: commits `b5fefc1` (ad-hoc-sign the simulator test invocations, Release compile check stays unsigned, plus
 `docs/research/sim-keychain.md`), `e410a0e` (per-test time allowances on the same steps), `e5550f4` (watchOS SwiftPM step
-back to unsigned), `30ec203` (watch core retries). Code: `.github/workflows/apple-simulator.yml:238,310,330` vs
-`:267,343,350`, `clients/apple/project.yml:11-14`, `docs/TEST-MATRIX.md:52,54` (host-app test commands; the `:53`
-watchOS package row still lists the pre-`e5550f4` ad-hoc flags and is stale), `docs/research/sim-keychain.md`
+back to unsigned), `30ec203` (watch core retries). Code: `.github/workflows/apple-simulator.yml:265,313,403,423` vs
+`:294,436,443` (all line refs refreshed 2026-12-04; cite the step names, which are stable), `clients/apple/project.yml:11-14`,
+`docs/TEST-MATRIX.md` host-app test commands — the iOS `SmushCoreTests` and Watch/Phone UI rows, currently `:126,128`; that
+file's line numbers move often, so cite the rows. Its watchOS package row (currently `:127`) now carries
+`CODE_SIGNING_ALLOWED=NO`, so the staleness originally flagged here against the pre-`e5550f4` row is fixed.
+`docs/research/sim-keychain.md`
 (Apple errSecMissingEntitlement / `seccodesignatureflags.adhoc`, Xcode 8.1 release notes,
 independent CI A/B reproductions). CI state at record time: the newest green `apple-simulator.yml` run is still
 `47238288700` (`8e86e31`) and runs at or after `b5fefc1` were in progress — this ADR is a configuration decision, **not**
@@ -525,7 +568,8 @@ transcription transport 3f48f64, voice wiring 9c40a38) — `ServerCapabilityClie
 `ServerCapabilityClient` / `ApiServerCapabilityClient` plus `internal object ServerCapabilityProtocol`, whose comment says
 out loud that its validation, routing, response shaping and error mapping match Apple's `DPoPServerCapabilityClient`;
 injected through `HostBridge` and built by `pairedServerCapabilityClient(context)`, which returns null unless the stored
-session says paired (`HostBridge.kt:129-136`). Both brokers keep the AC-27 order (registry row → grant → `UNAVAILABLE`),
+session says paired (`HostBridge.kt:131-138`; refreshed 2026-12-04 from `:129-136` — cite the symbol, that function's line
+number has already moved twice). Both brokers keep the AC-27 order (registry row → grant → `UNAVAILABLE`),
 validate arguments before touching the network, resolve the app's server UUID, then call. Routes and headers are the outbox
 replay contract (`docs/ARCHITECTURE.md` §Outbox replay contract), not a new dialect: `POST /api/v1/apps/{uuid}/jobs`,
 `GET /api/v1/jobs/{id}`, `GET /api/v1/apps/{uuid}/jobs`, `POST /api/v1/jobs/{id}/cancel`,
@@ -555,8 +599,9 @@ multipart upload immediately and answered `OFFLINE` when disconnected), so RR12-
 it as a contract change to `"unavailable"`: durable offline audio upload is out of v1 scope for retention and consent
 reasons, a recording captured while offline keeps its local handle, and the app retries transcription once it is back
 online; native dispatch moved from 29 to 52 methods on both mobile hosts, and ADR-0026's gate is what makes that claim
-stick; the evidence is unit/contract level — `ServerCapabilityMethodTests.swift` (8 cases, iOS-only, the file
-is wrapped in `#if !os(watchOS)`), `ServerCapabilityMethodsTest.kt` and `ServerCapabilityWiringTest.kt` on Android, and
+stick; the evidence is unit/contract level — `ServerCapabilityMethodTests.swift` (8 cases, iOS-only: the guard wraps the router
+and the individual cases at `:43,123,440`, not the whole file — the fake client above them is unguarded; amended 2026-12-04),
+`ServerCapabilityMethodsTest.kt` and `ServerCapabilityWiringTest.kt` on Android, and
 the Apple commits say "not compiled locally" in their own messages (`431db86`, `9c40a38`) and
 `docs/TEST-MATRIX.md` still carries `TBD-run` for both Apple suites, so nothing here is a device or green-CI claim; the
 Android numbers are the commit-message local JVM totals (`8ff31f0` reports `:core:test` + `:app:testDebugUnitTest` 243/0),
@@ -626,7 +671,9 @@ host process dies. When the device is awake and the app is not battery-restricte
 frequency. Exact alarms (`setExactAndAllowWhileIdle`, when access is granted) fire in Doze but are rate-limited. Doze
 delivery via `setAndAllowWhileIdle` was considered and rejected for now because it widens the awake bound to up to 1 h
 (docs/research/android-alarm-window.md). Delivery after a device reboot is still not re-armed (documented limitation in
-`AndroidHostUI.kt`). Apple (`UNCalendarNotificationTrigger`/`UNTimeIntervalNotificationTrigger`) is unaffected.
+`AndroidHostUI.kt`). Apple is unaffected: it uses `UNTimeIntervalNotificationTrigger` only
+(`clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:354`; amended 2026-12-04 — no calendar trigger is
+used anywhere in `clients/apple`, so the `UNCalendarNotificationTrigger` named here never existed in the code).
 `docs/sdk/devices.md` states the window. The CI test schedules ~20 s ahead and polls up to 12 minutes for the posted
 notification. Related: ADR-0028, RR12-003, rereview-14.
 

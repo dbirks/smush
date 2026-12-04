@@ -60,6 +60,55 @@ private final class ToggleFlag: @unchecked Sendable {
     }
 }
 
+/// Store wrapper that refuses `.sent` writes while `fault` is on, modelling the
+/// `SmushError(.INTERNAL)` a full disk raises in `SQLiteOutboxStore`. `InMemoryOutboxStore`
+/// discards staged rows when the block throws, so the aborted settle write leaves the
+/// committed row untouched exactly like a refused commit.
+private final class MarkSentFaultStore: @unchecked Sendable, OutboxStore {
+    private let base = InMemoryOutboxStore()
+    private let fault: ToggleFlag
+
+    init(fault: ToggleFlag) {
+        self.fault = fault
+    }
+
+    func transaction<T>(_ block: (any OutboxTransaction) throws -> T) throws -> T {
+        let faultActive = fault.get()
+        return try base.transaction { tx in
+            try block(MarkSentFaultTransaction(base: tx, faultActive: faultActive))
+        }
+    }
+}
+
+private final class MarkSentFaultTransaction: OutboxTransaction {
+    private let base: any OutboxTransaction
+    private let faultActive: Bool
+
+    init(base: any OutboxTransaction, faultActive: Bool) {
+        self.base = base
+        self.faultActive = faultActive
+    }
+
+    func all() throws -> [OutboxItem] {
+        return try base.all()
+    }
+
+    func put(_ item: OutboxItem) throws {
+        if faultActive && item.status == .sent {
+            throw SmushError(code: .INTERNAL, message: "simulated disk full while recording delivery")
+        }
+        try base.put(item)
+    }
+
+    func delete(id: String) throws {
+        try base.delete(id: id)
+    }
+
+    func deleteApp(_ appId: String) throws {
+        try base.deleteApp(appId)
+    }
+}
+
 private final class OutboxMockRouter: @unchecked Sendable {
     static let shared = OutboxMockRouter()
     private let lock = NSLock()
@@ -331,6 +380,60 @@ final class OutboxTests: XCTestCase {
         let delivered = try XCTUnwrap(fetched2)
         XCTAssertEqual(delivered.status, .sent)
         XCTAssertNil(delivered.lastError)
+    }
+
+    func testMarkSentWriteFailureKeepsDeliveredItemRetryable() async throws {
+        // Android parity (core Outbox.kt generic catch): the send succeeded, so a store
+        // fault on the mark-`.sent` write must requeue, never terminalise the delivered row.
+        let fault = ToggleFlag(true)
+        let clock = TestClock(1_000)
+        let box = Outbox(store: MarkSentFaultStore(fault: fault), nowMs: { clock.now() }, jitter: { 1.0 })
+        let enqueued = try await box.enqueue(
+            appId: "app",
+            pairing: defaultPair,
+            generation: 1,
+            operation: "jobs.submit",
+            payload: "{}",
+            idempotencyKey: "fake-key-marksent"
+        )
+
+        let sendLog = SendLog()
+        let report = try await box.flush(
+            pairing: defaultPair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { item in sendLog.record(item) }
+        )
+        XCTAssertEqual(report.attempted, 1)
+        XCTAssertEqual(report.delivered, 0)
+        XCTAssertEqual(report.failed, 1)
+
+        let stuckRows = try await box.items(appId: "app").first
+        let requeued = try XCTUnwrap(stuckRows)
+        XCTAssertEqual(requeued.id, enqueued.id)
+        XCTAssertEqual(requeued.status, .pending)
+        XCTAssertEqual(requeued.attempts, 1)
+        XCTAssertEqual(requeued.nextAttemptAtMs, 3_000)
+        XCTAssertNotNil(requeued.lastError)
+
+        // The server already applied the action; the replay reuses the same idempotency key
+        // and settles once the store accepts writes again.
+        fault.set(false)
+        clock.set(3_000)
+        let retryReport = try await box.flush(
+            pairing: defaultPair,
+            generation: { _ in 1 },
+            allowed: { _, _ in true },
+            send: { item in sendLog.record(item) }
+        )
+        XCTAssertEqual(retryReport.delivered, 1)
+        XCTAssertEqual(sendLog.keys, ["fake-key-marksent", "fake-key-marksent"])
+        XCTAssertEqual(sendLog.committedKeys.count, 1)
+
+        let settledRows = try await box.items(appId: "app").first
+        let settled = try XCTUnwrap(settledRows)
+        XCTAssertEqual(settled.status, .sent)
+        XCTAssertNil(settled.lastError)
     }
 
     func testDuplicateKeyAndCancelRules() async throws {
