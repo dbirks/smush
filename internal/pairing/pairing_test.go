@@ -636,6 +636,43 @@ func TestPerIPFloodBounded(t *testing.T) {
 	}
 }
 
+// TestSetPerIPLimit verifies the embedder/test override (testserver 429 fix):
+// 0 keeps the default MaxEnrollmentsPerIP, and a larger value raises the limit.
+func TestSetPerIPLimit(t *testing.T) {
+	db := testutil.DB(t)
+	clk := testutil.NewClock()
+	svc := New(db, devices.New(db, clk.Now), testTrust{}, clk.Now)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	req := CreateEnrollmentRequest{PublicJWK: raw, Label: "watch", Platform: "watchos", RuntimeVersion: "1", Nonce: "test"}
+	ctx := context.Background()
+
+	// 0 keeps the default: exactly MaxEnrollmentsPerIP from one IP pass, the next
+	// is rejected with QUOTA.
+	svc.SetPerIPLimit(0)
+	for i := 0; i < MaxEnrollmentsPerIP; i++ {
+		if _, err := svc.CreateEnrollment(ctx, req, "198.51.100.11"); err != nil {
+			t.Fatalf("default seed %d: %v", i, err)
+		}
+	}
+	_, err = svc.CreateEnrollment(ctx, req, "198.51.100.11")
+	requireCode(t, err, httpx.CodeQuota)
+
+	// A larger value raises the limit (fresh process-local limiter, fresh IP).
+	raised := MaxEnrollmentsPerIP + 3
+	svc.SetPerIPLimit(raised)
+	for i := 0; i < raised; i++ {
+		if _, err := svc.CreateEnrollment(ctx, req, "198.51.100.12"); err != nil {
+			t.Fatalf("raised seed %d: %v", i, err)
+		}
+	}
+	_, err = svc.CreateEnrollment(ctx, req, "198.51.100.12")
+	requireCode(t, err, httpx.CodeQuota)
+}
+
 // TestGlobalEnrollmentConservativeBoundary verifies RR15-002: the boundary bucket
 // overlapping the 10-minute window is included so attempts never expire early
 // (50 attempts at 12:00:59 reject 50 attempts at 12:10:00, across restarts and

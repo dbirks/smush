@@ -40,6 +40,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -315,6 +316,10 @@ func (s *supervisor) restart() (int, int, error) {
 // the fixture state travels in the environment.
 func childLaunch(dir, readyFile, certFile, keyFile string) ([]string, []string) {
 	env := os.Environ()
+	// RR18-001: the child verifies this PID (its parent at launch) before and during
+	// startup (child.go); if the supervisor dies, the child exits instead of being
+	// reparented and serving against the replacement parent.
+	env = append(env, "SMUSH_TESTSERVER_PARENT_PID="+strconv.Itoa(os.Getpid()))
 	if flag.Lookup("test.run") != nil {
 		return []string{"-test.run=^" + childEntryTest + "$", "-test.timeout=1h"},
 			append(env,

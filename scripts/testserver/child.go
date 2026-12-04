@@ -18,7 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -73,15 +73,72 @@ func readChildReady(path string) (childReady, error) {
 	return r, nil
 }
 
+// parentPIDFromEnv reads the supervisor PID the supervisor passes at child launch
+// (SMUSH_TESTSERVER_PARENT_PID, RR18-001). 0 means unknown (manual -child runs) and
+// disables the parent watcher.
+func parentPIDFromEnv() int {
+	pid, _ := strconv.Atoi(os.Getenv("SMUSH_TESTSERVER_PARENT_PID"))
+	return pid
+}
+
 // runChild is the -child mode (and the child-entry test under `go test`). It blocks until
 // the supervisor sends SIGTERM, then drains, closes the API (DB + lock) and exits.
 func runChild(home, readyFile, certFile, keyFile string) {
 	log.SetPrefix("testserver-child: ")
+	// RR18-001: establish the supervisor relationship BEFORE any other startup work
+	// (warm-up, DB open, listener bind). The supervisor passes its own PID; if it is
+	// already gone the child has been reparented (launchd/1 on macOS) and would serve
+	// indefinitely against the replacement parent, so it exits now. While running, the
+	// watcher polls os.Getppid() and exits when the supervisor dies. On Linux the
+	// supervisor additionally sets Pdeathsig=SIGKILL (child_linux.go).
+	parentPID := parentPIDFromEnv()
+	if parentPID > 0 && os.Getppid() != parentPID {
+		log.Fatalf("testserver-child: supervisor %d already gone (ppid %d); exiting", parentPID, os.Getppid())
+	}
+	parentGone := make(chan struct{})
+	if parentPID > 0 {
+		go func() {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				if os.Getppid() != parentPID {
+					log.Printf("testserver-child: supervisor %d gone (ppid %d); exiting", parentPID, os.Getppid())
+					close(parentGone)
+					return
+				}
+			}
+		}()
+	}
 	// A fresh process pays the one-off wasm engine compile here, at startup, not inside
 	// a client request's deadline (see warm.go) — which is why the ready file is written
 	// only after the warm-up succeeds.
-	if err := warmBackendLogged("child startup"); err != nil {
-		log.Fatal(err)
+	//
+	// SMUSH_TESTSERVER_CHILD_WARM_DELAY is a test hook (set by
+	// TestSignalDuringStartupKillsChildAndRemovesDir) that blocks warm-up so a startup
+	// signal is guaranteed to land before the child is ready (RR18-001).
+	if d := os.Getenv("SMUSH_TESTSERVER_CHILD_WARM_DELAY"); d != "" {
+		dur, err := time.ParseDuration(d)
+		if err != nil {
+			log.Fatalf("testserver-child: bad SMUSH_TESTSERVER_CHILD_WARM_DELAY %q: %v", d, err)
+		}
+		log.Printf("testserver-child: delaying warm-up by %s (test hook)", dur)
+		select {
+		case <-time.After(dur):
+		case <-parentGone:
+			return
+		}
+	}
+	// Warm-up can run for a while; if the supervisor dies meanwhile the watcher fires
+	// and the child exits instead of finishing startup and serving (RR18-001).
+	warmDone := make(chan error, 1)
+	go func() { warmDone <- warmBackendLogged("child startup") }()
+	select {
+	case err := <-warmDone:
+		if err != nil {
+			log.Fatal(err)
+		}
+	case <-parentGone:
+		return
 	}
 	warm := wasm.CompileCacheStats()
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -92,7 +149,10 @@ func runChild(home, readyFile, certFile, keyFile string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer()})
+	srv, err := api.New(context.Background(), api.Options{Paths: paths, Server: config.DefaultServer(),
+		// The native CI suites enroll many devices from one loopback IP; the default
+		// per-IP limit of 5 fires 429 QUOTA mid-run (Apple run 47349702482).
+		PairingPerIPLimit: 1000})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -118,11 +178,9 @@ func runChild(home, readyFile, certFile, keyFile string) {
 		log.Fatal(err)
 	}
 	// Wait for SIGTERM (normal stop/restart) or parent death (abrupt supervisor
-	// death; RR17-001). On Linux the supervisor sets Pdeathsig=SIGKILL on this
-	// process (child_linux.go); on macOS there is no such kernel mechanism, so the
-	// child watches its parent itself: if the supervisor dies, the child is
-	// reparented (launchd, PID 1) and we notice the ppid change within ~1s.
-	originalPPID := os.Getppid()
+	// death; RR17-001, RR18-001 — the parent watcher from startup is still running).
+	// On Linux the supervisor additionally sets Pdeathsig=SIGKILL on this process
+	// (child_linux.go).
 	ctx, cancel := context.WithCancel(context.Background())
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -130,20 +188,10 @@ func runChild(home, readyFile, certFile, keyFile string) {
 		<-sigCh
 		cancel()
 	}()
-	if runtime.GOOS == "darwin" {
-		go func() {
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for range ticker.C {
-				if os.Getppid() != originalPPID {
-					log.Printf("testserver-child: parent %d gone; exiting", originalPPID)
-					cancel()
-					return
-				}
-			}
-		}()
+	select {
+	case <-ctx.Done():
+	case <-parentGone:
 	}
-	<-ctx.Done()
 	cancel()
 	// Graceful stop inside the supervisor's grace period: stop accepting, drain
 	// in-flight requests, close the database and release the single-writer lock.

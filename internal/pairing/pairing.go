@@ -138,6 +138,20 @@ func New(db *sql.DB, deviceService *devices.Service, trust TrustSource, now func
 	}
 }
 
+// SetPerIPLimit overrides the per-client-IP enrollment attempt limit (M3-002,
+// default MaxEnrollmentsPerIP per sliding rateWindow). It is for embedders and
+// tests — e.g. the testserver, whose native test suites enroll many devices from
+// a single loopback IP — and is NOT exposed in server config: values <= 0 keep
+// the default, and the override is process-local (it replaces the in-memory
+// limiter and persists nothing). Call it before the service starts serving
+// requests.
+func (s *Service) SetPerIPLimit(n int) {
+	if n <= 0 {
+		n = MaxEnrollmentsPerIP
+	}
+	s.perIPLimit = newSlidingLimiter(n, rateWindow, rateLimitMaxKeys)
+}
+
 // attemptBucket returns the fixed 1-minute UTC bucket key for t.
 //
 // RR15-003 (accepted): committed migration 009 uses SQLite integer division

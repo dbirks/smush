@@ -41,6 +41,7 @@ func (s *Server) routeGroups() []routeGroup {
 	signer := releases.NewSigner(s.db, s.paths.KeysDir(), s.now)
 	deviceSvc := devices.New(s.db, s.now)
 	pairingSvc := pairing.New(s.db, deviceSvc, pairingTrust{signer}, s.now)
+	pairingSvc.SetPerIPLimit(s.pairingPerIPLimit) // 0 = default limit (A-02)
 	gens := releases.NewStore(s.db, signer, s.now)
 	deployer := releases.NewDeployer(s.db, gens, s.now)
 	deployed := func(ctx context.Context, deviceID, appID string) (bool, error) {

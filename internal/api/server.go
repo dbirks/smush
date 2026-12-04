@@ -47,6 +47,11 @@ type Options struct {
 	Log     *slog.Logger
 	Now     func() time.Time
 	Version map[string]any
+	// PairingPerIPLimit overrides the per-client-IP enrollment attempt limit
+	// (A-02; 0 keeps the default pairing.MaxEnrollmentsPerIP). It is for
+	// embedders and tests — e.g. the testserver, whose native suites enroll many
+	// devices from one loopback IP — and is not exposed in server config.
+	PairingPerIPLimit int
 }
 
 // DeviceAuthenticator authenticates device requests (DPoP); wired once internal/devices is available.
@@ -80,6 +85,7 @@ type Server struct {
 	providersReg      *providers.Registry
 	providers         *providers.Service
 	appConfig         *appconfig.Service
+	pairingPerIPLimit int
 
 	deviceAuth DeviceAuthenticator
 
@@ -213,6 +219,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		providersReg:      provReg,
 		providers:         provSvc,
 		appConfig:         appCfgSvc,
+		pairingPerIPLimit: o.PairingPerIPLimit,
 	}
 
 	scheme := s.scheme()

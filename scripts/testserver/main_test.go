@@ -400,12 +400,14 @@ func TestSmushTestserverSupervisorEntry(t *testing.T) {
 	<-ctx.Done()
 }
 
-// TestSignalDuringStartupKillsChildAndRemovesDir (RR17-001): start the real supervisor
-// binary, send SIGTERM while the child is still warming up (before the descriptor exists),
-// and assert the supervisor exits non-zero, the child PID is gone (killed and reaped)
-// and the fixture dir is removed. The child PID is observed via the status file the
-// supervisor writes early (SMUSH_TESTSERVER_STATUS), because the descriptor is written
-// only at the end of startup.
+// TestSignalDuringStartupKillsChildAndRemovesDir (RR17-001, RR18-001): start the real
+// supervisor binary, send SIGTERM while the child is still warming up (before the
+// descriptor exists), and assert the supervisor exits non-zero, the child PID is gone
+// (killed and reaped) and the fixture dir is removed. The child PID is observed via the
+// status file the supervisor writes early (SMUSH_TESTSERVER_STATUS), because the
+// descriptor is written only at the end of startup. The child's warm-up is blocked by
+// SMUSH_TESTSERVER_CHILD_WARM_DELAY so the signal ALWAYS lands during startup — the
+// test cannot skip because warm-up finished first (RR18-001).
 func TestSignalDuringStartupKillsChildAndRemovesDir(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -415,7 +417,9 @@ func TestSignalDuringStartupKillsChildAndRemovesDir(t *testing.T) {
 	outFile := filepath.Join(dir, "descriptor.json")
 	statusFile := filepath.Join(dir, "status.json")
 	cmd := exec.Command(exe, "-test.run=^"+supervisorEntryTest+"$", "-test.timeout=1h")
-	cmd.Env = append(os.Environ(), "SMUSH_TESTSERVER_OUT="+outFile, "SMUSH_TESTSERVER_STATUS="+statusFile)
+	cmd.Env = append(os.Environ(),
+		"SMUSH_TESTSERVER_OUT="+outFile, "SMUSH_TESTSERVER_STATUS="+statusFile,
+		"SMUSH_TESTSERVER_CHILD_WARM_DELAY=15s")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -441,7 +445,7 @@ func TestSignalDuringStartupKillsChildAndRemovesDir(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if _, err := os.Stat(outFile); err == nil {
-		t.Skipf("descriptor already published (child warmed before the signal could land); startup phase not exercised")
+		t.Fatal("descriptor already published despite the warm-up delay hook; startup phase not exercised")
 	}
 
 	// SIGTERM during warm-up: the supervisor must kill and reap the child, remove the
