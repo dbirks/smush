@@ -8,8 +8,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -355,32 +358,109 @@ func (s *SyncHandler) objectBytes(ctx context.Context, hash string) int64 {
 	return size
 }
 
+// JSON types of the device-ack.v1.json properties, as checked by decodeAckBody.
+const (
+	ackString  = iota // type string
+	ackInteger        // type integer
+	ackUUID           // type string, format uuid
+)
+
+// ackField is one property of device-ack.v1.json.
+type ackField struct {
+	field    string
+	kind     int
+	required bool
+}
+
+// deviceAckFields is the property list of protocol/schemas/device-ack.v1.json
+// (additionalProperties false, and no property allows null). The schema is checked
+// against the raw JSON before the Go struct is filled, because decoding
+// `"observedGeneration": null` into a *int64 would silently give "absent"
+// (M6-002).
+var deviceAckFields = []ackField{
+	{"appUuid", ackUUID, true},
+	{"sequence", ackInteger, true},
+	{"status", ackString, true},
+	{"observedGeneration", ackInteger, false},
+	{"detail", ackString, false},
+}
+
+// canonicalUUIDRe is the canonical hyphenated 8-4-4-4-12 UUID form (upper- or
+// lowercase hex) that JSON Schema `"format": "uuid"` means (RFC 9562 §4). It is
+// checked in addition to uuid.Parse, which also accepts braces, the urn:uuid:
+// prefix and hyphen-free hex that the schema does not allow (M6-002).
+var canonicalUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// decodeAckBody decodes a POST /device/ack body against device-ack.v1.json
+// structurally (unknown field, null where the schema disallows it, wrong JSON
+// type, missing required, non-canonical UUID) before the value/transition rules
+// in validateAck run. Every rejection names the field it came from.
+func decodeAckBody(r *http.Request) (Ack, error) {
+	var a Ack
+	var raw map[string]json.RawMessage
+	if err := httpx.DecodeJSON(r, &raw); err != nil {
+		return a, err
+	}
+	for _, field := range slices.Sorted(maps.Keys(raw)) {
+		if !slices.ContainsFunc(deviceAckFields, func(f ackField) bool { return f.field == field }) {
+			return a, invalid(field, "unknown field %q", field)
+		}
+	}
+	for _, spec := range deviceAckFields {
+		v, ok := raw[spec.field]
+		if !ok {
+			if spec.required {
+				return a, invalid(spec.field, "%s is required", spec.field)
+			}
+			continue
+		}
+		if string(bytes.TrimSpace(v)) == "null" {
+			return a, invalid(spec.field, "%s must not be null", spec.field)
+		}
+		var (
+			s string
+			n int64
+		)
+		switch spec.kind {
+		case ackString, ackUUID:
+			if err := json.Unmarshal(v, &s); err != nil {
+				return a, invalid(spec.field, "%s must be a string", spec.field)
+			}
+			if spec.kind == ackUUID && !canonicalUUIDRe.MatchString(s) {
+				return a, invalid(spec.field, "%s must be a canonical hyphenated UUID", spec.field)
+			}
+		case ackInteger:
+			if err := json.Unmarshal(v, &n); err != nil {
+				return a, invalid(spec.field, "%s must be an integer", spec.field)
+			}
+		}
+		switch spec.field {
+		case "appUuid":
+			a.AppID = s
+		case "status":
+			a.Status = s
+		case "detail":
+			a.Detail = s
+		case "sequence":
+			a.Sequence = n
+		case "observedGeneration":
+			a.ObservedGeneration = &n // n is a fresh variable on every iteration
+		}
+	}
+	return a, nil
+}
+
 // handleAck: POST /device/ack (AuthDevice), body protocol/schemas/device-ack.v1.json.
 func (s *SyncHandler) handleAck(w http.ResponseWriter, r *http.Request) error {
 	actor := httpx.ActorFrom(r.Context())
 	if actor.Kind != httpx.ActorDevice {
 		return httpx.Errorf(httpx.CodeUnauthenticated, "device authentication required")
 	}
-	var body struct {
-		AppUUID            string `json:"appUuid"`
-		Sequence           int64  `json:"sequence"`
-		Status             string `json:"status"`
-		ObservedGeneration *int64 `json:"observedGeneration"`
-		Detail             string `json:"detail"`
-	}
-	if err := httpx.DecodeJSON(r, &body); err != nil {
+	ack, err := decodeAckBody(r)
+	if err != nil {
 		return err
 	}
-	if body.Sequence < 1 {
-		return invalid("sequence", "sequence must be 1 or greater")
-	}
-	dep, err := s.deployer.Ack(r.Context(), actor.ID, Ack{
-		AppID:              body.AppUUID,
-		Sequence:           body.Sequence,
-		Status:             body.Status,
-		ObservedGeneration: body.ObservedGeneration,
-		Detail:             body.Detail,
-	})
+	dep, err := s.deployer.Ack(r.Context(), actor.ID, ack)
 	if err != nil {
 		return err
 	}

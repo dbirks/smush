@@ -445,7 +445,9 @@ func validateAck(a *Ack) error {
 	if strings.TrimSpace(a.AppID) == "" {
 		return invalid("appUuid", "appUuid is required")
 	}
-	if _, err := uuid.Parse(a.AppID); err != nil {
+	if _, err := uuid.Parse(a.AppID); err != nil || !canonicalUUIDRe.MatchString(a.AppID) {
+		// device-ack.v1.json says format uuid, i.e. the canonical hyphenated form;
+		// uuid.Parse alone would also accept {…}, urn:uuid:… and hyphen-free hex.
 		return invalid("appUuid", "appUuid must be a UUID exactly as reported by /device/sync")
 	}
 	if a.Sequence < 1 {
