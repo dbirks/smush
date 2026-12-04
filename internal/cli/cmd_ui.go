@@ -168,7 +168,8 @@ func printRelay(app *App, result any) {
 			if elements, ok := m["elements"].([]any); ok {
 				for _, v := range elements {
 					if e, ok := v.(map[string]any); ok {
-						fmt.Fprintf(w, "%v %v %q\n", e["ref"], e["role"], e["label"])
+						label, _ := e["label"].(string) // a missing label prints as "", not %!q(<nil>)
+						fmt.Fprintf(w, "%v %v %q\n", e["ref"], e["role"], label)
 					}
 				}
 				return

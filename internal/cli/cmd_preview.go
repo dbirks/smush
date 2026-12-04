@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dbirks/smush/internal/httpx"
+	"github.com/dbirks/smush/internal/sdkkit"
 	"github.com/spf13/cobra"
 )
 
@@ -113,9 +114,8 @@ func previewRepo() (string, error) {
 		return "", err
 	}
 	for {
-		data, e := os.ReadFile(filepath.Join(dir, "go.mod"))
-		if e == nil && strings.Contains(string(data), "module github.com/dbirks/smush") {
-			if _, e = os.Stat(filepath.Join(dir, "scripts", "preview-driver.mjs")); e == nil {
+		if sdkkit.IsSmushGoMod(filepath.Join(dir, "go.mod")) {
+			if _, e := os.Stat(filepath.Join(dir, "scripts", "preview-driver.mjs")); e == nil {
 				return dir, nil
 			}
 		}

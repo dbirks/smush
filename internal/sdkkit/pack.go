@@ -60,6 +60,10 @@ func FindRepoRoot(startDir string) (string, bool, error) {
 	}
 }
 
+// IsSmushGoMod reports whether the go.mod at path declares the Smush module, tolerating
+// tab separators, comments and blank lines. The CLI's checkout detection shares it.
+func IsSmushGoMod(path string) bool { return isSmushGoMod(path) }
+
 func isSmushGoMod(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
