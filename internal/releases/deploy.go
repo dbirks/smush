@@ -509,7 +509,9 @@ func checkTransition(from string, a Ack) error {
 		return httpx.Errorf(httpx.CodeInternal, "deployment is in unknown status %q", redactShort(from))
 	}
 	if !allowed {
-		return httpx.Errorf(httpx.CodeConflict, "deployment cannot move from %s to %s", from, to)
+		problem := httpx.Errorf(httpx.CodeConflict, "deployment cannot move from %s to %s", from, to)
+		problem.Details = map[string]any{"currentStatus": from}
+		return problem
 	}
 	return nil
 }

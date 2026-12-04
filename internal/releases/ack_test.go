@@ -2,6 +2,7 @@ package releases
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -76,6 +77,21 @@ func TestAckSchemaBounds(t *testing.T) {
 		if code, body := ack(c.body); code != http.StatusBadRequest || !strings.Contains(body, httpx.CodeInvalidArgument) {
 			t.Errorf("%s: %d %s, want 400 INVALID_ARGUMENT", c.name, code, body)
 		}
+	}
+
+	// An invalid transition exposes the live row through the HTTP error envelope.
+	code, body := ack(fmt.Sprintf(`{"appUuid":"%s","sequence":%d,"status":"healthy","observedGeneration":%d}`, app, dep.Sequence, dep.DesiredGeneration))
+	var envelope struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if code != http.StatusConflict || envelope.Error.Code != httpx.CodeConflict || envelope.Error.Details["currentStatus"] != DeployDownloading {
+		t.Fatalf("invalid transition: %d %s", code, body)
 	}
 
 	// The transition machine requires activating before healthy.

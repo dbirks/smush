@@ -744,3 +744,6 @@ Apple uses synthesized Codable and JSONDecoder (`clients/apple/Packages/SmushCor
 (`clients/android/core/src/main/kotlin/com/smush/core/DebugProtocol.kt:12`); sync does not use that decoder.
 The repository's v1 schema is updated together with the server (`protocol/schemas/device-sync.v1.json:171`,
 `internal/releases/sync.go:128`). After a release, any future additive field requires a v2 schema or negotiation.
+
+Clients require a server that supplies deployment status in sync and `error.details.currentStatus`
+on an invalid-transition ack CONFLICT. Older servers are unsupported.

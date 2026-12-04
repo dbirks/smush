@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,6 +45,7 @@ type openAPIDoc struct {
 	Paths      map[string]map[string]any `json:"paths"`
 	Components map[string]map[string]any `json:"components"`
 	Planned    []openAPIPlanned          `json:"x-smush-planned"`
+	NonAPI     *nonAPIDoc                `json:"x-smush-nonapi"`
 }
 
 type openAPIPlanned struct {
@@ -52,6 +55,47 @@ type openAPIPlanned struct {
 	Auth   string `json:"x-smush-auth"`
 	Scope  string `json:"x-smush-scope"`
 	Note   string `json:"note"`
+}
+
+// nonAPIDoc mirrors the top-level x-smush-nonapi extension (audit recommendation 5): the HTTP
+// surface the servers answer that is deliberately not an OpenAPI operation.
+type nonAPIDoc struct {
+	Description string           `json:"description"`
+	Handlers    []nonAPIHandler  `json:"handlers"`
+	Origins     []nonAPIOrigin   `json:"origins"`
+	Behaviors   []nonAPIBehavior `json:"behaviors"`
+}
+
+// nonAPIHandler is one direct registration on the admin mux, outside the route groups.
+type nonAPIHandler struct {
+	ID                string   `json:"id"`
+	Group             string   `json:"group"`
+	Pattern           string   `json:"pattern"`
+	Register          string   `json:"register"`
+	Source            string   `json:"source"`
+	Auth              string   `json:"auth"`
+	Methods           []string `json:"methods"`
+	Response          string   `json:"response"`
+	WhyNotAnOperation string   `json:"whyNotAnOperation"`
+}
+
+// nonAPIOrigin is a listener that carries no API operations (the preview origin).
+type nonAPIOrigin struct {
+	ID                string   `json:"id"`
+	ServerURL         string   `json:"serverUrl"`
+	Source            string   `json:"source"`
+	Methods           []string `json:"methods"`
+	Response          string   `json:"response"`
+	WhyNotAnOperation string   `json:"whyNotAnOperation"`
+}
+
+// nonAPIBehavior documents verb handling that a path/method map cannot express. ObservedStatus is
+// the status the live server answers, which the test reproduces rather than trusts.
+type nonAPIBehavior struct {
+	ID             string `json:"id"`
+	Source         string `json:"source"`
+	ObservedStatus int    `json:"observedStatus"`
+	Description    string `json:"description"`
 }
 
 // TestOpenAPIDrift is the AC-27 route-drift check: the route table the admin router mounts (the very
@@ -491,6 +535,329 @@ func TestOpenAPISmushErrorMatchesProtocolSchema(t *testing.T) {
 	}
 }
 
+// TestOpenAPINonRouteHandlersDocumented is audit recommendation 5: the non-API HTTP surface (console
+// SPA, the /api/v1 NOT_FOUND catch-all, the preview listener, verb handling) must be modelled in the
+// top-level x-smush-nonapi extension. It closes the blind spot of TestOpenAPIDrift, which only sees
+// routeGroups(): buildAdminHandler registers its handlers straight onto the mux, so the patterns are
+// extracted from the source the same way the route inventory is taken from the table mountRoutes
+// consumes, minus the patterns mountRoutes registers. The documented behaviour is then reproduced
+// against a live Server rather than trusted.
+func TestOpenAPINonRouteHandlersDocumented(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+	srv := openAPIServer(t)
+	groups := srv.routeGroups()
+
+	nonapi := doc.NonAPI
+	if nonapi == nil {
+		t.Fatalf("spec: no top-level x-smush-nonapi extension; audit recommendation 5 requires one")
+	}
+	if strings.TrimSpace(nonapi.Description) == "" {
+		t.Error("x-smush-nonapi: missing description")
+	}
+
+	// 1. handlers[] covers exactly the non-API mux registrations of internal/api, both ways.
+	want := nonAPIMuxPatterns(t, groups)
+	handlerOf := map[string]nonAPIHandler{}
+	ids := map[string]bool{}
+	for _, h := range nonapi.Handlers {
+		if h.ID == "" || ids[h.ID] {
+			t.Errorf("x-smush-nonapi.handlers: id %q missing or duplicated (pattern %q)", h.ID, h.Pattern)
+		}
+		ids[h.ID] = true
+		if _, dup := handlerOf[h.Pattern]; dup {
+			t.Errorf("x-smush-nonapi.handlers[%s]: duplicate pattern %q", h.ID, h.Pattern)
+			continue
+		}
+		handlerOf[h.Pattern] = h
+		if !oneOf(h.Register, "mux.Handle", "mux.HandleFunc") {
+			t.Errorf("x-smush-nonapi.handlers[%s]: register = %q, want mux.Handle or mux.HandleFunc", h.ID, h.Register)
+		}
+		if !oneOf(h.Auth, "none", "admin", "device", "any") {
+			t.Errorf("x-smush-nonapi.handlers[%s]: auth = %q, want none|admin|device|any", h.ID, h.Auth)
+		}
+		if len(h.Methods) == 0 {
+			t.Errorf("x-smush-nonapi.handlers[%s]: methods is empty", h.ID)
+		}
+		for _, f := range [][2]string{{"source", h.Source}, {"response", h.Response}, {"whyNotAnOperation", h.WhyNotAnOperation}} {
+			if strings.TrimSpace(f[1]) == "" {
+				t.Errorf("x-smush-nonapi.handlers[%s]: %s missing", h.ID, f[0])
+			}
+		}
+		if _, ok := doc.Paths[h.Pattern]; ok {
+			t.Errorf("x-smush-nonapi.handlers[%s]: pattern %q is documented under paths too; x-smush-nonapi is only for non-operations", h.ID, h.Pattern)
+		}
+	}
+	for _, p := range want {
+		if _, ok := handlerOf[p]; !ok {
+			t.Errorf("x-smush-nonapi.handlers is missing non-API mux registration %q from internal/api; add an entry (or move it into a route group)", p)
+		}
+	}
+	for p, h := range handlerOf {
+		if !contains(want, p) {
+			t.Errorf("x-smush-nonapi.handlers[%s]: pattern %q is no longer registered by internal/api; fix or drop the entry", h.ID, p)
+		}
+	}
+
+	// 2. The preview listener is an origin with its own servers[] entry, not a set of operations.
+	if len(nonapi.Origins) == 0 {
+		t.Error("x-smush-nonapi.origins is empty; the preview listener must be modelled")
+	}
+	var preview *nonAPIOrigin
+	for i, o := range nonapi.Origins {
+		if o.ID == "" || strings.TrimSpace(o.Source) == "" || strings.TrimSpace(o.Response) == "" || strings.TrimSpace(o.WhyNotAnOperation) == "" {
+			t.Errorf("x-smush-nonapi.origins[%d]: id, source, response and whyNotAnOperation are required", i)
+		}
+		if o.ID == "preview" {
+			preview = &nonapi.Origins[i]
+		}
+	}
+	if preview == nil {
+		t.Fatal("x-smush-nonapi.origins has no entry with id \"preview\"")
+	}
+	var previewServer map[string]any
+	for _, s := range doc.Servers {
+		if u, _ := s["url"].(string); u == preview.ServerURL {
+			previewServer = s
+		}
+	}
+	if previewServer == nil {
+		t.Errorf("servers[] has no entry for the preview origin %q (recommendation 5)", preview.ServerURL)
+	} else {
+		if !boolOr(previewServer["x-smush-preview-origin"]) {
+			t.Errorf("servers[] entry %q must carry x-smush-preview-origin: true", preview.ServerURL)
+		}
+		vars, _ := previewServer["variables"].(map[string]any)
+		rendered := preview.ServerURL
+		for _, name := range pathParamNames(preview.ServerURL) {
+			v, ok := vars[name].(map[string]any)
+			if !ok {
+				t.Errorf("servers[] preview entry: url variable %q is not declared in variables", name)
+				continue
+			}
+			def, _ := v["default"].(string)
+			if def == "" {
+				t.Errorf("servers[] preview entry: variable %q has no default", name)
+				continue
+			}
+			rendered = strings.ReplaceAll(rendered, "{"+name+"}", def)
+		}
+		docURL, derr := url.Parse(rendered)
+		live, lerr := url.Parse(srv.PreviewOrigin())
+		if derr != nil || lerr != nil {
+			t.Errorf("parse preview origin: documented %q live %q: %v %v", rendered, srv.PreviewOrigin(), derr, lerr)
+		} else if docURL.Scheme != live.Scheme || docURL.Hostname() != live.Hostname() {
+			t.Errorf("servers[] preview entry renders to %q, the server listens on %q: scheme/host must agree (the port is operator-chosen)", rendered, srv.PreviewOrigin())
+		}
+	}
+
+	// 3. Verb handling is documented, and the two behaviours are reproduced against the live server.
+	behaviorOf := map[string]nonAPIBehavior{}
+	for _, b := range nonapi.Behaviors {
+		if b.ID == "" || strings.TrimSpace(b.Description) == "" || strings.TrimSpace(b.Source) == "" {
+			t.Errorf("x-smush-nonapi.behaviors: entry %q needs id, source and description", b.ID)
+		}
+		behaviorOf[b.ID] = b
+	}
+
+	admin, previewHandler := srv.Handler(), srv.PreviewHandler()
+
+	// The console SPA owns every non-API GET/HEAD on the admin origin.
+	for _, target := range []string{"/", "/apps/example/anything"} {
+		rec := probeHandler(t, admin, http.MethodGet, target)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+			t.Errorf("console SPA: GET %s -> %d %q, want 200 text/html", target, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+	if h, ok := handlerOf["/"]; ok && len(h.Methods) > 0 {
+		rec := probeHandler(t, admin, http.MethodPost, "/")
+		if code := errorBodyCode(t, rec); rec.Code != http.StatusNotFound || code != httpx.CodeNotFound {
+			t.Errorf("console SPA: POST / -> %d code %q, want 404 NOT_FOUND (non-GET must not return HTML)", rec.Code, code)
+		}
+	}
+
+	// The /api/v1 catch-all answers structured NOT_FOUND, on the bare prefix and in the subtree.
+	for _, target := range []string{"/api/v1", "/api/v1/definitely-not-a-route", "/api/v1/admin/nope/nope"} {
+		rec := probeHandler(t, admin, http.MethodGet, target)
+		if code := errorBodyCode(t, rec); rec.Code != http.StatusNotFound || code != httpx.CodeNotFound {
+			t.Errorf("catch-all: GET %s -> %d code %q, want 404 NOT_FOUND", target, rec.Code, code)
+		}
+	}
+
+	// A wrong verb on a mounted API path: the method-agnostic catch-all shadows Go's plain-text 405.
+	if verb, ok := behaviorOf["method-mismatch"]; !ok {
+		t.Error("x-smush-nonapi.behaviors is missing the method-mismatch entry")
+	} else if verb.ObservedStatus == 0 {
+		t.Errorf("x-smush-nonapi.behaviors[method-mismatch]: observedStatus must state the status the server answers")
+	} else if target, found := soloGETRouteURL(groups); !found {
+		t.Error("no mounted GET-only route to probe the method-mismatch behaviour with")
+	} else {
+		rec := probeHandler(t, admin, http.MethodDelete, target)
+		if rec.Code == http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "" {
+			t.Errorf("method mismatch on %s: got %d with Allow %q; the spec says Go's 405 is shadowed by the catch-alls", target, rec.Code, rec.Header().Get("Allow"))
+		}
+		if code := errorBodyCode(t, rec); rec.Code != verb.ObservedStatus || code != httpx.CodeNotFound {
+			t.Errorf("method mismatch on %s: got %d code %q, documented observedStatus %d with NOT_FOUND", target, rec.Code, code, verb.ObservedStatus)
+		}
+	}
+
+	// HEAD is served wherever GET is documented (Go's mux matches HEAD on GET patterns).
+	if _, ok := behaviorOf["head-on-get"]; !ok {
+		t.Error("x-smush-nonapi.behaviors is missing the head-on-get entry")
+	} else if target, found := soloGETRouteURL(groups); found {
+		if rec := probeHandler(t, admin, http.MethodHead, target); rec.Code == http.StatusMethodNotAllowed {
+			t.Errorf("HEAD %s -> 405; HEAD must follow GET (x-smush-nonapi.behaviors[head-on-get])", target)
+		}
+	}
+
+	// The preview origin serves static assets only: strict CSP, no Error envelope, no API.
+	if rec := probeHandler(t, previewHandler, http.MethodGet, "/"); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("preview origin: GET / -> %d, CSP %q; want 200 with default-src 'none'", rec.Code, rec.Header().Get("Content-Security-Policy"))
+	} else if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors") {
+		t.Errorf("preview origin: CSP %q must pin frame-ancestors to the admin origin", rec.Header().Get("Content-Security-Policy"))
+	}
+	for _, tc := range []struct{ method, target string }{{http.MethodPost, "/"}, {http.MethodGet, "/api/v1/healthz"}, {http.MethodGet, "/no-such-preview-asset"}} {
+		rec := probeHandler(t, previewHandler, tc.method, tc.target)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("preview origin: %s %s -> %d, want 404", tc.method, tc.target, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "\"error\"") {
+			t.Errorf("preview origin: %s %s returned an Error envelope (%s); the preview origin carries no API", tc.method, tc.target, rec.Body.String())
+		}
+	}
+}
+
+// nonAPIMuxPatterns extracts the patterns internal/api registers directly on the admin mux, the same
+// way the route inventory reads the table mountRoutes consumes: buildAdminHandler passes a literal
+// pattern to mux.Handle/HandleFunc, mountRoutes passes a computed key. Patterns that mountRoutes
+// would have registered anyway are API operations and belong under paths, not x-smush-nonapi.
+func nonAPIMuxPatterns(t *testing.T, groups []routeGroup) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(".", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted := mountedMuxKeys(groups)
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		parsed, perr := parser.ParseFile(token.NewFileSet(), f, nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", f, perr)
+		}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc") {
+				return true
+			}
+			if recv, ok := sel.X.(*ast.Ident); !ok || recv.Name != "mux" {
+				return true
+			}
+			if len(call.Args) == 0 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true // mountRoutes(mux, groups, ...) mounts the route table with a computed key
+			}
+			pattern, uerr := strconv.Unquote(lit.Value)
+			if uerr != nil {
+				t.Errorf("%s: unquote mux pattern %s: %v", f, lit.Value, uerr)
+				return true
+			}
+			if mounted[pattern] || seen[pattern] {
+				return true
+			}
+			seen[pattern] = true
+			out = append(out, pattern)
+			return true
+		})
+	}
+	if len(out) == 0 {
+		t.Fatal("internal/api registers nothing outside the route groups; the extractor is broken")
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mountedMuxKeys renders every route-group pattern exactly as mountRoutes registers it on the mux.
+func mountedMuxKeys(groups []routeGroup) map[string]bool {
+	out := map[string]bool{}
+	for _, g := range groups {
+		for _, rt := range g.routes {
+			key := rt.Pattern
+			if !rt.Root {
+				key = "/api/v1" + key
+			}
+			if rt.Method != "" {
+				key = rt.Method + " " + key
+			}
+			out[key] = true
+		}
+	}
+	return out
+}
+
+// soloGETRouteURL returns a request URL for a mounted route that only answers GET, with wildcards
+// filled in, so a DELETE against it is a pure verb mismatch.
+func soloGETRouteURL(groups []routeGroup) (string, bool) {
+	methods := map[string]map[string]bool{}
+	var order []string
+	for _, g := range groups {
+		for _, rt := range g.routes {
+			full := rt.Pattern
+			if !rt.Root {
+				full = "/api/v1" + full
+			}
+			if methods[full] == nil {
+				methods[full] = map[string]bool{}
+				order = append(order, full)
+			}
+			m := rt.Method
+			if m == "" {
+				m = http.MethodGet
+			}
+			methods[full][m] = true
+		}
+	}
+	sort.Strings(order)
+	for _, full := range order {
+		if len(methods[full]) == 1 && methods[full][http.MethodGet] {
+			return pathParamRe.ReplaceAllString(full, "probe"), true
+		}
+	}
+	return "", false
+}
+
+func probeHandler(t *testing.T, h http.Handler, method, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+	return rec
+}
+
+// errorBodyCode parses the shared Error envelope of a response and returns error.code.
+func errorBodyCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Errorf("body is not the Error envelope (%v): %q", err, rec.Body.String())
+		return ""
+	}
+	return body.Error.Code
+}
+
 // checkResponses validates one operation's responses: a success response, a $ref'd error response
 // per documented code, a default error response, and codes that exist in SmushError.
 func checkResponses(t *testing.T, key string, doc openAPIDoc, op map[string]any) {
@@ -556,6 +923,23 @@ func checkResponses(t *testing.T, key string, doc openAPIDoc, op map[string]any)
 // route groups exactly as the admin router mounts them.
 func openAPIInventoryGroups(t *testing.T) []routeGroup {
 	t.Helper()
+	srv := openAPIServer(t)
+	groups := srv.routeGroups()
+	if len(groups) == 0 {
+		t.Fatal("server route table has no groups")
+	}
+	for _, g := range groups {
+		if g.owner == "" || len(g.routes) == 0 {
+			t.Fatalf("route group %q declares no routes", g.owner)
+		}
+	}
+	return groups
+}
+
+// openAPIServer builds the real Server (temp home, no listeners started) that the route inventory and
+// the non-API probes in this file share.
+func openAPIServer(t *testing.T) *Server {
+	t.Helper()
 	paths, err := config.ResolvePaths(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -569,16 +953,7 @@ func openAPIInventoryGroups(t *testing.T) []routeGroup {
 		t.Fatalf("build server for the route inventory: %v", err)
 	}
 	t.Cleanup(func() { _ = srv.Close() })
-	groups := srv.routeGroups()
-	if len(groups) == 0 {
-		t.Fatal("server route table has no groups")
-	}
-	for _, g := range groups {
-		if g.owner == "" || len(g.routes) == 0 {
-			t.Fatalf("route group %q declares no routes", g.owner)
-		}
-	}
-	return groups
+	return srv
 }
 
 func loadOpenAPISpec(t *testing.T) openAPIDoc {

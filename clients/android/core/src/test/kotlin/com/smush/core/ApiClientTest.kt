@@ -10,6 +10,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ApiClientTest {
+    @Test fun exposesConflictCurrentStatus() {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(409).message("Conflict")
+                .body("""{"error":{"code":"CONFLICT","message":"conflict","details":{"currentStatus":"failed"}}}""".toResponseBody()).build()
+        }.build()
+        val error = runCatching { ApiClient("https://example.invalid", pair(), client) { 100 }.sync("fake-token") }.exceptionOrNull() as ApiException
+        assertEquals("failed", error.currentStatus)
+    }
     private fun pair() = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
     private fun claims(proof: String) = Json.parseToJsonElement(String(Base64.getUrlDecoder().decode(proof.split('.')[1]))).jsonObject
     @Test fun nonceChallengeRetriesOnceWithFreshProofAndClockOffset() {

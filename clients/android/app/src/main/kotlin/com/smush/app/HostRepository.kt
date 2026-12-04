@@ -40,12 +40,7 @@ internal interface HostApi {
 
 private open class AckRequestException(cause: Exception) : Exception(cause.message, cause)
 
-/**
- * A 409 CONFLICT on an ack whose sync response reported no status (an older server): the row may
- * be ahead in any state, so the transition must not be treated as delivered. A subclass of
- * [AckRequestException] — it is retryable on the next sync — but distinct so the rollback-report
- * replay can drop the conflicting observation instead of retrying it forever (RR26-002).
- */
+/** An unsupported or inconsistent conflict is retryable after journaled backoff. */
 private class AckConflictException(cause: Exception) : AckRequestException(cause)
 
 /** The server closed this deployment sequence (409 STALE_REVISION or 404): terminal, re-deploy only. */
@@ -644,23 +639,25 @@ class HostRepository internal constructor(
                     }
                     // A conflict means the row is in a state that does not allow this transition.
                     if (e.status != 409 || e.code != "CONFLICT") throw AckRequestException(e)
-                    if (serverStatus != null) {
-                        // With a status, the server reports where the row stands and is ahead:
-                        // skip this ack and continue (the current behavior for current servers).
+                    val current = e.currentStatus
+                    val forward = listOf("queued", "downloading", "activating", "healthy")
+                    if (status in forward && current in setOf("failed", "rolled_back")) {
+                        progress.markTerminal(sequence, "live status $current")
+                        throw AckTerminalException(e)
+                    }
+                    if ((status in forward && current in forward && forward.indexOf(current) >= forward.indexOf(status)) ||
+                        (status == "failed" && current in setOf("healthy", "rolled_back"))) {
                         Unit
                     } else {
-                        // Without a status (an older server) a conflict tells us nothing about the
-                        // row: it may be healthy, or it may be failed. Do not journal the transition
-                        // as accepted and do not continue installing; a forward ack surfaces this as
-                        // a retryable error, and a rollback observation is dropped by the replay.
+                        progress.recordConflict(sequence, deps.clock())
                         throw AckConflictException(e)
                     }
                 } catch (e: Exception) { throw AckRequestException(e) }
                 val order = listOf("downloading", "activating", "healthy")
-                if (status in order && order.indexOf(serverStatus) > order.indexOf(status)) return
                 if (status in order) progress.send(sequence, status, ::send)
                 else progress.sendRollback(sequence, status, ::send)
             }
+            if (progress.backoffActive(sequence, deps.clock())) continue
             fun publishActiveData() {
                 check(prefs.edit().putStringSet("$id.$generation.grants", grantsByApp[id] ?: emptySet()).commit())
                 deps.syncBoundary("grants")
@@ -681,33 +678,11 @@ class HostRepository internal constructor(
                 // The device still owes the server its journaled rollback reports: they are
                 // replayed below before the sequence is treated as closed (RR26-001).
             }
-            val activeRelease = releaseCache.current()
-            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
-                if (activeRelease != null && generation(id) == generation) {
-                    publishActiveData()
-                    saveLauncherRole(id, isLauncher)
-                    deps.syncBoundary("launcher")
-                    if (progress.journaled(sequence)) try { ack("healthy") }
-                    catch (e: AckTerminalException) {
-                        // The row closed after this install committed; nothing more to do for it.
-                    }
-                }
-                continue
-            }
-            if (progress.isTerminal(sequence)) {
-                // The server has closed this sequence (failed, rolled back, or superseded): nothing
-                // can be installed or acked for it, so stop without an error — a re-deploy opens a
-                // new sequence, which installs normally (AND-ACK-001).
-                runCatching { deps.hostLog("Skipping deployment $sequence of app $id: the server has closed it; a new deploy opens a new sequence") }
-                continue
-            }
             // A locally fallen-back install still owes the server its failed / rolled_back reports:
             // replay the journaled observations in order (failed, then rolled_back — a legal
             // transition) until the server accepts them, and only then close the sequence
-            // (RR26-001). A report the server row is already past — its status says so, or a
-            // CONFLICT says so when an older server reports no status — is dropped, never retried
-            // forever. This also guards an older server without a status field: the same release
-            // is never re-downloaded while its rollback report is still owed.
+            // (RR26-001). An ambiguous conflict keeps the observation for a later retry; the
+            // same release is never re-downloaded while its rollback report is still owed.
             if (progress.hasPendingRollback(sequence)) {
                 if (serverStatus == "rolled_back") {
                     // The row is in the terminal-most state: the fallback is fully reflected on the
@@ -726,16 +701,7 @@ class HostRepository internal constructor(
                 }
                 try {
                     for (state in progress.pendingRollback(sequence)) {
-                        try {
-                            ack(state, if (state == "rolled_back") "Retained previous release" else "Install failed")
-                        } catch (e: AckConflictException) {
-                            // No status (an older server): the row is already past this observation,
-                            // so drop it and go on — a conflict on failed leads straight to
-                            // rolled_back. If the rest also conflicts, the sequence closes below
-                            // instead of retrying forever.
-                            runCatching { deps.hostLog("The $state report for deployment $sequence of app $id conflicted with the server (no status reported); dropping it and going on") }
-                            progress.discardRollback(sequence, state)
-                        }
+                        ack(state, if (state == "rolled_back") "Retained previous release" else "Install failed")
                     }
                 } catch (e: AckTerminalException) {
                     runCatching { deps.hostLog("Deployment $sequence of app $id is closed on the server (${e.cause?.message ?: e.message}); its rollback report cannot be delivered") }
@@ -748,6 +714,26 @@ class HostRepository internal constructor(
                 }
                 // Every report was accepted or dropped as superseded; the sequence is closed.
                 progress.markTerminal(sequence, "rollback reports delivered or superseded")
+                continue
+            }
+            val activeRelease = releaseCache.current()
+            if (sequence <= maxOf(releaseCache.sequence(), prefs.getLong("$id.sequence", 0))) {
+                if (activeRelease != null && generation(id) == generation) {
+                    publishActiveData()
+                    saveLauncherRole(id, isLauncher)
+                    deps.syncBoundary("launcher")
+                    if (progress.journaled(sequence)) try { ack("healthy") }
+                    catch (e: AckTerminalException) {
+                        // The row closed after this install committed; nothing more to do for it.
+                    }
+                }
+                continue
+            }
+            if (progress.isTerminal(sequence)) {
+                // The server has closed this sequence (failed, rolled back, or superseded): nothing
+                // can be installed or acked for it, so stop without an error — a re-deploy opens a
+                // new sequence, which installs normally (AND-ACK-001).
+                runCatching { deps.hostLog("Skipping deployment $sequence of app $id: the server has closed it; a new deploy opens a new sequence") }
                 continue
             }
             try {
@@ -824,6 +810,7 @@ class HostRepository internal constructor(
                 // replayed until accepted, so a transient loss (or a restart) cannot strand the
                 // server on `failed` (RR26-001).
                 try {
+                    if (previous != null) progress.recordFallback(sequence)
                     ack("failed", e.message ?: "Install failed")
                     if (previous != null) ack("rolled_back", "Retained previous release")
                 } catch (e2: Exception) {

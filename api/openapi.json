@@ -7,7 +7,7 @@
       "name": "Apache License 2.0",
       "identifier": "Apache-2.0"
     },
-    "description": "OpenAPI 3.1 document for the Smush control and device HTTP surface (API-01); this file is the source of truth for routes, and `go test ./internal/api/ -run OpenAPI` fails if it drifts from the routes the server mounts (AC-27).\n\nPaths below are relative to the `/api/v1` server base. `GET /healthz` and `GET /readyz` are the exception: they are mounted at the server root and marked `x-smush-root: true`. Routes that are implemented but not yet wired, or planned by the spec, are listed in the top-level `x-smush-planned` extension and deliberately not under `paths`.\n\nConventions: JSON bodies; every error is `{\"error\":{\"code\",\"message\",\"retryable\",\"details\"},\"requestId\"}` with the HTTP status derived from the code (`internal/httpx`); every response carries `X-Request-Id`; list endpoints use `?cursor=&limit=` (default 50, max 100) and return `{\"items\":[\u2026],\"nextCursor\":\u2026}`."
+    "description": "OpenAPI 3.1 document for the Smush control and device HTTP surface (API-01); this file is the source of truth for routes, and `go test ./internal/api/ -run OpenAPI` fails if it drifts from the routes the server mounts (AC-27).\n\nPaths below are relative to the `/api/v1` server base. `GET /healthz`, `GET /readyz` and `GET /metrics` are the exception: they are mounted at the server root and marked `x-smush-root: true`. Routes that are implemented but not yet wired, or planned by the spec, are listed in the top-level `x-smush-planned` extension and deliberately not under `paths`. HTTP surface that is answered by the server but is not an API operation (the embedded console SPA, the `/api/v1` NOT_FOUND catch-all, the isolated preview listener, and verb handling) is described in the top-level `x-smush-nonapi` extension.\n\nConventions: JSON bodies; every error is `{\"error\":{\"code\",\"message\",\"retryable\",\"details\"},\"requestId\"}` with the HTTP status derived from the code (`internal/httpx`); every response carries `X-Request-Id`; list endpoints use `?cursor=&limit=` (default 50, max 100) and return `{\"items\":[…],\"nextCursor\":…}`."
   },
   "servers": [
     {
@@ -16,7 +16,22 @@
     },
     {
       "url": "/",
-      "description": "Server root: hosts /healthz and /readyz (see the x-smush-root operations) plus the embedded console SPA."
+      "description": "Server root on the admin origin: hosts the x-smush-root operations (/healthz, /readyz, /metrics) and answers every other GET/HEAD with the embedded console SPA; see x-smush-nonapi.handlers[console-spa]."
+    },
+    {
+      "url": "http://{previewHost}:{previewPort}",
+      "description": "Isolated preview origin (W-02, SEC-04): the server's second TCP listener. It hosts only the embedded static preview host (index.html plus assets) for the sandboxed app iframe, with a strict CSP, no cookies, no auth and no API surface at all. Bind comes from server.preview_listen, whose default is server.listen with port+1 (internal/config.DefaultPreviewListen); the scheme becomes https when TLS is configured. The admin CSP pins frame-src to this origin. No operations live here - see servers[2].x-smush-preview-origin and x-smush-nonapi.origins[preview].",
+      "variables": {
+        "previewHost": {
+          "default": "127.0.0.1",
+          "description": "Host part of server.preview_listen; loopback unless the operator binds elsewhere."
+        },
+        "previewPort": {
+          "default": "8081",
+          "description": "Port part of server.preview_listen; the default is the admin listen port plus one (8080 -> 8081), and it is always dynamic because the operator (or :0) chooses it."
+        }
+      },
+      "x-smush-preview-origin": true
     }
   ],
   "security": [
@@ -2107,7 +2122,7 @@
     "/apps/{id}/config": {
       "get": {
         "operationId": "getAppConfig",
-        "summary": "Effective app config (defaults \u2192 app \u2192 device).",
+        "summary": "Effective app config (defaults → app → device).",
         "x-smush-package": "appconfig",
         "x-smush-auth": "admin",
         "x-smush-scope": "dev",
@@ -6269,7 +6284,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/Conflict"
+            "$ref": "#/components/responses/DeviceAckConflict"
           },
           "429": {
             "$ref": "#/components/responses/QuotaExceeded"
@@ -7400,7 +7415,7 @@
         "required": [
           "items"
         ],
-        "description": "Standard paginated list envelope: {\"items\":[\u2026],\"nextCursor\":\u2026|null}. Lists take ?cursor=&limit= where limit defaults to 50 and is capped at 100 (API-01, docs/ARCHITECTURE.md \u00a74).",
+        "description": "Standard paginated list envelope: {\"items\":[…],\"nextCursor\":…|null}. Lists take ?cursor=&limit= where limit defaults to 50 and is capped at 100 (API-01, docs/ARCHITECTURE.md §4).",
         "properties": {
           "items": {
             "type": "array",
@@ -8133,7 +8148,7 @@
           "aliases",
           "version"
         ],
-        "description": "Effective config after defaults \u2192 app \u2192 device precedence (CFG-01).",
+        "description": "Effective config after defaults → app → device precedence (CFG-01).",
         "properties": {
           "values": {
             "type": "object",
@@ -8144,7 +8159,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Property path \u2192 vault alias; never the value."
+            "description": "Property path → vault alias; never the value."
           },
           "version": {
             "type": "integer"
@@ -10567,12 +10582,22 @@
         }
       },
       "NotReady": {
-        "description": "Readiness probe failure body `{\"status\":\"not_ready\",\"reason\":\u2026}`; this endpoint reports readiness, not an API error, so it does not use the shared Error envelope.",
+        "description": "Readiness probe failure body `{\"status\":\"not_ready\",\"reason\":…}`; this endpoint reports readiness, not an API error, so it does not use the shared Error envelope.",
         "x-smush-no-error-envelope": true,
         "content": {
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/StatusResponse"
+            }
+          }
+        }
+      },
+      "DeviceAckConflict": {
+        "description": "CONFLICT for an invalid transition includes the live deployment status in error.details.currentStatus; STALE_REVISION indicates a superseded sequence.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
             }
           }
         }
@@ -10651,5 +10676,112 @@
       "x-smush-scope": "dev",
       "note": "Planned (API-01 route table): the long-poll GET half of the inspector command pair; today a device pulls commands with GET /device/debug/next and the admin reads one command with GET /debug/sessions/{id}/commands/{cmd}."
     }
-  ]
+  ],
+  "x-smush-nonapi": {
+    "description": "HTTP surface the Smush servers answer that is deliberately not an OpenAPI operation (audit recommendation 5, closes the blind spot of only checking routeGroups()). `handlers` lists every direct registration on the admin mux that lives outside the route groups, `origins` covers the separate preview listener, `behaviors` covers verb handling that a path/method map cannot express. `go test ./internal/api/ -run TestOpenAPINonRouteHandlersDocumented` fails when handlers[] and the mux registrations in internal/api/wire.go disagree in either direction, when the preview origin has no servers[] entry, or when the live server stops behaving as behaviors[] and the handler entries say it does.",
+    "handlers": [
+      {
+        "id": "console-spa",
+        "pattern": "/",
+        "register": "mux.HandleFunc",
+        "source": "internal/api/wire.go (Server.buildAdminHandler) -> internal/web.ConsoleHandler",
+        "implements": [
+          "S-01",
+          "W-02"
+        ],
+        "auth": "none",
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "response": "200 text/html from the embedded console bundle: / and index.html are no-cache, hashed files under /assets/* are served immutable, any other unknown path falls back to index.html so the SPA router can render it, a missing /assets/* file is a plain 404 (never HTML), and an unbuilt console (make web) serves a placeholder page.",
+        "nonGetHead": "Any other method on any console path, including /, returns the structured NOT_FOUND Error JSON of the /api/v1 catch-all rather than HTML, so the SPA never masks an API mistake.",
+        "whyNotAnOperation": "Static hosting plus client-side routing, not a documented operation: it would swallow every path in the document, and TestOpenAPISpecPathsAreRelative forbids an /api/v1-prefixed path item anyway."
+      },
+      {
+        "id": "api-v1-not-found-exact",
+        "group": "api-v1-not-found",
+        "pattern": "/api/v1",
+        "register": "mux.HandleFunc",
+        "source": "internal/api/wire.go (Server.buildAdminHandler) -> internal/api/middleware.go (notFoundAPIHandler)",
+        "implements": [
+          "API-01"
+        ],
+        "auth": "none",
+        "methods": [
+          "GET",
+          "HEAD",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE",
+          "OPTIONS"
+        ],
+        "response": "404 structured Error body {\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"not found\",\"retryable\":false},\"requestId\":...}; status derived from the code by httpx.Status, X-Request-Id always set.",
+        "whyNotAnOperation": "It is the bare /api/v1 prefix with no operation behind it: kept out of paths because spec paths are relative to that base (TestOpenAPISpecPathsAreRelative rejects it) and because a catch-all is not callable contract."
+      },
+      {
+        "id": "api-v1-not-found-subtree",
+        "group": "api-v1-not-found",
+        "pattern": "/api/v1/",
+        "register": "mux.HandleFunc",
+        "source": "internal/api/wire.go (Server.buildAdminHandler) -> internal/api/middleware.go (notFoundAPIHandler)",
+        "implements": [
+          "API-01"
+        ],
+        "auth": "none",
+        "methods": [
+          "GET",
+          "HEAD",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE",
+          "OPTIONS"
+        ],
+        "response": "404 structured Error body with code NOT_FOUND, same as x-smush-nonapi.handlers[api-v1-not-found-exact]: every path under /api/v1 that no route group mounts answers JSON, never the console SPA HTML.",
+        "sideEffect": "Being method-agnostic and a subtree pattern, it matches before Go's ServeMux can report a verb mismatch, so it is also what answers a wrong verb on a mounted path - see x-smush-nonapi.behaviors[method-mismatch].",
+        "whyNotAnOperation": "Catch-all for unmounted paths, not an operation; documenting it under paths is forbidden by the base-relative path convention."
+      }
+    ],
+    "origins": [
+      {
+        "id": "preview",
+        "serverUrl": "http://{previewHost}:{previewPort}",
+        "listener": "second TCP listener bound by internal/api/server.go (Server.Run) on config server.preview_listen; Server.PreviewAddr() / Server.PreviewOrigin() report it after bind",
+        "source": "internal/api/wire.go (Server.buildPreviewHandler) -> internal/web.PreviewHandler",
+        "implements": [
+          "W-02",
+          "SEC-04"
+        ],
+        "auth": "none",
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "response": "200 for / (index.html, no-cache) and for files in the embedded preview tree (/assets/* immutable); plain 404 for anything else, including unknown paths and non-GET/HEAD - deliberately no Error JSON, because this origin carries no API and must not look like one.",
+        "headers": [
+          "Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; frame-ancestors the admin origin",
+          "X-Content-Type-Options: nosniff",
+          "Referrer-Policy: no-referrer",
+          "Access-Control-Allow-Origin: * (opaque iframe loads bundle and worker files)",
+          "Strict-Transport-Security when TLS"
+        ],
+        "whyNotAnOperation": "Static preview-host assets on their own origin: no operations, no cookies, no auth, so nothing can be documented under paths on the /api/v1 base. servers[2] carries x-smush-preview-origin: true so the two documents stay linked."
+      }
+    ],
+    "behaviors": [
+      {
+        "id": "method-mismatch",
+        "source": "internal/api/wire.go (mountRoutes registers METHOD plus pattern; buildAdminHandler registers the method-agnostic catch-alls)",
+        "observedStatus": 404,
+        "description": "Route patterns are METHOD plus path, so calling a mounted path with an undocumented verb is not an operation call. Go's http.ServeMux would answer 405 Method Not Allowed with an Allow header and a plain-text body, but here the method-agnostic /api/v1/ subtree catch-all (and, outside that prefix, the / catch-all) matches too and wins: the answer is 404 with the structured NOT_FOUND Error JSON. Clients must treat a wrong verb as NOT_FOUND, must not rely on a 405 or an Allow header, and must not parse the body as a success payload. 405 appears nowhere under paths because the server never emits it. Verified live by TestOpenAPINonRouteHandlersDocumented."
+      },
+      {
+        "id": "head-on-get",
+        "source": "Go net/http ServeMux (a GET pattern matches HEAD too); internal/web.ConsoleHandler and internal/web.PreviewHandler accept HEAD explicitly",
+        "description": "HEAD is served wherever GET is documented - API operations, the console SPA and the preview origin - as the same response without a body. It carries the same auth, scope and error semantics as its GET, which is why it is not listed as its own operation anywhere in this document."
+      }
+    ]
+  }
 }

@@ -24,7 +24,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 
-class ApiException(val status: Int, val code: String, val state: String?, message: String) : Exception(message)
+class ApiException(val status: Int, val code: String, val state: String?, message: String, val currentStatus: String? = null) : Exception(message)
 
 /**
  * The server's TLS certificate chain contains no certificate whose SubjectPublicKeyInfo matches the
@@ -222,7 +222,8 @@ class ApiClient internal constructor(private val base: String, private val key: 
                     response.code,
                     error?.get("code")?.jsonPrimitive?.contentOrNull ?: "HTTP_${response.code}",
                     error?.get("details")?.jsonObject?.get("state")?.jsonPrimitive?.contentOrNull,
-                    error?.get("message")?.jsonPrimitive?.contentOrNull ?: "Request failed (${response.code})"
+                    error?.get("message")?.jsonPrimitive?.contentOrNull ?: "Request failed (${response.code})",
+                    (error?.get("details") as? JsonObject)?.get("currentStatus")?.let { (it as? JsonPrimitive)?.contentOrNull }
                 )
             }
             return parsed
