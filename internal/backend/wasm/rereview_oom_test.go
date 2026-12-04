@@ -275,7 +275,10 @@ func TestRereviewSW01To05ClosedCases(t *testing.T) {
 
 // TestRereviewOpenRegressionProbes covers the fixes and the pending engine rebuild.
 func TestRereviewOpenRegressionProbes(t *testing.T) {
-	d := newRereviewDriver(t, 4<<20, time.Second)
+	// 5 s, not 1 s: filling 4 MiB under -race on a hosted runner took ~0.9 s per call, so
+	// a 1 s budget turned a correct OOM into TIMEOUT (Linux core e57a503). A guest that
+	// really caught the OOM and spun would still end as TIMEOUT and fail the check.
+	d := newRereviewDriver(t, 4<<20, 5*time.Second)
 	db := newRereviewMemDB()
 	bctx := backend.Context{AppID: "app", DeviceID: "dev", Generation: 1, DB: db}
 	check := func(err error) {
