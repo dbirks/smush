@@ -22,7 +22,7 @@ document disagree, fix one of them in the same change and note it in `docs/DECIS
 | TOML | `github.com/BurntSushi/toml` v1.6.0 | `smush.toml` |
 | WASM | `github.com/tetratelabs/wazero` v1.11.0 (via fastschema/qjs; v1.12.0 breaks it across runtimes) | backend sandbox |
 | Backend JS engine | QuickJS-NG via `github.com/fastschema/qjs` v0.0.6 (spike, ADR-0002) | |
-| Native/browser engine | QuickJS-NG v0.18.0 (`quickjs-amalgam.zip`, sha256-pinned in `engines/quickjs/VERSION`) | browser: `quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync` 0.32.0 |
+| Native/browser engine | QuickJS-NG v0.18.0 (`quickjs-amalgam.zip`, sha256-pinned in `engines/quickjs/VERSION`) | browser: `quickjs-emscripten-core` 0.32.0 + self-built `@jitl/quickjs-ng-wasmfile-release-sync` carrying 0.18.0 (vendored tarball, ADR-0033) |
 
 Python is not used unless a later ADR adds it (uv, P-16).
 

@@ -1,6 +1,6 @@
 # Preview engine build
 
-The manual `preview-engine-build` workflow produces a candidate tarball; it does not install or vendor it. The preview currently uses the published 0.32.0 package containing QuickJS-NG 0.12.1. No CI build or reproducibility result has yet been observed for this workflow.
+The manual `preview-engine-build` workflow produces a candidate tarball; it does not install or vendor it. Run 47417624230 (on `2acb369`) produced the tarball the preview now uses: QuickJS-NG 0.18.0, vendored at `packages/preview/vendor/quickjs-emscripten/`, byte-identical to the CI artifact (`docs/reviews/qjs-preview-switch-review.md`).
 
 The source is [quickjs-emscripten PR #287](https://github.com/justjake/quickjs-emscripten/pull/287), fork `DilankaAsiri/quickjs-emscripten`, branch `quickjs-ng-v0.18.0`, commit `0479295d1853367a226fc597dd644b41dcfc6dfd`. The workflow refuses a changed branch head, checks the fork's engine sources against the official v0.18.0 amalgam plus the PR patches, and builds only `@jitl/quickjs-ng-wasmfile-release-sync`. The amalgam ZIP SHA-256 is `6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e`, matching `engines/quickjs/VERSION`.
 
