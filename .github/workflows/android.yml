@@ -6,9 +6,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+
+# WF-01: one run per ref; a superseded push to main cancels the older run.
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned image, not ubuntu-latest: the rolling label changes the preinstalled SDK/KVM
+    # stack under a pinned CI (WF-07, same reasoning as linux-core.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,7 +86,9 @@ jobs:
           path: clients/android/**/build/reports/
           if-no-files-found: ignore
   emulator:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    # Emulator runs are ~2x the build job's observed wall time; bind well above it (WF-08).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -18,6 +18,13 @@ on:
 permissions:
   contents: read
 
+# WF-02: one run per ref on the expensive macos-26 runner. cancel-in-progress stays false
+# on purpose: the xcresult/screenshot evidence a superseded main run uploads (this file's
+# last steps) is exactly what a red run is investigated with, and cancelling can destroy it.
+concurrency:
+  group: apple-simulator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   apple-simulators:
     runs-on: macos-26
@@ -41,10 +48,19 @@ jobs:
           ./clients/apple/scripts/sync-engine.sh
 
       - name: Install pinned XcodeGen 2.49.0
+        env:
+          # Pinned release archive, verified by sha256 before it is unpacked or executed
+          # (WF-04, mirroring the gitleaks pin in security.yml). The digest is the one GitHub
+          # publishes for the asset: `gh api /repos/yonaskolb/XcodeGen/releases/tags/2.49.0
+          # --jq '.assets[] | select(.name=="xcodegen.zip") | .digest'`. Update it together
+          # with the version in the URL below (license-audit-native.mjs reads that URL).
+          XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
         run: |
+          set -euo pipefail
           tmp="$(mktemp -d)"
           curl -fsSL --retry 3 -o "$tmp/xcodegen.zip" \
             "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
+          printf '%s  %s\n' "$XCODEGEN_SHA256" "$tmp/xcodegen.zip" | shasum -a 256 -c -
           unzip -q "$tmp/xcodegen.zip" -d "$tmp/xcodegen"
           xg_bin="$(find "$tmp/xcodegen" -path '*/bin/xcodegen' -type f | head -n 1)"
           if [ -z "$xg_bin" ]; then
@@ -182,7 +198,9 @@ jobs:
             exit 1
           fi
 
-          eval "$(python3 - "$tls_dir/descriptor.json" "$pin_a" "$pin_b" <<'PY'
+          # WF-06: read the two ports out of the descriptor instead of `eval`ing the
+          # helper's output, so nothing read off disk can become shell source.
+          port_line="$(python3 - "$tls_dir/descriptor.json" "$pin_a" "$pin_b" <<'PY'
           import json, sys
 
           desc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -190,10 +208,15 @@ jobs:
           assert desc["pinA"] == want_a, f"pinA mismatch: {desc['pinA']} != {want_a}"
           assert desc["pinB"] == want_b, f"pinB mismatch: {desc['pinB']} != {want_b}"
           assert desc["pinA"] != desc["pinB"], "expected distinct pins"
-          print(f"PORT_A={desc['portA']}")
-          print(f"PORT_B={desc['portB']}")
+          print(desc["portA"], desc["portB"])
           PY
           )"
+          read -r port_a port_b <<< "$port_line"
+          for port in "$port_a" "$port_b"; do
+            case "$port" in ''|*[!0-9]*) echo "descriptor port is not numeric: ${port:-<empty>}" >&2; exit 1;; esac
+          done
+          PORT_A="$port_a"
+          PORT_B="$port_b"
 
           curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ready" >/dev/null
           curl -fsS --cacert "$tls_dir/leaf-a.crt" "https://127.0.0.1:${PORT_A}/ping" >/dev/null

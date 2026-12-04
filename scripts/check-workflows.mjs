@@ -5,14 +5,22 @@
 //
 // Policy (P-18 "do not publish packages, images, source, apps or release artifacts
 // externally without separate authorization", SMUSH_IMPLEMENTATION_SPEC.md:43; SHA pinning
-// per the note in .github/workflows/linux-core.yml; docs/STATUS.md P-18):
+// per the note in .github/workflows/linux-core.yml; docs/STATUS.md P-18; rules 6-11 are the
+// gaps found by docs/research/workflow-perms-2026-12-04.md, finding WF-05):
 //   1. every `uses:` is pinned to a full 40-hex commit SHA (local `./` actions and
 //      digest-pinned `docker://` images are accepted);
 //   2. a top-level `permissions:` block exists and no permission grants `write`
 //      unless it is listed in WRITE_ALLOWLIST below;
 //   3. no `run:` step executes a publish/push command;
 //   4. no `uses:` refers to a known publishing action;
-//   5. the only secret referenced is `secrets.GITHUB_TOKEN`.
+//   5. the only secret referenced is `secrets.GITHUB_TOKEN`;
+//   6. a top-level `concurrency:` block sets `group` and an explicit `cancel-in-progress`;
+//   7. every `actions/checkout` step sets `persist-credentials: false`;
+//   8. no `pull_request_target` / `workflow_run` / `issue_comment` trigger;
+//   9. no `${{ }}` expression is interpolated inside a `run:` body;
+//   10. a job-level `permissions:` block may not mention a scope the top-level block
+//       does not already list (job blocks may narrow, never widen);
+//   11. every job that declares `steps:` sets a positive `timeout-minutes`.
 //
 // The workflows themselves are read-only here: when one legitimately needs a write
 // permission, add it to the allowlist with a comment naming the reason instead of
@@ -55,6 +63,16 @@ export const WRITE_ALLOWLIST = new Set([]);
 
 /** The only `secrets.<NAME>` reference CI may make. */
 export const SECRET_ALLOWLIST = new Set(['GITHUB_TOKEN']);
+
+/**
+ * Rule 8: triggers whose jobs check out / execute code that the base repository never
+ * reviewed, while still holding a token scoped to it. None of these may appear; adding one
+ * needs a security re-read (see WF-10 in docs/research/workflow-perms-2026-12-04.md).
+ */
+export const DENIED_TRIGGERS = new Set(['pull_request_target', 'workflow_run', 'issue_comment']);
+
+/** Rule 9: GitHub expression start. Expressions belong in `with:`/`env:`/`if:`, not in `run:`. */
+const INTERPOLATION_RE = /\$\{\{/;
 
 /** `run:` bodies matching any of these are treated as publish/push steps. */
 export const RUN_BLOCKLIST = [
@@ -473,6 +491,8 @@ export function checkWorkflow(text, name, meta = {}) {
   }
 
   checkPermissions(doc.permissions ?? null, '-', name, emit);
+  checkConcurrency(doc.concurrency, emit);
+  checkTriggers(doc.on, emit);
 
   const jobs = doc.jobs;
   if (jobs === null || typeof jobs !== 'object' || Array.isArray(jobs)) {
@@ -484,7 +504,11 @@ export function checkWorkflow(text, name, meta = {}) {
       emit(jobId, '-', 'job is not a mapping');
       continue;
     }
-    if (job.permissions !== undefined) checkPermissions(job.permissions, jobId, name, emit);
+    if (job.permissions !== undefined) {
+      checkPermissions(job.permissions, jobId, name, emit);
+      checkPermissionScope(job.permissions, doc.permissions, jobId, emit);
+    }
+    checkTimeout(job, jobId, emit);
     if (typeof job.uses === 'string') {
       checkUses(job.uses, (reason) => emit(jobId, 'job', `${reason} (job-level reusable workflow call)`));
     }
@@ -496,8 +520,13 @@ export function checkWorkflow(text, name, meta = {}) {
         emit(jobId, label, 'step is not a mapping');
         return;
       }
-      if (typeof step.uses === 'string') checkUses(step.uses, (reason) => emit(jobId, label, reason));
-      else if (typeof step.run === 'string') {
+      if (typeof step.uses === 'string') {
+        checkUses(step.uses, (reason) => emit(jobId, label, reason));
+        checkPersistCredentials(step.uses, step, (reason) => emit(jobId, label, reason));
+      } else if (typeof step.run === 'string') {
+        if (INTERPOLATION_RE.test(step.run)) {
+          emit(jobId, label, 'run: body interpolates a ${{ … }} expression');
+        }
         for (const { reason, re } of RUN_BLOCKLIST) {
           if (re.test(step.run)) emit(jobId, label, `${reason} is not an approved step`);
         }
@@ -513,6 +542,87 @@ export function checkWorkflow(text, name, meta = {}) {
     }
   }
   return findings;
+}
+
+/** Rule 6: every workflow bounds its own concurrency; the group must be per-ref. */
+function checkConcurrency(concurrency, emit) {
+  if (concurrency === undefined || concurrency === null) {
+    emit('-', '-', 'missing concurrency block');
+    return;
+  }
+  if (typeof concurrency !== 'object' || Array.isArray(concurrency)) {
+    emit('-', '-', 'concurrency must be a mapping with group and cancel-in-progress');
+    return;
+  }
+  const group = concurrency.group;
+  if (typeof group !== 'string' || group.trim() === '') {
+    emit('-', '-', 'concurrency.group is missing or empty');
+  } else if (!group.includes('github.ref') && !group.includes('github.run_id')) {
+    // A constant group serialises unrelated refs; a run-id group cancels nothing.
+    emit('-', '-', `concurrency.group must key on github.ref (or github.run_id): ${group}`);
+  }
+  const cancel = concurrency['cancel-in-progress'];
+  if (cancel !== true && cancel !== false && cancel !== 'true' && cancel !== 'false') {
+    emit('-', '-', 'concurrency.cancel-in-progress must be an explicit true or false');
+  }
+}
+
+/** Rule 8: `on:` in any of its three shapes (string, list, mapping). */
+function checkTriggers(on, emit) {
+  const names =
+    typeof on === 'string' ? [on] : Array.isArray(on) ? on : on && typeof on === 'object' ? Object.keys(on) : [];
+  for (const trigger of names) {
+    if (DENIED_TRIGGERS.has(String(trigger).trim())) {
+      emit('-', '-', `trigger "${String(trigger).trim()}" is not approved (runs unreviewed code with a repo token)`);
+    }
+  }
+}
+
+/** Rule 7: an unpersisted credential cannot be replayed from a compromised checkout. */
+function checkPersistCredentials(uses, step, emit) {
+  const repo = String(uses).split('@')[0].trim();
+  if (repo !== 'actions/checkout') return;
+  const withBlock = step.with;
+  const value =
+    withBlock && typeof withBlock === 'object' && !Array.isArray(withBlock)
+      ? withBlock['persist-credentials']
+      : undefined;
+  if (value !== false && value !== 'false') {
+    emit('actions/checkout must set with.persist-credentials: false (an expression is not an explicit false)');
+  }
+}
+
+/** Rule 10: job-level permission blocks may only narrow the top-level grant. */
+function checkPermissionScope(jobPermissions, topLevel, jobLabel, emit) {
+  if (!topLevel || typeof topLevel !== 'object' || Array.isArray(topLevel)) return; // read-all/write-all: nothing to compare
+  const allowed = new Set(Object.keys(topLevel));
+  const names =
+    typeof jobPermissions === 'string'
+      ? [jobPermissions]
+      : Array.isArray(jobPermissions)
+        ? jobPermissions
+        : jobPermissions && typeof jobPermissions === 'object'
+          ? Object.keys(jobPermissions)
+          : [];
+  for (const scope of names) {
+    if (!allowed.has(String(scope))) {
+      emit(jobLabel, '-', `job-level permission "${String(scope)}" widens the top-level permissions block`);
+    }
+  }
+}
+
+/** Rule 11: bind the runner; GitHub's default job ceiling is 6 h. */
+function checkTimeout(job, jobLabel, emit) {
+  if (typeof job.uses === 'string') return; // reusable-workflow call: GitHub forbids the key there
+  const value = job['timeout-minutes'];
+  if (value === undefined || value === null) {
+    emit(jobLabel, '-', 'job has no timeout-minutes');
+    return;
+  }
+  const minutes = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isFinite(minutes) || minutes <= 0 || !/^\d+$/.test(String(value).trim())) {
+    emit(jobLabel, '-', `timeout-minutes must be a whole number of minutes (${String(value)})`);
+  }
 }
 
 function checkPermissions(permissions, jobLabel, file, emit) {
