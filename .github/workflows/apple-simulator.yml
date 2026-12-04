@@ -234,7 +234,7 @@ jobs:
             -scheme SmushPhone -only-testing:SmushCoreTests \
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushCoreTests.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
       # SmushCoreTests on watchOS, except the seven classes that drive SmushCore through a URLProtocol mock
       # HTTP server: watchOS does not route URLSession traffic through custom URLProtocol subclasses
@@ -261,7 +261,7 @@ jobs:
             -skip-testing:SmushCoreTests/RealServerReplayTests \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
       - name: Stop real replay test server
         if: always()
@@ -303,7 +303,7 @@ jobs:
             -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath build/SmushWatchUITests.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
       - name: Run SmushPhoneUITests on iOS Simulator
         working-directory: clients/apple
@@ -322,7 +322,7 @@ jobs:
             -retry-tests-on-failure -test-iterations 2 \
             -destination "platform=iOS Simulator,id=${IOS_SIM_UDID}" \
             -resultBundlePath build/SmushPhoneUITests.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
       - name: Build Release apps and verify test-only fixtures and flags are excluded
         working-directory: clients/apple
