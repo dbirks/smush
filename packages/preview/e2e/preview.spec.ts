@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import * as esbuild from "esbuild";
 
-const PREVIEW_ORIGIN = "http://127.0.0.1:9641";
+// Ports are resolved by playwright.config.ts and pinned into process.env before
+// workers run; the literals are only the SMUSH_E2E_FIXED_PORTS=1 legacy pair.
+const PREVIEW_ORIGIN = process.env.SMUSH_E2E_PREVIEW_ORIGIN ?? "http://127.0.0.1:9641";
 
 const RAW_COUNTER_BUNDLE = fs.readFileSync(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../protocol/fixtures/bundles/counter/bundle.js"),
@@ -316,7 +318,7 @@ export default function main(): void {
 
   test("hostile page on third origin is ignored (no tree, no eval) while legitimate console works under strict CSP", async ({ page }) => {
     const distRoot = path.resolve(process.cwd(), "dist");
-    const legitimateOrigin = "http://127.0.0.1:9642";
+    const legitimateOrigin = process.env.SMUSH_E2E_HOST_ORIGIN ?? "http://127.0.0.1:9642";
     const cspMime: Record<string, string> = {
       ".html": "text/html; charset=utf-8",
       ".js": "text/javascript; charset=utf-8",

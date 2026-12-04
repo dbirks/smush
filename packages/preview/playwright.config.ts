@@ -12,24 +12,28 @@ import { defineConfig } from "@playwright/test";
  * Precedence, resolved synchronously at config load:
  *   1. SMUSH_E2E_PORT (static origin) and, optionally, SMUSH_E2E_HOST_PORT
  *      (host origin; defaults to SMUSH_E2E_PORT + 1);
- *   2. SMUSH_E2E_FREE_PORTS=1 → a kernel-assigned free pair, probed with
- *      `node -e` + net.createServer().listen(0);
- *   3. otherwise the legacy fixed pair 9641 / 9642.
+ *   2. SMUSH_E2E_FIXED_PORTS=1 → the legacy fixed pair 9641 / 9642 (opt-out,
+ *      kept for a human debugging against a hand-started server);
+ *   3. otherwise (the default) a kernel-assigned free pair, probed by spawning
+ *      `node -e` with two net.createServer().listen(0) sockets bound at once;
+ *      SMUSH_E2E_FREE_PORTS=1 forces that same path explicitly.
  *
  * The result is written back to SMUSH_E2E_PORT / SMUSH_E2E_HOST_PORT, because
  * Playwright evaluates this file once in the runner process and again in every
  * worker process; workers inherit the runner's environment, so pinning the
  * resolved pair keeps all of them on the ports the servers actually bound.
  *
- * Mode 3 is still the default *for this package only* because the harness reads
- * its origins from literals we do not own here: e2e/preview.spec.ts:8 and :319 and
- * the `previewOrigin` fallback in e2e/host.html:30. A dynamic port without those
- * switched to the origins this config exports (SMUSH_E2E_PREVIEW_ORIGIN /
- * SMUSH_E2E_HOST_ORIGIN, visible to worker processes via process.env) just moves
- * the server out from under the spec. Flip the default to mode 2 once they do.
+ * Free ports are now the default: e2e/preview.spec.ts derives its origins from
+ * the SMUSH_E2E_PREVIEW_ORIGIN / SMUSH_E2E_HOST_ORIGIN exported below (visible
+ * to worker processes via process.env) and always passes `previewOrigin=` to
+ * e2e/host.html, so nothing in the run depends on the 9641/9642 literals; they
+ * survive only as the fixed-mode pair and as fallbacks of last resort.
  *
  * Probe-then-bind is racy by nature; --strictPort and reuseExistingServer: false
  * keep any collision loud instead of letting Playwright test someone else's server.
+ * The preview command additionally passes --bypass-lock, because vite 8 holds one
+ * project-wide preview lock per checkout and would otherwise refuse to start the
+ * server of a second concurrent run even though that run binds a different port.
  */
 function parsePort(raw: string | undefined, name: string): number | undefined {
   const value = raw?.trim();
@@ -43,16 +47,19 @@ function parsePort(raw: string | undefined, name: string): number | undefined {
 
 /** Synchronously ask the kernel for two free 127.0.0.1 ports. */
 function freePortPair(): [number, number] {
+  // Both sockets are bound before either is closed: probing them one at a time
+  // would let the kernel hand the same port back twice.
   const probe =
     "const net = process.getBuiltinModule('node:net');" +
-    "const ports = []; let taken = 0;" +
-    "function next() {" +
-    "  const srv = net.createServer();" +
+    "const srvs = []; let ready = 0;" +
+    "for (let i = 0; i < 2; i++) {" +
+    "  const srv = net.createServer(); srvs.push(srv);" +
     "  srv.listen(0, '127.0.0.1', () => {" +
-    "    ports.push(srv.address().port); srv.close();" +
-    "    if (++taken < 2) next(); else process.stdout.write(ports.join(','));" +
+    "    if (++ready < 2) return;" +
+    "    process.stdout.write(srvs.map((s) => s.address().port).join(','));" +
+    "    for (const s of srvs) s.close();" +
     "  });" +
-    "} next();";
+    "}";
   const out = execFileSync(process.execPath, ["-e", probe], { encoding: "utf8" }).trim();
   const ports: number[] = [];
   for (const raw of out.split(",")) {
@@ -60,7 +67,7 @@ function freePortPair(): [number, number] {
     if (Number.isInteger(port) && port >= 1 && port <= 65535) ports.push(port);
   }
   const [preview, host] = ports;
-  if (preview === undefined || host === undefined) {
+  if (preview === undefined || host === undefined || preview === host) {
     throw new Error(`free-port probe returned ${JSON.stringify(out)}`);
   }
   return [preview, host];
@@ -77,11 +84,12 @@ if (envPort !== undefined) {
 } else if (envHostPort !== undefined) {
   hostPort = envHostPort;
   previewPort = hostPort - 1;
-} else if (process.env.SMUSH_E2E_FREE_PORTS) {
-  [previewPort, hostPort] = freePortPair();
-} else {
+} else if (process.env.SMUSH_E2E_FIXED_PORTS && !process.env.SMUSH_E2E_FREE_PORTS) {
   previewPort = 9641;
   hostPort = 9642;
+} else {
+  // Default: a free pair, so concurrent checkouts never fight over one port.
+  [previewPort, hostPort] = freePortPair();
 }
 
 // Pin the resolved pair (worker re-evaluations must agree) and let the spec and
@@ -101,7 +109,10 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: `pnpm exec vite preview --host 127.0.0.1 --port ${previewPort} --strictPort`,
+      // --bypass-lock: vite 8 keeps one project-wide preview lock, which would
+      // make the second of two concurrent runs fail on startup even though the
+      // ports differ. --strictPort still makes a real port collision fatal.
+      command: `pnpm exec vite preview --host 127.0.0.1 --port ${previewPort} --strictPort --bypass-lock`,
       url: `http://127.0.0.1:${previewPort}/index.html`,
       reuseExistingServer: false,
     },
