@@ -201,3 +201,13 @@ func TestCanonicalNilAndConfigSchema(t *testing.T) {
 		t.Error("Canonical must not renumber")
 	}
 }
+
+// An empty but present list must canonicalise to [] (not null), so such a manifest still
+// verifies after a JSON round trip (found by jobs-build).
+func TestCanonicalKeepsEmptyLists(t *testing.T) {
+	m := &Manifest{Assets: []Asset{}, Targets: []string{}, RequestedCapabilities: []string{}}
+	n := normalize(m)
+	if n.Assets == nil || n.Targets == nil || n.RequestedCapabilities == nil {
+		t.Fatalf("normalize turned an empty list into nil: %+v", n)
+	}
+}

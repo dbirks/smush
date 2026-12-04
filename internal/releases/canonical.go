@@ -42,7 +42,10 @@ func canonicalValue(v any) ([]byte, error) {
 func normalize(m *Manifest) *Manifest {
 	out := *m
 	if m.Assets != nil {
-		out.Assets = append([]Asset(nil), m.Assets...)
+		// make+copy, not append([]Asset(nil), ...): an empty (non-nil) slice must stay [] in the
+		// canonical bytes, or a manifest with "assets": [] would canonicalise to null and fail Verify.
+		out.Assets = make([]Asset, len(m.Assets))
+		copy(out.Assets, m.Assets)
 		sort.Slice(out.Assets, func(i, j int) bool { return out.Assets[i].Path < out.Assets[j].Path })
 	}
 	out.Targets = sortedStrings(m.Targets)
@@ -54,7 +57,8 @@ func sortedStrings(in []string) []string {
 	if in == nil {
 		return nil
 	}
-	out := append([]string(nil), in...)
+	out := make([]string, len(in)) // keeps [] as [] (see normalize)
+	copy(out, in)
 	sort.Strings(out)
 	return out
 }
