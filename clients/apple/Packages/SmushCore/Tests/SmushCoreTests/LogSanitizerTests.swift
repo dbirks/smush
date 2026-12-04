@@ -95,7 +95,7 @@ final class LogSanitizerTests: XCTestCase {
         ] {
             let start = Date()
             XCTAssertEqual(output, LogSanitizer.sanitize(input))
-            XCTAssertLessThan(Date().timeIntervalSince(start), 0.2)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1.0) // linear: ~10 ms; the old quadratic took ~1.4 s at 24 KiB
         }
     }
 

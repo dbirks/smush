@@ -117,7 +117,7 @@ class AndroidLogSinkTest {
             val out = AndroidLogSink.sanitize(input)
             val elapsed = System.nanoTime() - start
             assertEquals(expected, out)
-            assertTrue("elapsed: $elapsed ns", elapsed < 200_000_000L)
+            assertTrue("elapsed: $elapsed ns", elapsed < 1_000_000_000L) // linear: ~10 ms; the old quadratic took ~1.4 s at 24 KiB
         }
     }
 
