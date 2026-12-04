@@ -11,10 +11,15 @@ public struct LaunchOptions: Sendable, Equatable {
     /// Empty unless a UI test passes the flag; see `SmushHostController.seedFixtureAppsForTesting`.
     public let fixtureApps: [String]
 
-    public init(safeMode: Bool, demoName: String?, fixtureApps: [String] = []) {
+    /// TEST-ONLY: outbox process-kill probe mode (`-SmushOutboxProbe enqueue|count`).
+    /// Empty unless a UI test passes the flag; see `SmushHostController.runOutboxProbeForTesting`.
+    public let outboxProbe: String
+
+    public init(safeMode: Bool, demoName: String?, fixtureApps: [String] = [], outboxProbe: String = "") {
         self.safeMode = safeMode
         self.demoName = demoName
         self.fixtureApps = fixtureApps
+        self.outboxProbe = outboxProbe
     }
 
     public static func fromEnvironment(
@@ -24,6 +29,7 @@ public struct LaunchOptions: Sendable, Equatable {
         var safeMode = defaults.bool(forKey: "SmushSafeMode")
         var demoName = defaults.string(forKey: "SmushDemo")
         var fixtureApps = [String]()
+        var outboxProbe = ""
 
         for idx in arguments.indices {
             let arg = arguments[idx]
@@ -37,9 +43,16 @@ public struct LaunchOptions: Sendable, Equatable {
                     .split(separator: ",")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
+            } else if arg == "-SmushOutboxProbe", idx + 1 < arguments.count {
+                outboxProbe = arguments[idx + 1]
             }
         }
-        return LaunchOptions(safeMode: safeMode, demoName: demoName, fixtureApps: fixtureApps)
+        return LaunchOptions(
+            safeMode: safeMode,
+            demoName: demoName,
+            fixtureApps: fixtureApps,
+            outboxProbe: outboxProbe
+        )
     }
 }
 
@@ -72,6 +85,11 @@ public final class SmushHostController: ObservableObject {
     @Published public var syncStatus: String = "Not synced"
     @Published public var isSyncing: Bool = false
     @Published public var lastSyncAt: Date?
+
+    /// TEST-ONLY: current outbox process-kill probe mode (`enqueue`/`count`) or an `error:` message;
+    /// set only when the app is launched with `-SmushOutboxProbe`.
+    @Published public var outboxProbeMode: String?
+    @Published public var outboxProbeCount: Int = 0
 
     // Pairing state
     @Published public var serverURLString: String = "https://smush.local:8443"
@@ -205,6 +223,21 @@ public final class SmushHostController: ObservableObject {
             return
         }
 
+        if !options.outboxProbe.isEmpty {
+            // TEST-ONLY outbox process-kill probe (NATIVE-011): run the probe and stop there, so the
+            // probe label stays on screen instead of launching an app; no sync (see handleScenePhase).
+            isSafeMode = false
+            activeAppId = nil
+            activeInstance = nil
+            activeSheet = nil
+            outboxProbeMode = options.outboxProbe
+            outboxProbeCount = 0
+            Task {
+                await self.runOutboxProbeForTesting(mode: options.outboxProbe)
+            }
+            return
+        }
+
         if !options.fixtureApps.isEmpty {
             // TEST-ONLY launcher navigation path (AC-08): install the fixture releases and stop there, so the
             // native app list stays on screen as the launcher instead of auto-opening the first installed app.
@@ -249,7 +282,10 @@ public final class SmushHostController: ObservableObject {
         case .active:
             activeInstance?.sendLifecycle(.resume)
             let options = LaunchOptions.fromEnvironment()
-            guard !isSafeMode, options.demoName == nil, options.fixtureApps.isEmpty else { return }
+            guard !isSafeMode,
+                  options.demoName == nil,
+                  options.fixtureApps.isEmpty,
+                  options.outboxProbe.isEmpty else { return }
             Task {
                 guard let session = try? await serverStore.load(), session.isPaired else { return }
                 if let lastSyncAt, Date().timeIntervalSince(lastSyncAt) < 5 {
@@ -486,6 +522,40 @@ public final class SmushHostController: ObservableObject {
             }
         }
         await refreshCachedApps()
+    }
+
+    /// TEST-ONLY (UI tests, NATIVE-011): exercises the app's real persistent outbox — the same
+    /// `outbox.sqlite` the host's broker opens in `CapabilityBroker.resolveOutbox` — without
+    /// contacting any server. `enqueue` appends one entry under a fixed idempotency key (so a
+    /// repeated enqueue cannot grow the count); `count` reads the persisted pending count. Both
+    /// publish `outbox-pending: N` for the `outbox-probe` label; nothing here syncs or launches apps.
+    public func runOutboxProbeForTesting(mode: String) async {
+        let appId = "dev.smush.outbox-probe"
+        let pairing = OutboxPairing(serverId: "outbox-probe-server", deviceId: "outbox-probe-device")
+        let idempotencyKey = "smush-outbox-probe-1"
+
+        do {
+            let dbURL = broker.baseDirectory.appendingPathComponent("outbox.sqlite", isDirectory: false)
+            let store = try SQLiteOutboxStore(dbURL: dbURL)
+            defer { store.close() }
+            if mode == "enqueue" {
+                let outbox = Outbox(store: store)
+                _ = try await outbox.enqueue(
+                    appId: appId,
+                    pairing: pairing,
+                    generation: 1,
+                    operation: "jobs.submit",
+                    payload: "{\"probe\":\"smush-outbox-process-kill\"}",
+                    idempotencyKey: idempotencyKey
+                )
+            }
+            outboxProbeCount = try store.transaction { tx in
+                try tx.all().filter { $0.status == .pending || $0.status == .sending }.count
+            }
+        } catch {
+            outboxProbeCount = 0
+            outboxProbeMode = "error: \(error.localizedDescription)"
+        }
     }
 
     public func launchDemo(name: String, from bundle: Bundle = .main) {
@@ -950,7 +1020,9 @@ public struct TrustedHostRootView: View {
 
     @ViewBuilder
     private var mainContent: some View {
-        if controller.isSafeMode {
+        if controller.outboxProbeMode != nil {
+            OutboxProbeView(mode: controller.outboxProbeMode ?? "", count: controller.outboxProbeCount)
+        } else if controller.isSafeMode {
             SafeModeAppsListView(controller: controller)
         } else if let instance = controller.activeInstance {
             ActiveAppContentView(controller: controller, appInstance: instance)
@@ -1493,6 +1565,28 @@ private struct VersionView: View {
             LabeledContent("Storage", value: "SQLite3")
         }
         .navigationTitle("Version")
+    }
+}
+
+/// TEST-ONLY (UI tests, NATIVE-011): surfaces the outbox process-kill probe result; shown only when
+/// the app is launched with `-SmushOutboxProbe`.
+@MainActor
+private struct OutboxProbeView: View {
+    let mode: String
+    let count: Int
+
+    private var text: String {
+        mode.hasPrefix("error:") ? mode : "outbox-pending: \(count)"
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(text)
+                .font(.headline)
+                .accessibilityIdentifier("outbox-probe")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("Outbox Probe")
     }
 }
 

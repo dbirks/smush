@@ -141,6 +141,61 @@ final class SmushPhoneUITests: XCTestCase {
         attachScreenshot(named: "phone-pairing-qr-invalid")
     }
 
+    // MARK: - Outbox process-kill persistence (NATIVE-011)
+
+    /// The outbox must survive a real app process kill, not just an in-process SQLite close/reopen.
+    /// `-SmushOutboxProbe enqueue` persists one entry under a fixed idempotency key in the app's real
+    /// persistent outbox; `app.terminate()` kills the process; a fresh launch with `-SmushOutboxProbe
+    /// count` must read the same pending item back, and enqueuing again must not duplicate it
+    /// (idempotent by key).
+    @MainActor
+    func testOutboxSurvivesProcessKill() throws {
+        // 1. Enqueue one entry and confirm the app reports it as pending.
+        let app = XCUIApplication()
+        app.launchArguments = ["-SmushOutboxProbe", "enqueue"]
+        app.launch()
+
+        let probe = app.staticTexts["outbox-probe"]
+        XCTAssertTrue(probe.waitForExistence(timeout: 20), "Outbox probe label should render")
+        XCTAssertTrue(
+            waitForLabel("outbox-pending: 1", on: probe, timeout: 20),
+            "Enqueue probe should report exactly one pending outbox item"
+        )
+        attachScreenshot(named: "phone-outbox-enqueue")
+
+        // 2. Kill the real app process.
+        app.terminate()
+        XCTAssertFalse(app.isRunning, "App process should be terminated")
+
+        // 3. A fresh process must read the pending item back from disk.
+        let relaunch = XCUIApplication()
+        relaunch.launchArguments = ["-SmushOutboxProbe", "count"]
+        relaunch.launch()
+
+        let probeAfterKill = relaunch.staticTexts["outbox-probe"]
+        XCTAssertTrue(probeAfterKill.waitForExistence(timeout: 20), "Outbox probe label should render after relaunch")
+        XCTAssertTrue(
+            waitForLabel("outbox-pending: 1", on: probeAfterKill, timeout: 20),
+            "Outbox item written before the process kill should still be pending after relaunch"
+        )
+        attachScreenshot(named: "phone-outbox-count-after-kill")
+        relaunch.terminate()
+
+        // 4. Enqueue again: idempotency by key means the pending count must stay at 1.
+        let secondEnqueue = XCUIApplication()
+        secondEnqueue.launchArguments = ["-SmushOutboxProbe", "enqueue"]
+        secondEnqueue.launch()
+
+        let probeSecond = secondEnqueue.staticTexts["outbox-probe"]
+        XCTAssertTrue(probeSecond.waitForExistence(timeout: 20), "Outbox probe label should render on second enqueue")
+        XCTAssertTrue(
+            waitForLabel("outbox-pending: 1", on: probeSecond, timeout: 20),
+            "Second enqueue with the same idempotency key must not add another item"
+        )
+        attachScreenshot(named: "phone-outbox-idempotent-enqueue")
+        secondEnqueue.terminate()
+    }
+
     // MARK: - Launcher navigation and crash recovery (AC-08, P-12)
 
     /// Host seeded with two fixture releases (`clients/apple/Fixtures/launcher`): the native launcher lists both,
