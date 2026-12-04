@@ -15,9 +15,8 @@ import com.smush.core.StorageOp
 import com.smush.quickjs.QuickJsEngine
 import java.nio.file.Files
 import java.nio.file.Path
-import java.security.KeyPairGenerator
+import com.google.crypto.tink.subtle.Ed25519Sign
 import java.security.MessageDigest
-import java.security.Signature
 import java.util.Base64
 import java.util.Comparator
 import java.util.concurrent.CopyOnWriteArrayList
@@ -254,18 +253,17 @@ class AppDataIsolationInstrumentedTest {
      * after a restart. Ed25519 key generation needs API 33; this class runs on the API 35 CI emulator.
      */
     @Test fun releaseCacheRefusesAndQuarantinesASymlinkedForeignRelease() {
-        val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val verifier = ReleaseVerifier(mapOf("key" to pair.public.encoded.takeLast(32).toByteArray()))
+        // Tink, not KeyPairGenerator: on Android "Ed25519" resolves to AndroidKeyStore, which refuses an uninitialized generator.
+        val pair = Ed25519Sign.KeyPair.newKeyPair()
+        val verifier = ReleaseVerifier(mapOf("key" to pair.publicKey))
         fun hash(bytes: ByteArray) = "sha256:" + MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         fun release(uuid: String, bundle: ByteArray): SignedRelease {
             val manifest = """{"schemaVersion":1,"appId":"$uuid","appUuid":"$uuid","generation":1,"runtimeRange":"*",""" +
                 """"sdkVersion":"1.0.0","uiProtocolVersion":1,"targets":["android"],"entryKind":"script",""" +
                 """"entryObject":"${hash(bundle)}","entryBytes":${bundle.size},"assets":[],"requestedCapabilities":[],""" +
                 """"storageSchemaVersion":0,"createdAt":"2026-01-01T00:00:00Z"}"""
-            val signer = Signature.getInstance("Ed25519")
-            signer.initSign(pair.private)
-            signer.update(manifest.toByteArray())
-            return SignedRelease(manifest, Base64.getEncoder().encodeToString(signer.sign()), "key", "Ed25519")
+            val signature = Ed25519Sign(pair.privateKey).sign(manifest.toByteArray())
+            return SignedRelease(manifest, Base64.getEncoder().encodeToString(signature), "key", "Ed25519")
         }
         val bundleA = "APP-A-BUNDLE-INSTRUMENTED-6b2b".toByteArray()
         val bundleB = "APP-B-BUNDLE-INSTRUMENTED-c1a9".toByteArray()
