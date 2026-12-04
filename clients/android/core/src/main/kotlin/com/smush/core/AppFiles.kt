@@ -21,7 +21,10 @@ class JvmFileStorage(
     private val otherBytes: () -> Long = { 0L },
     private val lock: Any = Any(),
 ) : AppFileStorage {
-    private val base = root.toAbsolutePath().normalize().resolve("apps").resolve(
+    /** Trusted anchor: the host-owned directory (e.g. noBackupFilesDir). Its ancestors may be system symlinks
+     *  (Android's /data/user/0 -> /data/data), so only components below it are checked for links. */
+    private val anchor = root.toAbsolutePath().normalize()
+    private val base = anchor.resolve("apps").resolve(
         MessageDigest.getInstance("SHA-256").digest(appId.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) },
     ).resolve("files")
 
@@ -33,9 +36,12 @@ class JvmFileStorage(
     }
 
     private fun checked(path: Path) {
-        var current: Path? = path.toAbsolutePath().root
-        for (part in path.toAbsolutePath()) {
-            current = current!!.resolve(part)
+        val absolute = path.toAbsolutePath().normalize()
+        if (!absolute.startsWith(anchor)) throw CapabilityException("DENIED", "file path outside the sandbox")
+        var current = anchor
+        for (part in anchor.relativize(absolute)) {
+            if (part.toString().isEmpty()) continue
+            current = current.resolve(part)
             if (Files.isSymbolicLink(current)) throw CapabilityException("DENIED", "symbolic link in file path")
         }
     }
