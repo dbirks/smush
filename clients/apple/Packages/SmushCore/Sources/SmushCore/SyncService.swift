@@ -51,12 +51,11 @@ public actor SyncService {
     private var pendingAcksByAppId: [String: [DeviceAckRequest]] = [:]
     private var loadedPendingAckAppIds: Set<String> = []
     private var dirtyPendingAckAppIds: Set<String> = []
+    private var busyAckAppIds: Set<String> = []
+    private var ackWaitersByAppId: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<[DeviceAckRequest], Error>)] = [:]
 
     static let maxAckDetailScalars = 512
-    // Cap per-app pending acks to the newest 16 entries (8 failed+rolled_back pairs) to bound
-    // memory/disk on watchOS & iOS while preserving the latest deployment outcome across outages.
-    static let maxPendingAcksPerApp = 16
 
     private struct AckDedupeKey: Hashable {
         let sequence: Int
@@ -714,18 +713,12 @@ public actor SyncService {
 
     private static func enqueueAck(_ ack: DeviceAckRequest, into queue: inout [DeviceAckRequest]) {
         let bounded = boundedAck(ack)
-        guard bounded.status != .queued, bounded.status != .downloading, bounded.status != .activating else {
-            return
-        }
         let key = AckDedupeKey(bounded)
         if let existingIndex = queue.firstIndex(where: { AckDedupeKey($0) == key }) {
             // Preserve causal order (e.g. failed before rolled_back) while refreshing the latest detail.
             queue[existingIndex] = bounded
         } else {
             queue.append(bounded)
-        }
-        if queue.count > maxPendingAcksPerApp {
-            queue = Array(queue.suffix(maxPendingAcksPerApp))
         }
     }
 
@@ -860,12 +853,31 @@ public actor SyncService {
         return pendingAcksByAppId[appId] ?? []
     }
 
+    private func acquireAckQueue(forAppId appId: String) async {
+        if busyAckAppIds.insert(appId).inserted { return }
+        await withCheckedContinuation { continuation in
+            ackWaitersByAppId[appId, default: []].append(continuation)
+        }
+    }
+
+    private func releaseAckQueue(forAppId appId: String) {
+        if var waiters = ackWaitersByAppId[appId], !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            ackWaitersByAppId[appId] = waiters.isEmpty ? nil : waiters
+            next.resume()
+        } else {
+            busyAckAppIds.remove(appId)
+        }
+    }
+
     func deliverOrQueueAcks(
         _ acks: [DeviceAckRequest],
         forAppId appId: String,
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
     ) async throws {
+        await acquireAckQueue(forAppId: appId)
+        defer { releaseAckQueue(forAppId: appId) }
         await loadPendingAcksIfNeeded(forAppId: appId)
         // Retry a previously failed write first (no-op while the disk queue is unread).
         try await persistPendingAcks(forAppId: appId)
@@ -887,7 +899,7 @@ public actor SyncService {
             if droppedStaleSequences.contains(seqKey) {
                 continue
             }
-            if sendBlocked && retryOnFailure {
+            if sendBlocked {
                 Self.enqueueAck(bounded, into: &remaining)
                 continue
             }
@@ -899,7 +911,12 @@ public actor SyncService {
                     remaining.removeAll { AckSequenceKey($0) == seqKey }
                     continue
                 }
-                if retryOnFailure && !Self.isNonRetryableAckError(error) {
+                // Intermediate acks are queued on transient failures even in best-effort mode, so
+                // the server can later be walked through every transition (RR18-002). A
+                // non-retryable rejection is dropped for every status: keeping it would block
+                // this app's queue forever.
+                if (retryOnFailure || bounded.status == .downloading || bounded.status == .activating)
+                    && !Self.isNonRetryableAckError(error) {
                     Self.enqueueAck(bounded, into: &remaining)
                     sendBlocked = true
                 }
@@ -916,14 +933,14 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async throws {
+        await acquireAckQueue(forAppId: appId)
+        defer { releaseAckQueue(forAppId: appId) }
         await loadPendingAcksIfNeeded(forAppId: appId)
         guard loadedPendingAckAppIds.contains(appId) else { return }
         try await persistPendingAcks(forAppId: appId)
         guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
-        var queue = previous
-        if let currentSequence {
-            queue.removeAll { $0.sequence < currentSequence }
-        }
+        // Older persisted observations must be attempted before newer deployments.
+        let queue = previous
         guard !queue.isEmpty else {
             try await updatePendingAcks([], forAppId: appId)
             return
@@ -965,19 +982,11 @@ public actor SyncService {
 
     private func sendAckBestEffort(_ ack: DeviceAckRequest, forAppId appId: String, deviceKey: DeviceKey) async throws {
         do {
-            await loadPendingAcksIfNeeded(forAppId: appId)
-            // RR17-003: an intermediate ack must never overtake older acks that are still queued or
-            // whose persisted queue could not be read. Intermediate acks are best-effort and are
-            // superseded by the terminal ack, so skip it rather than queue it.
-            if !loadedPendingAckAppIds.contains(appId) || !(pendingAcksByAppId[appId] ?? []).isEmpty {
-                Self.logger.debug("Skipping intermediate acknowledgement while older acknowledgements are pending")
-                return
-            }
-            try await sendAck(ack, deviceKey: deviceKey)
+            try await deliverOrQueueAcks([ack], forAppId: appId, deviceKey: deviceKey)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // Intermediate downloading/activating acks are best-effort and must not abort activation.
+            // A disk error must not abort activation; the in-memory queue is retained for retry.
         }
     }
 
