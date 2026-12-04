@@ -18,7 +18,11 @@ matched to the repo's pinned versions (`clients/android/app/build.gradle.kts`, `
 setup steps); they were not executed on this Linux host. Refresh this file whenever a cited command changes. A second
 read-only audit re-checked this file at `3bbd619` and is recorded in `docs/research/release-checklist-audit-2.md`;
 every stale item it found is applied in this refresh, with each pointer re-verified against the tree at the head
-named in the CI snapshot below.
+named in the CI snapshot below. The Apple CI parts were refreshed again after the lane split: `ae345bd` replaced the
+single `apple-simulators` job of `apple-simulator.yml` with the `iOS simulator`, `watchOS simulator` and
+`Release build and static audit` lanes plus an `Apple conformance report` follower (shared setup moved to
+`.github/actions/apple-setup/action.yml`), and `5d83afb` added the `apple-core-macos.yml` fast lane; every Apple
+`file:line` pointer below was re-resolved against both files and the composite action.
 
 ## Release gates
 
@@ -35,14 +39,30 @@ named in the CI snapshot below.
   `android-instrumentation-reports`; also `47405630127` (`37bb89c`), `47402497172` (`85651c3`),
   `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`) concluded `failure` (`build` failed, `emulator` green).
   Emulator evidence only — never hardware.
-- [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — newest completed green
-  `apple-simulator.yml` run at this refresh: `47388840755` (`32182f6`), artifact `apple-simulator-results`. That
-  workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus **eight** classes
-  (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`, `SecurityHardeningTests`,
-  `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`, `RealServerReplayTests`;
-  `.github/workflows/apple-simulator.yml:284-291`). The first seven cannot intercept `URLSession` on watchOS; the
-  eighth, `RealServerReplayTests`, is skipped because that step supplies no real-server descriptor
-  (`apple-simulator.yml:296-298`), not because of `URLProtocol`. All eight run on iOS. Simulator evidence only.
+- [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — `apple-simulator.yml` runs as three
+  parallel lanes plus a follower job (see [CI gates](#ci-gates-three-required-workflows)). Newest completed green
+  run at this refresh: `47427722789` (`412aa84`), all **four** jobs `success` — `iOS simulator`,
+  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`
+  (`gh run view 47427722789 --json jobs`) — with per-lane artifacts `apple-simulator-results-ios`,
+  `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch` and the follower's
+  `conformance-apple`. The workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus
+  **eight** classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`,
+  `SecurityHardeningTests`, `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`,
+  `RealServerReplayTests`; `.github/workflows/apple-simulator.yml:718-725`). The first seven cannot intercept
+  `URLSession` on watchOS; the eighth, `RealServerReplayTests`, is skipped because the watch package-test step
+  supplies only the TLS descriptor in its `env` and no real-server descriptor
+  (`apple-simulator.yml:708-709`), not because of `URLProtocol`. All eight run on iOS, and on the macOS host of
+  the fast lane below (URLProtocol works there). The last green of the pre-split single job was `47388840755`
+  (`32182f6`). Simulator evidence only.
+- [x] **Recorded Apple core macOS fast signal (historical; NOT simulator, device or release-gate evidence)** —
+  `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift test)`) runs the whole `SmushCoreTests` suite
+  with `swift test` on the macOS host: no simulator boot, no signing, no host apps, no UI tests, no process-kill
+  orchestration. It is triggered by `pull_request` and by pushes to **all** branches, passes
+  `xcodegen: false` to `.github/actions/apple-setup` (SwiftPM builds the package directly), and uploads
+  `apple-core-macos-results` (test log + xunit XML, 7-day retention). Green run `47434857011` (`5d83afb`):
+  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)`
+  (`gh run view 47434857011 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
+  the simulator lanes' evidence for a release.
 - [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
   exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
   the same SHA. Note `android.yml` and `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
@@ -89,8 +109,9 @@ Three workflows are required for a release commit (AC-19, T-01, P-08). All three
 pinned to full commit SHAs with the human-readable tag in a trailing comment, and every workflow declares
 `permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
 signs with an identity and never publishes**: Apple jobs build and test unsigned
-(`CODE_SIGNING_ALLOWED=NO`) on simulators only, with one exception — the four host-app simulator **test** steps
-(`apple-simulator.yml:265`, `:313`, `:403`, `:423`) are ad-hoc signed
+(`CODE_SIGNING_ALLOWED=NO`) on simulators only (the watchOS `SmushCore` package-test step cannot even be ad-hoc
+signed — SwiftPM resource bundles — `apple-simulator.yml:728`), with one exception — the four host-app simulator
+**test** steps (`apple-simulator.yml:253`, `:270`, `:357`, `:828`) are ad-hoc signed
 (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
 cannot run on a device) so the test host gets keychain access (ADR-0011 as amended by ADR-0025), and no workflow
 pushes packages, container images or release assets — the only uploads are
@@ -101,7 +122,14 @@ local installation.
 |---|---|---|
 | `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
 | `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:41-63`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025). Beyond the build/test/package and UI-test steps, three evidence-producing steps belong to this job: `Verify outbox recovery after process kill on Phone and Watch` (`:299` — the `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, which ad-hoc-signs the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:425` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:474` — reporting only, feeds failure triage) | `apple-simulator-results`, `conformance-apple` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1046-1107`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:253`, `:270`, `:357`, `:828`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:258`) and `… on Watch` (`:734` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:994` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:363`, `:831` — reporting only, feeds failure triage) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
+
+Fast signal, **not** a fourth required gate: `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift
+test)`) runs the same `SmushCoreTests` suite with `swift test` on `macos-26` (no simulator, no signing, no host
+apps, no UI tests, no kill orchestration; artifact `apple-core-macos-results`, 7-day retention). It is the only
+pre-merge Swift signal (`apple-simulator.yml` itself is push-to-main + dispatch only, so nothing Apple runs on a
+PR without it — `apple-core-macos.yml:13`), and a green run there explicitly does **not** stand in for simulator
+evidence on a release commit.
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
 (`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
@@ -116,9 +144,12 @@ gh run list --repo dbirks/smush --workflow=android.yml --branch main --limit 5
 gh run list --repo dbirks/smush --workflow=apple-simulator.yml --branch main --limit 5
 gh run list --repo dbirks/smush --workflow=security.yml --branch main --limit 5
 gh run list --repo dbirks/smush --workflow=oci-integration.yml --branch main --limit 5
+gh run list --repo dbirks/smush --workflow=apple-core-macos.yml --limit 5    # fast signal only, not a gate
 gh run view <run-id> --repo dbirks/smush --json name,headSha,status,conclusion,jobs
 gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>
 gh api -X POST repos/dbirks/smush/actions/workflows/apple-simulator.yml/dispatches -f ref=<release-sha>
+# optional, not release evidence: the macOS fast lane also accepts workflow_dispatch
+gh api -X POST repos/dbirks/smush/actions/workflows/apple-core-macos.yml/dispatches -f ref=<release-sha>
 ```
 
 (`gh workflow run <file>.yml --repo dbirks/smush --ref <branch-or-tag>` can select a branch or tag;
@@ -127,8 +158,15 @@ the `gh api ... /dispatches -f ref=…` form above selects the release SHA.)
 `android.yml` triggers automatically only on `clients/android/**`, `engines/**`, `protocol/**`,
 `scripts/testserver/**`, `internal/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**` or its own file
 (`android.yml:5`), and `apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**`,
-`scripts/testserver/**`, `internal/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**` or its own file
-(`apple-simulator.yml:7-15`), so a docs-only
+`scripts/testserver/**`, `internal/**`, `go.mod`, `go.sum`, `third_party/fastschema-qjs/**`,
+`third_party/qjs-wasm/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**`, `.github/actions/**` or
+its own file (`apple-simulator.yml:8-24`; the `go.mod`/`go.sum` entries cover the Go test servers the simulator
+tests talk to and the `third_party/**` entries the vendored engine sources, `.github/actions/**` the shared
+composite setup). The fast lane `apple-core-macos.yml` instead triggers on `pull_request` (`:13-35`) and on
+pushes to **every** branch with the same duplicated path list (`:36-40`), plus `workflow_dispatch` (`:41`); its
+own paths (`:17-35`) swap `protocol/**` for `protocol/fixtures/**`, `engines/**` for `engines/quickjs/**`, add
+`cmd/**`, `scripts/livetls/**`, `scripts/fetch-quickjs.sh` and `.github/actions/apple-setup/**`, and drop
+`scripts/conformance-report.mjs` / `fixtures/conformance/**`. So a docs-only
 release commit needs the explicit dispatch above to produce release evidence. Emulator and simulator runs are
 **not** hardware evidence: they are recorded in separate `docs/STATUS.md` rows from the physical-device rows below.
 
@@ -151,10 +189,15 @@ a to-do list.
 - `Android`: newest completed green is `47406583311` (`aac1e94`, `build` + `emulator` both `success`); also
   `47405630127` (`37bb89c`), `47402497172` (`85651c3`), `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`)
   concluded `failure` (`build` failed, `emulator` green).
-- `Apple Simulator CI`: newest completed green is `47388840755` (`32182f6`). Since then `47403968132` (`8cfbc7a`)
-  and `47405630119` (`37bb89c`) concluded `cancelled` and `47394782238` (`3bbd619`) was `in_progress` at read time,
-  so Apple is the workflow with the widest gap to the current head. `47136995654` (`d9f6017`) is confirmed
+- `Apple Simulator CI`: newest green run is `47427722789` (`412aa84`) — the first observed on the lane-split
+  file set, all four jobs `success` (`iOS simulator`, `watchOS simulator`, `Release build and static audit`,
+  `Apple conformance report`). Before the split, `47388840755` (`32182f6`) was the newest green single-job run;
+  `47403968132` (`8cfbc7a`) and `47405630119` (`37bb89c`) concluded `cancelled` and `47394782238` (`3bbd619`)
+  was `in_progress` at read time. `47136995654` (`d9f6017`) is confirmed
   `completed/failure` — the AC-24 watch UI test.
+- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47434857011` (`5d83afb`),
+  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log. It has run on PRs
+  and branch pushes since `5d83afb`; re-check with `gh run view <id> --log | grep Executed`.
 - `Security`: newest completed green is `47406583135` (`aac1e94`) — the only workflow already green on the newest
   pushed head; `47405630124` (`37bb89c`) and `47403968005` (`8cfbc7a`) are green too.
 - `OCI integration`: newest completed green is `47386732745` (`6cb9183`); no run exists for `3bbd619`, `8cfbc7a`,
@@ -186,9 +229,12 @@ closed separately and recorded separately; never fold them into a hardware block
    The Android glob needs the Gradle XML of a real `:app:connectedDebugAndroidTest`/unit run and the `--apple` file
    needs `xcrun xcresulttool get test-results tests --path <bundle>.xcresult` output (both are the CI jobs' own
    inputs — the `Generate Android conformance report` steps at `.github/workflows/android.yml:68-73` (`build`) and
-   `.github/workflows/android.yml:123-128` (`emulator`), and the `Export xcresult test results to JSON` step at
-   `.github/workflows/apple-simulator.yml:577-601` (the `xcrun xcresulttool get test-results tests` call is `:594`,
-   output dir `clients/apple/build/conformance/`)).
+   `.github/workflows/android.yml:123-128` (`emulator`), and the two per-lane `Export xcresult test results to
+   JSON` steps at `.github/workflows/apple-simulator.yml:469-493` (iOS lane; the
+   `xcrun xcresulttool get test-results tests` call is `:486`) and `.github/workflows/apple-simulator.yml:936-960`
+   (watch lane; call `:953`; output dir `clients/apple/build/conformance/` in both). The lane JSONs upload as
+   `conformance-apple-ios` / `conformance-apple-watch` and the `Apple conformance report` follower
+   (`.github/workflows/apple-simulator.yml:1046-1107`) reassembles them into the `conformance-apple` artifact).
    `mock` and `preview` are labelled non-native evidence classes and never stand in for a device column; a runtime
    with no input file is `not-run`, never `pass`. Expect: the command's exit code, `docs/CONFORMANCE.md`, and one
    `not-run`/`pass` cell per case × runtime, copied into the `M9` / `AC-30` rows of `docs/STATUS.md` with the SHA.
@@ -279,7 +325,7 @@ No signing team, certificates, or provisioning profiles exist in this environmen
 Per `docs/DECISIONS.md` **ADR-0011** as amended by **ADR-0025**, CI never signs with an identity: hosted macOS runs
 build with `CODE_SIGNING_ALLOWED=NO` on simulators only, and the only signature CI produces anywhere is the ad-hoc
 ("Sign to Run Locally") signature on the four host-app simulator *test* steps
-(`apple-simulator.yml:265`, `:313`, `:403`, `:423`)
+(`apple-simulator.yml:253`, `:270`, `:357`, `:828`)
 (`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`), which exists so the
 test host can reach the keychain (unsigned builds fail `SecItemAdd` with -34018), uses no certificate, no team and no
 secret, and cannot run on a device. Device signing happens on the owner's own Mac, and no certificate, profile or App
@@ -1074,14 +1120,15 @@ you forget it.
      note is written against the pre-`Smush_TakeOutOfMemory` artifact.
 
 3. **[manual] Dispatch both workflows and let them double-build.** They build the checked-out commit, so
-   dispatch a ref that carries step 2. Push the recipe to a side branch first — nothing runs on it, because
-   every push trigger in this repo is filtered to `branches: [main]` (`android.yml:4`,
-   `apple-simulator.yml:5-6`, `linux-core.yml:11`, `oci-integration.yml:4`, `security.yml:7-8`) and both
-   engine workflows are dispatch-only. Opening a PR from that branch *would* start `linux-core.yml` (its
+   dispatch a ref that carries step 2. Push the recipe to a side branch first. Only the fast
+   `apple-core-macos.yml` lane runs there, because it alone pushes on every branch and only when its path filter
+   matches; every other push trigger is filtered to `branches: [main]` (`android.yml:4`,
+   `apple-simulator.yml:5-6`, `linux-core.yml:11`, `oci-integration.yml:4`, `security.yml:7-8`), and both engine
+   workflows are dispatch-only. Opening a PR from that branch *would* start `linux-core.yml` (its
    `pull_request` trigger at `:12`), so do not open one yet:
 
    ```bash
-   git push origin HEAD:refs/heads/engine-build   # that branch triggers no CI (verified 2026-12-04)
+   git push origin HEAD:refs/heads/engine-build   # only apple-core-macos.yml may run on it (path-filtered)
    gh workflow list --repo dbirks/smush | grep -i 'quickjs\|preview-engine'   # both active
    gh api -X POST repos/dbirks/smush/actions/workflows/qjs-wasm-build.yml/dispatches -f ref=engine-build
    gh api -X POST repos/dbirks/smush/actions/workflows/preview-engine-build.yml/dispatches -f ref=engine-build
