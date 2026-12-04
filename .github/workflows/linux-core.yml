@@ -241,3 +241,43 @@ jobs:
             out/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
+
+  # AC-18: docs/AGENT-WORKFLOW.md is an executable script — every `$ ` command in
+  # its console blocks is extracted and run in order against a throwaway
+  # instance, with a headless preview (so it needs Playwright chromium).
+  agent-workflow:
+    name: agent workflow (AC-18)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Install JS dependencies (locked)
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright browsers
+        run: pnpm --filter @smush/web exec playwright install --with-deps chromium
+
+      - name: Agent workflow walkthrough (AC-18)
+        run: bash scripts/test-agent-workflow.sh
+
+      - name: Upload walkthrough evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-workflow-evidence-${{ github.run_attempt }}
+          path: .work-agent-workflow/
+          if-no-files-found: ignore
+          retention-days: 14
