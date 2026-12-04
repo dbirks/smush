@@ -226,6 +226,16 @@ type supervisor struct {
 	dir       string
 	readyFile string
 	desc      descriptor
+	// ctx is cancelled when the supervisor receives SIGTERM/SIGINT (or on the
+	// supervisor entry's context cancellation); every startup phase waits on it so
+	// termination during warm-up or fixture setup kills and reaps the child and
+	// removes the fixture dir (RR17-001).
+	ctx context.Context
+	// statusFile is optional: when the env var SMUSH_TESTSERVER_STATUS is set, the
+	// supervisor atomically writes {"pid":<child pid>,"dir":<fixture dir>} here right
+	// after each child launches, so a test can observe the child PID before the
+	// descriptor exists. It is removed on close.
+	statusFile string
 }
 
 func (s *supervisor) currentChild() *apiChild {
@@ -330,7 +340,7 @@ func (s *supervisor) startChild() (*apiChild, string, error) {
 	cmd.Env = env
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = childProcAttr()
 	if err := cmd.Start(); err != nil {
 		return nil, "", fmt.Errorf("start child: %w", err)
 	}
@@ -339,9 +349,19 @@ func (s *supervisor) startChild() (*apiChild, string, error) {
 		c.exitErr = cmd.Wait()
 		close(c.exited)
 	}()
+	if s.statusFile != "" {
+		status, _ := json.Marshal(map[string]any{"pid": c.pid, "dir": s.dir})
+		_ = os.WriteFile(s.statusFile+".tmp", status, 0600)
+		_ = os.Rename(s.statusFile+".tmp", s.statusFile)
+	}
 	deadline := time.Now().Add(childReadyTimeout)
 	for {
 		select {
+		case <-s.ctx.Done():
+			// Terminated during warm-up: kill and reap the child before returning;
+			// the caller's deferred close() removes the fixture dir (RR17-001).
+			c.stop()
+			return nil, "", s.ctx.Err()
 		case <-c.exited:
 			return nil, "", fmt.Errorf("child %d exited before ready: %v", c.pid, c.exitErr)
 		case <-time.After(100 * time.Millisecond):
@@ -388,14 +408,18 @@ func (s *supervisor) close() {
 		s.upstream.Close()
 	}
 	_ = os.RemoveAll(s.dir)
+	if s.statusFile != "" {
+		_ = os.Remove(s.statusFile)
+	}
 }
 
-func start() (_ *supervisor, err error) {
+func start(ctx context.Context) (_ *supervisor, err error) {
 	dir, err := os.MkdirTemp("", "smush-testserver-")
 	if err != nil {
 		return nil, err
 	}
-	s := &supervisor{dir: dir, readyFile: filepath.Join(dir, "testserver-child.ready.json")}
+	s := &supervisor{dir: dir, readyFile: filepath.Join(dir, "testserver-child.ready.json"), ctx: ctx,
+		statusFile: os.Getenv("SMUSH_TESTSERVER_STATUS")}
 	defer func() {
 		if err != nil {
 			s.close()
@@ -487,7 +511,7 @@ func start() (_ *supervisor, err error) {
 	if err = w.Close(); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest("POST", s.desc.BaseURL+"/api/v1/apps/"+app.ID+"/generations", &b)
+	req, err := http.NewRequestWithContext(s.ctx, "POST", s.desc.BaseURL+"/api/v1/apps/"+app.ID+"/generations", &b)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +548,7 @@ func (s *supervisor) call(method, path string, body any, token string, out any) 
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(method, s.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(s.ctx, method, s.desc.BaseURL+"/api/v1"+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -583,15 +607,24 @@ func main() {
 	if *out == "" {
 		log.Fatal("-out is required")
 	}
-	s, err := start()
+	// Termination handling is installed BEFORE the child is spawned: a SIGTERM during
+	// warm-up or fixture setup (e.g. a CI deadline firing) cancels ctx, start() kills
+	// and reaps the child, and the deferred close removes the fixture dir (RR17-001).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	s, err := start(ctx)
 	if err != nil {
-		log.Fatal(err)
+		// start() already ran its cleanup (child killed and reaped, fixture dir removed).
+		log.Printf("testserver: startup failed: %v", err)
+		os.Exit(1)
 	}
 	defer s.close()
 	if err := writeDescriptor(*out, s.desc); err != nil {
-		log.Fatal(err)
+		// Error return path: run the deferred cleanup (close) instead of log.Fatal,
+		// which would skip it and orphan the child (RR17-001).
+		log.Printf("testserver: write descriptor: %v", err)
+		s.close()
+		os.Exit(1)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	<-ctx.Done()
 }

@@ -111,13 +111,17 @@ class OutboxServerRestartTest {
          * POST /__testserver/restart: the supervisor SIGTERMs the API child process and
          * starts a new one on the same data dir, address and certificate; the response
          * carries the old and new child PIDs (`{"ok":true,"oldPid":N,"newPid":M}`).
-         * Returns the PIDs from the response; a fresh child recompiles the wasm engine
-         * before it reports ready, so the trigger call gets a long read timeout and an
-         * aborted response is still tolerated (the supervisor keeps going either way).
+         * A fresh child recompiles the wasm engine before it reports ready, so the
+         * trigger gets a read timeout longer than childStopGrace + childReadyTimeout
+         * (10 s + 5 min = 310 s, using 330 s, RR17-002). If the trigger's response is
+         * lost (IOException) or does not carry the new PID, recovery is still proven by
+         * polling childPid() until it differs from the pre-restart PID — the supervisor
+         * keeps the listener up throughout, so a changed PID is observed rather than
+         * failing with -1.
          */
-        fun restartServer(): Pair<Int, Int> {
+        fun restartServer(pidBefore: Int): Pair<Int, Int> {
             val restartClient = client.newBuilder()
-                .readTimeout(300, TimeUnit.SECONDS)
+                .readTimeout(330, TimeUnit.SECONDS)
                 .build()
             var oldPid = -1
             var newPid = -1
@@ -133,8 +137,22 @@ class OutboxServerRestartTest {
             } catch (_: IOException) {
                 // expected when the trigger connection is torn down mid-request
             }
-            var deadline = System.currentTimeMillis() + 300_000
-            while (childPid() == null) {
+            if (oldPid == -1) oldPid = pidBefore
+            // The counters endpoint reports the current child PID: while the new child warms
+            // up it is still the (dead) pre-restart PID, and once ready it is the new one.
+            // Poll until it differs from pidBefore; the budget covers childStopGrace +
+            // childReadyTimeout with margin (RR17-002).
+            val deadline = System.currentTimeMillis() + 330_000
+            while (true) {
+                val p = childPid()
+                if (p != null && p != pidBefore) {
+                    if (newPid == -1) {
+                        newPid = p
+                    } else {
+                        assertEquals("supervisor reports child $p, restart reported $newPid", newPid, p)
+                    }
+                    break
+                }
                 if (System.currentTimeMillis() > deadline) error("server did not come back after restart")
                 Thread.sleep(200)
             }
@@ -198,7 +216,7 @@ class OutboxServerRestartTest {
             assertEquals("pending", box.items(env.app).single().status)
             // The server restarts between attempts: a real OS process restart (RR16-001) —
             // the supervisor kills the child process and starts a new one on the same on-disk data.
-            val (oldPid, newPid) = env.restartServer()
+            val (oldPid, newPid) = env.restartServer(pidBefore!!)
             // The restart must have replaced the child process, not just rebuilt it in place.
             assertEquals("restart response carried the old child PID", pidBefore, oldPid)
             assertTrue("child PID must change across restart: old=$oldPid new=$newPid", newPid > 0 && newPid != oldPid)

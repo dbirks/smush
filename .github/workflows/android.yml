@@ -32,15 +32,23 @@ jobs:
       - name: Test Android with real replay server
         run: |
           go build -o "$RUNNER_TEMP/testserver" ./scripts/testserver
-          "$RUNNER_TEMP/testserver" -out "$RUNNER_TEMP/smush-testserver.json" &
+          "$RUNNER_TEMP/testserver" -out "$RUNNER_TEMP/smush-testserver.json" >"$RUNNER_TEMP/testserver.log" 2>&1 &
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
-          for i in {1..600}; do
-            test -s "$RUNNER_TEMP/smush-testserver.json" && break
-            kill -0 "$server_pid"
+          # Wait the full bounded startup budget: childReadyTimeout (5 min) + warm-up +
+          # fixture setup (RR17-002). 4200 x 0.1 s = 420 s.
+          for i in $(seq 1 4200); do
+            [ -s "$RUNNER_TEMP/smush-testserver.json" ] && break
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/testserver.log" >&2
+              exit 1
+            fi
             sleep 0.1
           done
-          test -s "$RUNNER_TEMP/smush-testserver.json"
+          if [ ! -s "$RUNNER_TEMP/smush-testserver.json" ]; then
+            cat "$RUNNER_TEMP/testserver.log" >&2
+            exit 1
+          fi
           export SMUSH_TESTSERVER_DESCRIPTOR="$RUNNER_TEMP/smush-testserver.json"
           cd clients/android
           ./gradlew :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :quickjs:assembleDebug

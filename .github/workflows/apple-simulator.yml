@@ -211,7 +211,9 @@ jobs:
           "$replay_dir/testserver" -out "$replay_dir/descriptor.json" >"$replay_dir/server.log" 2>&1 &
           pid=$!
           echo "$pid" > "$replay_dir/server.pid"
-          for _ in $(seq 1 600); do
+          # Wait the full bounded startup budget: childReadyTimeout (5 min) + warm-up +
+          # fixture setup (RR17-002). 4200 x 0.1 s = 420 s.
+          for _ in $(seq 1 4200); do
             if ! kill -0 "$pid" 2>/dev/null; then
               cat "$replay_dir/server.log" >&2
               exit 1

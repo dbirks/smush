@@ -2,17 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestFixture(t *testing.T) {
-	f, err := start()
+	f, err := start(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +124,7 @@ func (s *supervisor) counter(t *testing.T, key string) int {
 // alias, the connection alias against the loopback upstream, and the counting backend route, each
 // honoring Idempotency-Key so a lost-response retry cannot duplicate the effect.
 func TestSeededReplayRoutes(t *testing.T) {
-	f, err := start()
+	f, err := start(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +219,7 @@ func TestSeededReplayRoutes(t *testing.T) {
 // duplicate upstream effect) and new keyed requests still work with the original admin
 // token.
 func TestRestartEndpoint(t *testing.T) {
-	f, err := start()
+	f, err := start(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +321,7 @@ func (s *supervisor) restartHTTP(t *testing.T) (int, int, error) {
 // and the supervisor gates on that file. Every restart spawns a fresh child, so every
 // child must warm before it is reported ready. The warm-up must not touch replay state.
 func TestEngineWarmedBeforeDescriptor(t *testing.T) {
-	f, err := start()
+	f, err := start(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,6 +367,115 @@ func (s *supervisor) lastReady() childReady {
 		return childReady{}
 	}
 	return c.ready
+}
+
+// supervisorEntryTest is the test that runs the full SUPERVISOR flow when the supervisor
+// itself is a `go test` binary (see TestSmushTestserverSupervisorEntry). Keep the name in
+// sync with TestSignalDuringStartupKillsChildAndRemovesDir, which re-execs the test
+// binary with it. The descriptor path travels in SMUSH_TESTSERVER_OUT.
+const supervisorEntryTest = "TestSmushTestserverSupervisorEntry"
+
+// TestSmushTestserverSupervisorEntry is the supervisor flow under `go test`: the test
+// binary's entry is the generated testing main (which never calls main()), so a test that
+// needs the REAL supervisor binary (signal handling, cleanup-on-failure) re-execs this
+// binary by test name. In a normal test run SMUSH_TESTSERVER_OUT is unset and the entry
+// is inert. It mirrors main(): signal handling installed before the child spawns, cleanup
+// via close on every failure path (RR17-001). The non-zero exit on startup failure is what
+// TestSignalDuringStartupKillsChildAndRemovesDir asserts.
+func TestSmushTestserverSupervisorEntry(t *testing.T) {
+	out := os.Getenv("SMUSH_TESTSERVER_OUT")
+	if out == "" {
+		t.Skip("supervisor entry; runs only when re-exec'd by TestSignalDuringStartupKillsChildAndRemovesDir")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	s, err := start(ctx)
+	if err != nil {
+		t.Fatalf("supervisor: startup failed: %v", err) // start() already cleaned up; exit non-zero
+	}
+	defer s.close()
+	if err := writeDescriptor(out, s.desc); err != nil {
+		t.Fatalf("supervisor: write descriptor: %v", err)
+	}
+	<-ctx.Done()
+}
+
+// TestSignalDuringStartupKillsChildAndRemovesDir (RR17-001): start the real supervisor
+// binary, send SIGTERM while the child is still warming up (before the descriptor exists),
+// and assert the supervisor exits non-zero, the child PID is gone (killed and reaped)
+// and the fixture dir is removed. The child PID is observed via the status file the
+// supervisor writes early (SMUSH_TESTSERVER_STATUS), because the descriptor is written
+// only at the end of startup.
+func TestSignalDuringStartupKillsChildAndRemovesDir(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "descriptor.json")
+	statusFile := filepath.Join(dir, "status.json")
+	cmd := exec.Command(exe, "-test.run=^"+supervisorEntryTest+"$", "-test.timeout=1h")
+	cmd.Env = append(os.Environ(), "SMUSH_TESTSERVER_OUT="+outFile, "SMUSH_TESTSERVER_STATUS="+statusFile)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// Wait until the supervisor has launched its child (status file written right after
+	// Start) — the descriptor must not exist yet: the child is still in warm-up.
+	var status struct {
+		PID int    `json:"pid"`
+		Dir string `json:"dir"`
+	}
+	deadline := time.Now().Add(3 * time.Minute)
+	for status.PID == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("supervisor never launched a child")
+		}
+		data, err := os.ReadFile(statusFile)
+		if err == nil {
+			_ = json.Unmarshal(data, &status)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(outFile); err == nil {
+		t.Skipf("descriptor already published (child warmed before the signal could land); startup phase not exercised")
+	}
+
+	// SIGTERM during warm-up: the supervisor must kill and reap the child, remove the
+	// fixture dir, and exit non-zero.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	select {
+	case err := <-waitCh:
+		if err == nil {
+			t.Fatal("supervisor exited 0 after SIGTERM during startup, want non-zero")
+		}
+	case <-time.After(3 * time.Minute):
+		_ = cmd.Process.Kill()
+		t.Fatal("supervisor did not exit after SIGTERM during startup")
+	}
+
+	// The child must be gone (killed and reaped by the supervisor's cleanup).
+	deadline = time.Now().Add(30 * time.Second)
+	for pidAlive(status.PID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("child %d still alive after supervisor shutdown", status.PID)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// The fixture dir must be removed.
+	if _, err := os.Stat(status.Dir); !os.IsNotExist(err) {
+		t.Fatalf("fixture dir %s not removed after SIGTERM during startup: %v", status.Dir, err)
+	}
+	if _, err := os.Stat(statusFile); !os.IsNotExist(err) {
+		t.Fatalf("status file %s not removed after supervisor shutdown", statusFile)
+	}
 }
 
 // TestSmushTestserverChildEntry is the child-process entry point under `go test`: the

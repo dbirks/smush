@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -116,9 +117,34 @@ func runChild(home, readyFile, certFile, keyFile string) {
 		_ = srv.Close()
 		log.Fatal(err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Wait for SIGTERM (normal stop/restart) or parent death (abrupt supervisor
+	// death; RR17-001). On Linux the supervisor sets Pdeathsig=SIGKILL on this
+	// process (child_linux.go); on macOS there is no such kernel mechanism, so the
+	// child watches its parent itself: if the supervisor dies, the child is
+	// reparented (launchd, PID 1) and we notice the ppid change within ~1s.
+	originalPPID := os.Getppid()
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		cancel()
+	}()
+	if runtime.GOOS == "darwin" {
+		go func() {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				if os.Getppid() != originalPPID {
+					log.Printf("testserver-child: parent %d gone; exiting", originalPPID)
+					cancel()
+					return
+				}
+			}
+		}()
+	}
 	<-ctx.Done()
-	stop()
+	cancel()
 	// Graceful stop inside the supervisor's grace period: stop accepting, drain
 	// in-flight requests, close the database and release the single-writer lock.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), childStopGrace-time.Second)
