@@ -205,4 +205,69 @@ final class LogSanitizerTests: XCTestCase {
         XCTAssertFalse(logged.contains(where: { $0.contains("fakefake") }), "logged: \(logged)")
         instance.stop()
     }
+
+    /// The `fatal` half of the same rule (audit F-1/F-5 follow-up): the guest runtime posts
+    /// `{type:"fatal",message,stack}` with guest-authored text, so the detail must reach the instance
+    /// log ring, `lastError` and `state` redacted, not verbatim. Android's equivalent is the `fail()`
+    /// path in `MainActivity` (`recordFailureLog`).
+    @MainActor
+    func testGuestFatalDetailReachesTheInstanceRingRedacted() async throws {
+        let js = """
+        (function () {
+          globalThis.__smushGuest = {
+            start: function () {
+              __smushHost.post(JSON.stringify({
+                type: "fatal",
+                message: "sync failed with smush_dat_" + "a".repeat(43),
+                stack: "    at run (bundle.js:7:3) header Bearer fakefakefakefake"
+              }));
+            },
+            receive: function (_json) {}
+          };
+        })();
+        """
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-fatal-sanitizer-\(UUID().uuidString)", isDirectory: true)
+        let instance = AppInstance(broker: CapabilityBroker(baseDirectory: dir))
+        defer { try? FileManager.default.removeItem(at: dir) }
+        instance.load(
+            bundleSource: js,
+            filename: "fatal.js",
+            context: CapabilityBroker.AppContext(appId: "dev.smush.fatal-sanitizer"),
+            profile: .watch
+        )
+
+        // The engine delivers the fatal on a MainActor task, so wait for the failure to land rather
+        // than assuming how many host-side lines precede it.
+        let expected = "smush_dat_\(LogSanitizer.redacted)"
+        var failure: String?
+        var logged: [String] = []
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            logged = instance.logs.map(\.message)
+            if case .failed(let detail) = instance.state {
+                failure = detail
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let detail = try XCTUnwrap(failure, "instance never failed; logged: \(logged)")
+        XCTAssertEqual(detail, instance.lastError ?? "", "state and lastError must carry the same text")
+        XCTAssertFalse(logged.isEmpty, "the failure never reached the instance log ring")
+        let recorded = try XCTUnwrap(logged.last)
+        // The entry is the host's own failure line, scoped to this install.
+        XCTAssertEqual("error", instance.logs.last?.level ?? "")
+        XCTAssertEqual("dev.smush.fatal-sanitizer", instance.logs.last?.appId ?? "")
+        // Message and stack both survive the sanitizer; only the credential runs are replaced.
+        XCTAssertTrue(detail.contains(expected), "detail: \(detail)")
+        XCTAssertTrue(detail.contains("at run (bundle.js:7:3)"), "detail: \(detail)")
+        XCTAssertTrue(recorded.contains(expected), recorded)
+        XCTAssertTrue(recorded.contains(LogSanitizer.redacted), recorded)
+        XCTAssertFalse(detail.contains("aaaa"), "detail: \(detail)")
+        XCTAssertFalse(detail.contains("fakefake"), "detail: \(detail)")
+        XCTAssertFalse(logged.contains(where: { $0.contains("aaaa") }), "logged: \(logged)")
+        XCTAssertFalse(logged.contains(where: { $0.contains("fakefake") }), "logged: \(logged)")
+        instance.stop()
+    }
 }

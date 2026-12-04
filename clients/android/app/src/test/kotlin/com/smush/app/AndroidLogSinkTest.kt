@@ -126,6 +126,42 @@ class AndroidLogSinkTest {
         DebugTargets.logRing.clear(appId)
     }
 
+    /**
+     * The fatal half of the same rule (audit F-1/F-5 follow-up): `MainActivity`'s `fail()` records the
+     * guest `fatal` message, a thrown `Error` message or any other failure text in the debug ring, and
+     * that text is app payload. `recordFailureLog` is the ring write that `fail()` performs.
+     */
+    @Test fun failureRingEntryIsSanitized() {
+        val appId = "android-log-sink-fatal-test"
+        DebugTargets.logRing.clear(appId)
+        val detail = recordFailureLog(
+            appId,
+            "fatal: sync with $access\n    at run (bundle.js:7:3) header Bearer fakefakefakefake",
+        )
+        assertTrue(detail, detail.contains("smush_dat_${AndroidLogSink.REDACTED}"))
+        assertTrue(detail, detail.contains("at run (bundle.js:7:3)"))
+        assertFalse(detail, detail.contains("aaaa"))
+        assertFalse(detail, detail.contains("fakefake"))
+        assertFalse(detail, detail.contains("Bearer"))
+
+        val entries = DebugTargets.logRing.recentLogs(appId, 10)
+        assertEquals(1, entries.size)
+        assertEquals("error", entries[0].level)
+        assertEquals(detail, entries[0].message)
+        assertFalse(entries[0].message, entries[0].message.contains("aaaa"))
+        DebugTargets.logRing.clear(appId)
+    }
+
+    /** Clean failure text survives the ring write untouched, so the message stays diagnosable. */
+    @Test fun failureRingEntryKeepsPlainText() {
+        val appId = "android-log-sink-fatal-plain-test"
+        DebugTargets.logRing.clear(appId)
+        val detail = recordFailureLog(appId, "App failed to start")
+        assertEquals("App failed to start", detail)
+        assertEquals(detail, DebugTargets.logRing.recentLogs(appId, 10).single().message)
+        DebugTargets.logRing.clear(appId)
+    }
+
     @Test fun sinkWithoutADebuggableContextNeverTouchesLogcat() {
         var mirrorChecks = 0
         val sink = AndroidLogSink(context = null, debugMirror = { ++mirrorChecks; false })

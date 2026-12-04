@@ -249,6 +249,9 @@ public final class AppInstance: ObservableObject {
                 appendLog(appId: appId, level: "info", message: "guest ready (\(entryKind))")
 
             case .fatal(let message, let stack):
+                // Guest-authored text (the runtime forwards the thrown message and the stack), so
+                // `recordFailure` sanitizes it before the ring, the shell UI and the debug `logs`
+                // command see it (log.json "sanitized", audit F-1/F-5 follow-up).
                 let detail = stack.map { "\(message)\n\($0)" } ?? message
                 recordFailure(detail)
             }
@@ -265,10 +268,9 @@ public final class AppInstance: ObservableObject {
 
     /// Appends one entry to this instance's log ring. Every writer goes through here, so the text is
     /// clamped to the `log.json` message cap (`LogRing.append` on Android, which clamps to a tighter
-    /// host budget). Guest-authored `console.*` lines arrive redacted from the call site above;
-    /// host-side lines (`guest ready`, validation errors) keep their own text, and the fatal detail is
-    /// clamped but not redacted — exactly the Android host's split, where `fail()` records the guest
-    /// error text unsanitized (noted as a follow-up for both platforms).
+    /// host budget). Guest-authored `console.*` lines arrive redacted from the call site above and
+    /// failure text arrives redacted from `recordFailure`; host-side lines (`guest ready`, validation
+    /// errors) keep their own text.
     private func appendLog(appId: String, level: String, message: String) {
         let text = LogSanitizer.truncateUtf8(message, maxBytes: LogSanitizer.maxMessageBytes)
         logs.append(CapabilityBroker.LogEntry(appId: appId, level: level, message: text))
@@ -277,11 +279,17 @@ public final class AppInstance: ObservableObject {
         }
     }
 
+    /// The single funnel for failure text. A fatal detail is guest-authored (thrown message plus
+    /// stack), and an engine error can quote guest script text, so the whole run is redacted once
+    /// here — the ring, `lastError`, `state` and the `onFatalError` shell callback all see the same
+    /// sanitized string and no unsanitized copy is retained (Android: `recordFailureLog` in
+    /// `MainActivity`).
     private func recordFailure(_ message: String) {
-        lastError = message
-        state = .failed(message)
-        appendLog(appId: currentContext?.appId ?? "unknown", level: "error", message: message)
-        onFatalError?(message)
+        let detail = LogSanitizer.sanitize(message)
+        lastError = detail
+        state = .failed(detail)
+        appendLog(appId: currentContext?.appId ?? "unknown", level: "error", message: detail)
+        onFatalError?(detail)
         onFatalError = nil
     }
 }

@@ -600,9 +600,11 @@ class MainActivity : ComponentActivity() {
         val active = remember { AtomicBoolean(true) }
         val activity = this
         fun fail(message: String) {
-            latestError.compareAndSet(null, message)
-            DebugTargets.logRing.append(appId, "error", message)
-            activity.runOnUiThread { if (active.get() && error == null) error = message }
+            // The debug ring keeps the sanitized text and the UI shows the same string, so no
+            // unsanitized copy of guest-authored failure text survives in either place.
+            val detail = recordFailureLog(appId, message)
+            latestError.compareAndSet(null, detail)
+            activity.runOnUiThread { if (active.get() && error == null) error = detail }
         }
         val storage = remember(appId) { AppStorage(this, appId) }
         val repository = remember(appId) { HostRepository(this) }
@@ -701,6 +703,21 @@ class MainActivity : ComponentActivity() {
             } } ?: ShellColumn { Text("Loading…") }
         }
     }
+}
+
+/**
+ * Record one app failure in the debug log ring (AC-23) and return the text the ring kept.
+ *
+ * `MainActivity`'s `fail()` reaches here with guest-authored text: the guest runtime posts
+ * `{"type":"fatal","message":…, "stack":…}` (`packages/runtime/src/messaging.ts`) and a thrown
+ * `Error` message is app payload, so the failure line goes through the same sanitizer as `log.*`
+ * before the ring keeps it (log-privacy audit F-1/F-5 follow-up; Apple: `AppInstance.recordFailure`).
+ * [LogRing.append] clamps the entry afterwards.
+ */
+internal fun recordFailureLog(appId: String, message: String): String {
+    val text = AndroidLogSink.sanitize(message)
+    DebugTargets.logRing.append(appId, "error", text)
+    return text
 }
 
 /** Decode a guest `ui.commit`: the canonical shape is `{"type":"ui.commit","tree":{...}}` (packages/runtime wire.ts). */
