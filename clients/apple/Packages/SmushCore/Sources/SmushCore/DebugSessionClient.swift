@@ -352,6 +352,7 @@ public final class DebugSessionClient: ObservableObject {
     private let eventDispatcher: @MainActor (AppInstance, UiEvent) -> Void
     private let screenshotProvider: @MainActor (UiTree, URL?, TreeProfile) throws -> AppScreenshotRenderer.RenderedScreenshot
     private let pollTaskBag = TaskCancelBag()
+    private var pollGeneration = 0
 
     // Active snapshot state, bound strictly to a single active AppInstance + tree revision.
     private var activeRefs: [String: UiNode] = [:]
@@ -466,12 +467,14 @@ public final class DebugSessionClient: ObservableObject {
         if isEnabled && isPolling {
             return true
         }
+        pollGeneration += 1
+        let generation = pollGeneration
         isEnabled = true
         isPolling = true
         lastError = nil
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runPollingLoop()
+            await self.runPollingLoop(generation: generation)
         }
         pollTaskBag.replace(with: task)
         return true
@@ -503,6 +506,7 @@ public final class DebugSessionClient: ObservableObject {
     }
 
     private func closeSession() {
+        pollGeneration += 1
         isEnabled = false
         isPolling = false
         pollTaskBag.cancel()
@@ -584,11 +588,15 @@ public final class DebugSessionClient: ObservableObject {
 
     // MARK: - Polling Loop
 
-    private func runPollingLoop() async {
+    private func isCurrentPoll(_ generation: Int) -> Bool {
+        generation == pollGeneration && !Task.isCancelled && isEnabled
+    }
+
+    private func runPollingLoop(generation: Int) async {
         var idleAttempt = 0
         var errorAttempt = 0
 
-        while !Task.isCancelled && isEnabled {
+        while isCurrentPoll(generation) {
             let target = targetProvider()
             if target.isSafeMode {
                 isPolling = false
@@ -599,7 +607,9 @@ public final class DebugSessionClient: ObservableObject {
                 isPolling = false
                 return
             }
-            guard let session = try? await serverStore.load(), session.isPaired else {
+            let loadedSession = try? await serverStore.load()
+            guard isCurrentPoll(generation) else { return }
+            guard let session = loadedSession, session.isPaired else {
                 lastError = "Not paired with a server"
                 isPolling = false
                 return
@@ -617,8 +627,10 @@ public final class DebugSessionClient: ObservableObject {
                     apiClient: apiClient,
                     serverStore: serverStore,
                     key: deviceKey
-                ) { [apiClient, deviceKey, pollWaitSeconds = configuration.pollWaitSeconds] baseURL, accessToken in
-                    try await apiClient.fetchNextDebugCommand(
+                ) { [self, apiClient, deviceKey, pollWaitSeconds = configuration.pollWaitSeconds] baseURL, accessToken in
+                    guard await self.isCurrentPoll(generation) else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    return try await apiClient.fetchNextDebugCommand(
                         baseURL: baseURL,
                         key: deviceKey,
                         accessToken: accessToken,
@@ -626,20 +638,21 @@ public final class DebugSessionClient: ObservableObject {
                     )
                 }
 
-                guard !Task.isCancelled && isEnabled else { break }
+                guard isCurrentPoll(generation) else { return }
 
                 if let command = maybeCommand {
                     idleAttempt = 0
                     errorAttempt = 0
                     lastError = nil
 
-                    guard !Task.isCancelled && isEnabled && !isClosedForBackground else { break }
+                    guard isCurrentPoll(generation) && !isClosedForBackground else { return }
                     lastCommandAt = Date()
 
                     let payload = await execute(command: command)
-                    guard !Task.isCancelled && isEnabled && !isClosedForBackground else { break }
+                    guard isCurrentPoll(generation) && !isClosedForBackground else { return }
 
-                    await postResult(payload, sessionId: command.sessionId, commandId: command.id, deviceKey: deviceKey)
+                    await postResult(payload, sessionId: command.sessionId, commandId: command.id, deviceKey: deviceKey, generation: generation)
+                    guard isCurrentPoll(generation) else { return }
                 } else {
                     errorAttempt = 0
                     lastError = nil
@@ -652,10 +665,12 @@ public final class DebugSessionClient: ObservableObject {
             } catch is CancellationError {
                 break
             } catch let err as APIClientError where err.isUnauthenticated {
+                guard isCurrentPoll(generation) else { return }
                 lastError = err.localizedDescription
                 isPolling = false
                 return
             } catch {
+                guard isCurrentPoll(generation) else { return }
                 lastError = error.localizedDescription
                 let delay = Self.backoffDelay(from: configuration.errorDelays, attempt: errorAttempt)
                 errorAttempt += 1
@@ -664,6 +679,7 @@ public final class DebugSessionClient: ObservableObject {
                 }
             }
         }
+        guard isCurrentPoll(generation) else { return }
         isPolling = false
     }
 
@@ -671,15 +687,18 @@ public final class DebugSessionClient: ObservableObject {
         _ payload: DebugCommandResultPayload,
         sessionId: String,
         commandId: String,
-        deviceKey: DeviceKey
+        deviceKey: DeviceKey,
+        generation: Int
     ) async {
         do {
             _ = try await tokenCoordinator.executeWithRefresh(
                 apiClient: apiClient,
                 serverStore: serverStore,
                 key: deviceKey
-            ) { [apiClient, deviceKey] baseURL, accessToken in
-                try await apiClient.postDebugCommandResult(
+            ) { [self, apiClient, deviceKey] baseURL, accessToken in
+                guard await self.isCurrentPoll(generation) else { throw CancellationError() }
+                try Task.checkCancellation()
+                return try await apiClient.postDebugCommandResult(
                     baseURL: baseURL,
                     key: deviceKey,
                     accessToken: accessToken,
@@ -688,10 +707,12 @@ public final class DebugSessionClient: ObservableObject {
                 )
             }
         } catch let err as APIClientError where err.isUnauthenticated {
+            guard isCurrentPoll(generation) else { return }
             lastError = err.localizedDescription
             isPolling = false
             pollTaskBag.cancel()
         } catch let err as APIClientError {
+            guard isCurrentPoll(generation) else { return }
             if case .httpError(let statusCode, let problem) = err, statusCode == 413 {
                 let fallback = DebugCommandResultPayload.failure(
                     commandId: commandId,
@@ -701,8 +722,10 @@ public final class DebugSessionClient: ObservableObject {
                     apiClient: apiClient,
                     serverStore: serverStore,
                     key: deviceKey
-                ) { [apiClient, deviceKey] baseURL, accessToken in
-                    try await apiClient.postDebugCommandResult(
+                ) { [self, apiClient, deviceKey] baseURL, accessToken in
+                    guard await self.isCurrentPoll(generation) else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    return try await apiClient.postDebugCommandResult(
                         baseURL: baseURL,
                         key: deviceKey,
                         accessToken: accessToken,
@@ -714,6 +737,7 @@ public final class DebugSessionClient: ObservableObject {
                 lastError = err.localizedDescription
             }
         } catch {
+            guard isCurrentPoll(generation) else { return }
             lastError = error.localizedDescription
         }
     }

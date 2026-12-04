@@ -709,13 +709,63 @@ final class DebugSessionClientTests: XCTestCase {
         XCTAssertTrue(client.isEnabled)
         XCTAssertTrue(client.isPolling)
 
+        // Readiness: isPolling is set synchronously by startSession before the polling task
+        // runs, so the real "re-armed" signal is a fresh poll actually reaching the server.
+        // Require two fresh polls: the task cancelled by closeForBackground() may still be
+        // finishing its in-flight iteration and can make at most one more request, so a second
+        // poll must come from the new session.
+        let pollsAtStart = state.withLock { $0.nextPollCount }
+        try await waitUntil(
+            { state.withLock { $0.nextPollCount >= pollsAtStart + 2 } },
+            message: "the re-armed session to poll the debug endpoint twice",
+            timeout: 10
+        )
+
         state.withLock {
             $0.queuedCommands.append(
                 DebugCommandEnvelope(id: "bg-x-snap-2", sessionId: "sess-bg-2", kind: "snapshot", args: [:])
             )
         }
-        let snap2 = try await waitForResult(state: state, commandId: "bg-x-snap-2")
+        // If the zombie fetch from the cancelled task swallows the probe (dequeue without a
+        // posted result), the re-probe below replaces it: by then only the new session can
+        // consume commands. The wait still fails (60 s, no result posted) when recovery did not
+        // happen.
+        let snap2 = try await waitForReprobedResult(
+            state: state,
+            probes: ["bg-x-snap-2", "bg-x-snap-3"],
+            sessionId: "sess-bg-2"
+        )
         XCTAssertTrue(snap2.payload.ok)
+    }
+
+    @MainActor
+    func testQuickBackgroundRestartKeepsPollingAndProcessesProbe() async throws {
+        let tempRoot = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let state = DebugMockServerState()
+        installMockRouter(state: state)
+        let controller = try await makeControllerWithSyncedCounterApp(state: state, tempRoot: tempRoot)
+        let client = controller.debugSessionClient
+        defer {
+            client.setEnabled(false)
+            controller.activeInstance?.stop()
+        }
+        let instance = try XCTUnwrap(controller.activeInstance)
+        _ = try await waitForTree(instance: instance, expectedText: "0")
+        XCTAssertTrue(client.startSession(explicit: true))
+        try await waitUntil({ state.withLock { $0.nextPollCount > 0 } })
+
+        client.closeForBackground()
+        XCTAssertTrue(client.startSession(explicit: true))
+        state.withLock {
+            $0.queuedCommands.append(
+                DebugCommandEnvelope(id: "quick-restart-probe", sessionId: "sess-quick", kind: "snapshot", args: [:])
+            )
+        }
+        let result = try await waitForResult(state: state, commandId: "quick-restart-probe")
+        XCTAssertTrue(result.payload.ok)
+        XCTAssertTrue(client.isPolling)
+        XCTAssertNil(client.lastError)
     }
 
     @MainActor
@@ -1179,16 +1229,65 @@ final class DebugSessionClientTests: XCTestCase {
         throw CancellationError()
     }
 
+    /// Waits for a posted result for `probes[0]`, and when the current probe is observed
+    /// dequeued without a result, re-probes with the next id.
+    ///
+    /// The task cancelled by `closeForBackground()` may still be finishing its in-flight
+    /// iteration: `runPollingLoop()` has no cancellation check between `serverStore.load()`
+    /// and the fetch, and the explicit start clears `isClosedForBackground` before the zombie
+    /// breaks, so its fetch can dequeue a freshly queued command and then exit without
+    /// executing it — the command is silently lost (root cause of the `bg-x-snap-2` CI flake,
+    /// run 47348460345). The zombie can make at most one more fetch after the close (it breaks
+    /// at the first cancellation check after the fetch returns), so once a probe is observed
+    /// dequeued without a result, a re-probed command can only be consumed by the new session.
+    /// Fails when no result is posted within `timeout`, i.e. when recovery did not happen.
     @MainActor
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+    private func waitForReprobedResult(
+        state: DebugMockServerState,
+        probes: [String],
+        sessionId: String,
+        timeout: TimeInterval = 60
+    ) async throws -> (sessionId: String, payload: DebugCommandResultPayload) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var probeIndex = 0
+        while Date() < deadline {
+            if let found = state.withLock({ s in
+                s.postedResults.first { $0.payload.commandId == probes[probeIndex] }
+            }) {
+                return found
+            }
+            let dequeuedWithoutResult = state.withLock { s in
+                !s.queuedCommands.contains { $0.id == probes[probeIndex] }
+            }
+            if dequeuedWithoutResult, probeIndex + 1 < probes.count {
+                let nextId = probes[probeIndex + 1]
+                probeIndex += 1
+                state.withLock { s in
+                    s.queuedCommands.append(
+                        DebugCommandEnvelope(id: nextId, sessionId: sessionId, kind: "snapshot", args: [:])
+                    )
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Timed out waiting for posted debug result '\(probes[probeIndex])' after re-probe")
+        throw CancellationError()
+    }
+
+    @MainActor
+    private func waitUntil(
+        _ condition: () -> Bool,
+        message: String = "condition",
+        timeout: TimeInterval = 5
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() {
                 return
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("Timed out waiting for condition")
+        XCTFail("Timed out waiting for \(message)")
         throw CancellationError()
     }
 }
