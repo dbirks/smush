@@ -412,6 +412,37 @@ public actor ReleaseCache {
         return Set(SyncService.parseGrants(from: policy, appId: appId, appUuid: state.appUuid ?? "", deviceId: deviceId, now: now))
     }
 
+    public func pendingAcks(for appId: String) throws -> [DeviceAckRequest] {
+        let appDir = try validatedAppDirectory(appId)
+        let url = appDir.appendingPathComponent("pending-acks.json")
+        guard io.fileExists(atPath: url.path) else {
+            return []
+        }
+        let data = try io.read(from: url)
+        do {
+            return try JSONDecoder().decode([DeviceAckRequest].self, from: data)
+        } catch is DecodingError {
+            let suffix = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
+            let quarantined = appDir.appendingPathComponent("pending-acks.json.corrupt-\(suffix)")
+            try io.moveItem(at: url, to: quarantined)
+            return []
+        }
+    }
+
+    public func setPendingAcks(_ acks: [DeviceAckRequest], for appId: String) throws {
+        let appDir = try validatedAppDirectory(appId)
+        let url = appDir.appendingPathComponent("pending-acks.json")
+        if acks.isEmpty {
+            if io.fileExists(atPath: url.path) {
+                try io.removeItem(at: url)
+            }
+            return
+        }
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(acks)
+        try io.write(data, to: url)
+    }
+
     public func listQuarantinedGenerations(for appId: String) throws -> [String] {
         let appDir = try validatedAppDirectory(appId)
         let quarantineDir = appDir.appendingPathComponent("quarantine", isDirectory: true)

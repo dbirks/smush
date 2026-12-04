@@ -58,8 +58,11 @@ private final class AckBoundsMockState: @unchecked Sendable {
 
     let currentAccessToken = "smush_dat_ackbounds"
     var acks: [DeviceAckRequest] = []
+    var attemptedAcks: [DeviceAckRequest] = []
     var rejectedAckAttempts: [DeviceAckRequest] = []
     var failTerminalAcks = false
+    var ackErrorOverride: (@Sendable (DeviceAckRequest) -> (status: Int, code: String, message: String, retryable: Bool)?)?
+    var objectStatusOverride: [String: Int] = [:]
     var objects: [String: Data] = [:]
     var syncPayload: DeviceSyncResponse?
 
@@ -337,6 +340,605 @@ final class AckDetailBoundsTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingAckSurvivesNewSyncServiceInstance() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+        let brokenJS = """
+        globalThis.__smushGuest = {
+          start: function() { throw new Error("boom on gen 2"); },
+          receive: function() {}
+        };
+        """
+        let brokenData = Data(brokenJS.utf8)
+        let brokenHash = "sha256:" + brokenData.sha256Hex()
+        state.objects[goodHash] = goodData
+        state.objects[brokenHash] = brokenData
+
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        let rel1 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 1,
+            entryData: goodData,
+            signer: state.signer
+        )
+        let rel2 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 2,
+            entryData: brokenData,
+            signer: state.signer
+        )
+        let rel3 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 3,
+            entryData: goodData,
+            signer: state.signer
+        )
+
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: "srv-mock-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: state.appUuid,
+                    appId: state.appId,
+                    name: "Ack Persist",
+                    isLauncher: false,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, isRollback: false),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        let controller1 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
+        let report1 = await controller1.performSync()
+        XCTAssertEqual(report1?.apps.first?.status, .activated(generation: 1))
+
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.failTerminalAcks = true
+            s.syncPayload = DeviceSyncResponse(
+                protocolVersion: 1,
+                serverId: "srv-mock-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: state.appUuid,
+                        appId: state.appId,
+                        name: "Ack Persist",
+                        isLauncher: false,
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2, isRollback: false),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: brokenHash, bytes: Int64(brokenData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+
+        let report2 = await controller1.performSync(bootTimeout: .seconds(5))
+        if case .rolledBack(let failedGen, let activeGen, _) = report2?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected local rollback report, got \(String(describing: report2))")
+        }
+        controller1.instance(for: state.appId).stop()
+
+        let releasesDir = tempRoot.appendingPathComponent("releases", isDirectory: true)
+        let reopenedCache = ReleaseCache(baseDirectory: releasesDir)
+        let persistedBeforeRestart = try await reopenedCache.pendingAcks(for: state.appId)
+        XCTAssertEqual(persistedBeforeRestart.map(\.status), [.failed, .rolledBack])
+        XCTAssertEqual(persistedBeforeRestart.map(\.sequence), [2, 2])
+
+        // Recreate SmushHostController + SyncService (simulating app restart) and allow acks to succeed.
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.failTerminalAcks = false
+        }
+
+        let controller2 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
+        let report3 = await controller2.performSync(bootTimeout: .seconds(5))
+        if case .rolledBack(let failedGen, let activeGen, _) = report3?.apps.first?.status {
+            XCTAssertEqual(failedGen, 2)
+            XCTAssertEqual(activeGen, 1)
+        } else {
+            XCTFail("Expected cached rollback report after restart, got \(String(describing: report3))")
+        }
+        controller2.instance(for: state.appId).stop()
+
+        let replayedAcks = state.withLock { $0.acks }
+        XCTAssertEqual(replayedAcks.map(\.status), [.failed, .rolledBack])
+        XCTAssertEqual(replayedAcks.map(\.sequence), [2, 2])
+        XCTAssertEqual(replayedAcks.last?.observedGeneration, 1)
+
+        let remainingAfterReplay = try await reopenedCache.pendingAcks(for: state.appId)
+        XCTAssertTrue(remainingAfterReplay.isEmpty)
+
+        // Superseding sequence drops persisted older-sequence acks without replaying them.
+        try await reopenedCache.setPendingAcks(
+            [
+                DeviceAckRequest(
+                    appUuid: state.appUuid,
+                    sequence: 2,
+                    status: .failed,
+                    observedGeneration: 2,
+                    detail: "stale sequence 2"
+                )
+            ],
+            for: state.appId
+        )
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.syncPayload = DeviceSyncResponse(
+                protocolVersion: 1,
+                serverId: "srv-mock-1",
+                serverTime: "2026-12-03T00:02:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: state.appUuid,
+                        appId: state.appId,
+                        name: "Ack Persist",
+                        isLauncher: false,
+                        deployment: DeviceSyncDeployment(sequence: 3, desiredGeneration: 3, isRollback: false),
+                        release: rel3,
+                        objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+
+        let controller3 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
+        let report4 = await controller3.performSync(bootTimeout: .seconds(5))
+        XCTAssertEqual(report4?.apps.first?.status, .activated(generation: 3))
+        controller3.instance(for: state.appId).stop()
+
+        let attemptedAfterSupersede = state.withLock { $0.attemptedAcks }
+        XCTAssertFalse(attemptedAfterSupersede.contains { $0.sequence == 2 })
+        let remainingAfterSupersede = try await reopenedCache.pendingAcks(for: state.appId)
+        XCTAssertTrue(remainingAfterSupersede.isEmpty)
+    }
+
+    @MainActor
+    func testNonRetryable4xxClassificationAndStaleSequenceBatchDrop() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-4xx-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: "srv-mock-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: []
+        )
+
+        let (syncService, cache, deviceKey, broker) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey
+        )
+
+        // 400, 403, 422 must be treated as non-retryable and must not block later acks even when app is omitted from sync.apps.
+        try await cache.setPendingAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "bad"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 2, status: .failed, observedGeneration: 2, detail: "forbidden"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 3, status: .failed, observedGeneration: 3, detail: "incompatible"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 4, status: .healthy, observedGeneration: 4, detail: "ok")
+            ],
+            for: state.appId
+        )
+
+        state.withLock { s in
+            s.ackErrorOverride = { ack in
+                switch ack.sequence {
+                case 1: return (400, "INVALID_ARGUMENT", "bad ack", false)
+                case 2: return (403, "FORBIDDEN", "denied", false)
+                case 3: return (422, "INCOMPATIBLE", "wrong generation", false)
+                default: return nil
+                }
+            }
+        }
+
+        _ = try await syncService.syncAll(
+            instanceProvider: { _ in AppInstance(broker: broker) },
+            activeAppId: { nil }
+        )
+
+        let attemptedPermanent = state.withLock { $0.attemptedAcks }
+        let acceptedPermanent = state.withLock { $0.acks }
+        XCTAssertEqual(attemptedPermanent.map(\.sequence), [1, 2, 3, 4])
+        XCTAssertEqual(acceptedPermanent.map(\.sequence), [4])
+        let pendingAfterPermanent = await syncService.pendingAcks(forAppId: state.appId)
+        XCTAssertTrue(pendingAfterPermanent.isEmpty)
+
+        // 429 and 408 remain retryable and preserve FIFO ordering.
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.ackErrorOverride = { ack in
+                if ack.sequence == 5 {
+                    return (429, "QUOTA", "rate limited", true)
+                }
+                return nil
+            }
+        }
+        try await cache.setPendingAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 5, status: .failed, observedGeneration: 5, detail: "rate limit"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 6, status: .healthy, observedGeneration: 6, detail: "later")
+            ],
+            for: state.appId
+        )
+
+        let (syncRetry, _, _, brokerRetry) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey
+        )
+        _ = try await syncRetry.syncAll(
+            instanceProvider: { _ in AppInstance(broker: brokerRetry) },
+            activeAppId: { nil }
+        )
+        let pendingAfter429 = await syncRetry.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(pendingAfter429.map(\.sequence), [5, 6])
+
+        state.withLock { s in
+            s.ackErrorOverride = { ack in
+                if ack.sequence == 5 {
+                    return (408, "TIMEOUT", "request timeout", true)
+                }
+                return nil
+            }
+        }
+        _ = try await syncRetry.syncAll(
+            instanceProvider: { _ in AppInstance(broker: brokerRetry) },
+            activeAppId: { nil }
+        )
+        let pendingAfter408 = await syncRetry.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(pendingAfter408.map(\.sequence), [5, 6])
+
+        state.withLock { $0.ackErrorOverride = nil }
+        _ = try await syncRetry.syncAll(
+            instanceProvider: { _ in AppInstance(broker: brokerRetry) },
+            activeAppId: { nil }
+        )
+        let acceptedAfterRetry = state.withLock { $0.acks }
+        XCTAssertEqual(acceptedAfterRetry.map(\.sequence), [5, 6])
+        let pendingAfterRecovery = await syncRetry.pendingAcks(forAppId: state.appId)
+        XCTAssertTrue(pendingAfterRecovery.isEmpty)
+
+        // STALE_REVISION / 409 / 404 drops remaining queued acks for that same (appUuid, sequence).
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.ackErrorOverride = { ack in
+                if ack.sequence == 10 {
+                    return (409, "STALE_REVISION", "stale sequence", false)
+                }
+                if ack.sequence == 12 {
+                    return (404, "NOT_FOUND", "missing deployment", false)
+                }
+                return nil
+            }
+        }
+        try await cache.setPendingAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 10, status: .failed, observedGeneration: 10, detail: "failed 10"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 10, status: .rolledBack, observedGeneration: 9, detail: "rb 10"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 11, status: .healthy, observedGeneration: 11, detail: "ok 11")
+            ],
+            for: state.appId
+        )
+
+        let (syncStale, _, _, brokerStale) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey
+        )
+        _ = try await syncStale.syncAll(
+            instanceProvider: { _ in AppInstance(broker: brokerStale) },
+            activeAppId: { nil }
+        )
+
+        let attemptedAfter409 = state.withLock { $0.attemptedAcks }
+        let acceptedAfter409 = state.withLock { $0.acks }
+        XCTAssertEqual(attemptedAfter409.map { "\($0.sequence):\($0.status.rawValue)" }, ["10:failed", "11:healthy"])
+        XCTAssertEqual(acceptedAfter409.map(\.sequence), [11])
+        let pendingAfter409 = await syncStale.pendingAcks(forAppId: state.appId)
+        XCTAssertTrue(pendingAfter409.isEmpty)
+
+        state.withLock { $0.attemptedAcks.removeAll() }
+        await syncStale.deliverOrQueueAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 12, status: .failed, observedGeneration: 12, detail: "failed 12"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 12, status: .rolledBack, observedGeneration: 11, detail: "rb 12")
+            ],
+            forAppId: state.appId,
+            deviceKey: deviceKey
+        )
+        let attemptedAfter404 = state.withLock { $0.attemptedAcks }
+        XCTAssertEqual(attemptedAfter404.map(\.status), [.failed])
+        let pendingAfter404 = await syncStale.pendingAcks(forAppId: state.appId)
+        XCTAssertTrue(pendingAfter404.isEmpty)
+    }
+
+    @MainActor
+    func testPendingAckQueueDeduplicatesAndCapsNewest16() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        state.withLock { s in
+            s.ackErrorOverride = { _ in
+                (503, "UNAVAILABLE", "server down", true)
+            }
+        }
+
+        let (syncService, _, deviceKey, _) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey
+        )
+
+        await syncService.deliverOrQueueAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "first")
+            ],
+            forAppId: state.appId,
+            deviceKey: deviceKey
+        )
+        await syncService.deliverOrQueueAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "second"),
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .rolledBack, observedGeneration: 0, detail: "rb")
+            ],
+            forAppId: state.appId,
+            deviceKey: deviceKey
+        )
+        await syncService.deliverOrQueueAcks(
+            [
+                DeviceAckRequest(appUuid: state.appUuid, sequence: 1, status: .failed, observedGeneration: 1, detail: "latest")
+            ],
+            forAppId: state.appId,
+            deviceKey: deviceKey
+        )
+
+        let deduped = await syncService.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(deduped.count, 2)
+        XCTAssertEqual(deduped.map(\.status), [.failed, .rolledBack])
+        XCTAssertEqual(deduped.first?.detail, "latest")
+
+        for seq in 2...21 {
+            await syncService.deliverOrQueueAcks(
+                [
+                    DeviceAckRequest(
+                        appUuid: state.appUuid,
+                        sequence: seq,
+                        status: .failed,
+                        observedGeneration: seq,
+                        detail: "failure \(seq)"
+                    )
+                ],
+                forAppId: state.appId,
+                deviceKey: deviceKey
+            )
+        }
+
+        let capped = await syncService.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(capped.count, 16)
+        XCTAssertEqual(capped.map(\.sequence), Array(6...21))
+
+        let (reopenedSync, _, _, _) = try await makeSyncService(
+            state: state,
+            tempRoot: tempRoot,
+            trustKey: trustKey
+        )
+        let persisted = await reopenedSync.pendingAcks(forAppId: state.appId)
+        XCTAssertEqual(persisted.map(\.sequence), Array(6...21))
+    }
+
+    @MainActor
+    func testIntermediateAckFailuresAreNonFatalAndRetryFalseAttemptsSendWhenBlocked() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("smush-ack-besteffort-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let state = AckBoundsMockState()
+        let goodData = Data(try TestResources.loadString(name: "hello", ext: "js").utf8)
+        let goodHash = "sha256:" + goodData.sha256Hex()
+        state.objects[goodHash] = goodData
+
+        let trustKey = TrustKey(
+            keyId: ReleaseVerifier.keyId(for: state.signer.publicKey),
+            publicKey: state.signer.publicKey.rawRepresentation.base64EncodedString(),
+            status: "active"
+        )
+        let rel1 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 1,
+            entryData: goodData,
+            signer: state.signer
+        )
+        let rel2 = try makeSignedRelease(
+            appId: state.appId,
+            appUuid: state.appUuid,
+            generation: 2,
+            entryData: goodData,
+            signer: state.signer
+        )
+
+        state.syncPayload = DeviceSyncResponse(
+            protocolVersion: 1,
+            serverId: "srv-mock-1",
+            serverTime: "2026-12-03T00:00:00Z",
+            trustRoot: [trustKey],
+            apps: [
+                DeviceSyncApp(
+                    appUuid: state.appUuid,
+                    appId: state.appId,
+                    name: "Best Effort",
+                    isLauncher: false,
+                    deployment: DeviceSyncDeployment(sequence: 1, desiredGeneration: 1, isRollback: false),
+                    release: rel1,
+                    objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                )
+            ]
+        )
+
+        // Intermediate downloading/activating 503s must not abort activation and must not be queued.
+        state.withLock { s in
+            s.ackErrorOverride = { ack in
+                if ack.status == .downloading || ack.status == .activating {
+                    return (503, "UNAVAILABLE", "transient intermediate ack failure", true)
+                }
+                return nil
+            }
+        }
+
+        let controller1 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
+        let report1 = await controller1.performSync()
+        XCTAssertEqual(report1?.apps.first?.status, .activated(generation: 1))
+        controller1.instance(for: state.appId).stop()
+
+        let attempted1 = state.withLock { $0.attemptedAcks }
+        let accepted1 = state.withLock { $0.acks }
+        XCTAssertEqual(attempted1.map(\.status), [.downloading, .activating, .healthy])
+        XCTAssertEqual(accepted1.map(\.status), [.healthy])
+
+        let releasesDir = tempRoot.appendingPathComponent("releases", isDirectory: true)
+        let cache = ReleaseCache(baseDirectory: releasesDir)
+        let pendingAfterIntermediate = try await cache.pendingAcks(for: state.appId)
+        XCTAssertTrue(pendingAfterIntermediate.isEmpty)
+
+        // With a blocked queue at sequence 2, a transient object download failure (retryOnFailure: false)
+        // must still attempt one send for the new failed ack instead of silently dropping it.
+        let blockedPrior = DeviceAckRequest(
+            appUuid: state.appUuid,
+            sequence: 2,
+            status: .failed,
+            observedGeneration: 2,
+            detail: "blocked-prior"
+        )
+        try await cache.setPendingAcks([blockedPrior], for: state.appId)
+
+        state.withLock { s in
+            s.acks.removeAll()
+            s.attemptedAcks.removeAll()
+            s.objectStatusOverride[goodHash] = 503
+            s.ackErrorOverride = { ack in
+                if ack.detail == "blocked-prior" {
+                    return (503, "UNAVAILABLE", "still blocked", true)
+                }
+                return nil
+            }
+            s.syncPayload = DeviceSyncResponse(
+                protocolVersion: 1,
+                serverId: "srv-mock-1",
+                serverTime: "2026-12-03T00:01:00Z",
+                trustRoot: [trustKey],
+                apps: [
+                    DeviceSyncApp(
+                        appUuid: state.appUuid,
+                        appId: state.appId,
+                        name: "Best Effort",
+                        isLauncher: false,
+                        deployment: DeviceSyncDeployment(sequence: 2, desiredGeneration: 2, isRollback: false),
+                        release: rel2,
+                        objects: [DeviceSyncObject(hash: goodHash, bytes: Int64(goodData.count), kind: "entry")]
+                    )
+                ]
+            )
+        }
+
+        let controller2 = try await makeController(state: state, tempRoot: tempRoot, trustKey: trustKey)
+        let report2 = await controller2.performSync()
+        if case .failed = report2?.apps.first?.status {
+            // Expected transient download failure
+        } else {
+            XCTFail("Expected failed outcome for 503 object download, got \(String(describing: report2))")
+        }
+        controller2.instance(for: state.appId).stop()
+
+        let accepted2 = state.withLock { $0.acks }
+        XCTAssertTrue(accepted2.contains { $0.sequence == 2 && $0.status == .failed && $0.detail != "blocked-prior" })
+        let pendingAfterRetryFalse = try await cache.pendingAcks(for: state.appId)
+        XCTAssertEqual(pendingAfterRetryFalse, [blockedPrior])
+    }
+
+    @MainActor
+    private func makeSyncService(
+        state: AckBoundsMockState,
+        tempRoot: URL,
+        trustKey: TrustKey
+    ) async throws -> (syncService: SyncService, releaseCache: ReleaseCache, deviceKey: DeviceKey, broker: CapabilityBroker) {
+        installMockRouter(state: state)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AckBoundsMockURLProtocol.self]
+        let apiClient = APIClient(configuration: config)
+        let serverStore = ServerStore(inMemoryOnly: true)
+        try await serverStore.save(
+            ServerSession(
+                serverURL: state.baseURL.absoluteString,
+                serverId: "srv-mock-1",
+                deviceId: "dev-mock-1",
+                accessToken: state.currentAccessToken,
+                refreshToken: "smush_drt_ackbounds",
+                trustKeys: [trustKey]
+            )
+        )
+
+        let releaseCache = ReleaseCache(baseDirectory: tempRoot.appendingPathComponent("releases", isDirectory: true))
+        let deviceKey = DeviceKey.ephemeralForTesting()
+        let syncService = SyncService(
+            apiClient: apiClient,
+            serverStore: serverStore,
+            releaseCache: releaseCache,
+            deviceKey: deviceKey,
+            profile: .watch,
+            bootTimeout: .seconds(5)
+        )
+        let broker = CapabilityBroker(
+            baseDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true),
+            profile: .watch
+        )
+        return (syncService, releaseCache, deviceKey, broker)
+    }
+
+    @MainActor
     private func makeController(
         state: AckBoundsMockState,
         tempRoot: URL,
@@ -414,10 +1016,18 @@ final class AckDetailBoundsTests: XCTestCase {
 
             if method == "POST", path == "/api/v1/device/ack" {
                 let ack = try JSONDecoder().decode(DeviceAckRequest.self, from: bodyData)
+                state.withLock { $0.attemptedAcks.append(ack) }
                 if let detail = ack.detail, detail.unicodeScalars.count > 512 {
                     state.withLock { $0.rejectedAckAttempts.append(ack) }
                     return try jsonResponse(422, [
                         "error": ["code": "INVALID_ARGUMENT", "message": "detail exceeds 512 characters", "retryable": false]
+                    ])
+                }
+                let override = state.withLock { $0.ackErrorOverride }
+                if let errSpec = override?(ack) {
+                    state.withLock { $0.rejectedAckAttempts.append(ack) }
+                    return try jsonResponse(errSpec.status, [
+                        "error": ["code": errSpec.code, "message": errSpec.message, "retryable": errSpec.retryable]
                     ])
                 }
                 let shouldFail = state.withLock { s -> Bool in
@@ -439,6 +1049,11 @@ final class AckDetailBoundsTests: XCTestCase {
             if method == "GET", path.hasPrefix("/api/v1/objects/") {
                 let rawHash = String(path.dropFirst("/api/v1/objects/".count))
                 let hash = rawHash.removingPercentEncoding ?? rawHash
+                if let overrideStatus = state.withLock({ $0.objectStatusOverride[hash] }) {
+                    return try jsonResponse(overrideStatus, [
+                        "error": ["code": "UNAVAILABLE", "message": "object download unavailable", "retryable": overrideStatus >= 500]
+                    ])
+                }
                 if let objData = state.withLock({ $0.objects[hash] }) {
                     let resp = HTTPURLResponse(
                         url: url,

@@ -47,8 +47,35 @@ public actor SyncService {
     private let outboxSender: OutboxReplaySender?
     private let nowProvider: @Sendable () -> Date
     private var pendingAcksByAppId: [String: [DeviceAckRequest]] = [:]
+    private var didLoadPendingAcks = false
+    private var pendingAckLoadTask: Task<[String: [DeviceAckRequest]], Never>?
 
     static let maxAckDetailScalars = 512
+    // Cap per-app pending acks to the newest 16 entries (8 failed+rolled_back pairs) to bound
+    // memory/disk on watchOS & iOS while preserving the latest deployment outcome across outages.
+    static let maxPendingAcksPerApp = 16
+
+    private struct AckDedupeKey: Hashable {
+        let sequence: Int
+        let status: DeviceAckStatus
+        let observedGeneration: Int?
+
+        init(_ ack: DeviceAckRequest) {
+            self.sequence = ack.sequence
+            self.status = ack.status
+            self.observedGeneration = ack.observedGeneration
+        }
+    }
+
+    private struct AckSequenceKey: Hashable {
+        let appUuid: String
+        let sequence: Int
+
+        init(_ ack: DeviceAckRequest) {
+            self.appUuid = ack.appUuid.lowercased()
+            self.sequence = ack.sequence
+        }
+    }
 
     public init(
         apiClient: APIClient,
@@ -121,6 +148,8 @@ public actor SyncService {
         var syncedAppIds: Set<String> = []
         var seenBrokers: [ObjectIdentifier: CapabilityBroker] = [:]
         var appUuidsByAppId: [String: String] = [:]
+
+        await loadPendingAcksIfNeeded()
 
         for app in sync.apps {
             syncedAppIds.insert(app.appId)
@@ -217,7 +246,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Downloading generation \(app.deployment.desiredGeneration)"
                 )
-                try await sendAck(downloadingAck, deviceKey: deviceKey)
+                try await sendAckBestEffort(downloadingAck, deviceKey: deviceKey)
 
                 // Verify Ed25519 signature over raw UTF-8 manifest bytes BEFORE parsing or downloading objects (A-03).
                 let manifest = try ReleaseVerifier.verify(
@@ -272,7 +301,7 @@ public actor SyncService {
                     observedGeneration: observedBefore,
                     detail: "Staging and activating generation \(manifest.generation)"
                 )
-                try await sendAck(activatingAck, deviceKey: deviceKey)
+                try await sendAckBestEffort(activatingAck, deviceKey: deviceKey)
                 didStartActivating = true
 
                 try await releaseCache.stageAndActivate(
@@ -646,43 +675,144 @@ public actor SyncService {
     private static func isNonRetryableAckError(_ error: Error) -> Bool {
         if let apiError = error as? APIClientError,
            case .httpError(let statusCode, let problem) = apiError {
-            if problem?.code == .STALE_REVISION || statusCode == 409 || statusCode == 404 {
+            if problem?.code == .STALE_REVISION {
+                return true
+            }
+            if (400..<500).contains(statusCode) && statusCode != 401 && statusCode != 408 && statusCode != 429 {
                 return true
             }
         }
         return false
     }
 
-    private func deliverOrQueueAcks(
+    private static func isStaleOrMissingAckError(_ error: Error) -> Bool {
+        if let apiError = error as? APIClientError,
+           case .httpError(let statusCode, let problem) = apiError {
+            return problem?.code == .STALE_REVISION || statusCode == 409 || statusCode == 404
+        }
+        return false
+    }
+
+    private static func enqueueAck(_ ack: DeviceAckRequest, into queue: inout [DeviceAckRequest]) {
+        let bounded = boundedAck(ack)
+        guard bounded.status != .queued, bounded.status != .downloading, bounded.status != .activating else {
+            return
+        }
+        let key = AckDedupeKey(bounded)
+        if let existingIndex = queue.firstIndex(where: { AckDedupeKey($0) == key }) {
+            // Preserve causal order (e.g. failed before rolled_back) while refreshing the latest detail.
+            queue[existingIndex] = bounded
+        } else {
+            queue.append(bounded)
+        }
+        if queue.count > maxPendingAcksPerApp {
+            queue = Array(queue.suffix(maxPendingAcksPerApp))
+        }
+    }
+
+    private static func normalizedPendingAcks(_ acks: [DeviceAckRequest]) -> [DeviceAckRequest] {
+        var result: [DeviceAckRequest] = []
+        for ack in acks {
+            enqueueAck(ack, into: &result)
+        }
+        return result
+    }
+
+    private func loadPendingAcksIfNeeded() async {
+        if didLoadPendingAcks {
+            return
+        }
+        if let existingTask = pendingAckLoadTask {
+            _ = await existingTask.value
+            return
+        }
+        let cache = self.releaseCache
+        let task = Task<[String: [DeviceAckRequest]], Never> {
+            var loaded: [String: [DeviceAckRequest]] = [:]
+            for appId in await cache.listCachedApps() {
+                if let acks = try? await cache.pendingAcks(for: appId) {
+                    let normalized = Self.normalizedPendingAcks(acks)
+                    if !normalized.isEmpty {
+                        loaded[appId] = normalized
+                    }
+                }
+            }
+            return loaded
+        }
+        pendingAckLoadTask = task
+        let loaded = await task.value
+        pendingAckLoadTask = nil
+        if !didLoadPendingAcks {
+            for (appId, acks) in loaded {
+                if let existing = pendingAcksByAppId[appId], !existing.isEmpty {
+                    var merged = acks
+                    for ack in existing {
+                        Self.enqueueAck(ack, into: &merged)
+                    }
+                    pendingAcksByAppId[appId] = merged
+                } else {
+                    pendingAcksByAppId[appId] = acks
+                }
+            }
+            didLoadPendingAcks = true
+        }
+    }
+
+    private func updatePendingAcks(_ acks: [DeviceAckRequest], forAppId appId: String) async {
+        let normalized = Self.normalizedPendingAcks(acks)
+        if normalized.isEmpty {
+            pendingAcksByAppId.removeValue(forKey: appId)
+        } else {
+            pendingAcksByAppId[appId] = normalized
+        }
+        try? await releaseCache.setPendingAcks(normalized, for: appId)
+    }
+
+    func pendingAcks(forAppId appId: String) async -> [DeviceAckRequest] {
+        await loadPendingAcksIfNeeded()
+        return pendingAcksByAppId[appId] ?? []
+    }
+
+    func deliverOrQueueAcks(
         _ acks: [DeviceAckRequest],
         forAppId appId: String,
         deviceKey: DeviceKey,
         retryOnFailure: Bool = true
     ) async {
         guard !acks.isEmpty else { return }
-        var remaining = pendingAcksByAppId[appId] ?? []
+        await loadPendingAcksIfNeeded()
+        let previous = pendingAcksByAppId[appId] ?? []
+        var remaining = previous
         var sendBlocked = !remaining.isEmpty
+        var droppedStaleSequences: Set<AckSequenceKey> = []
+
         for ack in acks {
             let bounded = Self.boundedAck(ack)
-            if sendBlocked {
-                if retryOnFailure {
-                    remaining.append(bounded)
-                }
+            let seqKey = AckSequenceKey(bounded)
+            if droppedStaleSequences.contains(seqKey) {
+                continue
+            }
+            if sendBlocked && retryOnFailure {
+                Self.enqueueAck(bounded, into: &remaining)
                 continue
             }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
             } catch {
+                if Self.isStaleOrMissingAckError(error) {
+                    droppedStaleSequences.insert(seqKey)
+                    remaining.removeAll { AckSequenceKey($0) == seqKey }
+                    continue
+                }
                 if retryOnFailure && !Self.isNonRetryableAckError(error) {
-                    remaining.append(bounded)
+                    Self.enqueueAck(bounded, into: &remaining)
                     sendBlocked = true
                 }
             }
         }
-        if remaining.isEmpty {
-            pendingAcksByAppId.removeValue(forKey: appId)
-        } else {
-            pendingAcksByAppId[appId] = remaining
+
+        if remaining != previous {
+            await updatePendingAcks(remaining, forAppId: appId)
         }
     }
 
@@ -691,36 +821,58 @@ public actor SyncService {
         currentSequence: Int?,
         deviceKey: DeviceKey
     ) async {
-        guard var queue = pendingAcksByAppId[appId], !queue.isEmpty else { return }
+        await loadPendingAcksIfNeeded()
+        guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return }
+        var queue = previous
         if let currentSequence {
             queue.removeAll { $0.sequence < currentSequence }
         }
         guard !queue.isEmpty else {
-            pendingAcksByAppId.removeValue(forKey: appId)
+            await updatePendingAcks([], forAppId: appId)
             return
         }
         var remaining: [DeviceAckRequest] = []
         var sendBlocked = false
+        var droppedStaleSequences: Set<AckSequenceKey> = []
+
         for ack in queue {
-            if sendBlocked {
-                remaining.append(ack)
+            let bounded = Self.boundedAck(ack)
+            let seqKey = AckSequenceKey(bounded)
+            if droppedStaleSequences.contains(seqKey) {
                 continue
             }
-            let bounded = Self.boundedAck(ack)
+            if sendBlocked {
+                Self.enqueueAck(bounded, into: &remaining)
+                continue
+            }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
             } catch {
+                if Self.isStaleOrMissingAckError(error) {
+                    droppedStaleSequences.insert(seqKey)
+                    remaining.removeAll { AckSequenceKey($0) == seqKey }
+                    continue
+                }
                 if Self.isNonRetryableAckError(error) {
                     continue
                 }
-                remaining.append(bounded)
+                Self.enqueueAck(bounded, into: &remaining)
                 sendBlocked = true
             }
         }
-        if remaining.isEmpty {
-            pendingAcksByAppId.removeValue(forKey: appId)
-        } else {
-            pendingAcksByAppId[appId] = remaining
+
+        if remaining != previous {
+            await updatePendingAcks(remaining, forAppId: appId)
+        }
+    }
+
+    private func sendAckBestEffort(_ ack: DeviceAckRequest, deviceKey: DeviceKey) async throws {
+        do {
+            try await sendAck(ack, deviceKey: deviceKey)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Intermediate downloading/activating acks are best-effort and must not abort activation.
         }
     }
 
