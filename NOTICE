@@ -51,7 +51,7 @@ Android (Gradle/Maven) dependencies shipped in the app:
   - androidx.activity:activity-compose 1.13.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/activity/activity-compose/1.13.0/activity-compose-1.13.0.pom>
   - androidx.compose.material:material-icons-core 1.7.8 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/material/material-icons-core/1.7.8/material-icons-core-1.7.8.pom>
   - androidx.compose.material3:material3 1.5.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/material3/material3/1.5.0/material3-1.5.0.pom>
-  - androidx.compose.ui:ui-test-manifest 1.13.0 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.0/ui-test-manifest-1.13.0.pom>
+  - androidx.compose.ui:ui-test-manifest 1.13.1 — Apache-2.0 <https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.1/ui-test-manifest-1.13.1.pom>
   - com.google.crypto.tink:tink 1.24.0 — Apache-2.0 <https://repo1.maven.org/maven2/com/google/crypto/tink/tink/1.24.0/tink-1.24.0.pom>
   - com.squareup.okhttp3:okhttp 5.5.1 — Apache-2.0 <https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1.pom>
   - org.jetbrains.kotlinx:kotlinx-serialization-json 1.13.0 — Apache-2.0 <https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json/1.13.0/kotlinx-serialization-json-1.13.0.pom>

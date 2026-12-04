@@ -302,11 +302,11 @@ read from the artifact POM at the evidence URL (M0-004).
 | Coordinate | Version | License | Scope | Evidence (POM) |
 | --- | --- | --- | --- | --- |
 | androidx.activity:activity-compose | 1.13.0 | Apache-2.0 | shipped in the release APK | https://dl.google.com/android/maven2/androidx/activity/activity-compose/1.13.0/activity-compose-1.13.0.pom |
-| androidx.compose:compose-bom | 2026.11.01 | Apache-2.0 (recorded) | version-metadata BOM import, no code | https://dl.google.com/android/maven2/androidx/compose/compose-bom/2026.11.01/compose-bom-2026.11.01.pom |
+| androidx.compose:compose-bom | 2026.12.00 | Apache-2.0 (recorded) | version-metadata BOM import, no code | https://dl.google.com/android/maven2/androidx/compose/compose-bom/2026.12.00/compose-bom-2026.12.00.pom |
 | androidx.compose.material:material-icons-core | 1.7.8 | Apache-2.0 | shipped in the release APK | https://dl.google.com/android/maven2/androidx/compose/material/material-icons-core/1.7.8/material-icons-core-1.7.8.pom |
 | androidx.compose.material3:material3 | 1.5.0 | Apache-2.0 | shipped in the release APK | https://dl.google.com/android/maven2/androidx/compose/material3/material3/1.5.0/material3-1.5.0.pom |
-| androidx.compose.ui:ui-test-junit4 | 1.13.0 | Apache-2.0 (recorded) | test-only, never shipped | https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-junit4/1.13.0/ui-test-junit4-1.13.0.pom |
-| androidx.compose.ui:ui-test-manifest | 1.13.0 | Apache-2.0 | shipped in debug builds only | https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.0/ui-test-manifest-1.13.0.pom |
+| androidx.compose.ui:ui-test-junit4 | 1.13.1 | Apache-2.0 (recorded) | test-only, never shipped | https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-junit4/1.13.1/ui-test-junit4-1.13.1.pom |
+| androidx.compose.ui:ui-test-manifest | 1.13.1 | Apache-2.0 | shipped in debug builds only | https://dl.google.com/android/maven2/androidx/compose/ui/ui-test-manifest/1.13.1/ui-test-manifest-1.13.1.pom |
 | androidx.test:runner | 1.7.0 | Apache-2.0 (recorded) | test-only, never shipped | https://dl.google.com/android/maven2/androidx/test/runner/1.7.0/runner-1.7.0.pom |
 | androidx.test.ext:junit | 1.3.0 | Apache-2.0 (recorded) | test-only, never shipped | https://dl.google.com/android/maven2/androidx/test/ext/junit/1.3.0/junit-1.3.0.pom |
 | com.android.tools.build:gradle | 9.5.3 | Apache-2.0 (recorded) | build-time Gradle plugin, not shipped | https://dl.google.com/android/maven2/com/android/tools/build/gradle/9.5.3/gradle-9.5.3.pom |

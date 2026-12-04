@@ -108,7 +108,7 @@ android-library = { id = "com.android.library", version.ref = "agp" }
   const build = `
 plugins { alias(libs.plugins.android.library) }
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("androidx.compose.material3:material3")
     implementation(project(":core"))
