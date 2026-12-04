@@ -13,7 +13,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"time"
 )
 
 // Engine pin (docs/research/qjs-wasm-upgrade.md option B).
@@ -58,8 +57,9 @@ const (
 		` ? (navigator.userAgent || "") : "")`
 )
 
-// engineIdentityProbeTimeout bounds the one-off engine identification at load.
-const engineIdentityProbeTimeout = 15 * time.Second
+// engineIdentityProbeTimeout bounds the one-off engine identification at load. It includes the
+// first WASM compile, so it matches compileBudget: 15 s was exceeded (18 s) on a loaded host.
+const engineIdentityProbeTimeout = compileBudget
 
 // engineReport is the identity of the wasm module that was actually loaded.
 type engineReport struct {
