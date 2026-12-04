@@ -383,11 +383,10 @@ final class OutboxTests: XCTestCase {
     }
 
     func testMarkSentWriteFailureKeepsDeliveredItemRetryable() async throws {
-        // Android parity (core Outbox.kt generic catch): the send succeeded, so a store
-        // fault on the mark-`.sent` write must requeue, never terminalise the delivered row.
         let fault = ToggleFlag(true)
         let clock = TestClock(1_000)
-        let box = Outbox(store: MarkSentFaultStore(fault: fault), nowMs: { clock.now() }, jitter: { 1.0 })
+        let store = MarkSentFaultStore(fault: fault)
+        let box = Outbox(store: store, nowMs: { clock.now() }, jitter: { 1.0 })
         let enqueued = try await box.enqueue(
             appId: "app",
             pairing: defaultPair,
@@ -396,6 +395,11 @@ final class OutboxTests: XCTestCase {
             payload: "{}",
             idempotencyKey: "fake-key-marksent"
         )
+        try store.transaction { tx in
+            var item = enqueued
+            item.attempts = 7
+            try tx.put(item)
+        }
 
         let sendLog = SendLog()
         let report = try await box.flush(
@@ -412,14 +416,13 @@ final class OutboxTests: XCTestCase {
         let requeued = try XCTUnwrap(stuckRows)
         XCTAssertEqual(requeued.id, enqueued.id)
         XCTAssertEqual(requeued.status, .pending)
-        XCTAssertEqual(requeued.attempts, 1)
-        XCTAssertEqual(requeued.nextAttemptAtMs, 3_000)
-        XCTAssertNotNil(requeued.lastError)
+        XCTAssertEqual(requeued.attempts, 7)
+        XCTAssertEqual(requeued.nextAttemptAtMs, 0)
+        XCTAssertEqual(requeued.lastError, "accepted, mark-sent write failed")
 
         // The server already applied the action; the replay reuses the same idempotency key
         // and settles once the store accepts writes again.
         fault.set(false)
-        clock.set(3_000)
         let retryReport = try await box.flush(
             pairing: defaultPair,
             generation: { _ in 1 },

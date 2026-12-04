@@ -382,11 +382,16 @@ public actor Outbox {
                 }
                 delivered += 1
             } catch {
-                // The server accepted the item; a refused settle write keeps the row
-                // retryable regardless of how `terminalFailureCode` would read the store
-                // error (Android parity: core Outbox.kt's generic catch). Replaying is safe
-                // because the server dedupes by the item's idempotency key.
-                try recordRetryableFailure(item: itemToSend, lastError: "mark-sent write failed after delivery")
+                // The server dedupes replay with the same key for 24 hours only
+                // (ARCHITECTURE.md, Outbox replay contract); later replay can duplicate effects.
+                // Preserve the delivery attempt count: acceptance is not a delivery failure.
+                _ = try change(appId: itemToSend.appId, id: itemToSend.id) { current in
+                    var updated = current
+                    updated.status = .pending
+                    updated.nextAttemptAtMs = 0
+                    updated.lastError = "accepted, mark-sent write failed"
+                    return updated
+                }
                 failed += 1
             }
         }

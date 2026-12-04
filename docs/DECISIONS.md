@@ -729,3 +729,18 @@ RR24-002 and RR24-003 are accepted under the compaction and waiter tradeoffs abo
 observations across sequences, and stalled holders or retryable head errors can delay later work indefinitely.
 RR24-004 is accepted because preserving undelivered acknowledgements requires reporting a persistence failure
 even after an earlier send succeeded; callers cannot infer that a thrown operation delivered nothing.
+
+## ADR-0032 Add deployment status to device-sync v1 before release
+
+Status: accepted (2026-12-04). Context: RR26-003 identifies that adding the optional deployment `status`
+field breaks consumers validating responses against the previous strict v1 schema. Optionality allows a new
+client to read an old server response; it does not make a new response valid against the old schema.
+
+Decision: accept this pre-release schema change. The project never publishes and no clients or packages have
+been published, so there are no strict v1 consumers in the field. Native decoding is permissive: Android sync
+parses a JSON object (`clients/android/core/src/main/kotlin/com/smush/core/ApiClient.kt:215`, `:278`), while
+Apple uses synthesized Codable and JSONDecoder (`clients/apple/Packages/SmushCore/Sources/SmushCore/APIClient.swift:195`,
+`:1229`), which ignores unknown keys. Android's separate debug decoder also sets `ignoreUnknownKeys` explicitly
+(`clients/android/core/src/main/kotlin/com/smush/core/DebugProtocol.kt:12`); sync does not use that decoder.
+The repository's v1 schema is updated together with the server (`protocol/schemas/device-sync.v1.json:171`,
+`internal/releases/sync.go:128`). After a release, any future additive field requires a v2 schema or negotiation.
