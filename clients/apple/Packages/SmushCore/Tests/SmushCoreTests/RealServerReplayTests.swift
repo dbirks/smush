@@ -300,6 +300,9 @@ final class RealServerReplayTests: XCTestCase {
         let store = try SQLiteOutboxStore(dbURL: dbURL)
         defer { store.close() }
         let box = Outbox(store: store, nowMs: { clock.now() }, jitter: { 1.0 })
+        // Warm the wasm-js backend (the first execution compiles the module, which can exceed the device
+        // request timeout on a slow CI runner) and take the invocation counter as a baseline.
+        let baseline = try await backendCount(env, text: "warm-up")
         let payload = """
         {"method":"POST","path":"/echo","body":{"text":"fake"}}
         """
@@ -314,13 +317,24 @@ final class RealServerReplayTests: XCTestCase {
         XCTAssertEqual(second.delivered, 1)
         let settled = try await box.items(appId: env.desc.appId)
         XCTAssertEqual(settled.first?.status, .sent)
-        // The seeded handle route counts invocations in the app DB. A fresh admin key re-runs it,
-        // so count 2 means the device effect happened exactly once (the lost-response retry was
+        // The seeded handle route counts invocations in the app DB. A fresh admin call re-runs it,
+        // so baseline + 2 means the device effect happened exactly once (the lost-response retry was
         // answered from the idempotency receipt, not re-executed).
-        let probeBody = try JSONSerialization.data(withJSONObject: ["text": "probe"])
-        let probeData = try await env.admin("POST", "/apps/\(env.desc.appUuid)/backend/echo", body: probeBody)
-        let probeText = String(decoding: probeData, as: UTF8.self)
-        XCTAssertTrue(probeText.contains("\"count\":2"), "expected backend counter 2 in \(probeText)")
+        let after = try await backendCount(env, text: "probe")
+        XCTAssertEqual(after, baseline + 2, "expected backend counter baseline+2")
+    }
+
+    /// Runs the seeded backend route once through the admin API and returns its invocation counter.
+    private func backendCount(_ env: ReplayEnv, text: String) async throws -> Int {
+        let body = try JSONSerialization.data(withJSONObject: ["text": text])
+        let data = try await env.admin("POST", "/apps/\(env.desc.appUuid)/backend/echo", body: body)
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let inner = object?["body"] as? [String: Any]
+        guard let count = (inner?["count"] as? NSNumber)?.intValue else {
+            XCTFail("backend response has no count: \(String(decoding: data, as: UTF8.self))")
+            return -1
+        }
+        return count
     }
 }
 
