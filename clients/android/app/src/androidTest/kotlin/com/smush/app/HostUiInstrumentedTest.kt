@@ -35,7 +35,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -73,11 +72,6 @@ class HostUiInstrumentedTest {
     private var storage: AppStorage? = null
     private var seededReleaseDir: Path? = null
 
-    @Before fun notificationsStartUngranted() {
-        // The status test needs the pre-grant state, and the post test must observe its own grant.
-        revokeNotifications()
-    }
-
     @After fun cleanUpHostState() {
         ignoringFailure { bridge?.close() }
         bridge = null
@@ -92,7 +86,8 @@ class HostUiInstrumentedTest {
         seededReleaseDir?.toFile()?.deleteRecursively()
         seededReleaseDir = null
         ignoringFailure { target.getDatabasePath("smush-${sha256Hex(appId)}.db").delete() }
-        revokeNotifications()
+        // Never revoke POST_NOTIFICATIONS here: Android kills the app process on a runtime-permission revoke, and the
+        // app process is the instrumentation process (CI 47305582092 "Process crashed").
         responses.clear()
     }
 
@@ -154,9 +149,11 @@ class HostUiInstrumentedTest {
             val state = response.result().str("state")
             assertEquals("notifications", response.result().str("capability"))
             assertTrue("$state is not a registry state", state in setOf("granted", "denied", "prompt", "unavailable"))
-            // API 33+ puts notifications behind a runtime permission, which @Before just revoked;
-            // below 33 they are enabled with the install.
-            assertEquals(if (runtimeNotificationPermission) "prompt" else "granted", state)
+            // API 33+ puts notifications behind a runtime permission: "prompt" on a fresh install, "granted" if the
+            // post test already granted it in this run (it is never revoked: a revoke kills the process). Below 33
+            // notifications are enabled with the install.
+            if (runtimeNotificationPermission) assertTrue("unexpected state $state", state in setOf("prompt", "granted"))
+            else assertEquals("granted", state)
 
             // Reading a status must not prompt: no dialog, no snackbar.
             assertEquals("permissions.status may not open a dialog", 0, alertNodes().size)
@@ -293,13 +290,6 @@ class HostUiInstrumentedTest {
     private fun postedTitles(): List<String> = notifications().activeNotifications
         .filter { it.packageName == target.packageName }
         .mapNotNull { it.notification.extras.getString(Notification.EXTRA_TITLE) }
-
-    private fun revokeNotifications() {
-        // Revoking an already-revoked permission is reported as a failure; that is the state we want.
-        ignoringFailure {
-            instrumentation.uiAutomation.revokeRuntimePermission(target.packageName, Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
 
     /** Teardown and revocation are best effort: they must never turn an otherwise green test red. */
     private inline fun ignoringFailure(block: () -> Unit) {
