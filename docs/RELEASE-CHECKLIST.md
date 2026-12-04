@@ -8,9 +8,9 @@
 > disclosure happens without separate authorization (P-18). CI and these steps only build, test, sign locally and
 > install onto the owner's own devices.
 
-Every command, Makefile target, script path, CLI subcommand and flag below was checked against the tree at
-`543704d`: Makefile targets from the `Makefile`, script paths on disk, CLI subcommands and flags from
-`go run ./cmd/smush <cmd> --help`, workflow job names, action pins and permissions from the files under
+Commands and references were audited against the working tree based on `c891b97`: Makefile targets from
+`make help` and the `Makefile`, script paths on disk, CLI subcommands and flags from a locally built
+`smush <cmd> --help`, workflow job names, action pins and permissions from the files under
 `.github/workflows/`, and ADR references from `docs/DECISIONS.md`. Apple and Android tooling commands
 (`xcodebuild`, `xcrun`, `keytool`, `zipalign`, `apksigner`, `adb`, `sdkmanager`) are listed as the supported form and
 matched to the repo's pinned versions (`clients/android/app/build.gradle.kts`, `clients/apple/project.yml`, the CI
@@ -82,9 +82,9 @@ local installation.
 
 | Workflow | Jobs to be green | Evidence artifact |
 |---|---|---|
-| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
-| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the three host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025) | `apple-simulator-results` |
+| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
+| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the three host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025) | `apple-simulator-results`, `conformance-apple` |
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
 (`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
@@ -104,8 +104,8 @@ gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f re
 gh api -X POST repos/dbirks/smush/actions/workflows/apple-simulator.yml/dispatches -f ref=<release-sha>
 ```
 
-(`gh workflow run <file>.yml --repo dbirks/smush` also works but always dispatches the workflow's default branch;
-the `gh api ... /dispatches -f ref=…` form above is what pins the dispatch to the release SHA.)
+(`gh workflow run <file>.yml --repo dbirks/smush --ref <branch-or-tag>` can select a branch or tag;
+the `gh api ... /dispatches -f ref=…` form above selects the release SHA.)
 
 `android.yml` triggers automatically only on `clients/android/**`, `engines/**`, `protocol/**` or its own file, and
 `apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**` or its own file, so a docs-only
@@ -133,15 +133,14 @@ Run every gate below on the release commit and record the results; none of them 
 signing evidence, and none is a CI-green claim until its run ID is recorded in `docs/STATUS.md`.
 
 - `make verify` (`scripts/verify.sh`) — the single Linux entry point; exports `CGO_ENABLED=0`, first failing step
-  aborts. Steps in order: `fmt` (`gofmt -l cmd internal` must print nothing), `test-redaction`
-  (`scripts/test-verify-redaction.sh` drives the shipped log-redaction filter via `--redact-stdin`; M8-002/M9-002),
-  `third-party` (`docs/THIRD-PARTY.md` must match `node scripts/license-audit.mjs --markdown`), `test-go`
-  (`go vet ./...`, `go test ./...`, `CGO_ENABLED=1 go test -race ./...` when a C compiler exists), `test-ts`
-  (`pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm sdk:check`), `sdk-fixture`
-  (`scripts/regen-sdk-fixture.sh --check`), `a2ui-android-fixture` (`scripts/regen-a2ui-android-fixture.sh --check`),
-  `test-engine` (`scripts/fetch-quickjs.sh` + the shim harness), `build`, `test-e2e`, then the release-binary
-  `smoke` step. `third-party` needs `scripts/fetch-quickjs.sh` to have run first. Skip the smoke step with
-  `SKIP_SMOKE=1 make verify`; select steps with `ONLY_STEPS=<step,step> make verify`.
+  aborts. Steps in order: `fmt`, `test-redaction`, `python-lock`, `js-deps` (installs frozen dependencies only
+  when missing), `workflows`, `engine-versions`, `engine-source` (fetches the pinned source if missing),
+  `third-party`, `test-go`, `test-ts`, `target-matrix`, `conformance-selftest`, `sdk-fixture`,
+  `a2ui-android-fixture`, `test-engine`, `build`, `test-e2e`, and `smoke`. The fixture steps use their
+  respective `scripts/regen-*-fixture.sh --check` commands; `test-go` runs vet, tests and race tests when a C
+  compiler exists; `test-ts` runs build, typecheck, lint, tests and SDK drift checks. `engine-source` precedes
+  the license freshness check. Skip smoke with `SKIP_SMOKE=1 make verify`; select steps with
+  `ONLY_STEPS=<step,step> make verify`.
 - `make e2e-preview` (`scripts/e2e-preview.sh` + `scripts/e2e-preview.mjs`, `6242f26`) — out-of-repo evidence for
   AC-01/AC-03/W-02: packs the SDK kit, installs and deploys Hello/Counter/Idea Inbox into a temp dir outside the
   repo, serves them from a `smush serve` whose `PATH` has no `node`/`npm`/`npx`/`pnpm`/`corepack`, and drives the
@@ -199,15 +198,15 @@ presented as device evidence.
    ```bash
    ./scripts/fetch-quickjs.sh
    ./clients/apple/scripts/sync-engine.sh
-   cd clients/apple && xcodegen generate
+   (cd clients/apple && xcodegen generate)
    ```
 4. Run the unsigned simulator gate on your Mac first so the same sources you sign are known to pass, and list the
    destinations your Xcode actually offers (N-04: never assume simulator names):
    ```bash
    make test-apple
-   cd clients/apple && xcodebuild -showdestinations -project Smush.xcodeproj -scheme SmushPhone
+   (cd clients/apple && xcodebuild -showdestinations -project Smush.xcodeproj -scheme SmushPhone)
    ```
-5. Archive signed builds (pass `DEVELOPMENT_TEAM=<TEAM_ID>` and allow code signing):
+5. From `clients/apple`, archive signed builds (pass `DEVELOPMENT_TEAM=<TEAM_ID>` and allow code signing):
    ```bash
    xcodebuild archive \
      -project Smush.xcodeproj \
@@ -235,7 +234,7 @@ presented as device evidence.
    xcrun devicectl list devices
    xcrun devicectl device install app --device <iPhone-UDID> build/export/SmushPhone.app
    ```
-   Do not run App Store Connect upload, TestFlight distribution or any notarization step: that would be external
+   Return to the repository root after installation. Do not run App Store Connect upload, TestFlight distribution or any notarization step: that would be external
    distribution and needs separate authorization (P-18).
 7. Evidence to paste into the `P-09` / `N-04` / `AC-04` rows of `docs/STATUS.md`: release SHA, Xcode version
    (`xcodebuild -version`), Team ID last four characters only, both bundle ids, both archive paths and their
@@ -348,7 +347,7 @@ the repository directory.
    so the output is the unsigned artifact):
    ```bash
    ./scripts/fetch-quickjs.sh
-   cd clients/android && ./gradlew :app:assembleRelease
+   (cd clients/android && ./gradlew :app:assembleRelease)
    ```
 4. Sign and align the APK locally with the pinned build-tools (37.0.0, matching
    `buildToolsVersion = "37.0.0"`):
@@ -430,7 +429,6 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
 1. With the device paired and online (§2 or §3), start a session and keep its id:
    ```bash
    smush debug start --app <deployed-app-id> --device <device-id> --ttl 15m --json
-   smush debug stop <session-id>
    ```
    (The console **Devices** page offers the same **Start debug session** / close controls.)
 2. Queue a screenshot and save it (the CLI posts the command and polls for the device's result):
@@ -457,7 +455,7 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    - Record platform-boundary findings explicitly: confirm whether an open `Modal` (`Dialog` window) was absent from
      the activity-window `PixelCopy` capture (expected first-cut limitation), and whether `FLAG_SECURE` or a
      managed-profile `DevicePolicyManager.setScreenCaptureDisabled` policy blocked capture with `UNAVAILABLE`.
-5. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
+5. Close the session with `smush debug stop <session-id>` after completing the applicable commands. Evidence to paste into the `AC-23` rows of `docs/STATUS.md`: release SHA, device model + OS, app id + deployed
    generation, session id + TTL, each command kind issued with its status and latency, the screenshot's SHA-256 and
    where it was saved (do not attach screenshots containing personal data), and the backgrounding/permission/banner/
    modal/`FLAG_SECURE`/device-policy findings observed.
