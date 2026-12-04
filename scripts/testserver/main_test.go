@@ -40,4 +40,21 @@ func TestFixture(t *testing.T) {
 	if len(apps.Items) != 1 || apps.Items[0].ID != d.AppUUID {
 		t.Fatalf("unexpected apps: %+v", apps)
 	}
+	var generation struct {
+		Manifest struct {
+			Targets []string `json:"targets"`
+		} `json:"manifest"`
+	}
+	if err := f.call("GET", "/apps/"+d.AppUUID+"/generations/1", nil, d.AdminToken, &generation); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"android", "ios"} {
+		found := false
+		for _, got := range generation.Manifest.Targets {
+			found = found || got == target
+		}
+		if !found {
+			t.Errorf("manifest missing target %q: %v", target, generation.Manifest.Targets)
+		}
+	}
 }

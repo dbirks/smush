@@ -96,7 +96,7 @@ func start() (_ *fixture, err error) {
 	f.desc.AppUUID = app.ID
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	draft, _ := json.Marshal(map[string]any{"appId": f.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
+	draft, _ := json.Marshal(map[string]any{"appId": f.desc.AppID, "runtimeRange": ">=1.0.0", "sdkVersion": "1.0.0", "targets": []string{"android", "ios"}, "entryKind": "script", "storageSchemaVersion": 1, "requestedCapabilities": []string{"backend", "jobs.submit"}, "backend": map[string]any{"kind": "wasm-js", "jobs": []any{map[string]any{"type": "research", "safeToRetry": true}}}})
 	if err = w.WriteField("manifestDraft", string(draft)); err != nil {
 		return nil, err
 	}
