@@ -392,14 +392,14 @@ func TestCreateBoundsScopeAndApproval(t *testing.T) {
 	if err := json.Unmarshal([]byte(contextJSON), &ctxMap); err != nil {
 		t.Fatalf("audit context %q: %v", contextJSON, err)
 	}
-	// The shared redactor treats a UUIDv7 as an opaque blob, so the trail names the app and the
-	// device but not the session id: an approval is provable, the session itself is not joinable
-	// from the log alone (see NOTES).
+	// The trail names the app and the device. Whether the session id itself survives the redactor is
+	// internal/audit's policy and pinned by that package's tests, so this suite only requires the
+	// approval trail to be about this session: the id verbatim, or blanked, never something else.
 	if ctxMap["deviceId"] != "dev-a" {
 		t.Fatalf("audit context = %v", ctxMap)
 	}
-	if s, _ := ctxMap["sessionId"].(string); s != audit.RedactedValue {
-		t.Fatalf("audit sessionId = %v, want %q", ctxMap["sessionId"], audit.RedactedValue)
+	if s, _ := ctxMap["sessionId"].(string); s != audit.RedactedValue && s != got.ID {
+		t.Fatalf("audit sessionId = %v, want %q or the session id %q", ctxMap["sessionId"], audit.RedactedValue, got.ID)
 	}
 	// The audit record is written in the session's own transaction: the approved_by query above
 	// proves the session committed, and the refusals above prove a create that never happened adds

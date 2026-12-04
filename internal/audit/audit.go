@@ -247,6 +247,15 @@ var (
 	blobRe = regexp.MustCompile(`^[A-Za-z0-9_\-+/]{32,}={0,3}$`)
 	hexRe  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
 
+	// canonicalUUIDRe matches a canonical 8-4-4-4-12 UUID, lower- or upper-case hex,
+	// any version and variant. Dashes are inside blobRe's class, so a session, app or
+	// device id (all UUIDv7 in this platform) used to be swallowed by the blob rule and
+	// the audit trail lost the identifier that makes a record actionable. Only the blob
+	// rule is exempted: the shape is anchored end to end, so a UUID embedded in a longer
+	// opaque string stays a blob, and redactValue still blanks the value first whenever
+	// the key is secret-named (`token: <uuid>` is redacted).
+	canonicalUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
 	// credentialShapeRe finds credential-shaped substrings anywhere inside a string,
 	// so a token embedded in prose or a bare JWT under an innocent key cannot slip
 	// through. The smush_/Bearer/DPoP alternatives mirror the platform token shapes of
@@ -269,7 +278,9 @@ var (
 // Redact returns a deep copy of m with credential-looking values replaced by
 // RedactedValue: values under a secret-ish key, and strings that look like or
 // contain a bearer/DPoP token, a smush_* platform token, a bare JWT, a PEM block
-// or a long base64url/base64/hex blob.
+// or a long base64url/base64/hex blob. A value that is exactly a canonical UUID is
+// kept: it is an identifier (session, app, device), not a credential, and the blob
+// rule alone is what exempts it.
 //
 // Best-effort by design (spec §O-01): callers must not put raw secrets in Context in
 // the first place, and values that are neither JSON containers nor strings are
@@ -369,13 +380,24 @@ func redactString(s string) string {
 	if bearerRe.MatchString(s) || pemRe.MatchString(s) {
 		return RedactedValue
 	}
-	if len(s) >= 32 && blobRe.MatchString(s) {
+	if len(s) >= 32 && blobRe.MatchString(s) && !isCanonicalUUID(s) {
 		// long unbroken run of base64 characters: keys, digests, JWEs
 		if hexRe.MatchString(s) || strings.ContainsAny(s, "-_=+/") || hasDigit(s) {
 			return RedactedValue
 		}
 	}
 	return s
+}
+
+// isCanonicalUUID reports whether s is exactly a canonical 8-4-4-4-12 UUID, in
+// either hex case and any version/variant. It only ever exempts a value from the
+// blob rule: secret-named keys (redactValue) and the credential shapes
+// (credentialShapeRe, bearerRe, pemRe) are judged before it and are unaffected.
+func isCanonicalUUID(s string) bool {
+	if len(s) != 36 { // 32 hex digits + 4 dashes, no other length can match
+		return false
+	}
+	return canonicalUUIDRe.MatchString(s)
 }
 
 func hasDigit(s string) bool {
