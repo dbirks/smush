@@ -151,46 +151,54 @@ func prepKey(appID string, generation int64) string {
 
 // Validate parses the bundle without executing it (compile-only), so an
 // untrusted bundle cannot run during validation.
-// compileBudget bounds Validate and Prepare. They parse and compile only (no guest code runs, heap
-// capped at 4 MiB), so the deadline is a backstop against a pathological parse, not a request
-// budget; 10 s timed out on loaded -race CI runners. Invoke keeps Limits.WallTime (5 s).
+// compileBudget bounds the bundle parse in Validate/Prepare. They compile only
+// (no guest code runs, heap capped at 4 MiB), so the deadline is a backstop against a
+// pathological parse, not a request budget; 10 s timed out on loaded -race CI runners.
+// Invoke keeps Limits.WallTime (5 s). A successful compile is remembered by
+// compileBundleCached, so the budget can only be spent once per (engine, bundle bytes).
 const compileBudget = 30 * time.Second
 
 func (d *Driver) Validate(ctx context.Context, bundle []byte) error {
+	_, err := d.compileBundleCached(ctx, bundle)
+	return err
+}
+
+// compileBundleCached returns the QuickJS bytecode for bundle, compiling it in
+// a short-lived guest on a cache miss so Invoke never pays the parse cost.
+// Compile is compile-only (no execution). See compilecache.go for the cache's
+// safety argument; the returned slice is shared with the cache and must be
+// treated as read-only.
+func (d *Driver) compileBundleCached(ctx context.Context, bundle []byte) ([]byte, error) {
 	if len(bundle) == 0 {
-		return httpx.Errorf(httpx.CodeInvalidArgument, "empty backend bundle")
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "empty backend bundle")
+	}
+	engine, _ := engineCacheID()
+	key := compileCacheKey{engine: engine, bundle: bundleHash(bundle)}
+	if bc, ok := compileBytecode.get(key); ok {
+		return bc, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, compileBudget)
 	defer cancel()
 	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
 	if err != nil {
-		return classifyGuestFault("validate", err.Error(), 4<<20)
+		return nil, classifyGuestFault("validate", err.Error(), 4<<20)
 	}
 	defer g.close()
-	if _, err := g.compileBundle(ctx, string(bundle)); err != nil {
-		return httpx.Errorf(httpx.CodeInvalidArgument, "backend bundle: %s", sanitize(err))
+	bytecode, err := g.compileBundle(ctx, string(bundle))
+	if err != nil {
+		// Deliberately not cached: a failed parse must stay a failed parse.
+		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "backend bundle: %s", sanitize(err))
 	}
-	return nil
+	compileBytecode.put(key, bytecode)
+	return bytecode, nil
 }
 
 // Prepare validates the bundle, compiles it to QuickJS bytecode once, and
 // stores it for the app/generation.
 func (d *Driver) Prepare(ctx context.Context, appID string, generation int64, bundle []byte) error {
-	if err := d.Validate(ctx, bundle); err != nil {
+	bytecode, err := d.compileBundleCached(ctx, bundle)
+	if err != nil {
 		return err
-	}
-	// Compile in a short-lived guest so Invoke never pays the parse cost
-	// again. Compile is compile-only (no execution).
-	ctx, cancel := context.WithTimeout(ctx, compileBudget)
-	defer cancel()
-	g, err := newGuest(ctx, guestConfig{denyDir: d.denyDir, memoryBytes: 4 << 20, log: d.log})
-	if err != nil {
-		return classifyGuestFault("prepare", err.Error(), 4<<20)
-	}
-	defer g.close()
-	bytecode, err := g.compileBundle(ctx, string(bundle))
-	if err != nil {
-		return httpx.Errorf(httpx.CodeInvalidArgument, "backend bundle: %s", sanitize(err))
 	}
 	d.mu.Lock()
 	d.prepared[prepKey(appID, generation)] = &prepared{

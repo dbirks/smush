@@ -183,10 +183,19 @@ func (f *fixture) restart() error {
 	f.http = &http.Server{Handler: http.HandlerFunc(f.serve)}
 	f.server.Store(ns)
 	go f.http.Serve(tls.NewListener(ln, f.tlsCfg))
-	return nil
+	// The api.Server (and its backend driver) is new after a restart; warm it
+	// before answering so the first backend request of the next test case is not
+	// the one that pays an engine compile.
+	return warmBackendLogged("after restart")
 }
 
 func start() (_ *fixture, err error) {
+	// Warm the backend engine before anything else: the descriptor file is the
+	// gate the native tests wait on, so nothing may be published ahead of a hot
+	// engine (see warm.go).
+	if err := warmBackendLogged("startup"); err != nil {
+		return nil, err
+	}
 	dir, err := os.MkdirTemp("", "smush-testserver-")
 	if err != nil {
 		return nil, err

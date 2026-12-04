@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/dbirks/smush/internal/backend/wasm"
 )
 
 func TestFixture(t *testing.T) {
@@ -251,5 +253,54 @@ func TestRestartEndpoint(t *testing.T) {
 	}
 	if got := f.counter(t, "POST /api/echo"); got != 2 {
 		t.Fatalf("upstream hits after fresh key = %d, want 2", got)
+	}
+}
+
+// TestBackendEngineWarmedBeforeDescriptor guards the ordering that native replay tests depend on:
+// the descriptor file is the gate the client run waits on, so start() must not publish it until the
+// QuickJS engine has been compiled. Apple run 47329646572 charged that one-off compile to a client
+// validate and hit the 30 s compileBudget (HTTP 504 TIMEOUT) at 49 s into the test; a hot cache
+// takes it out of every client's budget. The warm-up must also not touch the replay app's state.
+func TestBackendEngineWarmedBeforeDescriptor(t *testing.T) {
+	before := wasm.CompileCacheStats()
+	f, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	after := wasm.CompileCacheStats()
+	// Whichever order the tests in this binary ran in, start() must have gone
+	// through the bundle compile cache and left something cached.
+	if after.Entries < 1 || (after.Hits+after.Misses) <= (before.Hits+before.Misses) {
+		t.Fatalf("start() did not warm the backend engine before publishing the descriptor: %+v -> %+v", before, after)
+	}
+	// The second warm-up (what POST /__testserver/restart does) must reuse the cached
+	// bytecode rather than re-parse, which also proves the warm bundle is the cached entry.
+	hitsBefore := after.Hits
+	if err := warmBackendLogged("second warm"); err != nil {
+		t.Fatal(err)
+	}
+	if got := wasm.CompileCacheStats(); got.Hits <= hitsBefore || got.Misses != after.Misses {
+		t.Fatalf("second warm-up recompiled instead of hitting the cache: %+v", got)
+	}
+	// The warm-up runs on a throwaway app id: the fixture's replay backend still counts
+	// invocations exactly as the native tests expect.
+	if got := f.counter(t, "POST /api/echo"); got != 0 {
+		t.Fatalf("warm-up touched the upstream counters: %d", got)
+	}
+	// Restart keeps working and re-warms.
+	if err := f.restart(); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if got := wasm.CompileCacheStats(); got.Hits <= hitsBefore {
+		t.Fatalf("restart did not re-warm the backend engine: %+v", got)
+	}
+	var apps struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	if err := f.call("GET", "/apps", nil, f.desc.AdminToken, &apps); err != nil {
+		t.Fatalf("admin after restart: %v", err)
 	}
 }
