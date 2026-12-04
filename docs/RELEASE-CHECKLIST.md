@@ -15,24 +15,34 @@ pass recorded in `docs/research/release-checklist-owner-audit.md` (working tree 
 `.github/workflows/`, and ADR references from `docs/DECISIONS.md`. Apple and Android tooling commands
 (`xcodebuild`, `xcrun`, `keytool`, `zipalign`, `apksigner`, `adb`, `sdkmanager`) are listed as the supported form and
 matched to the repo's pinned versions (`clients/android/app/build.gradle.kts`, `clients/apple/project.yml`, the CI
-setup steps); they were not executed on this Linux host. Refresh this file whenever a cited command changes.
+setup steps); they were not executed on this Linux host. Refresh this file whenever a cited command changes. A second
+read-only audit re-checked this file at `3bbd619` and is recorded in `docs/research/release-checklist-audit-2.md`;
+every stale item it found is applied in this refresh, with each pointer re-verified against the tree at the head
+named in the CI snapshot below.
 
 ## Release gates
 
-- [x] **Recorded Linux core verification (historical)** — run `47109444005` (`c7eeb94`) is the newest completed
-  green `linux-core.yml` `verify` job; its job set predates the `standalone scaffold`, `e2e preview` and
-  `agent workflow` jobs. `47091883166` (`a7c5d05`) is an older green `verify`; `47131156572` (`7339bf1`) was green
-  in the extra jobs while its `verify` job failed at `third-party` until `d6486a8`. None of this is a green run on
-  current HEAD or a fresh-clone claim.
+- [x] **Recorded Linux core verification (historical)** — newest completed green `linux-core.yml` run at this
+  refresh: `47403968008` (`8cfbc7a`) with all **10** jobs green (`verify (linux/amd64)`,
+  `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`,
+  `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`,
+  `agent workflow (AC-18)`); also green with that job set: `47402497138` (`85651c3`), `47394782013` (`3bbd619`),
+  `47390575327` (`18f4ce3`). A green run of the current job set is therefore **not** outstanding; it has been
+  delivered repeatedly. Older greens such as `47109444005` (`c7eeb94`) predate the `standalone scaffold`,
+  `e2e preview` and `agent workflow` jobs. None of this is a green run on the release commit or a fresh-clone claim.
 - [x] **Recorded Android build + emulator tests (historical, emulator only)** — newest completed green
-  `android.yml` run at refresh time: `47238288549` (`8e86e31`), artifact `android-instrumentation-reports`.
+  `android.yml` run at this refresh: `47406583311` (`aac1e94`), `build` + `emulator` both `success`, artifact
+  `android-instrumentation-reports`; also `47405630127` (`37bb89c`), `47402497172` (`85651c3`),
+  `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`) concluded `failure` (`build` failed, `emulator` green).
   Emulator evidence only — never hardware.
 - [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — newest completed green
-  `apple-simulator.yml` run at refresh time: `47238288700` (`8e86e31`), artifact `apple-simulator-results`. That
-  workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus seven `URLProtocol`-mock
-  network classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`, `SecurityHardeningTests`,
-  `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`) that cannot intercept `URLSession` on
-  watchOS — those same classes run on iOS. Simulator evidence only.
+  `apple-simulator.yml` run at this refresh: `47388840755` (`32182f6`), artifact `apple-simulator-results`. That
+  workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus **eight** classes
+  (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`, `SecurityHardeningTests`,
+  `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`, `RealServerReplayTests`;
+  `.github/workflows/apple-simulator.yml:284-291`). The first seven cannot intercept `URLSession` on watchOS; the
+  eighth, `RealServerReplayTests`, is skipped because that step supplies no real-server descriptor
+  (`apple-simulator.yml:296-298`), not because of `URLProtocol`. All eight run on iOS. Simulator evidence only.
 - [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
   exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
   the same SHA. Note `android.yml` and `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
@@ -45,8 +55,12 @@ setup steps); they were not executed on this Linux host. Refresh this file whene
   `docs/THREAT-MODEL.md` findings register (SEC-04: open Highs block release; a fix commit alone is not re-review
   evidence).
 - [x] **License and notice files present** — `LICENSE`, `NOTICE`, `docs/THIRD-PARTY.md` (`5958979`); freshness is
-  enforced by the `third-party` step of `scripts/verify.sh` and by the `license audit + SBOM` job. `M0-004`
-  (Unicode Terms-of-Use notice for the fetched QuickJS-NG source) is still open.
+  enforced by the `third-party` step of `scripts/verify.sh` and by the `license audit + SBOM` job. `M0-004` (the
+  Unicode Terms-of-Use notice for the fetched QuickJS-NG source) is **fixed and re-reviewed** — register row
+  `M0-004` of `docs/THREAT-MODEL.md` (`7428929`, `f8b77fc`, `e4bec6d`; re-reviewed in `docs/reviews/rereview-8.md`
+  and `rereview-10.md`), with the verbatim Unicode-3.0 notice at `NOTICE:80-87` (+ `scripts/notices/unicode-3.0.txt`)
+  and a row in `docs/THIRD-PARTY.md:371`. What remains open on that register row is the `P-02` owner
+  **redistribution sign-off**, an owner governance record rather than a missing notice.
 - [ ] **License audit, `govulncheck`, and `pnpm audit` pass in the Security workflow** — run the commands in
   [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
   obtain a green Security run for the release commit and record its run ID.
@@ -75,8 +89,9 @@ Three workflows are required for a release commit (AC-19, T-01, P-08). All three
 pinned to full commit SHAs with the human-readable tag in a trailing comment, and every workflow declares
 `permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
 signs with an identity and never publishes**: Apple jobs build and test unsigned
-(`CODE_SIGNING_ALLOWED=NO`) on simulators only, with one exception — the three host-app simulator **test** steps are
-ad-hoc signed (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
+(`CODE_SIGNING_ALLOWED=NO`) on simulators only, with one exception — the four host-app simulator **test** steps
+(`apple-simulator.yml:265`, `:313`, `:403`, `:423`) are ad-hoc signed
+(`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
 cannot run on a device) so the test host gets keychain access (ADR-0011 as amended by ADR-0025), and no workflow
 pushes packages, container images or release assets — the only uploads are
 `actions/upload-artifact` of test results and screenshots, SBOM/audit JSON and cross-compiled binaries for
@@ -85,8 +100,8 @@ local installation.
 | Workflow | Jobs to be green | Evidence artifact |
 |---|---|---|
 | `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
-| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the three host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025) | `apple-simulator-results`, `conformance-apple` |
+| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:41-63`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | `apple-simulators` (`macos-26`, Xcode 26.6, pinned XcodeGen 2.49.0, unsigned `CODE_SIGNING_ALLOWED=NO` builds and package tests; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`, ADR-0025). Beyond the build/test/package and UI-test steps, three evidence-producing steps belong to this job: `Verify outbox recovery after process kill on Phone and Watch` (`:299` — the `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, which ad-hoc-signs the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:425` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:474` — reporting only, feeds failure triage) | `apple-simulator-results`, `conformance-apple` |
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
 (`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
@@ -109,25 +124,45 @@ gh api -X POST repos/dbirks/smush/actions/workflows/apple-simulator.yml/dispatch
 (`gh workflow run <file>.yml --repo dbirks/smush --ref <branch-or-tag>` can select a branch or tag;
 the `gh api ... /dispatches -f ref=…` form above selects the release SHA.)
 
-`android.yml` triggers automatically only on `clients/android/**`, `engines/**`, `protocol/**` or its own file, and
-`apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**` or its own file, so a docs-only
+`android.yml` triggers automatically only on `clients/android/**`, `engines/**`, `protocol/**`,
+`scripts/testserver/**`, `internal/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**` or its own file
+(`android.yml:5`), and `apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**`,
+`scripts/testserver/**`, `internal/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**` or its own file
+(`apple-simulator.yml:7-15`), so a docs-only
 release commit needs the explicit dispatch above to produce release evidence. Emulator and simulator runs are
 **not** hardware evidence: they are recorded in separate `docs/STATUS.md` rows from the physical-device rows below.
 
 ### CI snapshot observed for this refresh
 
-Observed 2026-12-04 with the commands above on `main` at `543704d`; re-run them for the release commit and paste
-the results into `docs/STATUS.md` rather than trusting this list. A release commit needs all of these green, so
-what follows is a to-do list, not evidence.
+Observed 2026-12-04T19:2xZ with the commands above; every `file:line` in this file was re-verified against this
+working tree at `c732d4e` (local; `origin/main` was `aac1e94`) while the refresh ran — the shared tree moves under the
+writer, so trust `git rev-parse HEAD` and a fresh `gh run list` over this sentence, and re-verify pointers the same
+way (line numbers drift in a busy tree; grep the quoted text when a pointer misses). Re-run the commands for the
+release commit and
+paste the results into `docs/STATUS.md` rather than trusting this list — these run IDs are a dated observation of a
+moving branch, not release evidence. A release commit needs all of these green on **its own** SHA, so what follows is
+a to-do list.
 
-- `Linux core` on `543704d`: run `47240943031` **failure**. Newest completed green `verify`: `47109444005`
-  (`c7eeb94`) — that run predates the `standalone scaffold`, `e2e preview` and `agent workflow` jobs, so a green
-  run of the current job set is still outstanding.
-- `Android` on `543704d`: run `47240942960` **failure** (`build` success, `emulator` failure). Newest run with both
-  jobs green: `47238288549` (`8e86e31`).
-- `Apple Simulator CI` on `543704d`: run `47240943009` **failure** (`apple-simulators`). Newest green:
-  `47238288700` (`8e86e31`); `47136995654` (`d9f6017`) failed the AC-24 watch UI test.
-- `Security` on `543704d`: run `47240942959` success. `OCI integration` on `543704d`: run `47240942948` success.
+- `Linux core`: newest completed green is `47403968008` (`8cfbc7a`), all **10** jobs green; also
+  `47402497138` (`85651c3`) and `47394782013` (`3bbd619`). At `37bb89c` the run was `47405630146`
+  `completed/cancelled` (superseded by the next push), and `47406583199` (`aac1e94`) was `in_progress` at read time,
+  so no green run covers the head of this refresh. The older claim that a green run of the current job set is “still
+  outstanding” is withdrawn: it has been delivered repeatedly.
+- `Android`: newest completed green is `47406583311` (`aac1e94`, `build` + `emulator` both `success`); also
+  `47405630127` (`37bb89c`), `47402497172` (`85651c3`), `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`)
+  concluded `failure` (`build` failed, `emulator` green).
+- `Apple Simulator CI`: newest completed green is `47388840755` (`32182f6`). Since then `47403968132` (`8cfbc7a`)
+  and `47405630119` (`37bb89c`) concluded `cancelled` and `47394782238` (`3bbd619`) was `in_progress` at read time,
+  so Apple is the workflow with the widest gap to the current head. `47136995654` (`d9f6017`) is confirmed
+  `completed/failure` — the AC-24 watch UI test.
+- `Security`: newest completed green is `47406583135` (`aac1e94`) — the only workflow already green on the newest
+  pushed head; `47405630124` (`37bb89c`) and `47403968005` (`8cfbc7a`) are green too.
+- `OCI integration`: newest completed green is `47386732745` (`6cb9183`); no run exists for `3bbd619`, `8cfbc7a`,
+  `37bb89c` or `aac1e94`, so dispatch it explicitly for the release SHA.
+
+So no single head has all five workflows green at once (Security alone is green at `aac1e94`); the release commit
+needs its own runs of all five (the `SEC-04` gate stays unchecked for the separate reason that a fix commit is not
+re-review evidence).
 
 ### M9 non-hardware gates that ride on the blocked milestone rows
 
@@ -150,13 +185,19 @@ closed separately and recorded separately; never fold them into a hardware block
    ```
    The Android glob needs the Gradle XML of a real `:app:connectedDebugAndroidTest`/unit run and the `--apple` file
    needs `xcrun xcresulttool get test-results tests --path <bundle>.xcresult` output (both are the CI jobs' own
-   inputs — see `.github/workflows/android.yml:51-56`, `.github/workflows/apple-simulator.yml:555-588`).
+   inputs — the `Generate Android conformance report` steps at `.github/workflows/android.yml:68-73` (`build`) and
+   `.github/workflows/android.yml:123-128` (`emulator`), and the `Export xcresult test results to JSON` step at
+   `.github/workflows/apple-simulator.yml:577-601` (the `xcrun xcresulttool get test-results tests` call is `:594`,
+   output dir `clients/apple/build/conformance/`)).
    `mock` and `preview` are labelled non-native evidence classes and never stand in for a device column; a runtime
    with no input file is `not-run`, never `pass`. Expect: the command's exit code, `docs/CONFORMANCE.md`, and one
    `not-run`/`pass` cell per case × runtime, copied into the `M9` / `AC-30` rows of `docs/STATUS.md` with the SHA.
-2. **`M0-005` CI run IDs on the release SHA** — the `gh run list` / `gh run view` / `gh api … /dispatches` commands
+2. **CI run IDs on the release SHA (`AC-19` / `T-01` / `P-08` duty; the `M0-005` pattern)** — the
+   `gh run list` / `gh run view` / `gh api … /dispatches` commands
    under [CI gates](#ci-gates-three-required-workflows); paste run ID + `headSha` + `conclusion` per workflow.
-   Path filters mean a docs-only release commit needs the explicit dispatch.
+   Path filters mean a docs-only release commit needs the explicit dispatch. `M0-005` itself is no longer an open
+   finding — `docs/STATUS.md` records it closed by the `docs/TEST-MATRIX.md` refresh `8b945eb` (“CI run-ID refresh
+   item done for this cycle”) — so this item is the standing per-release-commit duty, not an outstanding gap.
 3. **`SEC-04` threat-model refresh** — `docs/THREAT-MODEL.md` findings register: zero open Critical/High and a
    recorded independent re-review per fix (a fix commit is not re-review evidence). Record the register revision
    and the `docs/reviews/rereview-NN.md` file used.
@@ -215,21 +256,29 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
 | Outbox power-loss durability, Apple (`NATIVE-013`, `AC-11` power-loss half) | [§7](#7-apple-outbox-power-loss-durability-native-013) |
 | Power-loss evidence rows that `docs/STATUS.md` records as blocked for other reasons (`M3`, `M6`, `N-01`, `N-02`, `N-03`, `P-08`) | [§6](#6-android-outbox-power-loss-durability-native-013) / [§7](#7-apple-outbox-power-loss-durability-native-013) (both name these rows in their evidence step) |
 | Signed build + install on all three hosts (`P-01`) | [§1](#1-apple-code-signing--archive-hosted-macos-or-owner-mac--p-09-adr-0011), [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012), [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) |
-| CI matrix on the release commit (`AC-19`, `T-01`, `M0-005`) | [CI gates](#ci-gates-three-required-workflows) |
+| CI matrix on the release commit (`AC-19`, `T-01`; the `M0-005` run-ID pattern) | [CI gates](#ci-gates-three-required-workflows) |
 
 **Milestone rows are `blocked` for hardware/signing only.** `M3`, `M5`, `M6`, `M9`, `N-01`, `N-02` and `AC-23` also
 carry non-hardware work, so hardware evidence alone cannot raise them. That work has its own procedure, never a
 `blocked` excuse: `AC-30` conformance report ([M9 non-hardware gates](#m9-non-hardware-gates-that-ride-on-the-blocked-milestone-rows)),
-`M0-005` CI run IDs ([CI snapshot observed for this refresh](#ci-snapshot-observed-for-this-refresh)),
+`AC-19`-pattern CI run IDs for the release SHA
+([CI snapshot observed for this refresh](#ci-snapshot-observed-for-this-refresh)),
 `SEC-04` threat-model refresh (`docs/THREAT-MODEL.md` findings register), `RR5-002` re-review
-(`docs/reviews/`), and the `NATIVE-010/011` test work named in each row's `open:` list.
+(`docs/reviews/`). `NATIVE-010`/`NATIVE-011` are **not** pending test work any more: `docs/THREAT-MODEL.md:125-126`
+(HEAD) records both as fixed and CI-delivered (`0930cf9`; `929b72e` + `b65bba1` + `7007624`, green Apple
+`47339597610`, `47342286359`, `47357428389`), and the mentions of them in `docs/STATUS.md` (the `M5`, `AC-11`, `P-06`
+and `J-02` rows and its “Native items still open” note) are delivery records rather than unwritten tests. What those
+records keep open are the reviewer's own residuals: Android's real-server test uses a `FileStore` rather than the
+production SQLite store, and Apple's kill test runs against a file-backed keychain stand-in — neither is closed by
+hardware evidence alone.
 
 ### 1. Apple Code Signing & Archive (Hosted macOS or Owner Mac — `P-09`, ADR-0011)
 No signing team, certificates, or provisioning profiles exist in this environment. Never commit `.p12`,
 `.mobileprovision`, or API keys to git.
 Per `docs/DECISIONS.md` **ADR-0011** as amended by **ADR-0025**, CI never signs with an identity: hosted macOS runs
 build with `CODE_SIGNING_ALLOWED=NO` on simulators only, and the only signature CI produces anywhere is the ad-hoc
-("Sign to Run Locally") signature on the three host-app simulator *test* steps
+("Sign to Run Locally") signature on the four host-app simulator *test* steps
+(`apple-simulator.yml:265`, `:313`, `:403`, `:423`)
 (`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`), which exists so the
 test host can reach the keychain (unsigned builds fail `SecItemAdd` with -34018), uses no certificate, no team and no
 secret, and cannot run on a device. Device signing happens on the owner's own Mac, and no certificate, profile or App
@@ -434,7 +483,7 @@ address/port you will serve on.
    (`internal/pairing/pairing.go:47-48`) and the console counts the time down in the **Expires in** column. Let a
    phrase lapse without approving it, then run `smush pair "<that phrase>"`: expect
    `NOT_FOUND: no pending enrollment matches this phrase` and exit status **5** (expired rows are excluded from the
-   phrase lookup, `internal/pairing/pairing.go:738-740`; `internal/cli/exit.go:71-96`), with the device's own status
+   phrase lookup, `internal/pairing/pairing.go:736`; `internal/cli/exit.go:71-96`), with the device's own status
    line reading `Enrollment expired; try again` on Apple
    (`clients/apple/Packages/SmushCore/Sources/SmushCore/HostShellView.swift:1010-1011`) and
    `Pairing expired. Start again.` on Android (`MainActivity.kt:568`). Approving the same phrase twice must fail the
@@ -484,7 +533,8 @@ address/port you will serve on.
      `Platform: <platform>` line (`examples/hello/src/main.ts:15-17`). The `Platform:` value is the on-device engine
      proof (`P-03`): it must read `watchos` on the Watch, `ios` on the iPhone and `android` on Android — the host
      reports its own platform (`clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:46-54`,
-     `clients/android/app/src/main/kotlin/com/smush/app/HostBridge.kt:275`). Anything else (or a blank screen) is a
+     `clients/android/app/src/main/kotlin/com/smush/app/HostBridge.kt:320` (`AndroidDeviceInfo.PLATFORM`, emitted at
+     `:338`)). Anything else (or a blank screen) is a
      failure of on-device execution, not a cosmetic difference.
    - Watch connectivity with the iPhone nearby, then independently over Watch Wi-Fi (`AC-05`). Precondition to
      record before you claim the second half: the Watch must be able to reach the LAN origin by itself — this
@@ -508,7 +558,8 @@ address/port you will serve on.
      opening an app is refused with `Cannot open apps in Safe Mode` (`HostShellView.swift:1448`), that the menu
      button now reads **Exit Safe Mode** (`HostShellView.swift:1722-1730`, id `menu-safe-mode`), and that remote
      debugging is dead in that state (`UNAVAILABLE: Remote debugging is disabled in Safe Mode`,
-     `DebugSessionClient.swift:732`). Recovery must not depend on the server or on app UI.
+     `DebugSessionClient.swift:756`; the same refusal is returned at `:1164` and `:1192`). Recovery must not depend
+     on the server or on app UI.
    - Capture flow: run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) on this pairing.
    - Debug session: run [§5](#5-physical-device-debug-session-and-screenshot-ac-23) on this pairing (`AC-23`).
 6. Evidence to paste into the `AC-04` / `AC-05` / `AC-22` / `S-04` / `P-08` / `N-01` / `N-02` / `M3` rows of
@@ -570,7 +621,7 @@ the repository directory.
    **Start pairing** (`clients/android/app/src/main/kotlin/com/smush/app/MainActivity.kt:285,518-526`).
    There is no `smush://` intent filter in `clients/android/app/src/main/AndroidManifest.xml`, so
    tapping the link does nothing on this host — pasting is the only route, and the parser also accepts a bare HTTPS
-   URL, which pairs with **no** pin (`PairingLink.kt:13-15,37-41`); that is a finding to record, not a shortcut.
+   URL, which pairs with **no** pin (`PairingLink.kt:43`, documented at `:34-38`); that is a finding to record, not a shortcut.
    Expected on-screen: `Phrase: <four words>` (`pairing.PhraseWords = 4`,
    `internal/pairing/words.go:24-25`), `Fingerprint: <first 16 thumbprint chars in 4-groups>`,
    `Approve this device on the server.`; then `Paired successfully`, or the exact refusal
@@ -628,7 +679,10 @@ methods, all as empty fields. Nothing has been measured on real hardware; simula
    smush deploy examples/idea-inbox --device <watch-or-iphone-device-id> --json
    ```
    In the console open **Permissions** (`/#/permissions`), **Create grant** for this app, and allow
-   `voice`, `storage.db`, `outbox` and `jobs.submit` — the four it declares in `examples/idea-inbox/smush.toml`;
+   `voice`, `storage.db`, `outbox` and `jobs.submit` — the grant names behind the four strings the manifest declares,
+   `capabilities = ["storage.db", "voice.dictate", "outbox", "jobs.submit"]` (`examples/idea-inbox/smush.toml:10`;
+   `voice.dictate` needs the `voice` grant, `internal/permissions/capabilities/voice.json:8`, which is what the
+   **Grants** table lists);
    the **Grants** table must then show them with decision `allow`. Press the host menu's **Sync Now** (Apple) /
    **Sync** → **Sync now** (Android) so the device caches it, and open it from the app list. The button is
    `testId: 'capture'`, label **Capture idea**, and the status line is `testId: 'status'`
@@ -719,7 +773,9 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
    ```
    Valid `kind` values are `snapshot`, `tap`, `input`, `scroll`, `wait`, `screenshot`, `inspect`, `logs`, checked
    client-side before any request (`internal/cli/cmd_debug.go:23,93-101`); `tap`/`input` resolve the `ref` from the
-   preceding `snapshot` (`DebugSessionClient.swift:754`, `DebugSessionClient.kt:543`). `--wait` bounds the whole
+   preceding `snapshot` (`DebugSessionClient.swift:563` dispatches `case "tap"`, `:778-795` reads `activeRefs[ref]`
+   and refuses a stale one with `ref is stale or belongs to another app; take a new snapshot`,
+   `DebugSessionClient.kt:543`). `--wait` bounds the whole
    exchange and must be 1 ms…10 m (default 30 s); overrunning it is
    `TIMEOUT: command <id> did not finish within --wait 30s (last status "pending")`, exit 8
    (`internal/cli/cmd_debug.go:96,148-160`, `internal/cli/exit.go:71-96`). `--output` is accepted only for `screenshot`.
@@ -786,9 +842,12 @@ authorized physical-device evidence exists. The `dev` scope is required and sess
 ### 6. Android outbox power-loss durability (`NATIVE-013`)
 The automated gates prove less than this step and none of them is a power cut: `OutboxInFlightKillTest` and
 `OutboxProcessDeathTest` are force-stops, `OutboxDurabilityTest` only reads back `PRAGMA journal_mode` = wal,
-`synchronous` = FULL and `integrity_check` = ok, and `OutboxServerRestartTest` (`24ab298`) restarts the test server
-**in-process**, which RR16-001 says cannot prove process-restart recovery. WAL + `synchronous=FULL` in
-`clients/android/app/src/main/kotlin/com/smush/app/SqliteOutboxStore.kt:25` is the configuration this step is meant
+`synchronous` = FULL and `integrity_check` = ok, and `OutboxServerRestartTest` restarts the server as a real child
+process (`fd46fcb` — RR16-001's objection to the earlier in-process version is closed; the test now POSTs
+`/__testserver/restart` and polls until `childPid()` differs,
+`clients/android/core/src/test/kotlin/com/smush/core/OutboxServerRestartTest.kt:111-156`, verdict in the `NATIVE-013`
+register row of `docs/THREAT-MODEL.md`) — which still is not a power cut. WAL + `synchronous=FULL` in
+`clients/android/app/src/main/kotlin/com/smush/app/SqliteOutboxStore.kt:63-64` is the configuration this step is meant
 to stress-test, not evidence that it survives a cut. Nothing below has been executed and no result is claimed here;
 run it on your own physical device and never enter an emulator result.
 
@@ -896,7 +955,8 @@ power cut). Nothing below has been executed and no result is claimed.
    container (Xcode → Window → Devices and Simulators → the device → the Smush app → Download Container) and open
    `Library/Application Support/Smush/outbox.sqlite` from the copy, plus the app's own
    `Library/Application Support/Smush/apps/<appId>/storage.sqlite` (`CapabilityBroker.swift:2048-2052`) and its
-   `voice/` sibling directory (`CapabilityBroker.swift:1388`). If a debug build is installed, the host's DEBUG-only
+   `voice/` sibling directory (`CapabilityBroker.swift:1396`, built beside `storage.sqlite` at `:1953`/`:1955`).
+   If a debug build is installed, the host's DEBUG-only
    probe screen prints the persisted pending count as `outbox-pending: N`
    (`HostShellView.swift:2202-2217`, id `outbox-probe`); on a release build record that no such surface exists:
 6. Repeat steps 3–5 at least three times, moving the cut to just before, during and just after a capture. Then
