@@ -38,25 +38,22 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	res, err := s.LoginAttempt(r.Context(), body.Username, body.Password, ClientIP(r))
-	// S-03 / spec "Audit administrative changes": a console login attempt is journalled when it is
-	// an attempt — one that cost the server a password verification — and not otherwise (RR40-001).
-	// This route is AuthNone, so journalling every POST would let an anonymous caller append to the
-	// append-only trail at request rate for free: an empty-credential POST never reaches the
-	// verifier, and a POST from a locked-out client is refused *before* the verifier, so both are
-	// cheaper than the request they would record. What the refused requests do get is one
-	// admin.lockout row, written when the limiter transitions into locked-out — one row per lockout,
-	// not one per refusal. Only a successful attempt names the username: a rejected one may carry a
-	// password typed into the wrong field. Neither the password nor the session cookie nor the CSRF
-	// token ever reaches the trail.
-	loginTarget, loginCtx := "", map[string]any{"ip": ClientIP(r)}
+	// S-03 / spec "Audit administrative changes", RR40-001: one admin.login row is written per attempt,
+	// where an attempt is a POST that made the server run a password verification. Everything else that
+	// reaches this AuthNone route is free for an anonymous caller — an empty-credential POST stops
+	// before the verifier, and a POST from an address that is already locked out is refused before it
+	// too — so journalling them would hand that caller a way to grow the append-only trail at request
+	// rate. Refused requests are not silent: the limiter writes exactly one admin.lockout row, at the
+	// transition into locked-out, rather than one row per refusal. What the row may say about identity
+	// is loginJournal's decision, and the password, the session cookie and the CSRF token are never
+	// candidates for it.
 	var auditErr, lockoutErr error
 	if res.Attempted {
+		loginTarget, loginCtx := loginJournal(ClientIP(r), body.Username, err == nil)
 		if err == nil {
-			loginTarget = body.Username
-			loginCtx["username"] = body.Username
-			// RR40-010: name the administrator this login authenticated instead of leaving the row
-			// anonymous, so GET /admin/audit?actor=… returns the logins that opened an admin's
-			// activity. The id is what Login resolved from the verified credential, not a body field.
+			// RR40-010: the actor is the administrator id Login derived from the verified credential —
+			// not a body field — so GET /admin/audit?actor=… returns the logins that opened that
+			// administrator's activity instead of leaving successful logins anonymous.
 			auditErr = audit.AdminActor(r.Context(), s.db, s.now, string(httpx.ActorAdmin), res.AdminID,
 				"admin.login", loginTarget, audit.OK, loginCtx)
 		} else {
@@ -198,6 +195,23 @@ func (s *Service) handleRevokeToken(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// loginJournal says what an admin.login row may report about one console POST (S-03, RR40-001 /
+// RR40-010). verified is whether LoginAttempt accepted the submitted credential pair; every failed
+// outcome — wrong password, unknown username, a verifier error — counts as not verified.
+//
+// A refused attempt is recorded anonymously: target is empty and the context carries nothing but the
+// client address, because the username in a rejected POST is unverified input that may well be a
+// password typed into the wrong field, and the trail cannot be edited afterwards. Once the pair
+// verifies, the submitted username has become the authenticated identity (the verifier only succeeds
+// against the configured administrator), so it is safe to name as the row's target and to repeat in
+// the context.
+func loginJournal(remoteIP, submitted string, verified bool) (target string, fields map[string]any) {
+	if !verified {
+		return "", map[string]any{"ip": remoteIP}
+	}
+	return submitted, map[string]any{"ip": remoteIP, "username": submitted}
 }
 
 // loginOutcome maps a Login result to an audit outcome: a rejected attempt records error, a

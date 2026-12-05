@@ -1120,30 +1120,65 @@ validates results against output schemas); that is recorded, not changed.
 
 ## ADR-0038 Accepted residuals: the assert-enabled preview engine (QJS-PV-02) and the Apple outbox edges (RR26-004)
 
-Status: accepted (2026-12-05, orchestrator). Both findings are Medium and partially fixed; this ADR records why the
-remainder is kept rather than changed, so the open-findings register can close them as accepted risk
-(`docs/research/open-findings-2026-12-05.md`).
+Status: accepted (2026-12-05, orchestrator). Both findings are Medium and both are partly fixed; this ADR records why
+the remainder is kept rather than changed, so the open-findings register can close them as accepted risk
+(`docs/research/open-findings-2026-12-05.md`). For the Apple half the amendment printed below is the authoritative
+wording, and this body deliberately leaves its third residual to that amendment.
 
-**QJS-PV-02 — keep the C asserts in the vendored preview wasm.** `docs/reviews/qjs-preview-switch-review.md` showed that
-disposing a runtime while an error handle is still live after a guest OOM trips `JS_FreeRuntime`'s
-`list_empty(&rt->gc_obj_list)` assert and aborts the instance. `874325a` made every path in `packages/preview/src/vm.ts`
-free its handles first (`try/finally`, timers freed before the runtime, 12× OOM regression test), and QJS-PV-07's fix
-turns any remaining `Aborted(` into a disposed VM and the message "Script failed with an engine abort". A `-DNDEBUG`
-rebuild would not remove the leak, only its detection: the engine would continue past a broken GC invariant instead of
-stopping. The preview runs the author's own code in the author's own browser tab, so an assert abort costs one preview
-reload and nothing crosses a trust boundary. Consequence: the preview engine stays as built by
-`.github/workflows/preview-engine-build.yml` with asserts on; a future handle leak shows up as a deterministic,
-disposed engine abort, which is the signal we want.
+**Context — QJS-PV-02 (Medium, `docs/reviews/qjs-preview-switch-review.md`).** The browser preview runs the vendored
+QuickJS-NG WebAssembly engine exactly as `.github/workflows/preview-engine-build.yml` builds it, with the engine's C
+asserts enabled. The review's repro on a raw runtime (16 MiB cap, string-fill OOM, exception handle left alive)
+reproduced a deterministic abort twelve times out of twelve: freeing a runtime while a GC object is still live trips
+`JS_FreeRuntime`'s `list_empty(&rt->gc_obj_list)` assertion, after which emscripten aborts the whole WebAssembly
+instance (`Aborted(Assertion failed: list_empty(&rt->gc_obj_list), at: quickjs-amalgam.c:13608, JS_FreeRuntime)`). No
+shipped OOM path reached that state at review time — every fatal branch of `packages/preview/src/vm.ts` released its
+exception handle first — but the ordering was unpinned, one path was in fact reachable when a timer callback raised a
+fatal, and any leak would turn a guest out-of-memory into a dead wasm instance and a dead preview worker (one
+`SmushVm` per worker, and `packages/preview/src/frame.ts:144-152` maps worker death to a fatal). `874325a` closed the
+residual shapes and pinned the ordering: the exception handle is freed in `try/finally`, `dispose()` frees in-flight
+timer handles before the runtime, `disposeHandles` collects failures instead of abandoning the handles behind
+the first one (`vm.ts:253-292`), and `packages/preview/test/vm-engine.test.ts:49` drives twelve consecutive guest OOMs
+on fresh VMs requiring exactly one clean fatal each, with the case at `:69` showing a fresh VM still runs afterwards.
+QJS-PV-07's fix covers the abort that originates inside an eval: `vm.ts:84-87` classifies a `WebAssembly.RuntimeError`,
+or a message starting `Aborted(`, as an engine abort, and `vm.ts:374-379` reports it as the fatal "Script failed with an
+engine abort" through the same dispose path as every other containment case (`vm.ts:20-22`).
 
-**RR26-004 — two Apple outbox edges stay documented, not engineered away.** `6cb9183` fixed the reported defect (an item
-the server accepted is no longer counted toward the attempt cap or failed; it settles on the next flush). What
-remains: (a) if the write that requeues an accepted-but-unsettled item also fails, `flush` throws and the item keeps
-its prior stored state, so it is sent again on the next flush and deduplicated by the server's idempotency receipt;
-(b) that receipt is kept for 24 hours (`docs/ARCHITECTURE.md`, idempotency section), so a replay delayed past the
-window can repeat an upstream side effect. (a) is the fail-closed direction (resend, never drop) and is covered by the
-server's dedupe. (b) is the protocol's stated guarantee, the same on Android, and making it unbounded would mean
-unbounded server storage. Consequence: outbox items older than the receipt window are the owner-visible risk; the
-Android and Apple outboxes must keep sharing this rule, and any change to the receipt lifetime is an ADR change.
+**Context — RR26-004 (Medium, raised at `docs/reviews/rereview-26.md:14`, re-judged with limits at
+`docs/reviews/rereview-27.md:19`, left alone by `docs/reviews/rereview-28.md:51`).** The Apple outbox
+(`clients/apple/Packages/SmushCore/Sources/SmushCore/Outbox.swift`) sends an item and writes its `.sent` state only
+afterwards, so server acceptance and local settlement are two facts rather than one. `6cb9183` repaired the reported
+defect, where a failing settle write was handed to `recordRetryableFailure` and could push an item the server had just
+accepted to the attempt cap and mark it `.failed`: an accepted-but-unsettled item is now requeued `.pending` with its
+stored attempt count untouched and settles on the next flush (the regression test starts at seven attempts). Two edges
+stay open. (a) If the requeue write faults as well, `flush` throws and the row keeps the `sending` state the claim
+transaction gave it, so that accepted request goes out again on a later flush. (b) The server's idempotency receipt is
+what makes such a resend harmless, and it is held for 24 hours only (`docs/ARCHITECTURE.md`, *Outbox replay
+contract*), so a replay arriving after that window can repeat the upstream side effect. Neither edge is closed by a
+durable acceptance record: settlement still depends on the store that can fail.
+
+**Decision — accept both as Medium residuals.** For QJS-PV-02, rebuilding with `-DNDEBUG` would take away the
+detection and leave the leak: the engine would walk past a broken GC invariant instead of stopping, so the vendored
+artifact stays exactly as the workflow builds it, asserts on. The blast radius of the case those asserts catch is the
+author's own preview — the author's own guest code, in the author's own tab, in a worker inside a sandboxed iframe on a
+dedicated origin with default-deny grants and no admin cookies, where preview has no live provider mode and a grant can
+only reach a fake provider (`docs/THREAT-MODEL.md`, *Preview iframe* and *Preview capability grants*): arriving at that
+state costs one preview reload, and nothing crosses a trust boundary. Read that scope as the preview surface only — the
+same engine family executes *installed* releases in the iOS, watchOS and Android hosts and in the server's wazero
+runtime, where the guest is not the author's code, and those surfaces answer to the 0.18.0 pin and ADR-0033, not to
+this ADR. For RR26-004 the outbox direction is resend, and (a) is that direction working as intended: the row goes out
+again and the server's receipt deduplicates it for as long as the receipt lives. The phrase this paragraph originally
+carried for that, "resend, never drop", is the wording the amendment below rejects, and that amendment is the
+authoritative statement of what the resend does and does not promise. (b) is the protocol's published guarantee,
+identical on Android, and widening it without bound would mean unbounded server-side receipt storage.
+
+**Consequences.** The register rows read ACCEPTED-RISK (ADR-0038) — the RR26-004 row and the Apple outbox bounds row of
+`docs/THREAT-MODEL.md`, and the RR26-004 and QJS-PV-02 rows of `docs/research/open-findings-2026-12-05.md` — and the
+`-DNDEBUG` preview-engine rebuild is no longer owed. A future handle leak surfaces as a deterministic engine-abort
+fatal on a disposed VM, which is the signal we want rather than something to suppress. Apple and Android keep sharing
+one 24-hour resend rule; outbox rows older than the receipt window are the owner-visible risk, and changing that
+lifetime is an ADR change rather than a code change. Neither half touches an authentication, authorisation or origin
+check, so accepting two Medium residuals engages neither of the release gates that bar unresolved Critical/High
+findings (AC-20, SEC-04).
 
 *Amended 2026-12-05 (RR45-006).* `docs/reviews/rereview-45.md` §5 found the paragraph above understates what it
 accepts, and this amendment is the authoritative wording. "(a) is the fail-closed direction (resend, never drop)"

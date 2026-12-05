@@ -301,7 +301,7 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
                 }
             } finally {
                 // Temp tables are per-connection and host-named; drop them on every exit path.
-                for (table in tempTables) db.execSQL("DROP TABLE IF EXISTS temp.$table")
+                for (table in tempTables) dropTempTable(db, table)
             }
             val truncated = rows.size > limit
             buildJsonObject {
@@ -374,17 +374,23 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
                             val table = "dbin$index"
                             // RR45-001: an earlier query that threw mid-build could leave this name held;
                             // drop it first so the CREATE cannot fail on a leftover of the same name.
-                            db.execSQL("DROP TABLE IF EXISTS temp.$table")
+                            dropTempTable(db, table)
                             db.execSQL("CREATE TEMP TABLE $table (v ${sqlType(fieldType)})")
                             tempTables += table
                             var start = 0
                             while (start < compatible.size) {
-                                val chunk = compatible.subList(start, minOf(start + 500, compatible.size))
-                                // One row per value: `VALUES (?), (?)`. A bare `VALUES ?, ?` is a syntax error, which made every
-                                // non-empty `in` query fail with INTERNAL (found by DbValueVectorsPortInstrumentedTest, RR39-001).
-                                val placeholders = chunk.joinToString(", ") { "(?)" }
-                                db.execSQL("INSERT INTO $table (v) VALUES $placeholders", chunk.map { bindForSql(fieldType, it) }.toTypedArray())
-                                start += 500
+                                // One chunk of the value list at a time, so the statement never asks for more
+                                // bound parameters than SQLite allows.
+                                val end = minOf(start + 500, compatible.size)
+                                val chunk = compatible.subList(start, end)
+                                // RR39-001: a multi-row INSERT needs one parenthesised row per value
+                                // (`VALUES (?), (?)`); the bare `VALUES ?, ?` SQLite rejects made every non-empty
+                                // `in` query fail with INTERNAL (DbValueVectorsPortInstrumentedTest). Values bind.
+                                db.execSQL(
+                                    "INSERT INTO $table (v) VALUES " + valuesPlaceholders(chunk.size),
+                                    chunk.map { bindForSql(fieldType, it) }.toTypedArray(),
+                                )
+                                start = end
                             }
                             val inClause = "\"${clause.field}\" IN (SELECT v FROM $table)"
                             parts += if (hasNull) "(\"${clause.field}\" IS NULL OR $inClause)" else inClause
@@ -415,7 +421,7 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
             // are swallowed (the connection is already failing) and the original exception is rethrown.
             for (table in tempTables) {
                 try {
-                    db.execSQL("DROP TABLE IF EXISTS temp.$table")
+                    dropTempTable(db, table)
                 } catch (_: RuntimeException) {
                     // Best effort: the failure rethrown below decides this query, and the next `buildWhere`
                     // drops the name itself before its own CREATE, so an undropped leftover cannot outlive it.
@@ -424,6 +430,24 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
             throw failure
         }
         return Triple(parts.joinToString(" AND "), args, tempTables)
+    }
+
+    /**
+     * Drops one of the `in`-materialisation temp tables, naming its schema explicitly: the temp tables
+     * live in `temp`, and an unqualified `DROP TABLE` would resolve the name against the connection's
+     * current schema first. Every drop site (the pre-`CREATE` drop, the catch path in [buildWhere] and
+     * the caller's `finally`) goes through here so the qualification cannot be forgotten.
+     */
+    private fun dropTempTable(db: SQLiteDatabase, name: String) {
+        db.execSQL("DROP TABLE IF EXISTS temp.$name")
+    }
+
+    /** `(?)` repeated [count] times, comma-separated: one parenthesised row per value of a chunked INSERT. */
+    private fun valuesPlaceholders(count: Int): String = buildString {
+        for (row in 0 until count) {
+            if (row > 0) append(", ")
+            append("(?)")
+        }
     }
 
     /** Typed SQL parameter for `execSQL` (temp-table inserts). */

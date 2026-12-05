@@ -151,6 +151,17 @@ public actor SyncService {
         return status
     }
 
+    /// The `error.details.currentStatus` a CONFLICT answer carried, kept only when it names a status
+    /// this client knows: an unknown raw value is reported as nil, exactly like an absent field, so the
+    /// caller's disposition becomes `unsupportedServer` (ADR-0032 and the ack-conflict disposition
+    /// fixtures under `protocol/fixtures`) instead of surfacing a status it cannot interpret.
+    nonisolated static func knownAckConflictStatus(_ error: Error) -> String? {
+        guard let raw = ackConflictCurrentStatus(error), let known = DeviceAckStatus(rawValue: raw) else {
+            return nil
+        }
+        return known.rawValue
+    }
+
     /// A CONFLICT answer this client cannot conclude the sequence from: its
     /// `error.details.currentStatus` is missing, is not a deployment status this client knows, or names a
     /// known status that is neither terminal nor a later rung of the ladder (RR39-009). Either way the
@@ -1341,7 +1352,7 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    let liveStatus = Self.ackConflictCurrentStatus(error).flatMap { DeviceAckStatus(rawValue: $0)?.rawValue }
+                    let liveStatus = Self.knownAckConflictStatus(error)
                     switch Self.ackConflictDisposition(error, sent: bounded.status, appId: appId) {
                     case .terminal:
                         await clearAckConflictBackoff(appId: appId, for: seqKey)
@@ -1452,7 +1463,7 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    let liveStatus = Self.ackConflictCurrentStatus(error).flatMap { DeviceAckStatus(rawValue: $0)?.rawValue }
+                    let liveStatus = Self.knownAckConflictStatus(error)
                     switch Self.ackConflictDisposition(error, sent: bounded.status, appId: appId) {
                     case .terminal:
                         await clearAckConflictBackoff(appId: appId, for: seqKey)
