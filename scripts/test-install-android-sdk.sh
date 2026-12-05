@@ -11,6 +11,9 @@
 # against the pins). A planted directory is replaced, never executed; a cache hit repairs tampered
 # content; a substituted retained archive is a cache miss, not a licence to execute.
 set -uo pipefail
+# Hermetic: hosted runners export ANDROID_SDK_ROOT, which the installer falls back to when
+# ANDROID_HOME is empty; every case below names its SDK root explicitly through ANDROID_HOME.
+unset ANDROID_SDK_ROOT
 # shellcheck disable=SC2016  # the fixture scripts below must keep "$*" / "${SMUSH_TEST_EXEC_LOG}" literal
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -207,7 +210,7 @@ ok "a directory claiming another revision is replaced from the verified archive"
 
 # --- 7. refusals happen before any network access ---------------------------------------------------
 rm -f "$mark" "$exec_log"
-out="$(SMUSH_TEST_EXEC_LOG="$exec_log" ANDROID_HOME='' PATH="$work/curlbin:$PATH" bash "$fake_script" 2>&1)"; rc=$?
+out="$(SMUSH_TEST_EXEC_LOG="$exec_log" ANDROID_HOME='relative/sdk' PATH="$work/curlbin:$PATH" bash "$fake_script" 2>&1)"; rc=$?
 [ "$rc" -ne 0 ] || fail "relative ANDROID_HOME accepted"
 [ ! -e "$mark" ] || fail "refusal happened after a download attempt"
 ok "a relative ANDROID_HOME is refused before any download"
