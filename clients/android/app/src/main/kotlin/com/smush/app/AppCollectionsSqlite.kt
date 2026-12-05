@@ -371,7 +371,9 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
                         var start = 0
                         while (start < compatible.size) {
                             val chunk = compatible.subList(start, minOf(start + 500, compatible.size))
-                            val placeholders = chunk.joinToString(", ") { "?" }
+                            // One row per value: `VALUES (?), (?)`. A bare `VALUES ?, ?` is a syntax error, which made every
+                            // non-empty `in` query fail with INTERNAL (found by DbValueVectorsPortInstrumentedTest, RR39-001).
+                            val placeholders = chunk.joinToString(", ") { "(?)" }
                             db.execSQL("INSERT INTO $table (v) VALUES $placeholders", chunk.map { bindForSql(fieldType, it) }.toTypedArray())
                             start += 500
                         }
