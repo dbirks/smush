@@ -1,16 +1,16 @@
 /**
- * `dbFakes` against the preview db provider: the same three `where`-value bounds, the same registry
- * code and the same message. This table mirrors `packages/preview/test/db-where-bounds.test.ts` —
- * if either side moves, one of the two files says so.
+ * `dbFakes` against the preview db provider: the same `where`-value bounds, the same registry code
+ * and the same message. This table mirrors `packages/preview/test/db-where-bounds.test.ts` — if
+ * either side moves, one of the two files says so.
  *
- * Why exactly these three (and no others): Android bounds every `where` value at the argument layer
- * (`clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:143` → `valueBounds`
- * `:237-259`), Apple bounds only what it binds (`clients/apple/Packages/SmushCore/Sources/SmushCore/
- * AppCollections.swift:824` `in` list, `:850` `prefix` length, `:930,953` a string compared against a
- * `string`/`datetime` column). A nesting-depth, property-count, key-length or non-text-column string
- * bound is therefore an Android-only refusal, and a `where` value whose type merely contradicts the
- * declaration is refused by nobody (Android `AppCollectionsSqlite.kt:319-341` and Apple
- * `AppCollections.swift:795,812-815,854` answer with an empty page instead).
+ * Since ADR-0037 the bound set is the registry's own (`db.query.description`,
+ * `$defs/jsonValue.description` in `protocol/capabilities/db.json`) rather than the intersection of
+ * what two hosts happened to share: every clause value carries the `jsonValue` limits plus the depth
+ * cap of rule 3, on every declared type, so an over-long `in` list, an over-long `prefix`, an
+ * over-long string on a numeric or `json` column, an object over 1024 properties, a key over 256
+ * characters and a value nested past 32 levels are all `INVALID_ARGUMENT`. What stays accepted is
+ * what rules 1-2 say is never an error: a value whose type merely contradicts the declaration, and a
+ * `datetime` outside the grammar — both answer with a page that matches nothing.
  */
 
 import { describe, expect, it } from "vitest";
@@ -100,7 +100,7 @@ describe("dbFakes where-value bounds match the preview provider", () => {
     }
   });
 
-  it("keeps the bounds themselves and the Android-only rules accepted", async () => {
+  it("refuses every registry bound and keeps the bounds themselves legal", async () => {
     const { fakes, dispose } = await seeded();
     try {
       const deep: Record<string, unknown> = {};
@@ -112,19 +112,29 @@ describe("dbFakes where-value bounds match the preview provider", () => {
       }
       const wide: Record<string, unknown> = {};
       for (let i = 0; i < MAX_ITEMS + 8; i += 1) wide[`k${String(i)}`] = 1;
+      // The bound itself stays legal: exactly 1024 items and exactly 262144 characters.
       for (const where of [
-        // Right on the bound.
         [{ field: "title", op: "in", value: new Array(MAX_ITEMS).fill("nothing matches this") }],
         [{ field: "title", op: "=", value: "x".repeat(MAX_STRING) }],
-        // Android `valueBounds` refuses these; Apple's where path does not, so neither host jointly
-        // refuses them: 40 levels of nesting, an object over 1024 properties, a key over 256
-        // characters, an oversized string compared against a `json` / numeric column.
+      ] as unknown[]) {
+        expect(failure(fakes, where).code, JSON.stringify(where).slice(0, 48)).toBe("(no error)");
+      }
+      for (const where of [
+        // One past each bound, on a text column.
+        [{ field: "title", op: "in", value: new Array(MAX_ITEMS + 1).fill("nothing matches this") }],
+        [{ field: "title", op: "=", value: "x".repeat(MAX_STRING + 1) }],
+        // ADR-0037 rule 3 moved these from "Android-only" to the shared contract: depth, width, key
+        // length and an oversized string on a non-text column are refused on every host now.
         [{ field: "meta", op: "=", value: deep }],
         [{ field: "meta", op: "=", value: wide }],
         [{ field: "meta", op: "=", value: { ["k".repeat(300)]: 1 } }],
         [{ field: "meta", op: "in", value: [long] }],
         [{ field: "score", op: "=", value: long }],
-        // And a value whose type only contradicts the declaration.
+      ] as unknown[]) {
+        expect(failure(fakes, where).code, JSON.stringify(where).slice(0, 48)).toBe("INVALID_ARGUMENT");
+      }
+      // A value whose type merely contradicts the declaration is still not an error (rules 1-2).
+      for (const where of [
         [{ field: "score", op: "=", value: "3" }],
         [{ field: "title", op: ">", value: { a: 1 } }],
         [{ field: "meta", op: "prefix", value: "be" }],

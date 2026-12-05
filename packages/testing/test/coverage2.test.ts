@@ -207,7 +207,9 @@ describe("db fakes: argument validation (INVALID_ARGUMENT vectors)", () => {
     expect(insert({ id: "c", body: 5 })).toBe("INVALID_ARGUMENT");
     expect(insert({ id: "d", score: 1.5 })).toBe("INVALID_ARGUMENT");
     expect(insert({ id: "e", score: "1" })).toBe("INVALID_ARGUMENT");
-    expect(insert({ id: "f", at: "2026-01-01T00:00:00+02:00" })).toBe("INVALID_ARGUMENT"); // offsets are not canonical
+    expect(insert({ id: "f", at: "2026-01-01T00:00:00+02:00" })).toBe("(no error)"); // ADR-0037 rule 1: an explicit offset is the grammar
+    expect(insert({ id: "f2", at: "2026-01-01T00:00:00" })).toBe("INVALID_ARGUMENT"); // a missing offset is not
+    expect(insert({ id: "f3", at: "2026-02-30T00:00:00Z" })).toBe("INVALID_ARGUMENT"); // nor is a day that does not exist
     expect(insert({ id: "g", at: "2026-01-01T00:00:00.123456Z" })).toBe("(no error)"); // microsecond precision is
     expect(insert({ id: "h", at: null, body: null, meta: null })).toBe("(no error)"); // explicit nulls are legal
     expect(insert({ id: "i", meta: "not-json" })).toBe("INVALID_ARGUMENT");

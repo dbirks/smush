@@ -21,6 +21,8 @@ export interface WhereClause {
   field: string;
   op: "=" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "prefix";
   value: unknown;
+  /** Declared type of `field` (the primary key counts as `string`); feeds ADR-0037 rule 1-2 matching. */
+  fieldType?: FieldDecl["type"];
 }
 
 export interface OrderClause {
@@ -30,7 +32,74 @@ export interface OrderClause {
 
 const NAME_PATTERN = /^[a-z][A-Za-z0-9_]{0,63}$/u;
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/u;
-const DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/u;
+// ADR-0037 rule 1: an RFC 3339 `date-time` with an explicit offset, exactly as
+// `protocol/capabilities/db.json` states it in `db.createCollection.description`. The pattern takes
+// the shape; `isDatetime` adds the ranges (month 01-12, day valid for the month, hour 00-23, minute
+// 00-59, second 00-60 so a leap second is accepted, offset hour 00-23).
+const DATETIME_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/u;
+
+/** ADR-0037 rule 1: the registry datetime grammar, shape and ranges together. */
+export function isDatetime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const parts = DATETIME_PATTERN.exec(value);
+  if (parts === null) return false;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const hour = Number(parts[4]);
+  const minute = Number(parts[5]);
+  const second = Number(parts[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 60) return false;
+  if (day < 1 || day > daysInMonth(year, month)) return false;
+  const zone = parts[7];
+  if (zone === undefined || zone === "Z") return zone === "Z";
+  return Number(zone.slice(1, 3)) <= 23 && Number(zone.slice(4, 6)) <= 59;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+// ADR-0037 rule 3: the registry `$defs/jsonValue` bounds plus the depth cap, on record values,
+// patch values and every `where` value alike.
+const MAX_JSON_STRING_CHARS = 262_144;
+const MAX_JSON_ARRAY_ITEMS = 1024;
+const MAX_JSON_OBJECT_PROPS = 1024;
+const MAX_JSON_KEY_CHARS = 256;
+const MAX_JSON_DEPTH = 32;
+
+/**
+ * The registry value bounds as a reason phrase (`string exceeds 262144 characters`, `array exceeds
+ * 1024 items`, `object exceeds 1024 properties`, `object key exceeds 256 characters`, `value nests
+ * deeper than 32 levels`) or null when the value fits. A scalar is depth 0, `[1]` is depth 1.
+ */
+function boundProblem(value: unknown, depth = 0): string | null {
+  if (typeof value === "string") {
+    return value.length > MAX_JSON_STRING_CHARS ? `string exceeds ${String(MAX_JSON_STRING_CHARS)} characters` : null;
+  }
+  if (Array.isArray(value)) {
+    if (depth >= MAX_JSON_DEPTH) return `value nests deeper than ${String(MAX_JSON_DEPTH)} levels`;
+    if (value.length > MAX_JSON_ARRAY_ITEMS) return `array exceeds ${String(MAX_JSON_ARRAY_ITEMS)} items`;
+    for (const item of value) {
+      const problem = boundProblem(item, depth + 1);
+      if (problem !== null) return problem;
+    }
+    return null;
+  }
+  if (value !== null && typeof value === "object") {
+    if (depth >= MAX_JSON_DEPTH) return `value nests deeper than ${String(MAX_JSON_DEPTH)} levels`;
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > MAX_JSON_OBJECT_PROPS) return `object exceeds ${String(MAX_JSON_OBJECT_PROPS)} properties`;
+    for (const [key, child] of entries) {
+      if (key.length > MAX_JSON_KEY_CHARS) return `object key exceeds ${String(MAX_JSON_KEY_CHARS)} characters`;
+      const problem = boundProblem(child, depth + 1);
+      if (problem !== null) return problem;
+    }
+    return null;
+  }
+  return null;
+}
 
 /**
  * Canonical `db.query` pagination, identical in both native hosts and in the preview fake:
@@ -86,6 +155,12 @@ function compareValues(a: unknown, b: unknown): number | null {
 function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereClause[]): boolean {
   for (const clause of clauses) {
     const actual = record[clause.field];
+    // ADR-0037 rules 1-2 on the read path: a `datetime` clause value outside the grammar is not an
+    // error, it just cannot match anything - including the text comparison a malformed stamp would
+    // otherwise satisfy by accident.
+    if (clause.fieldType === "datetime" && clause.op !== "!=" && datetimeNeverMatches(clause.value)) {
+      return false;
+    }
     switch (clause.op) {
       case "=":
         if (!deepEqual(actual ?? null, clause.value ?? null)) return false;
@@ -119,6 +194,16 @@ function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereCl
     }
   }
   return true;
+}
+
+/**
+ * Rule 1 on the read path: every candidate of a `datetime` comparison is a non-null value that
+ * violates the grammar, so the clause cannot match anything (`null` keeps comparing as SQL NULL).
+ */
+function datetimeNeverMatches(value: unknown): boolean {
+  const candidates: unknown[] = Array.isArray(value) ? value : [value];
+  const filled = candidates.filter((candidate) => candidate !== null && candidate !== undefined);
+  return filled.length > 0 && filled.every((candidate) => !isDatetime(candidate));
 }
 
 function compareRecords(
@@ -162,29 +247,13 @@ const WHERE_OPS: readonly string[] = ["=", "!=", "<", "<=", ">", ">=", "in", "pr
  * Registry `db.query` input `where.maxItems` (32): the clause-list bound every host applies.
  * Read from the registry like the other budgets, with the shipped constant as the fallback.
  */
+/** Registry `db.query` input `where.maxItems` (32): the clause-list bound every host applies.
+ *  Read from the registry like the other budgets, with the shipped constant as the fallback. The
+ *  *value* bounds ADR-0037 rule 3 enforces on every clause come from `boundProblem` above, which
+ *  reads them out of the registry `$defs/jsonValue` shape the same file is generated from. */
 function maxWhereClauses(): number {
   const input = capabilityRow("db.query")?.input as { properties?: { where?: { maxItems?: number } } } | undefined;
   return input?.properties?.where?.maxItems ?? 32;
-}
-
-/** Registry `db.query` input `$defs/jsonValue` string maxLength / array maxItems, with the shipped
- *  constants as the fallback (the same reading style as `maxWhereClauses`). */
-function jsonValueBound(key: "maxLength" | "maxItems", fallback: number): number {
-  const input = capabilityRow("db.query")?.input as { $defs?: { jsonValue?: { oneOf?: unknown[] } } } | undefined;
-  for (const branch of input?.$defs?.jsonValue?.oneOf ?? []) {
-    const rule = branch as { type?: unknown } & Record<string, unknown>;
-    const wanted = key === "maxLength" ? "string" : "array";
-    if (rule.type === wanted && typeof rule[key] === "number") return rule[key] as number;
-  }
-  return fallback;
-}
-
-function maxWhereStringChars(): number {
-  return jsonValueBound("maxLength", 262_144);
-}
-
-function maxWhereArrayItems(): number {
-  return jsonValueBound("maxItems", 1024);
 }
 
 /**
@@ -212,20 +281,19 @@ function maxWhereArrayItems(): number {
  *    preview `:395-397`, Android `AppCollections.kt:138`, Apple `CapabilityBroker.swift:1275`;
  *  - `in` needs an array value and `prefix` a string value — preview `:399-401`, Android
  *    `AppCollections.kt:139-142`, Apple `AppCollections.swift:822,848`;
- *  - an `in` list of at most 1024 values, and no where value (item included) longer than 262144
- *    characters when the clause compares text: `prefix` on any field, or any op on a field declared
- *    `string`/`datetime` — preview `:405-421`, Android `AppCollections.kt:143` (`valueBounds`:
- *    `value array exceeds 1024 items` / `value string exceeds 262144 characters`), Apple
- *    `AppCollections.swift:824,850,930,953` (`'in' array exceeds 1024 items` / `prefix exceeds
- *    262144 characters` / `Query string value exceeds 262144 characters`).
+ *  - every clause value inside the registry `jsonValue` bounds plus the ADR-0037 rule 3 depth cap,
+ *    on every declared type and for `in` items and `prefix` values alike (`boundProblem`): a string
+ *    over 262144 UTF-16 code units, an array over 1024 items, an object over 1024 properties, a key
+ *    over 256 characters or a value nested past 32 levels answers `INVALID_ARGUMENT`. Before
+ *    ADR-0037 this fake refused only the subset both devices happened to refuse; the registry now
+ *    states the bounds once (`db.query.description`, `$defs/jsonValue.description`) and the shared
+ *    `protocol/fixtures/db-value-vectors.json` pins them for every host.
  *
- * Three things the hosts do *not* jointly refuse, and so neither does this fake: a value whose type
- * does not match the declared field type (Android `AppCollectionsSqlite.kt:319-341` and Apple
- * `AppCollections.swift:795,805,812-815,854` answer with an empty page, the preview with a
- * non-matching filter); the nesting depth, object property count and object key length of the
- * registry `jsonValue` (Android `AppCollections.kt:237-259` bounds them, Apple's `db.query` path
- * never looks); and an over-long string compared against a `json` or numeric field (Android refuses
- * it through the same `valueBounds` call, Apple binds or drops it without a bound).
+ * Two things are deliberately *not* refusals, because ADR-0037 rules 1-2 say so: a value whose type
+ * contradicts the declaration, and a `datetime` value outside the rule 1 grammar. Both hosts answer
+ * those with a page that matches nothing (`=` and the ordering operators), which `matchesWhere`
+ * reproduces; a `!=` whose value has the wrong JSON type keeps the reading all three hosts already
+ * share (the predicate is dropped, so every row differs from it).
  */
 function checkWhere(collection: MockCollection, where: unknown): readonly WhereClause[] {
   if (where === undefined) return [];
@@ -260,29 +328,29 @@ function checkWhere(collection: MockCollection, where: unknown): readonly WhereC
     if (op === "prefix" && typeof value !== "string") {
       fail("INVALID_ARGUMENT", `where op 'prefix' on '${field}' needs a string value`);
     }
-    // The registry jsonValue bounds both device hosts enforce on a where value: the `in` list
-    // length whatever the column type, and the string length wherever the value is compared as
-    // text (`prefix` anywhere, `string`/`datetime` columns for the other ops). Android bounds every
-    // where value (`AppCollections.kt:143`), Apple only what it binds (`AppCollections.swift:824+`);
-    // the intersection is what is refused here, and it is the same intersection the preview refuses.
-    if (op === "in" && (value as unknown[]).length > maxWhereArrayItems()) {
-      fail("INVALID_ARGUMENT", `where op 'in' on '${field}' array exceeds ${String(maxWhereArrayItems())} items`);
+    // ADR-0037 rule 3: every where value carries the same registry bounds as a write, whatever the
+    // declared column type - string length, array items, object properties, object key length and
+    // the depth cap. Before the ADR the preview refused only what both devices happened to refuse
+    // (Android bounded every clause value, Apple only the ones it bound as text), which is exactly
+    // the divergence the shared vector file now closes.
+    const problem = boundProblem(value);
+    if (problem !== null) {
+      const inList = op === "in" && problem.startsWith("array exceeds");
+      fail(
+        "INVALID_ARGUMENT",
+        inList
+          ? `where op 'in' on '${field}' ${problem}`
+          : op === "prefix"
+            ? `where op 'prefix' on '${field}' ${problem}`
+            : `where value for '${field}' ${problem}`,
+      );
     }
-    const declaredType = collection.fields.find((decl) => decl.name === field)?.type ?? "string";
-    if (op === "prefix" || declaredType === "string" || declaredType === "datetime") {
-      const maxChars = maxWhereStringChars();
-      for (const candidate of op === "in" ? (value as unknown[]) : [value]) {
-        if (typeof candidate === "string" && candidate.length > maxChars) {
-          fail(
-            "INVALID_ARGUMENT",
-            op === "prefix"
-              ? `where op 'prefix' on '${field}' string exceeds ${String(maxChars)} characters`
-              : `where value for '${field}' string exceeds ${String(maxChars)} characters`,
-          );
-        }
-      }
-    }
-    clauses.push({ field, op: op as WhereClause["op"], value });
+    clauses.push({
+      field,
+      op: op as WhereClause["op"],
+      value,
+      fieldType: collection.fields.find((decl) => decl.name === field)?.type ?? "string",
+    });
   }
   return clauses;
 }
@@ -377,11 +445,13 @@ function valueMatchesDecl(value: unknown, decl: FieldDecl): boolean {
     case "string":
       return typeof value === "string";
     case "datetime":
-      return typeof value === "string" && DATETIME_PATTERN.test(value);
+      return isDatetime(value);
     case "number":
       return typeof value === "number" && Number.isFinite(value);
     case "integer":
-      return typeof value === "number" && Number.isInteger(value);
+      // Rule 2: no fractional part *and* inside the IEEE-754 safe-integer range, so `3.0` is one
+      // and `2^53` is not.
+      return typeof value === "number" && Number.isSafeInteger(value);
     case "boolean":
       return typeof value === "boolean";
     case "json":
@@ -389,7 +459,13 @@ function valueMatchesDecl(value: unknown, decl: FieldDecl): boolean {
   }
 }
 
-/** Validate a record (or patch) against the declared schema; throws INVALID_ARGUMENT. */
+/**
+ * Validate a record (or patch) against the declaration; throws INVALID_ARGUMENT. ADR-0037 rule 4
+ * first: `null` on an optional field is the same patch as omitting it, so the property is dropped
+ * before anything looks at the stored shape and no result can echo an explicit `null`; `null` on a
+ * required field is an error. Rule 2 then matches the value against the declared type and rule 3
+ * measures it against the registry bounds.
+ */
 function validateRecord(collection: MockCollection, record: Record<string, unknown>, partial: boolean): void {
   if (record === null || typeof record !== "object" || Array.isArray(record)) {
     fail("INVALID_ARGUMENT", `${collection.name}: record must be an object`);
@@ -401,12 +477,15 @@ function validateRecord(collection: MockCollection, record: Record<string, unkno
     if (decl === undefined) fail("INVALID_ARGUMENT", `${collection.name}: undeclared field "${key}"`);
     const value = record[key];
     if (value === undefined || value === null) {
-      if (!partial && decl.required === true) fail("INVALID_ARGUMENT", `${collection.name}: required field "${key}" is missing`);
+      if (decl.required === true) fail("INVALID_ARGUMENT", `${collection.name}: required field "${key}" is missing`);
+      if (value === null) delete record[key]; // rule 4: null on an optional field is an absent field
       continue;
     }
     if (!valueMatchesDecl(value, decl)) {
       fail("INVALID_ARGUMENT", `${collection.name}: field "${key}" is not of declared type ${decl.type}`);
     }
+    const problem = boundProblem(value);
+    if (problem !== null) fail("INVALID_ARGUMENT", `${collection.name}: field "${key}" ${problem}`);
   }
   if (!partial) {
     for (const decl of collection.fields) {
@@ -473,6 +552,31 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
     return id;
   }
 
+  /**
+   * ADR-0037 rules 4-5 for one patch. Rule 5 first, before anything looks at the row: naming the
+   * primary key with a non-string is `INVALID_ARGUMENT`, with a different string the `CONFLICT` the
+   * registry declares for `db.update`, and with its own value a no-op (the key is dropped from the
+   * patch). Then rule 4: `null` on an optional field is the same patch as omitting it, so the
+   * property disappears from the row, while `null` on a required field is refused.
+   */
+  function preparePatch(collection: MockCollection, id: string, patch: Record<string, unknown>): {
+    values: Record<string, unknown>;
+    removed: string[];
+  } {
+    const copy = { ...patch };
+    if (Object.prototype.hasOwnProperty.call(copy, collection.primaryKey)) {
+      const key = copy[collection.primaryKey];
+      if (typeof key !== "string") {
+        fail("INVALID_ARGUMENT", `${collection.name}: primary key "${collection.primaryKey}" must be a string`);
+      }
+      if (key !== id) fail("CONFLICT", `${collection.name}: the primary key "${collection.primaryKey}" is immutable`);
+      delete copy[collection.primaryKey];
+    }
+    const removed = Object.keys(copy).filter((field) => copy[field] === null);
+    validateRecord(collection, copy, true);
+    return { values: copy, removed };
+  }
+
   function page(records: Record<string, unknown>[], limit: number, offset: number): Record<string, unknown> {
     const slice = records.slice(offset, offset + limit);
     const next = offset + slice.length;
@@ -499,13 +603,11 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
         fail("INVALID_ARGUMENT", `${collection.name}: update needs a patch object`);
       }
-      if (Object.keys(patch as object).includes(collection.primaryKey)) {
-        fail("CONFLICT", `${collection.name}: the primary key "${collection.primaryKey}" is immutable`);
-      }
-      validateRecord(collection, patch as Record<string, unknown>, true);
+      const prepared = preparePatch(collection, id, patch as Record<string, unknown>);
       const row = collection.rows.get(id);
       if (row === undefined) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
-      Object.assign(row, patch);
+      Object.assign(row, prepared.values);
+      for (const key of prepared.removed) delete row[key];
       return;
     }
     if (kind === "delete") {
@@ -590,15 +692,12 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
         fail("INVALID_ARGUMENT", `${collection.name}: update needs a patch object`);
       }
-      const pkPatch = (patch as Record<string, unknown>)[collection.primaryKey];
-      if (pkPatch !== undefined && pkPatch !== id) {
-        fail("INVALID_ARGUMENT", `${collection.name}: the primary key "${collection.primaryKey}" cannot be changed`);
-      }
-      validateRecord(collection, patch as Record<string, unknown>, true);
+      const prepared = preparePatch(collection, id, patch as Record<string, unknown>);
       const row = collection.rows.get(id);
       // Matches Apple, Android and preview: updating an absent record is NOT_FOUND.
       if (row === undefined) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
-      Object.assign(row, patch);
+      Object.assign(row, prepared.values);
+      for (const key of prepared.removed) delete row[key];
       return { id, updated: true };
     },
 

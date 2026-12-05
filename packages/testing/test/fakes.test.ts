@@ -224,7 +224,12 @@ describe("db fakes", () => {
       expect(await call("db.update", { collection: "entries", id: "1", patch: { body: "second" } })).toEqual({ id: "1", updated: true });
       expect(await call("db.query", { collection: "entries" })).toMatchObject({ records: [{ id: "1", body: "second", score: 1 }] });
       await expect(call("db.update", { collection: "entries", id: "nope", patch: { body: "x" } })).rejects.toMatchObject({ code: "NOT_FOUND" });
-      await expect(call("db.update", { collection: "entries", id: "1", patch: { id: "2" } })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      // ADR-0037 rule 5: moving the primary key to another string is the CONFLICT the registry
+      // declares for db.update (it used to answer INVALID_ARGUMENT here, one of the divergences the
+      // ADR closed); a non-string key stays INVALID_ARGUMENT, and repeating the same value is a no-op.
+      await expect(call("db.update", { collection: "entries", id: "1", patch: { id: "2" } })).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(call("db.update", { collection: "entries", id: "1", patch: { id: 7 } })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      expect(await call("db.update", { collection: "entries", id: "1", patch: { id: "1", score: 2 } })).toEqual({ id: "1", updated: true });
       await expect(call("db.update", { collection: "entries", id: "1", patch: { body: 7 } })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
       expect(await call("db.delete", { collection: "entries", id: "1" })).toEqual({ id: "1", deleted: true });
       expect(await call("db.delete", { collection: "entries", id: "1" })).toEqual({ id: "1", deleted: false });

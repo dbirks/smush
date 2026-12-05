@@ -1,28 +1,20 @@
 /**
- * `db.query` where-value bounds. The preview provider refuses exactly the where values **both**
- * device hosts refuse, and keeps accepting everything they disagree on. Read the registry
- * `db.query` input `where.items.value` (`$defs/jsonValue`: string maxLength 262144, array
- * maxItems 1024, object maxProperties 1024, propertyNames maxLength 256) against:
+ * `db.query` where-value bounds (ADR-0037 rule 3). Every `where` value carries the registry
+ * `$defs/jsonValue` bounds plus the depth cap, on every declared type and for `in` items and
+ * `prefix` values alike: string maxLength 262144 UTF-16 code units, array maxItems 1024, object
+ * maxProperties 1024, propertyNames maxLength 256, nesting depth 32 (a scalar is depth 0). These
+ * are the bounds the registry states in `db.query.description` and `$defs/jsonValue.description`;
+ * before ADR-0037 the preview refused only the subset both device hosts happened to share, and the
+ * two hosts disagreed about the rest (Android bounded every clause value,
+ * `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:143` → `:237-259`, Apple
+ * only what it bound as text,
+ * `clients/apple/Packages/SmushCore/Sources/SmushCore/AppCollections.swift:824,850,930,953`).
  *
- *  - Android `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:124-146`:
- *    every clause value goes through `valueBounds` (`:142` → `:235-259`) before the storage layer
- *    ever sees it, so an over-long string, an over-long `in` list, an object over 1024 properties,
- *    a key over 256 characters or a value nested deeper than 32 levels is `INVALID_ARGUMENT`.
- *  - Apple `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1258-1281`
- *    has no value-bounds pass; the bounds live in
- *    `clients/apple/Packages/SmushCore/Sources/SmushCore/AppCollections.swift:824` (`in` max 1024
- *    items), `:850` (`prefix` max 262144 characters), `:930,953` (a string bound as text for a
- *    `string`/`datetime` column). Apple therefore accepts a where value that is merely *deep*,
- *    merely *wide*, or an oversized string on a `json`/numeric column.
- *
- * Both hosts refuse: (1) an `in` list over 1024 items, whatever the column type; (2) a `prefix`
- * value over 262144 characters, whatever the column type (Apple checks the length at `:850`, before
- * the column-type check at `:853`); (3) a string value over 262144 characters for a field declared
- * `string` or `datetime`. Those three are refused here. A value whose type only *contradicts* the
- * declaration stays accepted, because neither host errors on it: Android answers with an empty page
- * (`AppCollectionsSqlite.kt:319-341` `neverMatches`) and Apple with a `0 = 1` / `1 = 1` fragment
- * (`AppCollections.swift:795,805,812-815,854`) — the preview filter below has to reproduce that
- * outcome, not a refusal.
+ * A value whose type only *contradicts* the declaration, and a `datetime` value outside the rule 1
+ * grammar, stay accepted and match nothing: neither host errors on them (Android answers with an
+ * empty page, `AppCollectionsSqlite.kt:319-341`; Apple with a `0 = 1` / `1 = 1` fragment,
+ * `AppCollections.swift:795,805,812-815,854`), so the filter here has to reproduce that outcome and
+ * not a refusal.
  */
 
 import { describe, expect, it } from "vitest";
@@ -95,7 +87,7 @@ function query(host: PreviewHost, where: unknown): HostResult {
 
 const longString = "x".repeat(MAX_STRING + 1);
 
-describe("db.query where values: the bounds both device hosts refuse", () => {
+describe("db.query where values: the registry bounds every host refuses", () => {
   it("refuses an `in` list longer than the registry 1024 items, on any field type", () => {
     const host = seeded();
     for (const field of ["title", "id", "score", "meta"]) {
@@ -141,7 +133,7 @@ describe("db.query where values: the bounds both device hosts refuse", () => {
   });
 });
 
-describe("db.query where values: what the hosts disagree on stays accepted", () => {
+describe("db.query where values: rule 3 bounds, and what ADR-0037 leaves accepted", () => {
   it("accepts a type-contradicting value and answers like the hosts, not with an error", () => {
     const host = seeded();
     // Android `neverMatches` (AppCollectionsSqlite.kt:281-282,319-341) short-circuits the query to
@@ -154,7 +146,8 @@ describe("db.query where values: what the hosts disagree on stays accepted", () 
       { field: "title", op: "<", value: { a: 1 } },
       { field: "title", op: "in", value: [{ deep: [1] }] },
       { field: "meta", op: "prefix", value: "be" }, // json column: Android LIKEs the canonical text, Apple says 0 = 1
-      { field: "at", op: "=", value: "not-a-datetime" }, // no host checks the where value's datetime format
+      { field: "at", op: "=", value: "not-a-datetime" }, // rule 1: a malformed datetime never matches, never errors
+      { field: "at", op: "<", value: "9999-99-99T99:99:99Z" }, // and the text comparison never happens either
     ]) {
       const res = query(host, [clause]);
       expect(res.ok, JSON.stringify(clause)).toBe(true);
@@ -165,11 +158,11 @@ describe("db.query where values: what the hosts disagree on stays accepted", () 
     expect(records(query(host, [{ field: "title", op: "!=", value: 3 }])).map((r) => r.id)).toEqual(["a", "b", "c"]);
   });
 
-  it("accepts the jsonValue bounds only Android enforces", () => {
+  it("refuses every jsonValue bound, whatever the column type", () => {
     const host = seeded();
-    // Android `valueBounds` (AppCollections.kt:237-259) refuses these; Apple's where path never
-    // looks at them (CapabilityBroker.swift:1258-1281, AppCollections.swift:781-866), so preview
-    // must not refuse them either.
+    // ADR-0037 rule 3 moved these from "Android-only" to "every host": the depth, property-count,
+    // key-length and string-length bounds are the registry's own, so they bite on a `json` or a
+    // numeric column exactly as they do on a text one.
     const deep: Record<string, unknown> = {};
     let node = deep;
     for (let level = 0; level < 40; level += 1) {
@@ -178,16 +171,34 @@ describe("db.query where values: what the hosts disagree on stays accepted", () 
       node = next;
     }
     const wide: Record<string, unknown> = {};
-    for (let i = 0; i < MAX_ITEMS + 8; i += 1) wide[`k${String(i)}`] = 1;
+    for (const i of Array.from({ length: MAX_ITEMS + 8 }, (_u, k) => k)) wide[`k${String(i)}`] = 1;
     for (const clause of [
-      { field: "meta", op: "=", value: deep }, // nesting past 32 levels: Android-only refusal
-      { field: "meta", op: "=", value: wide }, // > 1024 object properties: Android-only refusal
+      { field: "meta", op: "=", value: deep }, // nesting past 32 levels
+      { field: "meta", op: "=", value: wide }, // > 1024 object properties
       { field: "meta", op: "in", value: [longString] }, // oversized string on a `json` column
       { field: "score", op: "=", value: longString }, // oversized string on a numeric column
       { field: "meta", op: "=", value: { ["k".repeat(300)]: 1 } }, // key over 256 characters
     ]) {
+      expect(errorCode(query(host, [clause])), JSON.stringify(clause).slice(0, 60)).toBe("INVALID_ARGUMENT");
+    }
+    // The bounds themselves stay legal: 32 levels, 1024 properties, a 256-character key.
+    const legalDepth: Record<string, unknown> = {};
+    let legalNode = legalDepth;
+    for (let level = 1; level < 32; level += 1) {
+      const next: Record<string, unknown> = {};
+      legalNode.n = next;
+      legalNode = next;
+    }
+    legalNode.n = 1;
+    const legalWide: Record<string, unknown> = {};
+    for (const i of Array.from({ length: MAX_ITEMS }, (_u, k) => k)) legalWide[`k${String(i)}`] = 1;
+    for (const clause of [
+      { field: "meta", op: "=", value: legalDepth },
+      { field: "meta", op: "=", value: legalWide },
+      { field: "meta", op: "=", value: { ["k".repeat(256)]: 1 } },
+    ]) {
       const res = query(host, [clause]);
-      expect(res.ok, JSON.stringify(clause).slice(0, 80)).toBe(true);
+      expect(res.ok, JSON.stringify(clause).slice(0, 60)).toBe(true);
       expect(records(res)).toEqual([]);
     }
   });

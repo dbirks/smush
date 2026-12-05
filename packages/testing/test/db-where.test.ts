@@ -314,13 +314,12 @@ describe("db.query where still accepts what the hosts accept", () => {
     });
   });
 
-  it("enforces the jsonValue bounds both device hosts enforce, and only those", async () => {
+  it("enforces the ADR-0037 rule 3 bounds on every where value, whatever the column type", async () => {
     await withDb(async (fakes) => {
-      // Refused on both devices, so refused here: Android `value array exceeds 1024 items` /
-      // `value string exceeds 262144 characters` (AppCollections.kt:143 -> :241,:255); Apple
-      // `'in' array exceeds 1024 items` (AppCollections.swift:825), `prefix exceeds 262144
-      // characters` (:851) and `Query string value exceeds 262144 characters` for a text column
-      // (:931). The preview refuses the same three cases, so the fake must not be looser.
+      // Refused on every host now that the registry states the bounds once: Android already bounded
+      // every clause value (`AppCollections.kt:143` → `:241,:255`), Apple bounded what it bound as
+      // text (`AppCollections.swift:825,851,931`), and ADR-0037 rule 3 moves the remaining depth,
+      // width and key-length bounds from "Android-only" to the shared contract.
       const bigArray = new Array(1025).fill("nothing matches this");
       for (const [where, message] of [
         [[{ field: "body", op: "in", value: bigArray }], "where op 'in' on 'body' array exceeds 1024 items"],
@@ -338,9 +337,8 @@ describe("db.query where still accepts what the hosts accept", () => {
         expect(direct.message, JSON.stringify(where).slice(0, 40)).toBe(message);
         await reject(where);
       }
-      // Android-only bounds stay open: Apple never looks at them, so neither the preview nor this
-      // fake may refuse them. Depth, width, key length and an oversized string on a non-text column
-      // are accepted, and they match nothing.
+      // ADR-0037 rule 3: the bounds that used to be an Android-only refusal are contract refusals
+      // now, on a `json` and a numeric column alike.
       const deep: Record<string, unknown> = {};
       let node = deep;
       for (let level = 0; level < 40; level += 1) {
@@ -357,10 +355,9 @@ describe("db.query where still accepts what the hosts accept", () => {
         [{ field: "meta", op: "in", value: ["x".repeat(300_000)] }],
         [{ field: "score", op: "=", value: "x".repeat(300_000) }],
       ]) {
-        // Direct fake call only: the mock host's own registry gate (src/host.ts validateInput)
-        // checks the whole `jsonValue` schema, so it refuses width/depth/key length on every path
-        // even though Apple's host does not; that gate is not the fakes' behaviour.
-        expect(failure(fakes, "db.query", { collection: "entries", where }).code, JSON.stringify(where).slice(0, 40)).toBe("(no error)");
+        expect(failure(fakes, "db.query", { collection: "entries", where }).code, JSON.stringify(where).slice(0, 40)).toBe(
+          "INVALID_ARGUMENT",
+        );
       }
       // The bounds themselves stay legal.
       expect(await ids([{ field: "body", op: "in", value: new Array(1024).fill("nothing matches this") }])).toEqual([]);

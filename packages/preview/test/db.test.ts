@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PreviewHost } from "../src/host.js";
-import { createDbStore, DB_LIMITS } from "../src/providers/db.js";
+import { createDbStore, DB_LIMITS, payloadBytes } from "../src/providers/db.js";
 import { createProviderRegistry } from "../src/providers/index.js";
 
 /**
@@ -634,41 +634,48 @@ describe("db.* preview providers (Step 0 of docs/research/db-capability.md)", ()
   it("reports QUOTA from the 20 MiB per-app budget on mutations only", () => {
     const host = makeHost();
     createNotes(host);
-    const megabyte = 1_000_000;
-    // 20 MiB is not a multiple of 1 MB, so 20 fills fit and the 21st must be refused.
-    const fit = Math.floor(MAX_APP_BYTES / megabyte);
+    // ADR-0037 rule 3 caps a single string at 262144 characters, so the budget is filled through a
+    // `json` field: a 1024-item array of 2 KB strings is a little over 2 MiB per record.
+    const blob = Array.from({ length: 1024 }, () => chunk(2_000));
+    const recordBytes = payloadBytes({ id: "f000", title: "t", payload: blob });
+    // The budget is not a multiple of the record size, so `fit` records land and the next is refused.
+    const fit = Math.floor(MAX_APP_BYTES / recordBytes);
     for (let i = 0; i < fit; i++) {
       const id = `f${String(i).padStart(3, "0")}`;
-      expect(invoke(host, "db.insert", { collection: "notes", record: { id, title: chunk(megabyte) } }).ok, id).toBe(true);
+      expect(invoke(host, "db.insert", { collection: "notes", record: { id, title: "t", payload: blob } }).ok, id).toBe(true);
     }
-    const overflow = { id: "overflow", title: chunk(megabyte) };
+    const overflow = { id: "overflow", title: "t", payload: blob };
     expect(errorCode(invoke(host, "db.insert", { collection: "notes", record: overflow }))).toBe("QUOTA");
     // The refusal left prior content intact and readable (AC-09 "full disk reported").
     const first = rows(host, { limit: 1 }).records[0]!;
-    expect(String(first["title"])).toHaveLength(megabyte);
+    expect(first["payload"]).toHaveLength(1024);
     // Growing a record past the budget is QUOTA and keeps the old value.
+    const bigBlob = Array.from({ length: 1024 }, () => chunk(3_000));
     expect(
-      errorCode(invoke(host, "db.update", { collection: "notes", id: "f000", patch: { title: chunk(megabyte + 2_000_000) } })),
+      errorCode(invoke(host, "db.update", { collection: "notes", id: "f000", patch: { payload: bigBlob } })),
     ).toBe("QUOTA");
-    expect(String(rows(host, { where: [{ field: "id", op: "=", value: "f000" }] }).records[0]!["title"])).toHaveLength(megabyte);
+    expect(rows(host, { where: [{ field: "id", op: "=", value: "f000" }] }).records[0]!["payload"]).toHaveLength(1024);
+    expect(String(rows(host, { where: [{ field: "id", op: "=", value: "f000" }] }).records[0]!["title"])).toBe("t");
     // A transaction that would overflow commits nothing (the shrink in op 1 is rolled back).
+    const smallBlob = Array.from({ length: 400 }, () => chunk(2_000));
+    const hugeBlob = Array.from({ length: 1024 }, () => chunk(2_400));
     expect(
       errorCode(
         invoke(host, "db.transaction", {
           ops: [
-            { op: "update", collection: "notes", id: "f001", patch: { title: chunk(999_000) } },
-            { op: "insert", collection: "notes", record: { id: "huge", title: chunk(1_900_000) } },
+            { op: "update", collection: "notes", id: "f001", patch: { payload: smallBlob } },
+            { op: "insert", collection: "notes", record: { id: "huge", title: "t", payload: hugeBlob } },
           ],
         }),
       ),
     ).toBe("QUOTA");
-    expect(String(rows(host, { where: [{ field: "id", op: "=", value: "f001" }] }).records[0]!["title"])).toHaveLength(megabyte);
+    expect(rows(host, { where: [{ field: "id", op: "=", value: "f001" }] }).records[0]!["payload"]).toHaveLength(1024);
     // Reads and shrinks keep working with the budget exhausted (R4: no QUOTA there).
     expect(invoke(host, "db.query", { collection: "notes", limit: 1 }).ok).toBe(true);
     expect(invoke(host, "db.collections", {}).ok).toBe(true);
     expect(invoke(host, "db.delete", { collection: "notes", id: "f000" }).ok).toBe(true);
     // Deleting frees budget for a new insert.
-    expect(invoke(host, "db.insert", { collection: "notes", record: { id: "f000", title: chunk(megabyte) } }).ok).toBe(true);
+    expect(invoke(host, "db.insert", { collection: "notes", record: { id: "f000", title: "t", payload: blob } }).ok).toBe(true);
   });
 
   it("reads the bounds from injected limits and shares the budget with other surfaces", () => {

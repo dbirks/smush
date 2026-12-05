@@ -371,19 +371,21 @@ describe("shared preview budget at the registry limit", () => {
       now: () => T0,
     });
     host.configure({ profile: "watch", manifest: { appId: APP, grants: ["storage.db", "storage.files"] } });
-    const megabyte = 1_000_000;
-    const fit = Math.floor(SHARED_BUDGET_BYTES / megabyte); // 20 fills; the 21st must be refused
+    // ADR-0037 rule 3 caps one string at 262144 characters, so the budget is filled through a `json`
+    // field: four 250 000-character items are a hair over 1 MiB per record.
+    const fillRecord = () => ({ id: "f000", body: "t", payload: [chunk(250_000), chunk(250_000), chunk(250_000), chunk(250_000)] });
+    const fillBytes = payloadBytes(fillRecord());
     okResult(
       host.invokeProvider("db.createCollection", {
         name: "notes",
-        fields: { id: { type: "string" }, body: { type: "string" } },
+        fields: { id: { type: "string" }, body: { type: "string" }, payload: { type: "json" } },
       }),
     );
+    const fit = Math.floor(SHARED_BUDGET_BYTES / fillBytes); // 19 fills; the next must be refused
     for (let i = 0; i < fit; i++) {
       const id = `f${String(i).padStart(3, "0")}`;
-      expect(host.invokeProvider("db.insert", { collection: "notes", record: { id, body: chunk(megabyte) } }).ok, id).toBe(
-        true,
-      );
+      const record = { ...fillRecord(), id };
+      expect(host.invokeProvider("db.insert", { collection: "notes", record }).ok, id).toBe(true);
     }
     expect(host.invokeProvider("files.list", { dir: "" })).toMatchObject({ ok: true, result: [] });
     expect(failure(host.invokeProvider("files.write", { path: "big.bin", data: chunk(1_048_576) })).code).toBe("QUOTA");

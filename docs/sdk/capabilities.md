@@ -1428,7 +1428,7 @@ Example:
 ]
 ```
 
-### `db.createCollection` — Declare a new versioned collection with typed fields, optional indexes and a primary key.
+### `db.createCollection` — Declare a new versioned collection with typed fields, indexes and a primary key. A `datetime` value is an RFC 3339 `date-time` with an explicit offset: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$ (month 01-12, day valid, hour 00-23, minute 00-59, second 00-60, offset hour 00-23; lowercase t/z and a missing offset refused), stored as written. A value matches its declared type: `integer` is a JSON number with no fractional part in the safe-integer range. ADR-0037 rules 1-2.
 
 | Field | Value |
 |---|---|
@@ -1639,7 +1639,7 @@ Example:
 ]
 ```
 
-### `db.insert` — Insert one validated record into a collection and return its primary key.
+### `db.insert` — Insert one validated record into a collection and return its primary key. ADR-0037: a value must match its declared type and the db.createCollection `datetime` grammar (rules 1-2) and stay inside the jsonValue bounds and depth cap (rule 3); a violation answers INVALID_ARGUMENT. `null` on an optional field is the same as omitting it, so results carry no explicit `null`; `null` on a required field does not (rule 4). An absent or `null` primary key is generated; an empty or non-string key is refused (rule 5).
 
 | Field | Value |
 |---|---|
@@ -1663,6 +1663,7 @@ Args schema:
 {
   "$defs": {
     "jsonValue": {
+      "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
       "oneOf": [
         {
           "type": "null"
@@ -1767,7 +1768,7 @@ Example:
 ]
 ```
 
-### `db.query` — Run a validated, parameterized selection with filters, ordering, limit and cursor pagination.
+### `db.query` — Run a validated, parameterized selection with filters, ordering, limit and cursor pagination. ADR-0037: every `where` value carries the write bounds of rule 3, but a value whose type contradicts the declaration, or a `datetime` outside the rule 1 grammar, is never an error and never matches - the call answers with zero rows (rules 1-2). `limit` must be an integer 1..maxLimit and `null` answers INVALID_ARGUMENT rather than defaulting (rule 6). Results never carry an explicit `null` (rule 4).
 
 | Field | Value |
 |---|---|
@@ -1792,6 +1793,7 @@ Args schema:
 {
   "$defs": {
     "jsonValue": {
+      "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
       "oneOf": [
         {
           "type": "null"
@@ -1915,6 +1917,7 @@ Result schema:
 {
   "$defs": {
     "jsonValue": {
+      "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
       "oneOf": [
         {
           "type": "null"
@@ -2012,7 +2015,7 @@ Example:
 ]
 ```
 
-### `db.transaction` — Apply a batch of insert/update/delete operations atomically in one SQLite transaction.
+### `db.transaction` — Apply a batch of insert/update/delete operations atomically in one SQLite transaction. Every `record` and `patch` is validated as db.insert and db.update validate one - ADR-0037 rules 1-5: declared types, the `datetime` grammar with an explicit offset, the jsonValue bounds, `null` meaning absent on an optional field and INVALID_ARGUMENT on a required one, a generated key for an absent or `null` insert key, INVALID_ARGUMENT for an empty or non-string key, CONFLICT for a patch that moves the key.
 
 | Field | Value |
 |---|---|
@@ -2037,6 +2040,7 @@ Args schema:
 {
   "$defs": {
     "jsonValue": {
+      "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
       "oneOf": [
         {
           "type": "null"
@@ -2189,7 +2193,7 @@ Example:
 ]
 ```
 
-### `db.update` — Apply a partial patch to one record by primary key.
+### `db.update` — Apply a partial patch to one record by primary key. The patch carries the db.insert value contract (ADR-0037 rules 1-4): declared types, the `datetime` grammar, the jsonValue bounds, `null` on an optional field removing the property and `null` on a required field answering INVALID_ARGUMENT. A patch naming the primary key with a non-string answers INVALID_ARGUMENT, with a different string answers CONFLICT, with its own value is a no-op (rule 5).
 
 | Field | Value |
 |---|---|
@@ -2213,6 +2217,7 @@ Args schema:
 {
   "$defs": {
     "jsonValue": {
+      "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
       "oneOf": [
         {
           "type": "null"
