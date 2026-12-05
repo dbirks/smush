@@ -19,8 +19,8 @@ dependencies {
     androidTestImplementation(libs.androidx.test.ext)
     // AC-11(a): the ack-conflict backoff device test drives the production ApiClient against an
     // in-process TLS MockWebServer, so the client, its TLS fixture helper and the server itself are
-    // needed on the instrumentation classpath (the core module already uses all three for JVM tests).
-    androidTestImplementation(libs.okhttp.core)
+    // needed on the instrumentation classpath (okhttp itself arrives transitively through both, so it keeps
+    // the single runtime scope the license map records for core).
     androidTestImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.okhttp.tls)
     debugImplementation(libs.compose.ui.test.manifest)
