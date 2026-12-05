@@ -147,10 +147,14 @@ var retryableDBTexts = []string{
 }
 
 // IsRetryableDBError reports whether err is a SQLite lock-contention failure that retrying the same
-// operation can clear, the same class store.MapError turns into UNAVAILABLE. It matches the driver
-// text because the sqlite driver is not imported here; a non-retryable storage failure (a missing
-// table, a constraint, a full disk) is deliberately not retryable and stays INTERNAL when it reaches
-// WriteError unmapped. Callers that retry internally keep their own predicates.
+// operation can clear. That is the only class it answers true for: the texts overlap the two lock
+// cases store.MapError turns into UNAVAILABLE and add the "database table is locked" and result-code
+// spellings that mapper does not test for. It matches driver text rather than error types because the
+// sqlite driver is not imported here; any other storage failure (a missing table, a constraint
+// violation) is outside this set, so it stays INTERNAL when it reaches WriteError unmapped. Capacity
+// failures are not uniformly non-retryable in this repo: store.MapError, on the paths that run it,
+// sends `database or disk is full` and `disk I/O error` to UNAVAILABLE too, and Errorf marks every
+// UNAVAILABLE retryable. Callers that retry internally keep their own predicates.
 func IsRetryableDBError(err error) bool {
 	if err == nil {
 		return false
@@ -305,10 +309,10 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		case errors.Is(err, context.Canceled):
 			p = Errorf(CodeCancelled, "request cancelled")
 		case IsRetryableDBError(err):
-			// A busy/locked database error that a handler returned unmapped is a retryable capacity
-			// failure, not a server bug: the client gets UNAVAILABLE + retryable (the same verdict
-			// store.MapError produces) so it backs off instead of treating it as INTERNAL, and the
-			// driver text stays server-side.
+			// A busy/locked database error that a handler returned unmapped is lock contention, not a
+			// server bug: the client gets UNAVAILABLE + retryable, the verdict store.MapError returns for
+			// "database is locked" and "database table is busy", so the caller backs off instead of
+			// treating it as INTERNAL, and the driver text stays server-side.
 			Logger(r.Context()).Warn("unmapped database busy error",
 				"requestId", RequestID(r.Context()), "detail", err.Error())
 			p = Errorf(CodeUnavailable, "database is busy; retry")

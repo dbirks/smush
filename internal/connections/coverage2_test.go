@@ -347,8 +347,17 @@ func TestCov2RegistryFailuresNeverLookLikeNotFound(t *testing.T) {
 	if _, err := reg.List(ctx); errCode(err) != httpx.CodeInternal {
 		t.Fatalf("List without the table = %v, want INTERNAL", err)
 	}
-	if errCode(reg.Delete(ctx, "gone")) != httpx.CodeInternal {
-		t.Fatalf("Delete without the table = %v, want INTERNAL", err)
+	// RR35-008: Delete keeps the driver cause and lets httpx decide, so the check is the rendered
+	// verdict plus a cause that names the real failure rather than a not-found diagnosis.
+	delErr := reg.Delete(ctx, "gone")
+	if renderedCode(t, delErr) != httpx.CodeInternal {
+		t.Fatalf("Delete without the table = %v, want INTERNAL", delErr)
+	}
+	if !strings.Contains(delErr.Error(), "no such table") {
+		t.Fatalf("Delete error = %v, want the driver cause to survive", delErr)
+	}
+	if strings.Contains(delErr.Error(), "not found") {
+		t.Fatalf("Delete error = %v, must not claim NOT_FOUND", delErr)
 	}
 	if _, err := reg.ForApp(ctx, "app-1"); err == nil {
 		t.Fatal("ForApp without the table succeeded")

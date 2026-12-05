@@ -29,6 +29,31 @@ func errCode(err error) string {
 	return "NON_PROBLEM:" + err.Error()
 }
 
+// renderedCode renders err through httpx.WriteError the way the API middleware does and returns the
+// problem code a client would see. Since RR35-008 a Delete storage failure is a plain wrapped cause
+// whose code is decided at render time, so error-path tests assert this instead of errCode. Any
+// status other than 500 fails here: a broken database must not look like a client error.
+func renderedCode(t *testing.T, err error) string {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected a storage failure, got nil")
+	}
+	rec := httptest.NewRecorder()
+	httpx.WriteError(rec, httptest.NewRequest(http.MethodDelete, "/admin/connections/x", nil), err)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 for %v", rec.Code, err)
+	}
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if e := json.Unmarshal(rec.Body.Bytes(), &body); e != nil {
+		t.Fatalf("error body %s: %v", rec.Body.String(), e)
+	}
+	return body.Error.Code
+}
+
 const fakeSecret = "fake-token-do-not-log-4f3d"
 
 type fakeResolver struct {

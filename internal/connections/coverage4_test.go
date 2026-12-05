@@ -103,7 +103,7 @@ func TestCov3RouteErrorPaths(t *testing.T) {
 	}
 	rec, req = adminRequest(http.MethodDelete, "/admin/connections/upserted", "", []string{"admin"})
 	req.SetPathValue("alias", "upserted")
-	if err := call("DELETE /admin/connections/{alias}", rec, req); errCode(err) != httpx.CodeInternal {
+	if err := call("DELETE /admin/connections/{alias}", rec, req); renderedCode(t, err) != httpx.CodeInternal {
 		t.Fatalf("delete(broken db) = %v, want INTERNAL", err)
 	}
 	rec, req = adminRequest(http.MethodGet, "/apps/app-1/connections", "", []string{"dev"})

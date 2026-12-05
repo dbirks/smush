@@ -51,7 +51,7 @@ type deployHandler struct {
 }
 
 // handleDeploy: POST /apps/{id}/deployments
-// {"deviceId":…,"generation":N,"rollback":true,"confirm":true}.
+// {"deviceId":…,"generation":N,"rollback":true,"confirm":true,"approveMigration":false}.
 // A rollback is a destructive-feeling action (it re-publishes older code), so the
 // API requires an explicit confirm flag (G-01, CLI-01).
 func (h *deployHandler) handleDeploy(w http.ResponseWriter, r *http.Request) error {
@@ -80,10 +80,11 @@ func (h *deployHandler) handleDeploy(w http.ResponseWriter, r *http.Request) err
 	actor := httpx.ActorFrom(r.Context())
 	dep, err := h.deployer.Deploy(r.Context(), body.DeviceID, r.PathValue("id"), body.Generation,
 		deployerLabel(actor), body.Rollback, body.ApproveMigration)
-	if p, ok := err.(*httpx.Problem); ok && p.Code == "MIGRATION_APPROVAL_REQUIRED" {
-		return httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": p, "requestId": httpx.RequestID(r.Context())})
-	}
 	if err != nil {
+		// A storage-schema downgrade that needs approval answers CONFLICT with
+		// details.reason == "migration_approval_required"; httpx.Status already maps CONFLICT to the
+		// 409 this contract documents (G-02), so the problem is returned as the handler built it
+		// instead of being re-rendered under a bespoke code (RR35-001).
 		return err
 	}
 	return httpx.WriteJSON(w, http.StatusCreated, dep)

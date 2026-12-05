@@ -31,6 +31,12 @@ const (
 // maxHistory bounds one History call (API-01 page size).
 const maxHistory = 100
 
+// migrationApprovalReason is the details.reason carried by the 409 that Deploy answers when a
+// storage-schema downgrade arrived without approveMigration (G-02). The problem keeps a code from
+// the closed httpx.Code* set (RR35-001): a caller branches on this reason to tell "approve the
+// migration and resend" apart from every other CONFLICT, and from a genuine server bug.
+const migrationApprovalReason = "migration_approval_required"
+
 // Deployment is one staged generation for one device/app pair. Sequence is the
 // anti-replay counter of A-03: strictly increasing per (device, app), never
 // reused or lowered — including for rollbacks, which are a NEW sequence pointing
@@ -206,9 +212,12 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 			return nil, httpx.Errorf(httpx.CodeInternal, "deployment: stored manifest is corrupt: %v", err)
 		}
 		if m.StorageSchemaVersion < previous.StorageSchemaVersion {
-			details := map[string]any{"from": want, "to": generation, "migrations": map[string]int{"fromSchemaVersion": previous.StorageSchemaVersion, "toSchemaVersion": m.StorageSchemaVersion}}
+			details := map[string]any{"from": want, "to": generation, "reason": migrationApprovalReason, "migrations": map[string]int{"fromSchemaVersion": previous.StorageSchemaVersion, "toSchemaVersion": m.StorageSchemaVersion}}
 			if len(approveMigration) == 0 || !approveMigration[0] {
-				return nil, &httpx.Problem{Code: "MIGRATION_APPROVAL_REQUIRED", Message: "migration approval is required", Details: details}
+				// CONFLICT renders 409 through httpx.Status, so no bespoke rendering is needed here.
+				p := httpx.Errorf(httpx.CodeConflict, "migration approval is required")
+				p.Details = details
+				return nil, p
 			}
 			event := audit.Event{ActorKind: string(httpx.ActorAdmin), ActorID: createdBy, Action: "deployment.migration_approved", Target: app.uuid, Outcome: audit.OK, Context: details}
 			if err := audit.New(d.db, d.now).RecordTx(ctx, tx, event); err != nil {

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"time"
@@ -117,6 +118,19 @@ func (v *Vault) decryptLocked(keyVersion int, name string, version int, blob []b
 	return plain, nil
 }
 
+// dbErr wraps a storage failure so the driver's cause survives into the error log (see
+// httpx.WriteError) and so httpx.IsRetryableDBError / store.MapError can still classify it upstream —
+// neither of which an inline httpx.Errorf(CodeInternal, "vault: … failed") allows, since that drops
+// err and fixes the verdict to non-retryable INTERNAL. Same shape as internal/auth/auth.go's
+// errInternal and internal/appdata/kv.go's dbErr (RR35-008); vault does not import internal/store, so
+// the plain error is what reaches the renderer.
+func dbErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("vault: %s: %w", op, err)
+}
+
 // Set stores value as a new version of the named secret and returns that version.
 // Names match ^[a-z0-9][a-z0-9_.-]{0,63}$; values are limited to 64 KiB.
 func (v *Vault) Set(ctx context.Context, name string, value []byte) (int, error) {
@@ -164,11 +178,11 @@ func (v *Vault) Revoke(ctx context.Context, name string) error {
 		`UPDATE secrets SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL`,
 		v.now().UTC().Format(dbTimeLayout), name)
 	if err != nil {
-		return httpx.Errorf(httpx.CodeInternal, "vault: revoke failed")
+		return dbErr("revoke", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return httpx.Errorf(httpx.CodeInternal, "vault: revoke failed")
+		return dbErr("revoke row count", err)
 	}
 	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "no active secret version named %q", name)

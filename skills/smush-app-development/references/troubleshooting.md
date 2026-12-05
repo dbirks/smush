@@ -58,7 +58,7 @@ often cascades.
 | `devices list` shows the device offline | Nothing to fix in the app: verify the URL/TLS with `smush doctor network --json` and the device's approved status. |
 | `deploy status` never acknowledged | `smush logs --app <id> --since <RFC3339> --json` on the server (`logs` has no `--limit`; filter by `--since`/`--level`) and `smush devices capabilities <id> --json` on the device; usually an unsupported `minimum_runtime` or a failed capability check at install. |
 | `STALE_REVISION` on config/permission writes | Re-read the current revision and retry once; never blind-retry a mutation. |
-| Rollback needed | There is no `smush generations` / `smush rollback` verb. `smush apps inspect <app> --json` gives `latestGeneration`, `smush deploy status <app> --device <DEVICE_ID> --json` gives what the device runs; republish an older generation with `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json` (recorded as an ordinary deployment, and stopped by `MIGRATION_APPROVAL_REQUIRED` if its storage schema is lower). |
+| Rollback needed | There is no `smush generations` / `smush rollback` verb. `smush apps inspect <app> --json` gives `latestGeneration`, `smush deploy status <app> --device <DEVICE_ID> --json` gives what the device runs; republish an older generation with `smush deploy <app-id> --generation <N> --device <DEVICE_ID> --json` (recorded as an ordinary deployment, and stopped by a `409` `CONFLICT` whose `error.details.reason` is `migration_approval_required` if its storage schema is lower). |
 
 ## Command hygiene
 

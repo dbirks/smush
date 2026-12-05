@@ -54,7 +54,8 @@ func TestMigrationApprovalRoute(t *testing.T) {
 	}
 	body := `{"deviceId":"` + devWatch + `","generation":1,"rollback":true,"confirm":true}`
 	p := post(body)
-	if p == nil || p.Code != "MIGRATION_APPROVAL_REQUIRED" || p.Details["from"] != float64(2) || p.Details["to"] != float64(1) || p.Details["migrations"] == nil {
+	if p == nil || p.Code != httpx.CodeConflict || p.Details["reason"] != "migration_approval_required" ||
+		p.Details["from"] != float64(2) || p.Details["to"] != float64(1) || p.Details["migrations"] == nil {
 		t.Fatalf("problem = %#v", p)
 	}
 	if p := post(`{"deviceId":"` + devWatch + `","generation":1,"rollback":true,"confirm":true,"approveMigration":true}`); p != nil {

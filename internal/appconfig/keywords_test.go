@@ -7,10 +7,12 @@ package appconfig
 // `propertyNames: {type: string, pattern: "^[a-z][A-Za-z0-9_]{0,63}$"}` for db.insert records,
 // navigation.json `propertyNames: {type: string, maxLength: 64}` for navigation.push params, and
 // files.json `not: {pattern: "\\.\\."}` for files.* paths. These cases pin the control-plane
-// verdicts for the same two keywords in the per-install config subset, which the Android
-// (`ConfigSchema`) and Apple (`ReleaseCache.configValue`) hosts mirror; the vectors in
-// `clients/android/core/src/test/resources/config-schema-vectors.json` carry the same schema and
-// value pairs to those two suites.
+// verdicts for the same two keywords in the per-install config subset, which the host validators
+// mirror: Android's `ConfigSchema` (read by `ConfigSchemaTest`) and Apple's `ReleaseCache.configValues`
+// / `ReleaseCache.configSchemaSupported` (read by `ConfigCacheTests`). The schema and value pairs are
+// shared as one byte-identical file, `clients/android/core/src/test/resources/config-schema-vectors.json`
+// and its Apple copy under `SmushCoreTests/Resources`, so all three suites run the same vectors; the
+// copy test below pins that they have not drifted apart.
 
 import (
 	"bytes"
@@ -191,7 +193,9 @@ func TestSchemaKeywordsParseRejections(t *testing.T) {
 }
 
 // repoFile reads [rel] from the repository root, wherever the test binary was run from, so a path
-// pinned here does not depend on the package directory depth.
+// pinned here does not depend on the package directory depth. A missing file is a product change, not
+// a foreign checkout, so it fails: the only skip is for a working directory with no `go.mod` above it,
+// where the repository root is genuinely unknown (RR35-005).
 func repoFile(t *testing.T, rel string) []byte {
 	t.Helper()
 	dir, err := os.Getwd()
@@ -210,7 +214,8 @@ func repoFile(t *testing.T, rel string) []byte {
 	}
 	b, err := os.ReadFile(filepath.Join(dir, rel))
 	if errors.Is(err, os.ErrNotExist) {
-		t.Skipf("%s is not present in this checkout", rel)
+		t.Fatalf("%s is missing from this checkout: it is a tracked file and part of the shared "+
+			"config-schema contract, so deleting it breaks that contract instead of the test (RR35-005)", rel)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -308,7 +313,10 @@ func TestSharedConfigSchemaVectorsAgreeWithControlPlane(t *testing.T) {
 	path := "../../clients/android/core/src/test/resources/config-schema-vectors.json"
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		t.Skipf("%s is not present in this checkout", path)
+		// Same policy as repoFile above: the file is tracked and is the contract the host suites read,
+		// so its absence fails the suite rather than skipping it (RR35-005).
+		t.Fatalf("%s is missing from this checkout: deleting the shared vector list breaks the "+
+			"three-platform config-schema contract, not this test", path)
 	}
 	if err != nil {
 		t.Fatal(err)

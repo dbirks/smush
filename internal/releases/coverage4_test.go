@@ -182,14 +182,20 @@ func TestCov4DeployRouteBodyRules(t *testing.T) {
 	}
 	var env struct {
 		Error struct {
-			Code string `json:"code"`
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("approval body %s: %v", rec.Body.String(), err)
 	}
-	if env.Error.Code != "MIGRATION_APPROVAL_REQUIRED" {
-		t.Errorf("approval problem = %q, want MIGRATION_APPROVAL_REQUIRED", env.Error.Code)
+	// The code stays inside the closed httpx.Code* vocabulary (RR35-001); the approval request is
+	// carried by details.reason, which is what callers branch on.
+	if env.Error.Code != httpx.CodeConflict {
+		t.Errorf("approval problem code = %q, want %s", env.Error.Code, httpx.CodeConflict)
+	}
+	if env.Error.Details["reason"] != "migration_approval_required" {
+		t.Errorf("approval problem details = %q, want reason=migration_approval_required", env.Error.Details)
 	}
 }
 

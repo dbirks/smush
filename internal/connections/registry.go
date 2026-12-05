@@ -311,15 +311,27 @@ func (r *Registry) List(ctx context.Context) ([]Connection, error) {
 	return out, rows.Err()
 }
 
+// dbErr wraps a storage failure so the driver's cause survives into the error log (see
+// httpx.WriteError) and so httpx.IsRetryableDBError / store.MapError can still classify it upstream,
+// instead of an inline Errorf(CodeInternal, …) discarding err and pinning the verdict to non-retryable
+// INTERNAL. Same shape as internal/auth/auth.go's errInternal (RR35-008); this package does not import
+// internal/store, so the plain error is what reaches the renderer.
+func dbErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("connections: %s: %w", op, err)
+}
+
 // Delete removes the connection stored under alias.
 func (r *Registry) Delete(ctx context.Context, alias string) error {
 	res, err := r.db.ExecContext(ctx, `DELETE FROM connections WHERE alias = ?`, alias)
 	if err != nil {
-		return httpx.Errorf(httpx.CodeInternal, "connections: delete failed")
+		return dbErr("delete", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return httpx.Errorf(httpx.CodeInternal, "connections: delete failed")
+		return dbErr("delete row count", err)
 	}
 	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "connection %q not found", alias)

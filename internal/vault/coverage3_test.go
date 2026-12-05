@@ -231,8 +231,21 @@ func TestRevokeMapsUpdateFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := v.Revoke(ctx, "revoke.me")
-	if errCode(err) != httpx.CodeInternal {
-		t.Fatalf("Revoke with a blocked update = %v, want INTERNAL", err)
+	if err == nil {
+		t.Fatal("Revoke with a blocked update succeeded")
+	}
+	// RR35-008: the driver's cause stays in the chain (so the log says which write failed and why)
+	// and httpx still renders the failure as a non-leaking 500 INTERNAL.
+	if !strings.Contains(err.Error(), "vault: revoke") || !strings.Contains(err.Error(), "cov2 update blocked") {
+		t.Fatalf("Revoke error = %v, want the op and the trigger's cause", err)
+	}
+	rec := httptest.NewRecorder()
+	httpx.WriteError(rec, httptest.NewRequest(http.MethodPost, "/admin/secrets/revoke.me", nil), err)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 for %v", rec.Code, err)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "cov2 update blocked") {
+		t.Fatalf("driver detail echoed to the client: %s", body)
 	}
 	// The secret stays active: a failed revoke must not hide data.
 	if got := string(mustResolve(t, v, "revoke.me")); got != "fake-revoke-value" {
