@@ -227,6 +227,12 @@ func TestCoverageSchemaParseAcceptsBoundaries(t *testing.T) {
 
 // A schema deeper than encoding/json's nesting limit must be refused by the parser instead of
 // recursing forever, and a moderately deep schema must still validate through check().
+//
+// RR34-003 narrowed the "moderately deep" half of this: `check` now refuses at the same 64 nodes
+// the hosts do (`MAX_NESTING` in `ConfigSchema.kt`, the depth guard in `ReleaseCache.swift`), so a
+// schema over that bound must be refused by the control plane rather than stored and synced to two
+// hosts that will each drop it. The 400-level acceptance this test used to pin was exactly that
+// divergence; `TestSchemaKeywordsDepthBoundMatchesHosts` in keywords_test.go pins the new bound.
 func TestCoverageSchemaDepthBounded(t *testing.T) {
 	nest := func(depth int, leaf string) string {
 		var b strings.Builder
@@ -237,13 +243,19 @@ func TestCoverageSchemaDepthBounded(t *testing.T) {
 		b.WriteString(strings.Repeat("}}", depth))
 		return b.String()
 	}
-	if e := ValidateSchema(json.RawMessage(nest(400, `{"type":"string"}`))); e != nil {
-		t.Fatalf("400-level schema rejected: %v", e)
+	// 63 wrappers plus the leaf are 64 nodes: still inside the bound both hosts apply.
+	if e := ValidateSchema(json.RawMessage(nest(63, `{"type":"string"}`))); e != nil {
+		t.Fatalf("64-node schema rejected: %v", e)
 	}
-	if d, e := Defaults(json.RawMessage(nest(400, `{"type":"string"}`))); e != nil || len(d) != 0 {
-		t.Fatalf("400-level defaults = %v, %v", d, e)
+	if d, e := Defaults(json.RawMessage(nest(63, `{"type":"string"}`))); e != nil || len(d) != 0 {
+		t.Fatalf("64-node defaults = %v, %v", d, e)
 	}
-	err := ValidateSchema(json.RawMessage(nest(20000, `{"type":"string"}`)))
+	// One node more is refused with the depth message, not as a parse failure.
+	err := ValidateSchema(json.RawMessage(nest(64, `{"type":"string"}`)))
+	if p := problemOf(t, err); p.Code != httpx.CodeInvalidArgument || !strings.Contains(p.Message, "nested deeper than 64") {
+		t.Fatalf("65-node schema = %+v, refused with the depth message: %v", p, err)
+	}
+	err = ValidateSchema(json.RawMessage(nest(20000, `{"type":"string"}`)))
 	p := problemOf(t, err)
 	if p.Code != httpx.CodeInvalidArgument || !strings.Contains(p.Message, "schema must be a JSON object") {
 		t.Fatalf("20000-level schema = %+v, refused with the generic parse message: %v", p, err)

@@ -22,6 +22,21 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     companion object {
         /** Journal state recording that the server has closed the sequence (terminal). */
         const val TERMINAL = "terminal"
+
+        /**
+         * The delay a discarded window re-arms at: the bottom of [recordConflict]'s doubling ladder
+         * and the shortest window the writer ever journals.
+         */
+        private const val FIRST_BACKOFF_DELAY_MS = 1_000L
+
+        /**
+         * The delay range [readBackoff] will believe (RR34-004). The writer only ever produces
+         * `1_000..3_600_000`; the floor here is 1 rather than 1_000 because a smaller journaled
+         * window is still a window, while anything below 1 or above the cap can only be corruption —
+         * and is the corruption that made `stampedAt + delay` overflow.
+         */
+        private const val MIN_JOURNALLED_BACKOFF_MS = 1L
+        private const val MAX_BACKOFF_DELAY_MS = 3_600_000L
     }
 
     /** Diagnostics must never break the sync in flight. */
@@ -45,8 +60,11 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
 
     /**
      * The retry-backoff journal of [sequence] as (stamped-at, delay), or null when it is absent,
-     * unreadable or malformed — every degradation points at "back off for the smallest window", so
-     * a corrupt journal can never disable the backoff into a hot retry loop.
+     * unreadable or malformed. Both degradations shorten the wait rather than removing it: a
+     * discard makes the next [recordConflict] re-arm at the 1 s bottom of the ladder, so a corrupt
+     * journal can at most cost one extra conflict, never a hot retry loop — and never a window the
+     * host cannot wait out (RR34-004 corrected the claim that every degradation means "the smallest
+     * window": an out-of-range delay disables the window once before it re-arms).
      *
      * RR32-005: the stamp comes from the host wall clock (`HostDeps.clock`, i.e.
      * `System.currentTimeMillis`), so a device whose clock was briefly set far ahead and later
@@ -58,6 +76,16 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
      * path stamps — the journal is read on a different process/device boot than it was written.
      * A future stamp is therefore treated as evidence that the clock moved backwards through it:
      * the window is unusable, the journal is deleted and the next conflict re-arms at 1 s.
+     *
+     * RR34-004 applies the same reasoning to the other half of the line. The writer bounds the
+     * delay but the reader did not, and `stampedAt + delay` overflows: a journaled
+     * `Long.MAX_VALUE` delay wrapped the deadline negative (window disabled for the cycle, then
+     * re-journalled as a *negative* delay by the doubling), and `8000000000000000000` did not
+     * overflow at all, so the sequence sat parked for centuries. A delay outside `1..3_600_000` —
+     * the only range that cannot be corruption, since the writer itself stops at `1_000..3_600_000` —
+     * is therefore malformed: discard it and re-arm at 1 s. The stamp is bounded below by 0 in the
+     * same breath, which is what lets [backoffActive] compare `delay > now - stampedAt` without ever
+     * adding two longs that can overflow.
      */
     private fun readBackoff(sequence: Long, now: Long): Pair<Long, Long>? {
         val file = backoffPath(sequence)
@@ -70,18 +98,32 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
             runCatching { io.delete(file) }.onFailure { log("Could not discard the future backoff journal for deployment $sequence: ${it.message}") }
             return null
         }
+        val malformed = when {
+            stampedAt < 0L -> "is stamped before the epoch ($stampedAt)"
+            delay < MIN_JOURNALLED_BACKOFF_MS || delay > MAX_BACKOFF_DELAY_MS ->
+                "journals $delay ms, outside $MIN_JOURNALLED_BACKOFF_MS..$MAX_BACKOFF_DELAY_MS"
+            else -> null
+        }
+        if (malformed != null) {
+            log("Deployment $sequence backoff journal $malformed; discarding the window")
+            runCatching { io.delete(file) }.onFailure { log("Could not discard the malformed backoff journal for deployment $sequence: ${it.message}") }
+            return null
+        }
         return stampedAt to delay
     }
 
     fun backoffActive(sequence: Long, now: Long): Boolean {
         val (stampedAt, delay) = readBackoff(sequence, now) ?: return false
-        return now < stampedAt + delay
+        // `now < stampedAt + delay` written so no addition can overflow: [readBackoff] guarantees
+        // `0 <= stampedAt <= now`, so `now - stampedAt` is in `0..now` (RR34-004).
+        return delay > now - stampedAt
     }
 
     fun recordConflict(sequence: Long, now: Long) {
         val file = backoffPath(sequence)
         val old = readBackoff(sequence, now)?.second ?: 0L
-        val delay = if (old <= 0) 1000L else (old * 2).coerceAtMost(3600000L)
+        // [readBackoff] never returns a delay above the cap, so doubling it cannot overflow.
+        val delay = if (old < MIN_JOURNALLED_BACKOFF_MS) FIRST_BACKOFF_DELAY_MS else (old * 2).coerceAtMost(MAX_BACKOFF_DELAY_MS)
         atomicWrite(file, "$now\n$delay", "conflict backoff for deployment $sequence")
         log("Deployment $sequence conflicted without usable current status; retrying after backoff")
     }

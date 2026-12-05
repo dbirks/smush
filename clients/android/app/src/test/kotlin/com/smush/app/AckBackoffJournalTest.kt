@@ -121,4 +121,67 @@ class AckBackoffJournalTest {
         assertEquals("$t\n2000", readJournal(7))
         assertTrue(p.backoffActive(7, t))
     }
+
+    /**
+     * RR34-004: the writer only ever journals `1..3_600_000`, so the reader must not believe a delay
+     * outside that range. `8000000000000000000` is the dangerous one because it does *not* overflow:
+     * pre-fix the sequence was parked for ≈253 years. `Long.MAX_VALUE` is the other shape — it
+     * overflowed `stampedAt + delay` negative, so the window vanished and the doubling journalled the
+     * resulting negative delay as if it were a real backoff.
+     */
+    @Test fun aDelayAboveTheCapIsDiscardedRatherThanParkingTheSequence() {
+        val p = progress()
+        val t = 1_700_000_000_000L
+        for (delay in listOf(8_000_000_000_000_000_000L, Long.MAX_VALUE, 3_600_001L)) {
+            Files.write(journal(7), "$t\n$delay".toByteArray(Charsets.UTF_8))
+            assertFalse("a journaled $delay ms must not suppress the retry", p.backoffActive(7, t))
+            assertFalse("the unusable journal is deleted", Files.exists(journal(7)))
+            assertTrue("the discard is diagnosable", logs.any { it.contains("outside 1..3600000") || it.contains("stamped before the epoch") })
+            p.recordConflict(7, t)
+            assertEquals("a discarded window re-arms at the bottom of the ladder", "$t\n1000", readJournal(7))
+            assertTrue(p.backoffActive(7, t))
+            assertFalse(p.backoffActive(7, t + 1000))
+            logs.clear()
+        }
+    }
+
+    /** Zero and negative delays are the same corruption from the other end, including the value the pre-fix doubling could write. */
+    @Test fun aDelayBelowOneIsDiscardedRatherThanDisablingTheWindow() {
+        val p = progress()
+        val t = 1_700_000_000_000L
+        for (delay in listOf(0L, -2L, Long.MIN_VALUE)) {
+            Files.write(journal(7), "$t\n$delay".toByteArray(Charsets.UTF_8))
+            assertFalse("a journaled $delay ms is not a window", p.backoffActive(7, t + 999))
+            assertFalse("the unusable journal is deleted", Files.exists(journal(7)))
+            p.recordConflict(7, t)
+            assertEquals("$t\n1000", readJournal(7))
+            logs.clear()
+        }
+    }
+
+    /** A pre-epoch stamp would make `now - stampedAt` overflow; it is malformed, not a window. */
+    @Test fun aJournalStampedBeforeTheEpochIsDiscarded() {
+        val p = progress()
+        Files.write(journal(7), "-9000000000000000000\n1000".toByteArray(Charsets.UTF_8))
+        assertFalse(p.backoffActive(7, 1_700_000_000_000L))
+        assertFalse("the unusable journal is deleted", Files.exists(journal(7)))
+        p.recordConflict(7, 1_700_000_000_000L)
+        assertEquals("1700000000000\n1000", readJournal(7))
+    }
+
+    /** The bounds themselves are legal: only what is outside `1..3_600_000` is corruption. */
+    @Test fun theEdgesOfTheDelayRangeAreHonoured() {
+        val p = progress()
+        val t = 1_700_000_000_000L
+        for (delay in listOf(1L, 1_000L, 3_600_000L)) {
+            Files.write(journal(7), "$t\n$delay".toByteArray(Charsets.UTF_8))
+            assertTrue("$delay ms is a real window", p.backoffActive(7, t))
+            assertTrue(p.backoffActive(7, t + delay - 1))
+            assertFalse(p.backoffActive(7, t + delay))
+            assertTrue("a usable journal survives reading", Files.exists(journal(7)))
+            // And the ladder continues from it without overflowing.
+            p.recordConflict(7, t + delay)
+            assertEquals("${t + delay}\n${minOf(delay * 2, 3_600_000L)}", readJournal(7))
+        }
+    }
 }

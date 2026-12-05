@@ -1,0 +1,516 @@
+{
+  "note": "Server-side config-schema vectors for ConfigSchemaTest (CFG-01, Android core). internal/appconfig/schema.go is the contract and appconfig_test.go has no table cases, so each vector names the Go test its schema/values were mirrored from, or 'derived' when it only exercises a documented rule of that subset. Expectations below are appconfig.Validate's own verdicts over these exact schema/values pairs, not hand-guessed ones. A vector with valid=false covers both failure shapes: a value mismatch and an unsupported or malformed schema (ConfigSchema.matches fails closed). Cases named TestSchemaKeywords* are the `propertyNames` / `not` pairs from `internal/appconfig/keywords_test.go` (protocol-validator keyword parity). All values are synthetic and every secret binding is an obviously fake alias.",
+  "cases": [
+    {
+      "name": "TestConfigVersions/valid-app-level-values",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigVersions",
+      "valid": true,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"secret":{"type":"string","x-smush-secret":"vault"}},"required":["name"]},
+      "values": {"name":"first","secret":"credential"}
+    },
+    {
+      "name": "TestConfigVersions/required-name-present",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigVersions",
+      "valid": true,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"secret":{"type":"string","x-smush-secret":"vault"}},"required":["name"]},
+      "values": {"name":"second"}
+    },
+    {
+      "name": "TestConfigVersions/missing-required-name",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigVersions",
+      "valid": false,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"secret":{"type":"string","x-smush-secret":"vault"}},"required":["name"]},
+      "values": {"secret":"vault-ref"}
+    },
+    {
+      "name": "TestConfigVersions/secret-value-not-an-opaque-alias",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigVersions",
+      "valid": false,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"secret":{"type":"string","x-smush-secret":"vault"}},"required":["name"]},
+      "values": {"name":"x","secret":"Not an alias!"}
+    },
+    {
+      "name": "TestConfigVersions/unsupported-schema-keyword",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigVersions",
+      "valid": false,
+      "schema": {"type":"object","$ref":"x"},
+      "values": {}
+    },
+    {
+      "name": "TestConfigAuditSetAndRollback/nested-groups-valid",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigAuditSetAndRollback",
+      "valid": true,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"endpoint":{"type":"string"},"secret":{"type":"string","x-smush-secret":"vault"},"nested":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}}}},"required":["name"]},
+      "values": {"name":"first-name","endpoint":"Bearer fake-sensitive-looking-nonsecret","secret":"vault-secret-alias","nested":{"host":"a.example","port":8080}}
+    },
+    {
+      "name": "TestConfigAuditSetAndRollback/device-partial-values-valid",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigAuditSetAndRollback",
+      "valid": true,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"endpoint":{"type":"string"},"secret":{"type":"string","x-smush-secret":"vault"},"nested":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}}}},"required":["name"]},
+      "values": {"name":"device-name"}
+    },
+    {
+      "name": "TestConfigAuditSetAndRollback/nested-unknown-property",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigAuditSetAndRollback (schema)",
+      "valid": false,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"endpoint":{"type":"string"},"secret":{"type":"string","x-smush-secret":"vault"},"nested":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}}}},"required":["name"]},
+      "values": {"name":"n","nested":{"host":"a","port":1,"unknown":true}}
+    },
+    {
+      "name": "TestConfigAuditSetAndRollback/nested-port-wrong-type",
+      "source": "internal/appconfig/appconfig_test.go:TestConfigAuditSetAndRollback (schema)",
+      "valid": false,
+      "schema": {"type":"object","properties":{"name":{"type":"string","default":"default"},"endpoint":{"type":"string"},"secret":{"type":"string","x-smush-secret":"vault"},"nested":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}}}},"required":["name"]},
+      "values": {"name":"n","nested":{"port":"8080"}}
+    },
+    {
+      "name": "TestDeviceSyncPerInstallConfig/watch-overrides-valid",
+      "source": "internal/releases/sync_test.go:TestDeviceSyncPerInstallConfig",
+      "valid": true,
+      "schema": {"type":"object","properties":{"greeting":{"type":"string","default":"hello"},"retries":{"type":"integer","minimum":1,"default":3},"apiKey":{"type":"string","x-smush-secret":"vault-alias"}},"required":["greeting"]},
+      "values": {"greeting":"watch-hello","retries":5}
+    },
+    {
+      "name": "TestDeviceSyncPerInstallConfig/phone-effective-valid",
+      "source": "internal/releases/sync_test.go:TestDeviceSyncPerInstallConfig",
+      "valid": true,
+      "schema": {"type":"object","properties":{"greeting":{"type":"string","default":"hello"},"retries":{"type":"integer","minimum":1,"default":3},"apiKey":{"type":"string","x-smush-secret":"vault-alias"}},"required":["greeting"]},
+      "values": {"greeting":"app-hello","retries":3}
+    },
+    {
+      "name": "TestDeviceSyncPerInstallConfig/retries-below-minimum",
+      "source": "internal/releases/sync_test.go:TestDeviceSyncPerInstallConfig (the row the server omits)",
+      "valid": false,
+      "schema": {"type":"object","properties":{"greeting":{"type":"string","default":"hello"},"retries":{"type":"integer","minimum":1,"default":3},"apiKey":{"type":"string","x-smush-secret":"vault-alias"}},"required":["greeting"]},
+      "values": {"greeting":"hello","retries":0}
+    },
+    {
+      "name": "TestDeviceSyncPerInstallConfig/schema-defaults-only",
+      "source": "internal/releases/sync_test.go:TestDeviceSyncPerInstallConfig (gamma)",
+      "valid": true,
+      "schema": {"type":"object","properties":{"mode":{"type":"string","default":"auto"}}},
+      "values": {"mode":"auto"}
+    },
+    {
+      "name": "TestSecretNeverReachesJSOrLogsOrSnapshot/secret-binding-valid",
+      "source": "internal/api/connections_wire_test.go:TestSecretNeverReachesJSOrLogsOrSnapshot",
+      "valid": true,
+      "schema": {"type":"object","properties":{"apiKey":{"type":"string","x-smush-secret":"vault"}}},
+      "values": {"apiKey":"upstream.token"}
+    },
+    {
+      "name": "TestWiredServicesIntegration/bare-object-schema",
+      "source": "internal/api/integration_test.go:TestWiredServicesIntegration",
+      "valid": true,
+      "schema": {"type":"object"},
+      "values": {}
+    },
+    {
+      "name": "TestCanonicalNilAndConfigSchema/explicit-null-schema",
+      "source": "internal/releases/canonical_test.go:TestCanonicalNilAndConfigSchema",
+      "valid": false,
+      "schema": null,
+      "values": {"a":1}
+    },
+    {
+      "name": "ConfigCacheTests.swift/count-satisfies-minimum",
+      "source": "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/ConfigCacheTests.swift",
+      "valid": true,
+      "schema": {"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"]},
+      "values": {"count":3}
+    },
+    {
+      "name": "ConfigCacheTests.swift/count-below-minimum",
+      "source": "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/ConfigCacheTests.swift",
+      "valid": false,
+      "schema": {"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"]},
+      "values": {"count":0}
+    },
+    {
+      "name": "ConfigCacheTests.swift/count-as-string",
+      "source": "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/ConfigCacheTests.swift",
+      "valid": false,
+      "schema": {"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"]},
+      "values": {"count":"3"}
+    },
+    {
+      "name": "ConfigCacheTests.swift/undeclared-property",
+      "source": "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/ConfigCacheTests.swift",
+      "valid": false,
+      "schema": {"type":"object","properties":{"count":{"type":"integer","minimum":1}},"required":["count"]},
+      "values": {"count":3,"extra":true}
+    },
+    {
+      "name": "subset/string-length-counts-code-points",
+      "source": "utf8.RuneCountInString in internal/appconfig/schema.go",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minLength":2,"maxLength":3}},"required":["s"]},
+      "values": {"s":"ab😀"}
+    },
+    {
+      "name": "subset/string-too-long",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","maxLength":2}},"required":["s"]},
+      "values": {"s":"abc"}
+    },
+    {
+      "name": "subset/optional-field-with-enum-absent",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string","enum":["a","b"]}}},
+      "values": {}
+    },
+    {
+      "name": "subset/number-inclusive-maximum",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"n":{"type":"number","minimum":1.5,"maximum":2.5}},"required":["n"]},
+      "values": {"n":2.5}
+    },
+    {
+      "name": "subset/number-above-maximum",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"n":{"type":"number","minimum":1.5,"maximum":2.5}},"required":["n"]},
+      "values": {"n":2.75}
+    },
+    {
+      "name": "subset/integer-rejects-fraction",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"i":{"type":"integer"}},"required":["i"]},
+      "values": {"i":1.5}
+    },
+    {
+      "name": "subset/integer-accepts-integral-double",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"i":{"type":"integer"}},"required":["i"]},
+      "values": {"i":4.0}
+    },
+    {
+      "name": "subset/boolean-false-valid",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"b":{"type":"boolean"}},"required":["b"]},
+      "values": {"b":false}
+    },
+    {
+      "name": "subset/boolean-as-string",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"b":{"type":"boolean"}},"required":["b"]},
+      "values": {"b":"false"}
+    },
+    {
+      "name": "subset/null-value-rejected",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string"}}},
+      "values": {"s":null}
+    },
+    {
+      "name": "subset/enum-compares-numbers-by-value",
+      "source": "reflect.DeepEqual in internal/appconfig/schema.go",
+      "valid": true,
+      "schema": {"type":"object","properties":{"u":{"type":"number","enum":[1,2]}},"required":["u"]},
+      "values": {"u":1.0}
+    },
+    {
+      "name": "subset/enum-no-match",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","enum":["a","b"]}},"required":["s"]},
+      "values": {"s":"c"}
+    },
+    {
+      "name": "subset/enum-object-entry-mismatch",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"o":{"type":"object","enum":[[1,"a"]],"properties":{}}},"required":["o"]},
+      "values": {"o":[1,"a"]}
+    },
+    {
+      "name": "subset/enum-object-entry-match",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"o":{"type":"object","properties":{"j":{"type":"string"},"k":{"type":"string"}},"enum":[{"j":"b","k":"a"}]}},"required":["o"]},
+      "values": {"o":{"k":"a","j":"b"}}
+    },
+    {
+      "name": "subset/empty-enum-invalid-schema",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","enum":[]}}},
+      "values": {}
+    },
+    {
+      "name": "subset/empty-required-list-valid",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string"}},"required":[]},
+      "values": {}
+    },
+    {
+      "name": "subset/additional-properties-keyword-unsupported",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","additionalProperties":false,"properties":{"s":{"type":"string"}}},
+      "values": {"s":"a"}
+    },
+    {
+      "name": "subset/array-type-unsupported",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"l":{"type":"array"}}},
+      "values": {}
+    },
+    {
+      "name": "subset/property-schema-missing-type",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{}}},
+      "values": {}
+    },
+    {
+      "name": "subset/required-names-undeclared-property",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string"}},"required":["nope"]},
+      "values": {"s":"a"}
+    },
+    {
+      "name": "subset/required-not-a-list",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string"}},"required":"s"},
+      "values": {"s":"a"}
+    },
+    {
+      "name": "subset/minLength-on-integer",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"i":{"type":"integer","minLength":1}}},
+      "values": {}
+    },
+    {
+      "name": "subset/minimum-on-string",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minimum":1}}},
+      "values": {}
+    },
+    {
+      "name": "subset/minLength-fractional",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minLength":1.5}}},
+      "values": {}
+    },
+    {
+      "name": "subset/minLength-negative",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minLength":-1}}},
+      "values": {}
+    },
+    {
+      "name": "subset/object-keywords-on-non-object",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","properties":{}}}},
+      "values": {}
+    },
+    {
+      "name": "subset/secret-annotation-on-integer",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"n":{"type":"integer","x-smush-secret":"vault"}}},
+      "values": {}
+    },
+    {
+      "name": "subset/secret-annotation-bad-alias",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","x-smush-secret":"Bad Name"}}},
+      "values": {}
+    },
+    {
+      "name": "subset/default-fails-its-own-constraint",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minLength":3,"default":"ab"}}},
+      "values": {}
+    },
+    {
+      "name": "subset/default-satisfies-constraint",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string","minLength":3,"default":"abc"}}},
+      "values": {}
+    },
+    {
+      "name": "subset/array-root-schema",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"array","items":{"type":"string"}},
+      "values": {}
+    },
+    {
+      "name": "subset/scalar-root-schema",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"string"},
+      "values": {}
+    },
+    {
+      "name": "subset/properties-null",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":null},
+      "values": {}
+    },
+    {
+      "name": "subset/property-schema-not-an-object",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"s":"string"}},
+      "values": {}
+    },
+    {
+      "name": "subset/deep-nested-groups-valid",
+      "source": "derived",
+      "valid": true,
+      "schema": {"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"object","properties":{"c":{"type":"string","enum":["x"]}},"required":["c"]}},"required":["b"]}},"required":["a"]},
+      "values": {"a":{"b":{"c":"x"}}}
+    },
+    {
+      "name": "subset/deep-nested-missing-required",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"object","properties":{"c":{"type":"string","enum":["x"]}},"required":["c"]}},"required":["b"]}},"required":["a"]},
+      "values": {"a":{"b":{}}}
+    },
+    {
+      "name": "subset/nested-group-wrong-type",
+      "source": "derived",
+      "valid": false,
+      "schema": {"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"object","properties":{"c":{"type":"string"}}}}}}},
+      "values": {"a":{"b":"str"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/db.insert record field name with a space is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name","count"]}}}},
+      "values": {"record":{"BAD NAME":"x"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/db.insert record with declared field names validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name","count"]}}}},
+      "values": {"record":{"name":"a","count":1}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/navigation.push params key over maxLength 64 is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"params":{"type":"object","propertyNames":{"type":"string","maxLength":64},"properties":{"a":{"type":"string"},"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"type":"string"}}}}},
+      "values": {"params":{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":"v"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/navigation.push params key within maxLength 64 validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"params":{"type":"object","propertyNames":{"type":"string","maxLength":64},"properties":{"a":{"type":"string"},"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"type":"string"}}}}},
+      "values": {"params":{"a":"v"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/files path matching its not-schema is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"type":"string","enum":[".."]}}}},
+      "values": {"path":".."}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/files path not matching its not-schema validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"type":"string","enum":[".."]}}}},
+      "values": {"path":"notes/a.md"}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/not on an object shape refuses the forbidden combination",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"group":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"not":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"required":["token"]}}}},
+      "values": {"group":{"host":"h","token":"t"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/not on an object shape allows every other combination",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"group":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"not":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"required":["token"]}}}},
+      "values": {"group":{"host":"h"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/propertyNames and not on one object both report",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"fields":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["a"]},"not":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"required":["BAD NAME"]}}}},
+      "values": {"fields":{"BAD NAME":"x"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/propertyNames on a scalar schema constrains nothing",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string","propertyNames":{"type":"string","maxLength":1}}}},
+      "values": {"s":"abc"}
+    },
+    {
+      "name": "TestSchemaKeywordsDefaultIsChecked/a default that violates its own propertyNames is refused",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsDefaultIsChecked",
+      "valid": false,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name"]},"default":{"BAD NAME":"x"}}}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames not an object",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":"name"},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames without type",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":{"maxLength":64}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames with the registry pattern keyword",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":{"type":"string","pattern":"^[a-z][A-Za-z0-9_]{0,63}$"}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/not not an object",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","not":true},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/files.json style not is unsupported",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"pattern":"\\.\\."}}}},
+      "values": {"path":"notes/a.md"}
+    }
+  ]
+}

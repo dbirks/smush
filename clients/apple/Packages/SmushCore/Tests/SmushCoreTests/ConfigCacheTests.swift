@@ -107,8 +107,10 @@ final class ConfigCacheTests: XCTestCase {
     /// CFG-01 / AC-28 keyword parity: the host refuses a config whose keys violate the active
     /// release's `propertyNames` / `not` subschemas and keeps the last compatible config. The same
     /// schema and value pairs are asserted by `internal/appconfig/keywords_test.go` (control plane)
-    /// and by `ConfigSchemaTest` through `config-schema-vectors.json` (Android host); this is the
-    /// only Swift-side proof, and the Apple CI lane is the only thing that can run it.
+    /// and by `ConfigSchemaTest` through `config-schema-vectors.json` (Android host); this test drives
+    /// three of those cases through the cached-config path end to end, and
+    /// `testSharedConfigSchemaVectorsAgreeWithTheAppleHost` below replays the whole vector file
+    /// through the host's validator. The Apple CI lane is the only thing that can run either.
     func testPropertyNamesAndNotRefuseIncompatibleConfig() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -186,5 +188,95 @@ final class ConfigCacheTests: XCTestCase {
         let stored7 = try await storedConfig()
         XCTAssertEqual(stored7, insideSandbox,
             "a not-subschema outside the config subset must fail closed, as the server refuses that schema")
+    }
+
+    /// One entry of `config-schema-vectors.json`, the shared host vector file.
+    private struct ConfigVector: Decodable {
+        struct Case: Decodable {
+            let name: String
+            let valid: Bool
+            let schema: JSONValue
+            let values: JSONValue
+        }
+
+        let cases: [Case]
+    }
+
+    /// RR34-002: `config-schema-vectors.json` is the shared contract for *both* hosts, so the Apple
+    /// host runs it too rather than mirroring four cases by hand. The file is the Android `:core` test
+    /// resource copied byte-for-byte into this bundle (`TestSharedConfigSchemaVectorsCopiesAreIdentical`
+    /// in `internal/appconfig/keywords_test.go` fails the control-plane suite when the two copies
+    /// drift); `TestSharedConfigSchemaVectorsAgreeWithControlPlane` in that file fails it when the
+    /// vectors stop naming the server's own verdicts. So a green run of all three suites means the
+    /// control plane, the Android host and this host answer every vector the same way.
+    func testSharedConfigSchemaVectorsAgreeWithTheAppleHost() throws {
+        let source = try TestResources.loadString(name: "config-schema-vectors", ext: "json")
+        let vectors = try JSONDecoder().decode(ConfigVector.self, from: Data(source.utf8))
+        XCTAssertFalse(vectors.cases.isEmpty, "the shared vector list holds no cases")
+
+        var mismatched: [String] = []
+        for vector in vectors.cases {
+            // `configValues(_:match:)` is the entry point `updateConfig` uses, so this is the verdict
+            // the host really reaches for: schema validity first, then the values against it.
+            let hostSaysValid = ReleaseCache.configValues(vector.values, match: vector.schema)
+            if hostSaysValid != vector.valid {
+                mismatched.append("\(vector.name): Apple host says \(hostSaysValid), the vector says \(vector.valid)")
+            }
+        }
+        // The keyword pairs this file's own tests are about must be represented, or a green run here
+        // would not be evidence about them (the same rule `keywords_test.go` applies to this file).
+        for keyword in ["propertyNames", "not"] {
+            let covered = vectors.cases.contains { vector in
+                let encoded = (try? JSONEncoder().encode(vector.schema)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                return encoded.contains("\"\(keyword)\"")
+            }
+            XCTAssertTrue(covered, "no vector exercises \(keyword), so this test proves nothing shared")
+        }
+        XCTAssertTrue(mismatched.isEmpty, "the Apple host disagrees with the shared vectors:\n" + mismatched.joined(separator: "\n"))
+    }
+
+    /// RR34-001: `configSchemaSupported` is a port of `check`, not of part of it. Each shape below is
+    /// refused by `appconfig.ValidateSchema` and by `ConfigSchema.checkSchema`; the gate that
+    /// `cdc939f` added accepted all of them, which left the host enforcing the half of the subschema
+    /// it understood while the console had refused the whole schema.
+    func testInvalidSubschemasUnderNotAndPropertyNamesFailClosed() throws {
+        let rejected = [
+            "{\"type\":\"number\",\"minLength\":2}", // bound on the wrong type
+            "{\"type\":\"string\",\"maxLength\":\"3\"}", // bound that is not a number
+            "{\"type\":\"string\",\"minLength\":1.5}", // fractional bound
+            "{\"type\":\"string\",\"minLength\":-1}", // negative bound
+            "{\"type\":\"string\",\"minimum\":1}", // number bound on a string
+            "{\"type\":\"string\",\"enum\":[]}", // empty enum
+            "{\"type\":\"string\",\"x-smush-secret\":\"Bad Name\"}", // secret on a bad alias
+            "{\"type\":\"integer\",\"x-smush-secret\":\"vault\"}", // secret on a non-string
+            "{\"type\":\"string\",\"default\":5}", // default failing its own type
+            "{\"type\":\"string\",\"minLength\":3,\"default\":\"ab\"}", // default failing its own bound
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"nope\"]}", // required ⊄ properties
+            "{\"type\":\"string\",\"properties\":{}}", // object keywords on a non-object
+            "{\"type\":\"string\",\"pattern\":\"\\\\.\\\\.\"}", // the registry's own files.json shape
+        ]
+        for keyword in ["not", "propertyNames"] {
+            for subschema in rejected {
+                let schemaJSON = "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"string\",\"\(keyword)\":\(subschema)}}}"
+                let schema = try JSONDecoder().decode(JSONValue.self, from: Data(schemaJSON.utf8))
+                XCTAssertFalse(ReleaseCache.configSchemaSupported(schema),
+                    "a \(keyword) subschema as unsound as \(subschema) must reject the whole schema, as the server does")
+                XCTAssertFalse(ReleaseCache.configValues(.object(["v": .string("x")]), match: schema),
+                    "a config under a schema with \(keyword): \(subschema) must be refused, not half-enforced")
+            }
+        }
+
+        // The same nesting bound the hosts use (RR34-003): 64 nodes is the last schema accepted.
+        func chain(_ nodes: Int) -> String {
+            var schema = "{\"type\":\"string\"}"
+            for _ in 2 ..< nodes {
+                schema = "{\"type\":\"string\",\"not\":\(schema)}"
+            }
+            return "{\"type\":\"object\",\"properties\":{\"c\":\(schema)}}"
+        }
+        let accepted = try JSONDecoder().decode(JSONValue.self, from: Data(chain(64).utf8))
+        let refused = try JSONDecoder().decode(JSONValue.self, from: Data(chain(65).utf8))
+        XCTAssertTrue(ReleaseCache.configSchemaSupported(accepted), "a 64-node not chain is inside the bound both hosts apply")
+        XCTAssertFalse(ReleaseCache.configSchemaSupported(refused), "a 65-node not chain is deeper than the hosts evaluate")
     }
 }

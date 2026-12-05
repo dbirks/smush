@@ -20,12 +20,21 @@ type FieldError struct {
 
 var aliasRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
+// maxSchemaDepth bounds `check` and `validate` recursion. Both hosts cap the same nesting at 64
+// (`MAX_NESTING` in `ConfigSchema.kt`, the depth guard in `ReleaseCache.swift`), so the control
+// plane must refuse what a host would refuse: without this bound the server accepted and synced a
+// schema deeper than either host would evaluate, which is the silent stale-config divergence
+// `ConfigSchemaTest.pathologicallyDeepSchemaIsRefused` guards against on its side (RR34-003).
+// `encoding/json`'s own nesting limit is far higher (10 000) and reports it as a parse failure, so
+// it is not the bound.
+const maxSchemaDepth = 64
+
 func parse(schema json.RawMessage) (map[string]any, error) {
 	var m map[string]any
 	if json.Unmarshal(schema, &m) != nil || m == nil {
 		return nil, httpx.Errorf(httpx.CodeInvalidArgument, "schema must be a JSON object")
 	}
-	if e := check(m, "$"); e != nil {
+	if e := check(m, "$", 1); e != nil {
 		return nil, e
 	}
 	if m["type"] != "object" {
@@ -33,7 +42,13 @@ func parse(schema json.RawMessage) (map[string]any, error) {
 	}
 	return m, nil
 }
-func check(m map[string]any, path string) error {
+
+// check validates one node of a config schema. `depth` counts nodes from the root (the root is
+// depth 1), so the same 64-node limit both hosts apply rejects `m` before any recursion continues.
+func check(m map[string]any, path string, depth int) error {
+	if depth > maxSchemaDepth {
+		return httpx.Errorf(httpx.CodeInvalidArgument, "schema nested deeper than %d at %s", maxSchemaDepth, path)
+	}
 	allowed := map[string]bool{"type": true, "properties": true, "required": true, "default": true, "enum": true, "minLength": true, "maxLength": true, "minimum": true, "maximum": true, "x-smush-secret": true, "propertyNames": true, "not": true}
 	for k := range m {
 		if !allowed[k] {
@@ -73,7 +88,7 @@ func check(m map[string]any, path string) error {
 			if !ok {
 				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid %s at %s", keyword, path)
 			}
-			if e := check(child, path+"."+keyword); e != nil {
+			if e := check(child, path+"."+keyword, depth+1); e != nil {
 				return e
 			}
 		}
@@ -92,7 +107,7 @@ func check(m map[string]any, path string) error {
 			if !ok {
 				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid property %s", k)
 			}
-			if e := check(child, path+"."+k); e != nil {
+			if e := check(child, path+"."+k, depth+1); e != nil {
 				return e
 			}
 		}
@@ -113,7 +128,9 @@ func check(m map[string]any, path string) error {
 	}
 	if v, ok := m["default"]; ok {
 		var errs []FieldError
-		validate(m, v, path, &errs)
+		// The node schema is one level up, so its `default` is validated one level down — matching
+		// `checkSchema` handing `valid` `depth + 1` in `ConfigSchema.kt`.
+		validateDepth(m, v, path, &errs, depth+1)
 		if len(errs) > 0 {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid default at %s: %s", path, errs[0].Message)
 		}
@@ -146,7 +163,17 @@ func Defaults(schema json.RawMessage) (map[string]any, error) {
 }
 func clone(v any) any { b, _ := json.Marshal(v); var out any; _ = json.Unmarshal(b, &out); return out }
 func validate(m map[string]any, v any, path string, errs *[]FieldError) {
+	validateDepth(m, v, path, errs, 1)
+}
+
+// validateDepth is `validate` with the depth counter `check` shares with it: a `default` sits one
+// level below the schema that declares it, and both recursions stop at `maxSchemaDepth`.
+func validateDepth(m map[string]any, v any, path string, errs *[]FieldError, depth int) {
 	add := func(s string) { *errs = append(*errs, FieldError{path, s}) }
+	if depth > maxSchemaDepth {
+		add(fmt.Sprintf("is nested deeper than %d", maxSchemaDepth))
+		return
+	}
 	switch m["type"] {
 	case "object":
 		o, ok := v.(map[string]any)
@@ -170,7 +197,7 @@ func validate(m map[string]any, v any, path string, errs *[]FieldError) {
 		}
 		for k, x := range o {
 			if p, ok := props[k].(map[string]any); ok {
-				validate(p, x, path+"."+k, errs)
+				validateDepth(p, x, path+"."+k, errs, depth+1)
 			}
 		}
 		// Same semantics as `propertyNames` in packages/protocol/src/schema.ts: every key of the
@@ -183,7 +210,7 @@ func validate(m map[string]any, v any, path string, errs *[]FieldError) {
 			sort.Strings(keys)
 			for _, k := range keys {
 				var sub []FieldError
-				validate(names, k, path+"."+k, &sub)
+				validateDepth(names, k, path+"."+k, &sub, depth+1)
 				for _, e := range sub {
 					*errs = append(*errs, FieldError{Path: path + "." + k, Message: "property name \"" + k + "\": " + e.Message})
 				}
@@ -226,7 +253,7 @@ func validate(m map[string]any, v any, path string, errs *[]FieldError) {
 	// subschema; validating cleanly against it is the error.
 	if negated, ok := m["not"].(map[string]any); ok {
 		var sub []FieldError
-		validate(negated, v, path, &sub)
+		validateDepth(negated, v, path, &sub, depth+1)
 		if len(sub) == 0 {
 			add("matches a schema it must not match (not)")
 		}

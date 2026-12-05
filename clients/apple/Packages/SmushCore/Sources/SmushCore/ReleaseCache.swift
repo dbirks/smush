@@ -345,7 +345,7 @@ public actor ReleaseCache {
         guard let data = try? io.read(from: url),
               let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: data),
               let schema = manifest.configSchema,
-              Self.configValue(.object(config.values), matches: schema) else { return }
+              Self.configValues(.object(config.values), match: schema) else { return }
         state.config = config
         state.generationConfigs[generation] = config
         try saveState(state, in: appDir)
@@ -359,34 +359,67 @@ public actor ReleaseCache {
         "propertyNames", "not",
     ]
 
+    /// The five `type` values the subset accepts (`TYPES` in `ConfigSchema.kt`).
+    private static let configSchemaTypes: Set<String> = [
+        "object", "string", "number", "integer", "boolean",
+    ]
+
+    /// `aliasRE` in `internal/appconfig/schema.go` / `ALIAS` in `ConfigSchema.kt`: the opaque form a
+    /// secret binding must have.
+    private static let configSecretAlias = "^[a-z0-9][a-z0-9_.-]{0,63}$"
+
+    /// `presentNotNull` in `ConfigSchema.kt`, i.e. `m[k] != nil` in Go: an explicit JSON null counts
+    /// as an absent keyword there, so it may not count as a present one here.
+    private static func configSchemaPresent(_ value: JSONValue?) -> Bool {
+        guard let value else { return false }
+        if case .null = value { return false }
+        return true
+    }
+
     /// The schema-validity half of `check` (`internal/appconfig/schema.go`) / `checkSchema`
-    /// (`ConfigSchema.kt`) for one `propertyNames` or `not` subschema, so a subschema outside the
-    /// subset — including the registry's `not: {pattern: "\\.\\."}` on files.* paths, which has no
-    /// `type` at all — fails closed here exactly as it does on the other two platforms instead of
-    /// being quietly ignored.
-    private static func configSubschemaSupported(_ schema: JSONValue, depth: Int = 1) -> Bool {
+    /// (`ConfigSchema.kt`) for one node of a config schema — the root included. `updateConfig` runs
+    /// it over the whole manifest schema before judging any value, so a schema outside the subset
+    /// fails closed here exactly as it does on the other two platforms instead of being quietly
+    /// half-enforced: this gate used to cover only the keyword set, the type set, a non-empty `enum`,
+    /// the secret-alias form and the recursion, which let RR34-001's `not: {"type":"number",
+    /// "minLength":2}` through as "supported" while the control plane refused the whole schema.
+    ///
+    /// Every clause of `check` is mirrored: the keyword allowlist, the type set, `x-smush-secret`
+    /// (string only, alias form), the bound cross-checks (`minimum`/`maximum` only on
+    /// number/integer; `minLength`/`maxLength` only on string, integral, non-negative and finite —
+    /// `floor`/`isFinite` as `ConfigSchema.kt` writes them), a non-empty `enum`, `required ⊆
+    /// properties`, object keywords on a non-object type, the `default` satisfying its own schema, and
+    /// the same nesting bound (`depth <= 64`, `MAX_NESTING` on Android).
+    static func configSchemaSupported(_ schema: JSONValue, depth: Int = 1) -> Bool {
         guard depth <= 64, case .object(let rules) = schema else { return false }
-        guard case .string(let type) = rules["type"],
-              ["object", "string", "number", "integer", "boolean"].contains(type) else { return false }
         for keyword in rules.keys where !configSchemaKeywords.contains(keyword) { return false }
+        guard case .string(let type) = rules["type"], configSchemaTypes.contains(type) else { return false }
         if let secret = rules["x-smush-secret"] {
             guard type == "string", case .string(let alias) = secret,
-                  alias.range(of: "^[a-z0-9][a-z0-9_.-]{0,63}$", options: .regularExpression) != nil else { return false }
+                  alias.range(of: configSecretAlias, options: .regularExpression) != nil else { return false }
         }
-        for keyword in ["minLength", "maxLength", "minimum", "maximum"] {
+        for keyword in ["minimum", "maximum", "minLength", "maxLength"] {
             guard let bound = rules[keyword] else { continue }
-            guard case .number = bound else { return false }
+            // `v.(float64)` in Go and `doubleOrNull` in Kotlin both refuse a non-number first; a
+            // decoded `JSONValue` number is always finite, so `isFinite` is a formality kept for the
+            // two hosts' sake.
+            guard case .number(let n) = bound, n.isFinite else { return false }
+            if keyword == "minLength" || keyword == "maxLength" {
+                guard type == "string", n >= 0, n == n.rounded(.down) else { return false }
+            } else {
+                guard type == "number" || type == "integer" else { return false }
+            }
         }
         if let declared = rules["enum"] {
             guard case .array(let choices) = declared, !choices.isEmpty else { return false }
         }
         for keyword in ["propertyNames", "not"] where rules.keys.contains(keyword) {
-            guard let subschema = rules[keyword], configSubschemaSupported(subschema, depth: depth + 1) else { return false }
+            guard let subschema = rules[keyword], configSchemaSupported(subschema, depth: depth + 1) else { return false }
         }
         if type == "object" {
             if rules.keys.contains("properties") {
                 guard case .object(let properties) = rules["properties"] else { return false }
-                for child in properties.values where !configSubschemaSupported(child, depth: depth + 1) { return false }
+                for child in properties.values where !configSchemaSupported(child, depth: depth + 1) { return false }
             }
             if rules.keys.contains("required") {
                 guard case .array(let required) = rules["required"] else { return false }
@@ -395,20 +428,37 @@ public actor ReleaseCache {
                     guard case .string(let key) = item, properties[key] != nil else { return false }
                 }
             }
-        } else if rules["properties"] != nil || rules["required"] != nil {
+        } else if configSchemaPresent(rules["properties"]) || configSchemaPresent(rules["required"]) {
             return false
         }
+        // `default` must satisfy the schema that declares it (`schema.go` refuses
+        // `invalid default at <path>`, `ConfigSchema.kt` returns false), so a default the console
+        // would refuse can never be cached against this schema.
+        if let declaredDefault = rules["default"],
+           !configValue(declaredDefault, matches: schema, depth: depth + 1) { return false }
         return true
     }
 
-    private static func configValue(_ value: JSONValue, matches schema: JSONValue) -> Bool {
+    /// The host verdict for one (values, schema) pair: `ConfigSchema.matches` on Android, i.e.
+    /// `parse`'s root rule plus `check` plus `validate` on the server. The schema is judged before the
+    /// values, so an unsupported schema drops the config rather than weakening the check. This is the
+    /// entry point `updateConfig` uses and the one `ConfigCacheTests` replays the shared vector file
+    /// through.
+    static func configValues(_ values: JSONValue, match schema: JSONValue) -> Bool {
+        guard configSchemaSupported(schema), case .object(let root) = schema,
+              case .string(let type) = root["type"], type == "object" else { return false }
+        return configValue(values, matches: schema)
+    }
+
+    private static func configValue(_ value: JSONValue, matches schema: JSONValue, depth: Int = 1) -> Bool {
+        guard depth <= 64 else { return false }
         guard case .object(let rules) = schema, case .string(let type) = rules["type"] else { return false }
         if case .array(let choices) = rules["enum"], !choices.contains(value) { return false }
         // `not` in `packages/protocol/src/schema.ts`: a value that validates cleanly against the
         // subschema is refused.
         if rules.keys.contains("not") {
-            guard let negated = rules["not"], configSubschemaSupported(negated),
-                  !configValue(value, matches: negated) else { return false }
+            guard let negated = rules["not"], configSchemaSupported(negated, depth: depth + 1),
+                  !configValue(value, matches: negated, depth: depth + 1) else { return false }
         }
         switch (type, value) {
         case ("object", .object(let object)):
@@ -421,21 +471,21 @@ public actor ReleaseCache {
             // `propertyNames` in `packages/protocol/src/schema.ts`: every key of the object is
             // validated as a string against the subschema.
             if rules.keys.contains("propertyNames") {
-                guard let nameRules = rules["propertyNames"], configSubschemaSupported(nameRules) else { return false }
-                for key in object.keys where !configValue(.string(key), matches: nameRules) {
+                guard let nameRules = rules["propertyNames"], configSchemaSupported(nameRules, depth: depth + 1) else { return false }
+                for key in object.keys where !configValue(.string(key), matches: nameRules, depth: depth + 1) {
                     return false
                 }
             }
             return object.allSatisfy { key, child in
                 guard let rule = properties[key] else { return false }
-                return configValue(child, matches: rule)
+                return configValue(child, matches: rule, depth: depth + 1)
             }
         case ("string", .string(let text)):
             let count = Double(text.unicodeScalars.count)
             if case .number(let min) = rules["minLength"], count < min { return false }
             if case .number(let max) = rules["maxLength"], count > max { return false }
             if rules["x-smush-secret"] != nil,
-               text.range(of: "^[a-z0-9][a-z0-9_.-]{0,63}$", options: .regularExpression) == nil { return false }
+               text.range(of: configSecretAlias, options: .regularExpression) == nil { return false }
             return true
         case ("number", .number(let number)), ("integer", .number(let number)):
             if type == "integer" && number.rounded(.towardZero) != number { return false }

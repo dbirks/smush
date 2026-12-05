@@ -13,9 +13,11 @@ package appconfig
 // value pairs to those two suites.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -185,6 +187,114 @@ func TestSchemaKeywordsParseRejections(t *testing.T) {
 				t.Fatalf("Validate on a rejected schema = %+v, want one error at $", got)
 			}
 		})
+	}
+}
+
+// repoFile reads [rel] from the repository root, wherever the test binary was run from, so a path
+// pinned here does not depend on the package directory depth.
+func repoFile(t *testing.T, rel string) []byte {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if st, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !st.IsDir() {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Skipf("no go.mod above the test's working directory; %s is not reachable", rel)
+		}
+		dir = parent
+	}
+	b, err := os.ReadFile(filepath.Join(dir, rel))
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skipf("%s is not present in this checkout", rel)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// androidVectorsPath and appleVectorsPath are the two copies of the shared host vector file: the
+// Android one is a test resource of `:core`, the Apple one is a test resource of `SmushCoreTests`
+// (copied into the bundle by `.copy("Resources")` in `Package.swift`).
+const (
+	androidVectorsPath = "clients/android/core/src/test/resources/config-schema-vectors.json"
+	appleVectorsPath   = "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/config-schema-vectors.json"
+)
+
+// TestSharedConfigSchemaVectorsCopiesAreIdentical keeps the "one vector file, three hosts" claim
+// honest on the host side: `ConfigSchemaTest` reads the Android copy and `ConfigCacheTests` reads
+// the Apple copy, so if those two bytes ever differ the two hosts are no longer running the same
+// contract even though both suites are green. A check that the file agrees with itself (the test
+// below) cannot see that.
+func TestSharedConfigSchemaVectorsCopiesAreIdentical(t *testing.T) {
+	want := repoFile(t, androidVectorsPath)
+	got := repoFile(t, appleVectorsPath)
+	if bytes.Equal(want, got) {
+		return
+	}
+	n := len(got)
+	if len(want) < n {
+		n = len(want)
+	}
+	for i := 0; i < n; i++ {
+		if want[i] != got[i] {
+			t.Fatalf("%s and %s differ at byte %d (Android %.40q, Apple %.40q); re-copy the Android file over the Apple one",
+				androidVectorsPath, appleVectorsPath, i, want[i:min(i+40, len(want))], got[i:min(i+40, len(got))])
+		}
+	}
+	t.Fatalf("%s (%d bytes) and %s (%d bytes) differ only in length; re-copy the Android file over the Apple one",
+		androidVectorsPath, len(want), appleVectorsPath, len(got))
+}
+
+// RR34-003: `check` and `validate` stop at the same 64 nodes both hosts allow (`MAX_NESTING` in
+// `ConfigSchema.kt`, the depth guard in `ReleaseCache.swift`), so a schema neither host can
+// evaluate can never be stored and synced. The bound is checked through every recursion `check`
+// has — `properties` was already unbounded, `propertyNames` and `not` are the ones the new keyword
+// support added — because one keyword alone would leave the other two open.
+func TestSchemaKeywordsDepthBoundMatchesHosts(t *testing.T) {
+	wrappers := map[string]func(string) string{
+		"not":           func(s string) string { return `{"type":"string","not":` + s + `}` },
+		"propertyNames": func(s string) string { return `{"type":"object","propertyNames":` + s + `}` },
+		"properties":    func(s string) string { return `{"type":"object","properties":{"a":` + s + `}}` },
+	}
+	// deep puts a string leaf at exactly `depth` nodes: an object root, `depth-2` keyword wrappers
+	// of [keyword], and the leaf. So depth 64 is the last schema the hosts accept.
+	deep := func(keyword string, depth int) string {
+		wrap, ok := wrappers[keyword]
+		if !ok {
+			t.Fatalf("no wrapper for %s", keyword)
+		}
+		s := `{"type":"string"}`
+		for i := 2; i < depth; i++ {
+			s = wrap(s)
+		}
+		return `{"type":"object","properties":{"c":` + s + `}}`
+	}
+	for keyword := range wrappers {
+		if e := ValidateSchema(json.RawMessage(deep(keyword, maxSchemaDepth))); e != nil {
+			t.Errorf("%s chain of %d nodes refused: %v", keyword, maxSchemaDepth, e)
+		}
+		for _, depth := range []int{maxSchemaDepth + 1, maxSchemaDepth + 36, 5000} {
+			schema := deep(keyword, depth)
+			err := ValidateSchema(json.RawMessage(schema))
+			if err == nil {
+				t.Fatalf("%s chain of %d nodes accepted; the hosts refuse it at %d", keyword, depth, maxSchemaDepth)
+			}
+			if !strings.Contains(err.Error(), "nested deeper than 64") {
+				t.Fatalf("%s chain of %d nodes = %q, want the depth message", keyword, depth, err)
+			}
+			if d, e := Defaults(json.RawMessage(schema)); e == nil || d != nil {
+				t.Fatalf("Defaults accepted a %d-node %s chain: %v, %v", depth, keyword, d, e)
+			}
+			if got := Validate(json.RawMessage(schema), map[string]any{}); len(got) != 1 || got[0].Path != "$" {
+				t.Fatalf("Validate on a %d-node %s chain = %+v, want one error at $", depth, keyword, got)
+			}
+		}
 	}
 }
 
