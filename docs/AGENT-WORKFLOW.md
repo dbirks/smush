@@ -378,6 +378,11 @@ to one device, and `smush deploy status APP_ID [--device ID] --json` lists
 deployment history (`{"data":{"items":[],"nextCursor":null},…}` when nothing has
 been deployed to a device).
 
+A deployment that lowers the app's storage schema version needs your explicit
+approval (G-02): without `--approve-migration` the command exits 6, says which
+schema versions are involved, and deploys nothing. Take a backup of the server
+data first, then re-run the same command with `--approve-migration`.
+
 ## 8. Start a preview session
 
 ```console

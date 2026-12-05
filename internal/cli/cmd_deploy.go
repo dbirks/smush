@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/dbirks/smush/internal/build"
@@ -25,6 +26,7 @@ func addDeploy(root *cobra.Command, app *App) {
 	var device string
 	var all bool
 	var generation int64
+	var approveMigration bool
 	cmd := &cobra.Command{Use: "deploy [path]", Short: "Build and deploy an app", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if device != "" && all {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "specify at most one of --device or --all")
@@ -38,7 +40,12 @@ func addDeploy(root *cobra.Command, app *App) {
 			if len(args) == 0 || generation <= 0 || device == "" || all {
 				return httpx.Errorf(httpx.CodeInvalidArgument, "app deployment requires APP_ID --generation N --device ID")
 			}
-			return requestData(cmd, app, "POST", "/apps/"+url.PathEscape(path)+"/deployments", map[string]any{"deviceId": device, "generation": generation})
+			err := requestData(cmd, app, "POST", "/apps/"+url.PathEscape(path)+"/deployments",
+				deploymentBody(device, generation, approveMigration))
+			if err != nil {
+				migrationApprovalHelp(app, approveMigration, err)
+			}
+			return err
 		}
 		if cmd.Flags().Changed("generation") {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "--generation requires an app ID")
@@ -110,8 +117,9 @@ func addDeploy(root *cobra.Command, app *App) {
 		deployments := make([]map[string]any, 0, len(ids))
 		for _, id := range ids {
 			var dep map[string]any
-			err = c.Do(cmd.Context(), "POST", "/apps/"+url.PathEscape(p.Manifest.ID)+"/deployments", map[string]any{"deviceId": id, "generation": gen.Generation}, &dep)
+			err = c.Do(cmd.Context(), "POST", "/apps/"+url.PathEscape(p.Manifest.ID)+"/deployments", deploymentBody(id, gen.Generation, approveMigration), &dep)
 			if err != nil {
+				migrationApprovalHelp(app, approveMigration, err)
 				return fmt.Errorf("generation %d created; deployment to %s failed: %w", gen.Generation, id, err)
 			}
 			deployments = append(deployments, dep)
@@ -140,7 +148,67 @@ func addDeploy(root *cobra.Command, app *App) {
 	cmd.AddCommand(status)
 	cmd.Flags().StringVar(&device, "device", "", "Device ID")
 	cmd.Flags().BoolVar(&all, "all", false, "Deploy to all active devices")
+	cmd.Flags().BoolVar(&approveMigration, "approve-migration", false,
+		"Approve the storage-schema migration a deployment needs (G-02): back up the server data first")
 	root.AddCommand(cmd)
+}
+
+// migrationApprovalReason is the details.reason the server attaches to the
+// CONFLICT that stops a deployment lowering an app's storage schema version
+// (G-02). It is a details value, not a problem code: the refusal itself is an
+// ordinary conflict, which the CLI maps to exit code 6.
+const migrationApprovalReason = "migration_approval_required"
+
+// deploymentBody builds the POST /apps/{id}/deployments body. approveMigration
+// is sent only when the operator gave --approve-migration, so a plain deploy
+// keeps the exact request shape it always had and the server still answers the
+// approval conflict.
+func deploymentBody(deviceID string, generation int64, approveMigration bool) map[string]any {
+	body := map[string]any{"deviceId": deviceID, "generation": generation}
+	if approveMigration {
+		body["approveMigration"] = true
+	}
+	return body
+}
+
+// migrationApprovalHelp turns the approval conflict into the operator's next
+// step: the versions at stake plus the flag that grants the approval. It prints
+// on stderr (so --json stdout stays the untouched error envelope), stays quiet
+// when the flag was already given or the conflict is unrelated, and never
+// changes the exit code — the original CONFLICT is what the caller returns.
+func migrationApprovalHelp(app *App, approved bool, err error) {
+	if app.JSON || approved {
+		return
+	}
+	p := problemFrom(err)
+	if p == nil || p.Code != httpx.CodeConflict || p.Details["reason"] != migrationApprovalReason {
+		return
+	}
+	from, to := migrationSchemaVersions(p.Details)
+	fmt.Fprintf(app.Err, "deployment needs your approval: it migrates app storage from schema version %s down to %s, which can lose data.\n", from, to)
+	fmt.Fprintln(app.Err, "Take a backup of the server data first, then re-run the same command with --approve-migration.")
+}
+
+// migrationSchemaVersions reads details.migrations.{from,to}SchemaVersion out of
+// a decoded problem; a server that omits them yields "?" rather than a blank.
+func migrationSchemaVersions(details map[string]any) (string, string) {
+	m, _ := details["migrations"].(map[string]any)
+	return schemaVersionText(m["fromSchemaVersion"]), schemaVersionText(m["toSchemaVersion"])
+}
+
+// schemaVersionText renders a JSON-decoded schema version without inventing one.
+func schemaVersionText(v any) string {
+	switch n := v.(type) {
+	case float64:
+		return strconv.Itoa(int(n))
+	case int, int64:
+		return fmt.Sprintf("%d", n)
+	case json.Number:
+		return n.String()
+	case string:
+		return n
+	}
+	return "?"
 }
 
 // reportBuild echoes the build warnings on stderr (so --json stdout stays

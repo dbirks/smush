@@ -22,7 +22,10 @@ my-app/
 Create one with `smush init <directory>`; build and ship it with
 `smush deploy [path] --device ID` (or `--all`). `smush build --project DIR --json`
 builds without deploying (flags: `--minify`, `--target`); `smush deploy` is the
-shipping build path and always minifies.
+shipping build path and always minifies. Deploying an older generation
+(`smush deploy APP_ID --generation N --device ID`) is refused with exit 6 when it
+would lower the app's storage schema version — after a backup, re-run it with
+`--approve-migration` (G-02).
 
 ## Hello
 

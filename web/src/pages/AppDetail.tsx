@@ -28,6 +28,11 @@ import {
   formatRelative,
 } from '../components';
 import { useLoad } from '../hooks/useLoad';
+import {
+  MigrationApprovalPanel,
+  migrationApprovalRequest,
+  type MigrationApprovalRequest,
+} from '../components/MigrationApproval';
 
 const TABS = ['Overview', 'Generations', 'Config', 'Source', 'Preview', 'Runtime errors'] as const;
 type Tab = (typeof TABS)[number];
@@ -291,6 +296,11 @@ function GenerationsTab({
   const [deployGen, setDeployGen] = useState<Generation | null>(null);
   const [rollbackGen, setRollbackGen] = useState<Generation | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  // Set when a deploy/rollback was refused with "approve the migration first"
+  // (G-02): the panel replaces the dialog until the operator decides.
+  const [migration, setMigration] = useState<
+    (MigrationApprovalRequest & { rollback: boolean; generation: number }) | null
+  >(null);
 
   const deviceList = devices.data ?? [];
   const latestDeployMap = new Map(
@@ -299,12 +309,14 @@ function GenerationsTab({
 
   function openDeploy(g: Generation) {
     setActionError(undefined);
+    setMigration(null);
     setSelectedDeviceId(deviceList[0]?.id ?? '');
     setDeployGen(g);
   }
 
   function openRollback(g: Generation) {
     setActionError(undefined);
+    setMigration(null);
     const deployedDeviceId = deployments.data?.[0]?.deviceId ?? deviceList[0]?.id ?? '';
     setSelectedDeviceId(deployedDeviceId);
     setRollbackGen(g);
@@ -326,7 +338,7 @@ function GenerationsTab({
     }
   }
 
-  async function submitDeploy(rollback: boolean, generation: number) {
+  async function submitDeploy(rollback: boolean, generation: number, approveMigration = false) {
     if (!selectedDeviceId) return;
     setBusy(true);
     setActionError(undefined);
@@ -336,12 +348,24 @@ function GenerationsTab({
         generation,
         rollback,
         ...(rollback ? { confirm: true } : {}),
+        ...(approveMigration ? { approveMigration: true } : {}),
       });
       setDeployGen(null);
       setRollbackGen(null);
+      setMigration(null);
       await onReload();
     } catch (e) {
-      setActionError(e);
+      // A storage-schema downgrade needs an explicit second consent (G-02): show
+      // the versions and the approve button instead of the bare conflict. An
+      // already-approved request that still fails is reported as-is.
+      const request = approveMigration ? null : migrationApprovalRequest(e);
+      if (request) {
+        setMigration({ ...request, rollback, generation });
+        setDeployGen(null);
+        setRollbackGen(null);
+      } else {
+        setActionError(e);
+      }
     } finally {
       setBusy(false);
     }
@@ -356,6 +380,17 @@ function GenerationsTab({
     <section className="section">
       <h2>Generations</h2>
       {!!actionError && <ErrorBanner error={actionError} />}
+      {migration && (
+        <MigrationApprovalPanel
+          request={migration}
+          subject={`Deploy generation v${migration.generation} of ${app.name}${
+            targetDevice ? ` to ${targetDevice.label}` : ''
+          }.`}
+          busy={busy}
+          onApprove={() => void submitDeploy(migration.rollback, migration.generation, true)}
+          onCancel={() => setMigration(null)}
+        />
+      )}
       <Content data={generations.data} error={generations.error} feature="Generations">
         {generations.data && generations.data.length > 0 ? (
           <Table caption="App generations">
