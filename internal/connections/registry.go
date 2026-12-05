@@ -312,10 +312,12 @@ func (r *Registry) List(ctx context.Context) ([]Connection, error) {
 }
 
 // dbErr wraps a storage failure so the driver's cause survives into the error log (see
-// httpx.WriteError) and so httpx.IsRetryableDBError / store.MapError can still classify it upstream,
-// instead of an inline Errorf(CodeInternal, …) discarding err and pinning the verdict to non-retryable
-// INTERNAL. Same shape as internal/auth/auth.go's errInternal (RR35-008); this package does not import
-// internal/store, so the plain error is what reaches the renderer.
+// httpx.WriteError) and so httpx.IsRetryableDBError can still see the lock case: a busy/locked
+// driver error then answers 503 UNAVAILABLE + retryable instead of the non-retryable INTERNAL an
+// inline Errorf(CodeInternal, …) fixes it to, since that discards err. Nothing else classifies
+// here — store.MapError runs only inside internal/store, which this package does not import, so
+// every other driver failure (constraints and the like) reaches the renderer as a plain error and
+// answers 500 INTERNAL. Same shape as internal/auth/auth.go's errInternal (RR35-008).
 func dbErr(op string, err error) error {
 	if err == nil {
 		return nil

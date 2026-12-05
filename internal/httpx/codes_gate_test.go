@@ -1,26 +1,46 @@
 package httpx
 
-// Problem-code gate (RR35-001).
+// Problem-code gate (RR35-001; reach widened by RR36-002, promotion pinned by RR36-003).
 //
 // packages/client/src/index.ts maps any code outside the closed protocol enum to INTERNAL, so a
 // server that emits a code of its own invention teaches control-plane callers a false statement:
-// they see INTERNAL where the server meant "approve this and resend". Every emission already used a
-// Code* constant except one, and the protocol pin only compares error.v1.json to ERROR_CODES, so no
-// other gate can see that class of mistake. This test enforces the claim the client comment makes:
-// the code vocabulary of this repository is exactly the Code* constants below, so a new code has to
-// be promoted (constant + error.v1.json + ERROR_CODES + Status + tests) instead of being typed into
-// a handler.
+// they see INTERNAL where the server meant "approve this and resend". The protocol pin in
+// internal/api only compares error.v1.json to ERROR_CODES, so no other gate can see that class of
+// mistake here. This file enforces the claim the client comment makes in three parts:
+//
+//  1. TestProblemCodesAreConstants walks every non-test Go file under internal/ and cmd/ and fails
+//     on any string literal written into a Problem code position: the keyed Code field or the
+//     unkeyed first field (Problem's field order starts with Code) of a Problem composite literal,
+//     a p.Code = "…" assignment, or the first argument of this package's Errorf. Every such
+//     literal must equal one of this package's Code* constant values.
+//  2. TestProblemCodeVocabularyIsPromoted parses the same Code* constants and requires their value
+//     set to equal the code enum of protocol/schemas/error.v1.json exactly — a constant the
+//     protocol does not know and a protocol code without a constant both fail.
+//  3. That test also calls Status() for every enum code and compares against a pinned table, so a
+//     constant promoted without its Status() case lands in the 500 default branch and fails.
+//
+// Together they mean a new code has to be promoted (constant + error.v1.json + ERROR_CODES +
+// Status + tests) instead of being typed into a handler.
 //
 // It reads the tree with go/ast rather than grepping, so `Code: "NOT_FOUND"` inside a comment or a
 // string does not trip it and `httpx.Errorf("FOO", …)` does. fmt.Errorf and other packages' Errorf
-// are ignored: only this package's constructor is a Problem builder.
+// are ignored: only this package's constructor is a Problem builder. Limits, stated so no reader
+// treats the guard as exhaustive: it inspects literals only, so a code that arrives through a
+// variable or a helper parameter (internal/build/project.go takes `code string`,
+// internal/jobs/worker.go forwards toProblem(err).Code) is checked only where it is finally
+// written as a literal — part 2 is what bounds such a value once it names a constant. scripts/
+// holds test-harness commands and is outside the walk. The p.Code assignment check parses without
+// type info, so it fires on any `.Code = <literal>`, not only Problem.Code; the tree has no other
+// such field, and a false trip is fixed by renaming the field, not by weakening the gate.
 
 import (
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,40 +53,130 @@ func TestProblemCodesAreConstants(t *testing.T) {
 	root := repoRootForGate(t)
 	allowed := declaredProblemCodes(t, filepath.Join(root, "internal", "httpx"))
 
-	dir := filepath.Join(root, "internal")
+	// Walk both first-party trees that can build a Problem (RR36-002): internal/ holds the servers,
+	// cmd/ holds the binaries that link them. A checkout without cmd/ is tolerated the way the
+	// walk already tolerates an unreadable subtree; without internal/ the gate is not running.
 	var checked int
 	var bad []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, dir := range []string{filepath.Join(root, "internal"), filepath.Join(root, "cmd")} {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			if dir == filepath.Join(root, "internal") {
+				t.Fatalf("%s is missing; the gate is not running", dir)
+			}
+			continue
 		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, e := filepath.Rel(root, path)
+			if e != nil {
+				rel = path
+			}
+			violations, e := problemCodeLiterals(rel, path, allowed)
+			if e != nil {
+				return e
+			}
+			checked++
+			bad = append(bad, violations...)
 			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		rel, e := filepath.Rel(root, path)
-		if e != nil {
-			rel = path
-		}
-		violations, e := problemCodeLiterals(rel, path, allowed)
-		if e != nil {
-			return e
-		}
-		checked++
-		bad = append(bad, violations...)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	// A gate that walked nothing would pass silently, which is the failure mode RR35-005 names.
 	if checked == 0 {
-		t.Fatalf("walked no non-test Go files under %s; the gate is not running", dir)
+		t.Fatal("walked no non-test Go files under internal/ or cmd/; the gate is not running")
 	}
 	if len(bad) > 0 {
 		sort.Strings(bad)
-		t.Errorf("%d problem-code string literal(s) under internal/ are outside the Code* vocabulary "+
+		t.Errorf("%d problem-code string literal(s) under internal/ and cmd/ are outside the Code* vocabulary "+
 			"(%s); use the constant, or promote a new code through error.v1.json, ERROR_CODES, Status() "+
 			"and a test:\n%s", len(bad), strings.Join(allowedList(allowed), ", "), strings.Join(bad, "\n"))
+	}
+}
+
+// protocolStatusExpectations pins the HTTP verdict every protocol code must have, read from
+// Status(). A promoted code must appear here, in error.v1.json and in Status() together;
+// INTERNAL is the only code documented to answer 500, so an unmapped constant reaching the
+// default branch fails for every other code.
+var protocolStatusExpectations = map[string]int{
+	CodeUnavailable:     http.StatusServiceUnavailable,
+	CodeDenied:          http.StatusForbidden,
+	CodeOffline:         http.StatusServiceUnavailable,
+	CodeQuota:           http.StatusTooManyRequests,
+	CodeTimeout:         http.StatusGatewayTimeout,
+	CodeInvalidArgument: http.StatusBadRequest,
+	CodeConflict:        http.StatusConflict,
+	CodeStaleRevision:   http.StatusConflict,
+	CodeIncompatible:    http.StatusUnprocessableEntity,
+	CodeInternal:        http.StatusInternalServerError,
+	CodeUnauthenticated: http.StatusUnauthorized,
+	CodeForbidden:       http.StatusForbidden,
+	CodeNotFound:        http.StatusNotFound,
+	CodeCancelled:       499,
+}
+
+// TestProblemCodeVocabularyIsPromoted is the promotion half of the class (RR36-003): the parsed
+// Code* set must equal the code enum of protocol/schemas/error.v1.json exactly, extra and missing
+// both fail, and Status() must answer the pinned verdict for every code. A constant added without
+// the protocol and Status steps is RR35-001's symptom through a new door — packages/client would
+// flatten the unknown code to INTERNAL — and this test is the Go twin of what
+// packages/protocol/test/schema-keywords.test.ts already pins for ERROR_CODES.
+func TestProblemCodeVocabularyIsPromoted(t *testing.T) {
+	root := repoRootForGate(t)
+	allowed := declaredProblemCodes(t, filepath.Join(root, "internal", "httpx"))
+
+	raw, err := os.ReadFile(filepath.Join(root, "protocol", "schemas", "error.v1.json"))
+	if err != nil {
+		t.Fatalf("read canonical error schema: %v", err)
+	}
+	var schema struct {
+		Properties struct {
+			Code struct {
+				Enum []string `json:"enum"`
+			} `json:"code"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("parse protocol/schemas/error.v1.json: %v", err)
+	}
+	enum := schema.Properties.Code.Enum
+	if len(enum) == 0 {
+		t.Fatal("protocol/schemas/error.v1.json carries no code enum; the promotion pin cannot run")
+	}
+
+	inEnum, byValue := map[string]bool{}, map[string]bool{}
+	for _, c := range enum {
+		inEnum[c] = true
+	}
+	for _, v := range allowed {
+		byValue[v] = true
+	}
+	for name, v := range allowed {
+		if !inEnum[v] {
+			t.Errorf("%s = %q is not in the code enum of protocol/schemas/error.v1.json; a new code is promoted by editing error.v1.json, ERROR_CODES, Status() and the table in this file together",
+				name, v)
+		}
+	}
+	for _, c := range enum {
+		if !byValue[c] {
+			t.Errorf("protocol code %q has no httpx.Code* constant", c)
+		}
+	}
+	for _, c := range enum {
+		want, ok := protocolStatusExpectations[c]
+		if !ok {
+			t.Errorf("protocol code %q has no pinned status expectation; add its Status() case and pin the verdict here", c)
+			continue
+		}
+		if got := Status(c); got != want {
+			t.Errorf("Status(%q) = %d, want %d; a protocol code must map explicitly, not through the 500 default", c, got, want)
+		}
 	}
 }
 
@@ -103,8 +213,10 @@ func repoRootForGate(t *testing.T) string {
 
 // declaredProblemCodes parses this package's sources for the Code* string constants and returns the
 // set of their values keyed by constant name. Parsing (rather than restating the list here) means a
-// promoted code widens the gate automatically and a deleted one narrows it. The result is checked to
-// be the vocabulary Status() and the SDK already promise.
+// promoted code widens the gate automatically and a deleted one narrows it. Both consumers pin the
+// promotion: TestProblemCodesAreConstants rejects literals outside the set, and
+// TestProblemCodeVocabularyIsPromoted requires the set to equal the error.v1.json enum exactly and
+// every value to map explicitly in Status().
 func declaredProblemCodes(t *testing.T, httpxDDir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -163,8 +275,9 @@ func declaredProblemCodes(t *testing.T, httpxDDir string) map[string]string {
 }
 
 // problemCodeLiterals parses one file and returns a "file:line: …" line for every Problem code that
-// is written as a string literal instead of a Code* constant: the `Code` field of a Problem composite
-// literal, and the first argument of an Errorf call from this package.
+// is written as a string literal instead of a Code* constant: the Code field of a Problem composite
+// literal (keyed, or positional at index 0 of an unkeyed one), a `x.Code = "…"` assignment, and the
+// first argument of an Errorf call from this package.
 func problemCodeLiterals(rel, path string, allowed map[string]string) ([]string, error) {
 	values := map[string]bool{}
 	for _, v := range allowed {
@@ -189,6 +302,18 @@ func problemCodeLiterals(rel, path string, allowed map[string]string) ([]string,
 			if !isProblemType(x.Type) {
 				return true
 			}
+			if len(x.Elts) > 0 {
+				if _, keyed := x.Elts[0].(*ast.KeyValueExpr); !keyed {
+					// Unkeyed literals follow the Problem field order (Code first), so
+					// element 0 is the code (RR36-002).
+					if lit, ok := x.Elts[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if v, err := strconv.Unquote(lit.Value); err == nil {
+							check(x.Elts[0].Pos(), v, "Problem.Code (unkeyed literal)")
+						}
+					}
+					return true
+				}
+			}
 			for _, elt := range x.Elts {
 				kv, ok := elt.(*ast.KeyValueExpr)
 				if !ok {
@@ -201,6 +326,26 @@ func problemCodeLiterals(rel, path string, allowed map[string]string) ([]string,
 				if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
 					if v, err := strconv.Unquote(lit.Value); err == nil {
 						check(key.Pos(), v, "Problem.Code")
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if x.Tok != token.ASSIGN {
+				return true
+			}
+			// p.Code = "…" (RR36-002): a code written after construction is the same invention.
+			// Positional pairing is exact because `=` requires equal operand counts.
+			for i, lhs := range x.Lhs {
+				if i >= len(x.Rhs) {
+					continue
+				}
+				sel, ok := lhs.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Code" {
+					continue
+				}
+				if lit, ok := x.Rhs[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if v, err := strconv.Unquote(lit.Value); err == nil {
+						check(sel.Sel.Pos(), v, "Problem.Code assignment")
 					}
 				}
 			}

@@ -5665,7 +5665,7 @@
             "adminSession": []
           }
         ],
-        "description": "A rollback re-publishes older code, so confirm: true is required (G-01, CLI-01).",
+        "description": "A rollback re-publishes older code, so confirm: true is required (G-01, CLI-01). A generation that lowers the app's storage schema version is refused until approved: without approveMigration: true the call answers 409 CONFLICT with error.details.reason == \"migration_approval_required\", which means approve and resend (G-02); see the 409 response.",
         "parameters": [
           {
             "name": "id",
@@ -5721,7 +5721,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "$ref": "#/components/responses/Conflict"
+            "$ref": "#/components/responses/MigrationApprovalConflict"
           },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
@@ -9451,6 +9451,11 @@
           "confirm": {
             "type": "boolean",
             "description": "Must be true when rollback is true."
+          },
+          "approveMigration": {
+            "type": "boolean",
+            "default": false,
+            "description": "Must be true to accept a storage-schema downgrade (G-02). Without it the call answers 409 CONFLICT with error.details.reason == \"migration_approval_required\"; resend with approveMigration: true to approve the downgrade and deploy."
           }
         }
       },
@@ -10599,6 +10604,16 @@
       },
       "DeviceAckConflict": {
         "description": "CONFLICT for an invalid transition includes the live deployment status in error.details.currentStatus; STALE_REVISION indicates a superseded sequence.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "MigrationApprovalConflict": {
+        "description": "CONFLICT whose error.details.reason == \"migration_approval_required\" means the target generation lowers the app's storage schema version and awaits approval (G-02): error.details echoes device, from, to, reason and migrations {fromSchemaVersion, toSchemaVersion}. The remedy is to resend the same request with approveMigration: true. A CONFLICT without that reason on this route (an archived app) carries no details.",
         "content": {
           "application/json": {
             "schema": {

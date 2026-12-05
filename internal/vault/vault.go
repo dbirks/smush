@@ -119,11 +119,13 @@ func (v *Vault) decryptLocked(keyVersion int, name string, version int, blob []b
 }
 
 // dbErr wraps a storage failure so the driver's cause survives into the error log (see
-// httpx.WriteError) and so httpx.IsRetryableDBError / store.MapError can still classify it upstream —
-// neither of which an inline httpx.Errorf(CodeInternal, "vault: … failed") allows, since that drops
-// err and fixes the verdict to non-retryable INTERNAL. Same shape as internal/auth/auth.go's
-// errInternal and internal/appdata/kv.go's dbErr (RR35-008); vault does not import internal/store, so
-// the plain error is what reaches the renderer.
+// httpx.WriteError) and so httpx.IsRetryableDBError can still see the lock case: a busy/locked
+// driver error then answers 503 UNAVAILABLE + retryable instead of the non-retryable INTERNAL an
+// inline httpx.Errorf(CodeInternal, "vault: … failed") fixes it to, since that drops err. Nothing
+// else classifies here — store.MapError runs only inside internal/store, which vault does not
+// import (RR35-008 keeps the same shape as internal/auth/auth.go's errInternal and
+// internal/appdata/kv.go's dbErr) — so every other driver failure (constraints and the like)
+// reaches the renderer as a plain error and answers 500 INTERNAL.
 func dbErr(op string, err error) error {
 	if err == nil {
 		return nil
