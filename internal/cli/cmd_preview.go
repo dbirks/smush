@@ -100,6 +100,10 @@ func addPreview(root *cobra.Command, app *App) {
 	root.AddCommand(group)
 }
 
+// previewRepo locates the checkout to run the preview driver from. The walk itself is sdkkit's
+// (FindSmushRepo: the nearest ancestor whose go.mod names the Smush module); preview adds the one
+// requirement only it has, the driver script, and keeps walking when a checkout lacks it. SMUSH_REPO
+// picks the directory to start from; the walk-up still applies to it.
 func previewRepo() (string, error) {
 	dir := os.Getenv("SMUSH_REPO")
 	if dir == "" {
@@ -109,18 +113,16 @@ func previewRepo() (string, error) {
 			return "", err
 		}
 	}
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", err
-	}
 	for {
-		if sdkkit.IsSmushGoMod(filepath.Join(dir, "go.mod")) {
-			if _, e := os.Stat(filepath.Join(dir, "scripts", "preview-driver.mjs")); e == nil {
-				return dir, nil
-			}
+		root, ok := sdkkit.FindSmushRepo(dir)
+		if !ok {
+			break
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+		if _, e := os.Stat(filepath.Join(root, "scripts", "preview-driver.mjs")); e == nil {
+			return root, nil
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
 			break
 		}
 		dir = parent

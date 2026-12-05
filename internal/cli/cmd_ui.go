@@ -162,14 +162,29 @@ func relayCommand(cmd *cobra.Command, app *App, session, name string, args map[s
 	}
 	return reply.Result, nil
 }
+
+// relayText renders one ui-tree field for the element table. Text is string-only
+// (protocol/schemas/ui-tree.v1.json), so a missing field prints as the empty string rather than
+// Go's <nil>, while a present-but-non-string value prints through %v and is quoted: that keeps the
+// host's protocol violation visible instead of hiding it behind the same empty label a real
+// "no label" produces.
+func relayText(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func printRelay(app *App, result any) {
 	app.Print(result, func(w io.Writer) {
 		if m, ok := result.(map[string]any); ok {
 			if elements, ok := m["elements"].([]any); ok {
 				for _, v := range elements {
 					if e, ok := v.(map[string]any); ok {
-						label, _ := e["label"].(string) // a missing label prints as "", not %!q(<nil>)
-						fmt.Fprintf(w, "%v %v %q\n", e["ref"], e["role"], label)
+						fmt.Fprintf(w, "%s %s %q\n", relayText(e["ref"]), relayText(e["role"]), relayText(e["label"]))
 					}
 				}
 				return

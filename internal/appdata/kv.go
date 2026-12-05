@@ -274,6 +274,10 @@ func writeRevPart(h hash.Hash, s string) {
 // A restore passes the revision of its pre-restore backup, so a write that lands between the
 // backup and the apply aborts the restore (nothing was written, nothing is lost) instead of
 // silently replacing that write. An empty wantRev skips the check.
+//
+// On any error the counts are 0, 0: every failure leaves the IMMEDIATE transaction uncommitted, so
+// the rollback discards whatever the loop had already applied and the caller must never read a
+// partial count as "these keys did land".
 func (d *DB) ApplyIfRevision(ctx context.Context, puts []Entry, deletes []string, wantRev string) (int64, int64, error) {
 	if err := d.checkOpen(); err != nil {
 		return 0, 0, err
@@ -334,22 +338,23 @@ func (d *DB) ApplyIfRevision(ctx context.Context, puts []Entry, deletes []string
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 			e.Key, string(e.Value), at.UTC().Format(time.RFC3339Nano))
 		if err != nil {
-			return written, deleted, httpx.Errorf(httpx.CodeUnavailable, "appdata: apply set %s: %v", safe(e.Key), err)
+			// Rolled back with the transaction, so report nothing as written.
+			return 0, 0, httpx.Errorf(httpx.CodeUnavailable, "appdata: apply set %s: %v", safe(e.Key), err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return written, deleted, fmt.Errorf("appdata: apply rows affected: %w", err)
+			return 0, 0, fmt.Errorf("appdata: apply rows affected: %w", err)
 		}
 		written += n
 	}
 	for _, k := range deletes {
 		res, err := conn.ExecContext(ctx, `DELETE FROM kv WHERE key = ?`, k)
 		if err != nil {
-			return written, deleted, httpx.Errorf(httpx.CodeUnavailable, "appdata: apply delete %s: %v", safe(k), err)
+			return 0, 0, httpx.Errorf(httpx.CodeUnavailable, "appdata: apply delete %s: %v", safe(k), err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return written, deleted, fmt.Errorf("appdata: apply rows affected: %w", err)
+			return 0, 0, fmt.Errorf("appdata: apply rows affected: %w", err)
 		}
 		deleted += n
 	}

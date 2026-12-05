@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -133,6 +134,35 @@ const (
 	requestIDKey
 	loggerKey
 )
+
+// retryableDBTexts are the driver messages for SQLite lock contention: SQLITE_BUSY ("database is
+// locked"), its SQLITE_BUSY_SNAPSHOT escalation ("database table is busy") and SQLITE_LOCKED
+// ("database table is locked"). Some drivers print the result code instead of the message.
+var retryableDBTexts = []string{
+	"database is locked",
+	"database table is busy",
+	"database table is locked",
+	"sqlite_busy",
+	"sqlite_locked",
+}
+
+// IsRetryableDBError reports whether err is a SQLite lock-contention failure that retrying the same
+// operation can clear, the same class store.MapError turns into UNAVAILABLE. It matches the driver
+// text because the sqlite driver is not imported here; a non-retryable storage failure (a missing
+// table, a constraint, a full disk) is deliberately not retryable and stays INTERNAL when it reaches
+// WriteError unmapped. Callers that retry internally keep their own predicates.
+func IsRetryableDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, s := range retryableDBTexts {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // internalClientMessage is the only text an INTERNAL problem ever sends to a client; the real cause
 // stays server-side (see WriteError).
@@ -274,6 +304,14 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			p = Errorf(CodeTimeout, "request timed out")
 		case errors.Is(err, context.Canceled):
 			p = Errorf(CodeCancelled, "request cancelled")
+		case IsRetryableDBError(err):
+			// A busy/locked database error that a handler returned unmapped is a retryable capacity
+			// failure, not a server bug: the client gets UNAVAILABLE + retryable (the same verdict
+			// store.MapError produces) so it backs off instead of treating it as INTERNAL, and the
+			// driver text stays server-side.
+			Logger(r.Context()).Warn("unmapped database busy error",
+				"requestId", RequestID(r.Context()), "detail", err.Error())
+			p = Errorf(CodeUnavailable, "database is busy; retry")
 		default:
 			logInternal(r.Context(), "", err)
 			p = Errorf(CodeInternal, "%s", internalClientMessage)

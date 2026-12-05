@@ -32,36 +32,58 @@ type PackResult struct {
 }
 
 // FindRepoRoot walks up from startDir looking for a go.mod that declares the
-// github.com/dbirks/smush module.
+// github.com/dbirks/smush module. The walk itself is shared with the CLI's preview checkout
+// detection through FindSmushRepo; FindRepoRoot keeps the resolution failures as problems so a
+// caller can tell "cannot look" from "not a checkout".
 func FindRepoRoot(startDir string) (string, bool, error) {
-	if startDir == "" {
-		var err error
-		startDir, err = os.Getwd()
-		if err != nil {
-			return "", false, httpx.Errorf(httpx.CodeInternal, "getwd: %v", err)
-		}
-	}
-	cur, err := filepath.Abs(startDir)
+	start, err := absStartDir(startDir)
 	if err != nil {
-		return "", false, httpx.Errorf(httpx.CodeInvalidArgument, "resolve directory %q: %v", startDir, err)
+		return "", false, err
+	}
+	root, ok := FindSmushRepo(start)
+	return root, ok, nil
+}
+
+// absStartDir resolves startDir (or the process working directory when empty) to an absolute path.
+func absStartDir(startDir string) (string, error) {
+	if startDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", httpx.Errorf(httpx.CodeInternal, "getwd: %v", err)
+		}
+		startDir = cwd
+	}
+	abs, err := filepath.Abs(startDir)
+	if err != nil {
+		return "", httpx.Errorf(httpx.CodeInvalidArgument, "resolve directory %q: %v", startDir, err)
+	}
+	return abs, nil
+}
+
+// FindSmushRepo walks up from startDir (an empty startDir begins at the process working directory)
+// and reports the first directory whose go.mod declares the Smush module, per IsSmushGoMod. It
+// returns false when the walk reaches the filesystem root, when startDir does not exist or cannot be
+// resolved; callers that must distinguish "cannot look" from "not a checkout" use FindRepoRoot.
+func FindSmushRepo(startDir string) (string, bool) {
+	cur, err := absStartDir(startDir)
+	if err != nil {
+		return "", false
 	}
 	for {
-		goModPath := filepath.Join(cur, "go.mod")
-		if info, err := os.Stat(goModPath); err == nil && !info.IsDir() {
-			if isSmushGoMod(goModPath) {
-				return cur, true, nil
-			}
+		if IsSmushGoMod(filepath.Join(cur, "go.mod")) {
+			return cur, true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "", false, nil
+			return "", false
 		}
 		cur = parent
 	}
 }
 
 // IsSmushGoMod reports whether the go.mod at path declares the Smush module, tolerating
-// tab separators, comments and blank lines. The CLI's checkout detection shares it.
+// tab separators, comments and blank lines. The CLI's checkout detection shares it; prefer
+// FindSmushRepo, which takes a directory and does the upward walk.
 func IsSmushGoMod(path string) bool { return isSmushGoMod(path) }
 
 func isSmushGoMod(path string) bool {
