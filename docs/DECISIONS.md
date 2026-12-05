@@ -1099,3 +1099,30 @@ byte-identical `db-value-vectors.json` (preview test + Android core test resourc
 asserted identical by a Go test like `TestSharedConfigSchemaVectorsCopiesAreIdentical`) carries one vector per rule
 above, so a future regex edit in one host fails CI in the others. Results validation stays host-specific (only Android
 validates results against output schemas); that is recorded, not changed.
+
+## ADR-0038 Accepted residuals: the assert-enabled preview engine (QJS-PV-02) and the Apple outbox edges (RR26-004)
+
+Status: accepted (2026-12-05, orchestrator). Both findings are Medium and partially fixed; this ADR records why the
+remainder is kept rather than changed, so the open-findings register can close them as accepted risk
+(`docs/research/open-findings-2026-12-05.md`).
+
+**QJS-PV-02 — keep the C asserts in the vendored preview wasm.** `docs/reviews/qjs-preview-switch-review.md` showed that
+disposing a runtime while an error handle is still live after a guest OOM trips `JS_FreeRuntime`'s
+`list_empty(&rt->gc_obj_list)` assert and aborts the instance. `874325a` made every path in `packages/preview/src/vm.ts`
+free its handles first (`try/finally`, timers freed before the runtime, 12× OOM regression test), and QJS-PV-07's fix
+turns any remaining `Aborted(` into a disposed VM and the message "Script failed with an engine abort". A `-DNDEBUG`
+rebuild would not remove the leak, only its detection: the engine would continue past a broken GC invariant instead of
+stopping. The preview runs the author's own code in the author's own browser tab, so an assert abort costs one preview
+reload and nothing crosses a trust boundary. Consequence: the preview engine stays as built by
+`.github/workflows/preview-engine-build.yml` with asserts on; a future handle leak shows up as a deterministic,
+disposed engine abort, which is the signal we want.
+
+**RR26-004 — two Apple outbox edges stay documented, not engineered away.** `6cb9183` fixed the reported defect (an item
+the server accepted is no longer counted toward the attempt cap or failed; it settles on the next flush). What
+remains: (a) if the write that requeues an accepted-but-unsettled item also fails, `flush` throws and the item keeps
+its prior stored state, so it is sent again on the next flush and deduplicated by the server's idempotency receipt;
+(b) that receipt is kept for 24 hours (`docs/ARCHITECTURE.md`, idempotency section), so a replay delayed past the
+window can repeat an upstream side effect. (a) is the fail-closed direction (resend, never drop) and is covered by the
+server's dedupe. (b) is the protocol's stated guarantee, the same on Android, and making it unbounded would mean
+unbounded server storage. Consequence: outbox items older than the receipt window are the owner-visible risk; the
+Android and Apple outboxes must keep sharing this rule, and any change to the receipt lifetime is an ADR change.
