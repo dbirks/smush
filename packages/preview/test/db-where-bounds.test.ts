@@ -12,9 +12,9 @@
  *
  * A value whose type only *contradicts* the declaration, and a `datetime` value outside the rule 1
  * grammar, stay accepted and match nothing: neither host errors on them (Android answers with an
- * empty page, `AppCollectionsSqlite.kt:319-341`; Apple with a `0 = 1` / `1 = 1` fragment,
- * `AppCollections.swift:795,805,812-815,854`), so the filter here has to reproduce that outcome and
- * not a refusal.
+ * empty page, `AppCollectionsSqlite.kt:319-341`; Apple with a `0 = 1` fragment,
+ * `AppCollections.swift:1033,1037,1043,1050,1093`), for every operator `!=` included, so the filter
+ * here reproduces that outcome and not a refusal.
  */
 
 import { describe, expect, it } from "vitest";
@@ -134,10 +134,10 @@ describe("db.query where values: the registry bounds every host refuses", () => 
 });
 
 describe("db.query where values: rule 3 bounds, and what ADR-0037 leaves accepted", () => {
-  it("accepts a type-contradicting value and answers like the hosts, not with an error", () => {
+  it("accepts a type-contradicting value and answers with no rows, not with an error", () => {
     const host = seeded();
-    // Android `neverMatches` (AppCollectionsSqlite.kt:281-282,319-341) short-circuits the query to
-    // `{records: [], truncated: false}`; Apple builds `0 = 1` (AppCollections.swift:795,815,838).
+    // Android `neverMatches` (AppCollectionsSqlite.kt:319-341) short-circuits the query to
+    // `{records: [], truncated: false}`; Apple builds `0 = 1` (AppCollections.swift:1033,1037,1050).
     for (const clause of [
       { field: "score", op: "=", value: "3" },
       { field: "score", op: ">", value: "text" },
@@ -148,14 +148,19 @@ describe("db.query where values: rule 3 bounds, and what ADR-0037 leaves accepte
       { field: "meta", op: "prefix", value: "be" }, // json column: Android LIKEs the canonical text, Apple says 0 = 1
       { field: "at", op: "=", value: "not-a-datetime" }, // rule 1: a malformed datetime never matches, never errors
       { field: "at", op: "<", value: "9999-99-99T99:99:99Z" }, // and the text comparison never happens either
+      { field: "score", op: "!=", value: "3" }, // ADR-0037 rule 2 covers `!=` too
+      { field: "title", op: "!=", value: 3 },
+      { field: "title", op: "!=", value: true },
+      { field: "score", op: "in", value: ["3", "4"] }, // every item wrong-typed
+      { field: "meta", op: ">", value: { a: 1 } }, // an object is incomparable on a json column
     ]) {
       const res = query(host, [clause]);
       expect(res.ok, JSON.stringify(clause)).toBe(true);
       expect(records(res), JSON.stringify(clause)).toEqual([]);
     }
-    // `!=` with an incompatible scalar differs from every stored value on both hosts (Android omits
-    // the predicate at AppCollectionsSqlite.kt:392-395, Apple emits `1 = 1` at AppCollections.swift:805).
-    expect(records(query(host, [{ field: "title", op: "!=", value: 3 }])).map((r) => r.id)).toEqual(["a", "b", "c"]);
+    // One compatible item is enough for `in`, and `!=` null keeps its SQL reading (`IS NOT NULL`).
+    expect(records(query(host, [{ field: "score", op: "in", value: ["3", 2] }])).map((r) => r.id)).toEqual(["a"]);
+    expect(records(query(host, [{ field: "score", op: "!=", value: null }])).map((r) => r.id)).toEqual(["a", "b"]);
   });
 
   it("refuses every jsonValue bound, whatever the column type", () => {

@@ -294,23 +294,27 @@ describe("db.query where still accepts what the hosts accept", () => {
 
   it("keeps a type-mismatched value as an empty page, because no host makes it an error", async () => {
     await withDb(async (fakes) => {
-      // Android answers with `emptyPage()` from `neverMatches` (AppCollectionsSqlite.kt:281-282,
-      // 319-341), Apple with a `0 = 1` fragment (AppCollections.swift:795,812-815), the preview with a
-      // filter that simply never matches (providers/db.ts:319-341). None of them throws.
+      // Android answers with `emptyPage()` from `neverMatches` (AppCollectionsSqlite.kt:319-341), Apple
+      // with a `0 = 1` fragment (AppCollections.swift:1033,1043,1093), the preview with a filter that
+      // simply never matches (packages/preview/src/providers/db.ts `neverMatches`). None errors.
       const mismatched: unknown[] = [
         [{ field: "score", op: "=", value: "3" }],
         [{ field: "score", op: ">", value: "text" }],
         [{ field: "body", op: "=", value: 3 }],
         [{ field: "body", op: "<", value: { a: 1 } }],
         [{ field: "meta", op: "prefix", value: "x" }], // json field: no host errors, none matches
+        [{ field: "score", op: "!=", value: "3" }], // rule 2 covers `!=` as much as `=`
+        [{ field: "body", op: "!=", value: 3 }],
+        [{ field: "score", op: "in", value: ["3", "4"] }], // every item wrong-typed
+        [{ field: "score", op: "prefix", value: "3" }], // prefix is text-ish columns only
       ];
       for (const where of mismatched) {
         expect(failure(fakes, "db.query", { collection: "entries", where }).code, JSON.stringify(where)).toBe("(no error)");
         expect(await ids(where), JSON.stringify(where)).toEqual([]);
       }
-      // `!=` against an incompatible scalar still differs from every stored value (Android says so
-      // literally at AppCollectionsSqlite.kt:333), so the page is not empty there.
-      expect(await ids([{ field: "body", op: "!=", value: 3 }])).toEqual(["a", "b", "c"]);
+      // One compatible item rescues an `in` list, and `!=` null keeps its SQL `IS NOT NULL` reading.
+      expect(await ids([{ field: "score", op: "in", value: ["3", 2] }])).toEqual(["a"]);
+      expect(await ids([{ field: "score", op: "!=", value: null }])).toEqual(["a", "b"]);
     });
   });
 

@@ -431,22 +431,52 @@ function matchesFilter(record: Record<string, unknown>, clause: WhereClause): bo
   }
 }
 
+/** Rule 2 verdict for a non-null `where` value: may this value live in a column of this type? */
+function compatibleValue(fieldType: FieldTypeName, value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  return VALUE_CHECKS[fieldType](value);
+}
+
+/** A JSON scalar: an array or an object is incomparable in an ordering clause on a `json` field. */
+function isJsonPrimitive(value: unknown): boolean {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
 /**
- * ADR-0037 rules 1-2 on the read path: a `where` value that contradicts the declared type, or a
- * `datetime` value outside the rule 1 grammar, is not an error and never matches - the host answers
- * with a page that has no rows rather than with the text comparison a malformed stamp would happen to
- * satisfy. `null` keeps comparing as SQL NULL (the registry `jsonValue` allows it) and a `!=` whose
- * value merely has the wrong JSON type keeps its historical reading: both devices drop that
- * predicate, so every row differs from it.
+ * ADR-0037 rules 1-2 on the read path, the verdict table of the Android port
+ * (`AppCollectionsSqlite.kt` `neverMatches`) transcribed exactly; a violation is not an error, the
+ * host answers with a page that has no rows:
+ *
+ * - `null` compares as SQL NULL, so `=` and `!=` keep working (`IS NULL` / `IS NOT NULL` there);
+ *   `<`, `<=`, `>`, `>=`, `in` and `prefix` match nothing at all with a null operand;
+ * - `in` matches only if the list has at least one item that is null or compatible with the declared
+ *   type - a list of nothing but wrong-typed items cannot match any row, for any field type;
+ * - `prefix` needs a string value and a `string`, `datetime` or `json` field, and on a `datetime`
+ *   field the prefix must itself satisfy the rule 1 grammar;
+ * - every other operator - `!=` included, which is why a wrong-typed `!=` no longer keeps its old
+ *   "every row differs from it" reading - never matches when the value contradicts the declaration;
+ * - an array or an object in an ordering comparison on a `json` field is incomparable.
  */
 function neverMatches(clause: WhereClause): boolean {
-  if (clause.fieldType !== "datetime") return false;
-  const candidates: unknown[] =
-    clause.op === "in" && Array.isArray(clause.value) ? clause.value : [clause.value];
-  const values = candidates.filter((candidate) => candidate !== null && candidate !== undefined);
-  if (values.length === 0) return false;
-  if (clause.op === "!=") return false;
-  return values.every((candidate) => !isDatetime(candidate));
+  const { fieldType, op, value } = clause;
+  if (value === null || value === undefined) {
+    return op === "<" || op === "<=" || op === ">" || op === ">=" || op === "in" || op === "prefix";
+  }
+  if (op === "in") {
+    const items = Array.isArray(value) ? value : [];
+    return !items.some((item) => item === null || compatibleValue(fieldType, item));
+  }
+  if (op === "prefix") {
+    if (typeof value !== "string") return true;
+    if (fieldType !== "string" && fieldType !== "datetime" && fieldType !== "json") return true;
+    return fieldType === "datetime" && !isDatetime(value);
+  }
+  return (
+    !compatibleValue(fieldType, value) ||
+    (fieldType === "json" &&
+      (op === "<" || op === "<=" || op === ">" || op === ">=") &&
+      !isJsonPrimitive(value))
+  );
 }
 
 /** Stable ordering: the declared keys, then the primary key, so pages never drift. */
@@ -473,9 +503,10 @@ function compareRows(
  * bounds plus the depth cap on every clause value, on every declared type and for `in` items and
  * `prefix` values alike - are argument errors, never silently-empty result sets. What is *not* an
  * error is a value that merely contradicts the declaration or a `datetime` that violates the rule 1
- * grammar: rule 1-2 make those never-match rather than refuse, which is also what both device hosts
- * have always answered, and the filter below reproduces that outcome - except `!=`, which matches
- * everything the hosts cannot compare, as it always has.
+ * grammar: rule 1-2 make those never-match rather than refuse, exactly as both device hosts answer,
+ * and `neverMatches` below reproduces that verdict table - for every operator, `!=` included. A
+ * wrong-typed `!=` no longer keeps its historical "every row differs from it" reading: both devices
+ * drop the predicate outright, so the page has no rows.
  */
 function parseWhere(col: CollectionData, raw: unknown): WhereClause[] | Invalid {
   if (raw === undefined) return [];

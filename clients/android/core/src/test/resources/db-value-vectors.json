@@ -4433,6 +4433,687 @@
         }
       },
       "note": "an omitted limit is the registry maximum"
+    },
+    {
+      "id": "neq-wrong-type-integer-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": "3"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a `!=` whose value contradicts the field type never matches (ADR-0037 rule 2, ADR verdict table)"
+    },
+    {
+      "id": "neq-wrong-type-string-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "title",
+            "op": "!=",
+            "value": 7
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a number on a `string` field cannot differ from any stored text either"
+    },
+    {
+      "id": "neq-wrong-type-boolean-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "done",
+            "op": "!=",
+            "value": "true"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: the quoted text `\"true\"` is not a boolean, so the clause matches nothing"
+    },
+    {
+      "id": "eq-wrong-type-string-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "title",
+            "op": "=",
+            "value": 3
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a number cannot equal any stored text of a `string` field"
+    },
+    {
+      "id": "eq-wrong-type-boolean-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "done",
+            "op": "=",
+            "value": 1
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: `1` is not a JSON boolean, so the clause is not an error and matches nothing"
+    },
+    {
+      "id": "in-all-items-wrong-type-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              "3",
+              "4"
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: an `in` list of nothing but wrong-typed items matches no row on any field type"
+    },
+    {
+      "id": "in-mixed-compatible-item-matches",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              "3",
+              3
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          ]
+        }
+      },
+      "note": "rule 2: one compatible item is enough - the wrong-typed siblings are dropped, not an error"
+    },
+    {
+      "id": "prefix-on-integer-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "prefix",
+            "value": "3"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: `prefix` is defined on string, datetime and json fields only"
+    },
+    {
+      "id": "json-ordering-object-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "payload": {
+                "a": 2
+              }
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": ">",
+            "value": {
+              "a": 1
+            }
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: an object in an ordering comparison on a `json` field is incomparable, even though `{\"a\":2}` sorts after `{\"a\":1}` as stored text"
+    },
+    {
+      "id": "neq-null-matches-present-rows",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": null
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          ]
+        }
+      },
+      "note": "rule 2 + rule 4: `!=` null is `IS NOT NULL`, so the row without the property stays out"
     }
   ]
 }

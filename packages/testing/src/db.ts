@@ -155,10 +155,9 @@ function compareValues(a: unknown, b: unknown): number | null {
 function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereClause[]): boolean {
   for (const clause of clauses) {
     const actual = record[clause.field];
-    // ADR-0037 rules 1-2 on the read path: a `datetime` clause value outside the grammar is not an
-    // error, it just cannot match anything - including the text comparison a malformed stamp would
-    // otherwise satisfy by accident.
-    if (clause.fieldType === "datetime" && clause.op !== "!=" && datetimeNeverMatches(clause.value)) {
+    // ADR-0037 rules 1-2 on the read path: a value that contradicts the declaration, or a `datetime`
+    // outside the grammar, is not an error - it just cannot match anything, for any operator.
+    if (neverMatches(clause)) {
       return false;
     }
     switch (clause.op) {
@@ -197,13 +196,57 @@ function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereCl
 }
 
 /**
- * Rule 1 on the read path: every candidate of a `datetime` comparison is a non-null value that
- * violates the grammar, so the clause cannot match anything (`null` keeps comparing as SQL NULL).
+ * Rule 2 verdict for a non-null `where` value on a field of declared type `fieldType`. Reuses the
+ * write-path check (`valueMatchesDecl`) except for `json`, which takes any `jsonValue` here exactly
+ * as Android's `DbValues.matchesFieldType` and Apple's `matchesFieldType` read rule 2 - the narrow
+ * `json` reading of `valueMatchesDecl` belongs to the write path only.
  */
-function datetimeNeverMatches(value: unknown): boolean {
-  const candidates: unknown[] = Array.isArray(value) ? value : [value];
-  const filled = candidates.filter((candidate) => candidate !== null && candidate !== undefined);
-  return filled.length > 0 && filled.every((candidate) => !isDatetime(candidate));
+function compatibleValue(fieldType: FieldDecl["type"], value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (fieldType === "json") return true;
+  return valueMatchesDecl(value, { name: "", type: fieldType });
+}
+
+/** A JSON scalar: an array or an object is incomparable in an ordering clause on a `json` field. */
+function isJsonPrimitive(value: unknown): boolean {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+/**
+ * ADR-0037 rules 1-2 on the read path: the verdict table of the Android port
+ * (`AppCollectionsSqlite.kt` `neverMatches`), transcribed exactly. A violation is never an error and
+ * never matches; the page simply has no rows.
+ *
+ * - `null` compares as SQL NULL, so `=` and `!=` still work; `<`, `<=`, `>`, `>=`, `in` and `prefix`
+ *   match nothing with a null operand;
+ * - `in` matches only when the list holds at least one item that is null or compatible with the
+ *   declared type, so a list of nothing but wrong-typed items matches no row;
+ * - `prefix` needs a string value and a `string`, `datetime` or `json` field, and on a `datetime`
+ *   field the prefix must itself satisfy the rule 1 grammar;
+ * - every other operator - `!=` included - never matches when the value contradicts the declaration;
+ * - an array or an object in an ordering comparison on a `json` field is incomparable.
+ */
+function neverMatches(clause: WhereClause): boolean {
+  const fieldType = clause.fieldType ?? "string";
+  const { op, value } = clause;
+  if (value === null || value === undefined) {
+    return op === "<" || op === "<=" || op === ">" || op === ">=" || op === "in" || op === "prefix";
+  }
+  if (op === "in") {
+    const items = Array.isArray(value) ? (value as unknown[]) : [];
+    return !items.some((item) => item === null || compatibleValue(fieldType, item));
+  }
+  if (op === "prefix") {
+    if (typeof value !== "string") return true;
+    if (fieldType !== "string" && fieldType !== "datetime" && fieldType !== "json") return true;
+    return fieldType === "datetime" && !isDatetime(value);
+  }
+  return (
+    !compatibleValue(fieldType, value) ||
+    (fieldType === "json" &&
+      (op === "<" || op === "<=" || op === ">" || op === ">=") &&
+      !isJsonPrimitive(value))
+  );
 }
 
 function compareRecords(
@@ -290,10 +333,10 @@ function maxWhereClauses(): number {
  *    `protocol/fixtures/db-value-vectors.json` pins them for every host.
  *
  * Two things are deliberately *not* refusals, because ADR-0037 rules 1-2 say so: a value whose type
- * contradicts the declaration, and a `datetime` value outside the rule 1 grammar. Both hosts answer
- * those with a page that matches nothing (`=` and the ordering operators), which `matchesWhere`
- * reproduces; a `!=` whose value has the wrong JSON type keeps the reading all three hosts already
- * share (the predicate is dropped, so every row differs from it).
+ * contradicts the declaration, and a `datetime` value outside the rule 1 grammar. Both devices answer
+ * those with a page that matches nothing, for every operator - `!=` included, which is why a
+ * wrong-typed `!=` no longer keeps its old "every row differs from it" reading - and `neverMatches`
+ * reproduces that verdict table.
  */
 function checkWhere(collection: MockCollection, where: unknown): readonly WhereClause[] {
   if (where === undefined) return [];

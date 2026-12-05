@@ -10,7 +10,7 @@
  * over-long string on a numeric or `json` column, an object over 1024 properties, a key over 256
  * characters and a value nested past 32 levels are all `INVALID_ARGUMENT`. What stays accepted is
  * what rules 1-2 say is never an error: a value whose type merely contradicts the declaration, and a
- * `datetime` outside the grammar — both answer with a page that matches nothing.
+ * `datetime` outside the grammar — both answer with a page that matches nothing, `!=` included.
  */
 
 import { describe, expect, it } from "vitest";
@@ -53,6 +53,12 @@ function failure(fakes: Record<string, Fake>, where: unknown): { code: string; m
     return { code: String(e.code), message: String(e.message) };
   }
   return { code: "(no error)", message: "" };
+}
+
+/** Ids of the page a filter returns, in the order the fake returns them. */
+async function queryIds(where: unknown): Promise<string[]> {
+  const page = await call<{ records: Array<{ id: string }> }>("db.query", { collection: "entries", where });
+  return page.records.map((row) => row.id);
 }
 
 async function seeded(): Promise<{ fakes: Record<string, Fake>; dispose: () => void }> {
@@ -153,12 +159,19 @@ describe("dbFakes where-value bounds match the preview provider", () => {
         collection: "entries",
         where: [{ field: "title", op: "=", value: 3 }],
       })).resolves.toMatchObject({ records: [] });
-      // `!=` with an incompatible scalar differs from every stored value on both hosts.
+      // `!=` with an incompatible scalar never matches either (ADR-0037 rule 2, `neverMatches` in
+      // AppCollectionsSqlite.kt:319-341): the page is empty, the row is not "different from it".
       const page = await call<{ records: Array<{ id: string }> }>("db.query", {
         collection: "entries",
         where: [{ field: "title", op: "!=", value: 3 }],
       });
-      expect(page.records.map((row) => row.id)).toEqual(["a", "b"]);
+      expect(page.records.map((row) => row.id)).toEqual([]);
+      // Same table for `in`, `prefix`, and for the one case that is *not* in the never-match set.
+      await expect(queryIds([{ field: "score", op: "in", value: ["3", "4"] }])).resolves.toEqual([]);
+      await expect(queryIds([{ field: "score", op: "in", value: ["3", 3] }])).resolves.toEqual(["b"]);
+      await expect(queryIds([{ field: "score", op: "prefix", value: "3" }])).resolves.toEqual([]);
+      await expect(queryIds([{ field: "at", op: "prefix", value: "2026" }])).resolves.toEqual([]);
+      await expect(queryIds([{ field: "score", op: "!=", value: null }])).resolves.toEqual(["a", "b"]);
     } finally {
       dispose();
     }
