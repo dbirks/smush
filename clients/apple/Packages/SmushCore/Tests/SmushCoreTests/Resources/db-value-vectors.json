@@ -5942,6 +5942,433 @@
         }
       },
       "note": "rule 4: != a declaration-compatible value is (col IS NULL OR col != ?), so the row without the property matches"
+    },
+    {
+      "id": "prefix-on-json-string-matches",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p1",
+              "title": "row",
+              "payload": "note"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "prefix",
+            "value": "no"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "p1",
+              "title": "row",
+              "payload": "note"
+            }
+          ]
+        }
+      },
+      "note": "rule 2: `prefix` is a text compare over the stored text, so it is legal on a `json` field too and a json string that starts with the prefix matches; integer, number and boolean fields still never match (ADR-0037, rereview-39 RR39-002)"
+    },
+    {
+      "id": "ordering-on-json-number-compares-canonical-text",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "n5",
+              "title": "row",
+              "payload": 5
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "n10",
+              "title": "row",
+              "payload": 10
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": ">",
+            "value": 6
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a `json` column stores canonical TEXT, so `10 > 6` is false as text and the clause matches nothing - json numbers sort as text (ADR-0037, rereview-39 RR39-003)"
+    },
+    {
+      "id": "bound-depth-33-empty-container-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "k": {
+              "k": {
+                "k": {
+                  "k": {
+                    "k": {
+                      "k": {
+                        "k": {
+                          "k": {
+                            "k": {
+                              "k": {
+                                "k": {
+                                  "k": {
+                                    "k": {
+                                      "k": {
+                                        "k": {
+                                          "k": {
+                                            "k": {
+                                              "k": {
+                                                "k": {
+                                                  "k": {
+                                                    "k": {
+                                                      "k": {
+                                                        "k": {
+                                                          "k": {
+                                                            "k": {
+                                                              "k": {
+                                                                "k": {
+                                                                  "k": {
+                                                                    "k": {
+                                                                      "k": {
+                                                                        "k": {
+                                                                          "k": {}
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 3: a container is a level, so 32 wrappers plus the empty object is depth 33 and over the cap even though it has no children (ADR-0037, rereview-39 RR39-004)"
+    },
+    {
+      "id": "update-pk-conflict-before-not-found",
+      "rule": 5,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "missing",
+        "patch": {
+          "id": "other"
+        }
+      },
+      "expect": {
+        "code": "CONFLICT"
+      },
+      "note": "rule 5: the patch primary-key verdict is an argument answer and precedes the row lookup, so an absent record does not downgrade it to NOT_FOUND (ADR-0037, rereview-39 RR39-005)"
+    },
+    {
+      "id": "update-unknown-field-before-not-found",
+      "rule": 5,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "missing",
+        "patch": {
+          "nope": 1
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 5: the unknown-patch-field verdict is an argument error answered before the record lookup on every host, so a missing record does not mask it as NOT_FOUND (ADR-0037, rereview-39 RR39-005)"
+    },
+    {
+      "id": "probe-json-nested-null-preserved",
+      "rule": 4,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "u",
+              "title": "row",
+              "payload": {
+                "a": null,
+                "b": [
+                  1,
+                  null
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "u"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "u",
+              "title": "row",
+              "payload": {
+                "a": null,
+                "b": [
+                  1,
+                  null
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "note": "rule 4 is about field nulls: `null` written to an optional field is absent, but a `null` inside a `json` value is data and round-trips on every host (rereview-39 RR39-007)"
     }
   ]
 }

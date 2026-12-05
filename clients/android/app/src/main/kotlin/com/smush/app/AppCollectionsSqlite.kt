@@ -572,8 +572,10 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
 
     /** Applies [patch] to the record [id]; returns its byte delta. NOT_FOUND, CONFLICT, INVALID_ARGUMENT, QUOTA. */
     private fun updateIn(db: SQLiteDatabase, def: CollectionDef, id: String, patch: JsonObject, currentBytes: Long): Long {
-        val existing = readRow(db, def, id)
-            ?: throw CapabilityException("NOT_FOUND", "record '$id' not found in collection '${def.name}'")
+        // ADR-0037 rule 5 (rereview-39 RR39-005): the patch verdicts are argument verdicts, so they are
+        // answered before the row is looked at, as Apple and both TypeScript hosts already answer them.
+        // A missing record must not downgrade CONFLICT or INVALID_ARGUMENT to NOT_FOUND. With a row that
+        // does exist the answers are unchanged - `pk-update-other-string-conflict` guards that.
         for (unknown in patch.keys - def.columns.keys) {
             throw CapabilityException("INVALID_ARGUMENT", "unknown field '$unknown' in collection '${def.name}'")
         }
@@ -582,6 +584,8 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
             // CONFLICT, the same value is a no-op.
             DbValues.checkPatchPrimaryKey(patch[def.primaryKey], id, def.primaryKey)
         }
+        val existing = readRow(db, def, id)
+            ?: throw CapabilityException("NOT_FOUND", "record '$id' not found in collection '${def.name}'")
         val assignments = ArrayList<String>(def.columns.size)
         val values = ArrayList<Any?>(def.columns.size + 1)
         var rowBytes = 0L

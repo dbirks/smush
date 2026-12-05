@@ -281,6 +281,8 @@ export interface DbQueryArgs {
   /**
    * @minItems 1
    * @maxItems 32
+   *
+   * Items: ADR-0037 rule 2: `prefix` and the ordering clauses (`<`, `<=`, `>`, `>=`) compare the stored text, so they are legal on a `string`, `datetime` or `json` column and never match an `integer`, `number` or `boolean` column; on a `json` column the compare runs over the canonical JSON text, so a `json` number sorts as text.
    */
   where?: {
     field: string;
@@ -2579,7 +2581,7 @@ export const capabilityRegistry = [
       "input": {
         "$defs": {
           "jsonValue": {
-            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
+            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1, and a container is a level even when it is empty). Exceeding a bound answers INVALID_ARGUMENT. The stored form of a `json` value is its canonical JSON text: a number's text form is not preserved and precision beyond an IEEE-754 double is undefined, and a `prefix` or ordering clause on a `json` column compares that text, so a `json` number sorts as text.",
             "oneOf": [
               {
                 "type": "null"
@@ -2672,7 +2674,7 @@ export const capabilityRegistry = [
       "version": 1
     },
   {
-      "description": "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination. ADR-0037: every `where` value carries the write bounds of rule 3, but a value whose type contradicts the declaration, or a `datetime` outside the rule 1 grammar, is never an error and never matches - the call answers with zero rows (rules 1-2). `limit` must be an integer 1..maxLimit and `null` answers INVALID_ARGUMENT rather than defaulting (rule 6). Results never carry an explicit `null` (rule 4).",
+      "description": "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination. ADR-0037: every `where` value carries the write bounds of rule 3, but a value whose type contradicts the declaration, or a `datetime` outside the rule 1 grammar, is never an error and never matches - zero rows (rules 1-2). `limit` is an integer 1..maxLimit and `null` answers INVALID_ARGUMENT (rule 6). `null` written to an optional field is absent; a `null` inside a `json` value is data and round-trips (rule 4).",
       "errors": [
         "INVALID_ARGUMENT",
         "NOT_FOUND",
@@ -2710,7 +2712,7 @@ export const capabilityRegistry = [
       "input": {
         "$defs": {
           "jsonValue": {
-            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
+            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1, and a container is a level even when it is empty). Exceeding a bound answers INVALID_ARGUMENT. The stored form of a `json` value is its canonical JSON text: a number's text form is not preserved and precision beyond an IEEE-754 double is undefined, and a `prefix` or ordering clause on a `json` column compares that text, so a `json` number sorts as text.",
             "oneOf": [
               {
                 "type": "null"
@@ -2788,6 +2790,7 @@ export const capabilityRegistry = [
           "where": {
             "items": {
               "additionalProperties": false,
+              "description": "ADR-0037 rule 2: `prefix` and the ordering clauses (`<`, `<=`, `>`, `>=`) compare the stored text, so they are legal on a `string`, `datetime` or `json` column and never match an `integer`, `number` or `boolean` column; on a `json` column the compare runs over the canonical JSON text, so a `json` number sorts as text.",
               "properties": {
                 "field": {
                   "pattern": "^[a-z][A-Za-z0-9_]{0,63}$",
@@ -2836,7 +2839,7 @@ export const capabilityRegistry = [
       "output": {
         "$defs": {
           "jsonValue": {
-            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
+            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1, and a container is a level even when it is empty). Exceeding a bound answers INVALID_ARGUMENT. The stored form of a `json` value is its canonical JSON text: a number's text form is not preserved and precision beyond an IEEE-754 double is undefined, and a `prefix` or ordering clause on a `json` column compares that text, so a `json` number sorts as text.",
             "oneOf": [
               {
                 "type": "null"
@@ -2954,7 +2957,7 @@ export const capabilityRegistry = [
       "input": {
         "$defs": {
           "jsonValue": {
-            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
+            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1, and a container is a level even when it is empty). Exceeding a bound answers INVALID_ARGUMENT. The stored form of a `json` value is its canonical JSON text: a number's text form is not preserved and precision beyond an IEEE-754 double is undefined, and a `prefix` or ordering clause on a `json` column compares that text, so a `json` number sorts as text.",
             "oneOf": [
               {
                 "type": "null"
@@ -3118,7 +3121,7 @@ export const capabilityRegistry = [
       "input": {
         "$defs": {
           "jsonValue": {
-            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1). Exceeding a bound answers INVALID_ARGUMENT.",
+            "description": "Registry value bounds (ADR-0037 rule 3), on record values, patch values and every `where` value alike: a string is at most 262144 UTF-16 code units, an array at most 1024 items, an object at most 1024 properties whose keys are at most 256 characters, nesting at most 32 levels deep (a scalar is depth 0, `[1]` is depth 1, and a container is a level even when it is empty). Exceeding a bound answers INVALID_ARGUMENT. The stored form of a `json` value is its canonical JSON text: a number's text form is not preserved and precision beyond an IEEE-754 double is undefined, and a `prefix` or ordering clause on a `json` column compares that text, so a `json` number sorts as text.",
             "oneOf": [
               {
                 "type": "null"

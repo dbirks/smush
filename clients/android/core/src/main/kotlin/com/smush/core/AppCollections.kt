@@ -356,16 +356,20 @@ object DbArgs {
     /**
      * Bounds of the registry `jsonValue` plus the ADR-0037 rule 3 depth cap: string length, array
      * items, object properties, key length and nesting depth, counting a scalar as depth 0 and `[1]`
-     * as depth 1. Applied to writes and to every `where` value alike.
+     * as depth 1. Applied to writes and to every `where` value alike. A container is a level of its
+     * own, so the cap is checked on the container before its children are looked at: an empty object
+     * or array at level 33 is over the cap, which is also how the two TypeScript hosts count.
      */
     fun valueBounds(value: JsonElement, depth: Int = 0) {
         if (depth > MAX_VALUE_DEPTH) throw invalid("value nesting exceeds $MAX_VALUE_DEPTH levels")
         when (value) {
             is JsonArray -> {
+                if (depth >= MAX_VALUE_DEPTH) throw invalid("value nesting exceeds $MAX_VALUE_DEPTH levels")
                 if (value.size > MAX_VALUE_ARRAY_ITEMS) throw invalid("value array exceeds $MAX_VALUE_ARRAY_ITEMS items")
                 value.forEach { valueBounds(it, depth + 1) }
             }
             is JsonObject -> {
+                if (depth >= MAX_VALUE_DEPTH) throw invalid("value nesting exceeds $MAX_VALUE_DEPTH levels")
                 if (value.size > MAX_VALUE_OBJECT_PROPERTIES) {
                     throw invalid("value object exceeds $MAX_VALUE_OBJECT_PROPERTIES properties")
                 }

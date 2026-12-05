@@ -253,7 +253,7 @@ describe("db fakes: argument validation (INVALID_ARGUMENT vectors)", () => {
     expect(ids({ orderBy: [{ field: "score" }] })).toEqual(["b", "d", "c", "a"]); // absent sorts first, ties by id
     expect(ids({ orderBy: [{ field: "score", dir: "desc" }] })).toEqual(["a", "c", "b", "d"]);
     expect(ids({ orderBy: [{ field: "at" }] })).toEqual(["b", "c", "d", "a"]);
-    expect(ids({ orderBy: [{ field: "meta" }] })).toEqual(["b", "c", "a", "d"]); // absent first, json values are incomparable ⇒ id order
+    expect(ids({ orderBy: [{ field: "meta" }] })).toEqual(["b", "c", "a", "d"]); // absent first, then the canonical json TEXT ({"k":1} before {"k":2}), which is id order here
     expect(ids({ orderBy: [{ field: "body" }, { field: "score" }] })).toEqual(["b", "d", "c", "a"]); // an equal first clause falls through to the second
   });
 

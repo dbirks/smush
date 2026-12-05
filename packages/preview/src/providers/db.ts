@@ -139,6 +139,8 @@ interface WhereClause {
 interface OrderClause {
   field: string;
   dir: 1 | -1;
+  /** Declared type of `field` (the primary key counts as `string`); an `json` key orders by canonical text. */
+  fieldType?: FieldTypeName;
 }
 
 interface CollectionData {
@@ -394,6 +396,26 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/**
+ * Canonical JSON text of a value: `JSON.stringify` with every object's keys sorted, which is the
+ * form both device ports write into a `json` TEXT column (Android
+ * `AppCollectionsSqlite.kt` `canonicalJson(...).toString()`, Apple `encodeCanonicalJSON` with
+ * `.sortedKeys`). ADR-0037 rule 2 compares an ordering clause on a `json` field over that text, so
+ * `10` sorts before `6`; the text form of a number is host-specific (ADR-0037), so a `json` number
+ * must not be ordered.
+ */
+function canonicalJsonText(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJsonText(item)).join(",")}]`;
+  if (isPlainObject(value)) {
+    const parts: string[] = [];
+    for (const key of Object.keys(value).sort()) {
+      parts.push(`${JSON.stringify(key)}:${canonicalJsonText(value[key])}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value) ?? "null";
+}
+
 /** Ordering comparison; `null` means the pair is incomparable (SQL returns NULL). */
 function compareValues(a: unknown, b: unknown): number | null {
   const aNull = a === undefined || a === null;
@@ -417,11 +439,21 @@ function matchesFilter(record: Record<string, unknown>, clause: WhereClause): bo
       return !deepEqual(actual, target);
     case "in":
       return Array.isArray(target) && target.some((candidate) => deepEqual(actual, normalizeNull(candidate)));
-    case "prefix":
-      return typeof actual === "string" && typeof target === "string" && actual.startsWith(target);
+    case "prefix": {
+      // ADR-0037 rule 2: `prefix` is a text compare over the stored text, so a `json` column matches
+      // against the canonical JSON text and the needle carries the value's opening quote - the same
+      // `"text%` LIKE pattern the Android port binds (AppCollectionsSqlite.kt `buildWhere`). A `json`
+      // value that is not a string never matches, as on the ports.
+      if (typeof target !== "string") return false;
+      if (clause.fieldType === "json") return canonicalJsonText(actual).startsWith(`"${target}`);
+      return typeof actual === "string" && actual.startsWith(target);
+    }
     default: {
       if (actual === null || target === null) return false;
-      const order = compareValues(actual, target);
+      // ADR-0037 rule 2: a `json` column stores canonical TEXT and both SQLite ports bind the clause
+      // value as text, so an ordering clause over a `json` field compares that text - numbers sort as
+      // text, which is why both operands go through `orderingValue` first.
+      const order = compareValues(orderingValue(actual, clause.fieldType), orderingValue(target, clause.fieldType));
       if (order === null) return false;
       if (clause.op === "<") return order < 0;
       if (clause.op === "<=") return order <= 0;
@@ -479,6 +511,17 @@ function neverMatches(clause: WhereClause): boolean {
   );
 }
 
+/**
+ * Ordering form of one operand. A `json` column holds canonical TEXT on both SQLite ports and an
+ * ordering compare there is a text compare (ADR-0037 rule 2, rereview-39 RR39-003), so a `json`
+ * value is stringified first; absent values stay absent, because SQL NULL still sorts before every
+ * text value.
+ */
+function orderingValue(value: unknown, fieldType: FieldTypeName | undefined): unknown {
+  if (fieldType !== "json" || value === undefined || value === null) return value;
+  return canonicalJsonText(value);
+}
+
 /** Stable ordering: the declared keys, then the primary key, so pages never drift. */
 function compareRows(
   a: Record<string, unknown>,
@@ -487,7 +530,7 @@ function compareRows(
   primaryKey: string,
 ): number {
   for (const clause of orderBy) {
-    const order = compareValues(a[clause.field], b[clause.field]);
+    const order = compareValues(orderingValue(a[clause.field], clause.fieldType), orderingValue(b[clause.field], clause.fieldType));
     if (order === null || order === 0) continue;
     return order * clause.dir;
   }
@@ -574,7 +617,8 @@ function parseOrderBy(col: CollectionData, raw: unknown): OrderClause[] | Invali
     }
     if (!isRecordKey(col, field)) return invalid(`${col.name}: orderBy field '${field}' is not declared`);
     if (dir !== undefined && dir !== "asc" && dir !== "desc") return invalid("orderBy dir must be 'asc' or 'desc'");
-    clauses.push({ field, dir: dir === "desc" ? -1 : 1 });
+    const declared = declaredField(col, field);
+    clauses.push({ field, dir: dir === "desc" ? -1 : 1, fieldType: declared === undefined ? "string" : declared.type });
   }
   return clauses;
 }

@@ -14,9 +14,19 @@ import java.io.File
  * asserts it is byte-identical to `protocol/fixtures/db-value-vectors.json`; while that copy is absent
  * this suite falls back to the protocol file, so the Android verdicts stay pinned either way.
  *
- * What is exercised is everything the JVM can reach: the broker's argument layer ([DbArgs]), then a
- * [VectorCollections] port that applies the core verdicts ([DbValues]) at the same points
- * `app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt` does — the device port differs only in
+ * THIS RUNNER IS A MODEL OF THE PORT, NOT THE PORT. `VectorCollections` below is a hand-written JVM
+ * mirror of `app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt`: it applies the same core
+ * verdicts (`DbValues`, `DbArgs`) at the same call sites and then matches in memory where the port
+ * binds a SQL parameter and lets SQLite compare. A green run here therefore evidences the core
+ * contract plus this transcription, not the shipping SQLite port - rereview-39 RR39-001 says so in
+ * print, and running the same file through `AppCollectionsSqlite` on the emulator lane is the
+ * follow-up. When the port changes, this mirror has to change with it: the two json read paths below
+ * (prefix over canonical text, ordering over canonical text) and the update precedence order exist
+ * because the port has them.
+ *
+ * What is exercised is everything the JVM can reach: the broker's argument layer ([DbArgs]), then the
+ * [VectorCollections] mirror applying the core verdicts ([DbValues]) at the same points
+ * `app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt` does - the device port differs only in
  * turning an accepted value into a bound SQL parameter instead of a map entry.
  */
 class DbValueVectorsTest {
@@ -106,9 +116,11 @@ class DbValueVectorsTest {
         }
 
         override fun update(collection: String, id: String, patch: JsonObject): JsonElement {
-            val existing = rows[id] ?: throw CapabilityException("NOT_FOUND", "record '$id' not found")
+            // ADR-0037 rule 5 / RR39-005, as the port answers it: the unknown-field and primary-key
+            // verdicts are argument verdicts and precede the row lookup.
             rejectUnknown(patch)
             if (primaryKey in patch) DbValues.checkPatchPrimaryKey(patch[primaryKey], id, primaryKey)
+            val existing = rows[id] ?: throw CapabilityException("NOT_FOUND", "record '$id' not found")
             val merged = LinkedHashMap(existing)
             for (field in columns) {
                 if (field == primaryKey || field !in patch) continue
@@ -155,7 +167,8 @@ class DbValueVectorsTest {
             val keys = orderBy.map { it.field to it.dir } + (primaryKey to "asc")
             matched = matched.sortedWith { left, right ->
                 for ((field, dir) in keys) {
-                    val order = compareValues(left[field], right[field]) * (if (dir == "desc") -1 else 1)
+                    val order = compareForOrder(typeOf(field), left[field], right[field]) *
+                        (if (dir == "desc") -1 else 1)
                     if (order != 0) return@sortedWith order
                 }
                 0
@@ -241,14 +254,18 @@ class DbValueVectorsTest {
             }
             if (clause.op == "prefix") {
                 val text = value.jsonPrimitive.content
+                // A model of the port's LIKE fragment: on a `json` column the port matches the stored
+                // canonical text against the pattern `"<prefix>%` (AppCollectionsSqlite.buildWhere),
+                // so the leading quote is part of the needle and only a json *string* can match;
+                // elsewhere the needle is the prefix itself.
                 val candidate = if (typeOf(clause.field) == "json") stored.toString() else stored.jsonPrimitive.content
-                return candidate.startsWith(text)
+                return candidate.startsWith(if (typeOf(clause.field) == "json") "\"$text" else text)
             }
             if (clause.op == "=" || clause.op == "!=") {
                 val equal = sameValue(typeOf(clause.field), stored, value)
                 return if (clause.op == "=") equal else !equal
             }
-            val order = compareValues(stored, value)
+            val order = compareForOrder(typeOf(clause.field), stored, value)
             return when (clause.op) {
                 ">" -> order > 0
                 ">=" -> order >= 0
@@ -279,6 +296,29 @@ class DbValueVectorsTest {
                 return stored.isString == value.isString && stored.content == value.content
             }
             return stored.toString() == value.toString()
+        }
+
+        /**
+         * Ordering compare as the port performs it. A `json` column is TEXT and the port binds the
+         * operand through `canonicalJson(...).toString()`, so the pair compares as canonical TEXT -
+         * `10` sorts before `6` (ADR-0037 rule 2, rereview-39 RR39-003). Every other column keeps the
+         * SQL numeric-or-text compare.
+         */
+        private fun compareForOrder(type: String, left: JsonElement?, right: JsonElement?): Int {
+            if (type != "json") return compareValues(left, right)
+            if (left == null && right == null) return 0
+            if (left == null) return -1
+            if (right == null) return 1
+            return canonicalValue(left).toString().compareTo(canonicalValue(right).toString())
+        }
+
+        /** A model of the port's `canonicalJson`: object keys sorted, so the text form is stable. */
+        private fun canonicalValue(element: JsonElement): JsonElement = when (element) {
+            is JsonObject -> JsonObject(element.entries.sortedBy { it.key }.associate { (key, value) ->
+                key to canonicalValue(value)
+            })
+            is JsonArray -> JsonArray(element.map { canonicalValue(it) })
+            else -> element
         }
 
         /** Numbers compare numerically, everything else by stored text: values are never normalised. */

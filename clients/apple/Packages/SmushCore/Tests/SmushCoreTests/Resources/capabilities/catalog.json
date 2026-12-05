@@ -208,7 +208,7 @@
     "version": 1
   },
   {
-    "description": "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination. ADR-0037: every `where` value carries the write bounds of rule 3, but a value whose type contradicts the declaration, or a `datetime` outside the rule 1 grammar, is never an error and never matches - the call answers with zero rows (rules 1-2). `limit` must be an integer 1..maxLimit and `null` answers INVALID_ARGUMENT rather than defaulting (rule 6). Results never carry an explicit `null` (rule 4).",
+    "description": "Run a validated, parameterized selection with filters, ordering, limit and cursor pagination. ADR-0037: every `where` value carries the write bounds of rule 3, but a value whose type contradicts the declaration, or a `datetime` outside the rule 1 grammar, is never an error and never matches - zero rows (rules 1-2). `limit` is an integer 1..maxLimit and `null` answers INVALID_ARGUMENT (rule 6). `null` written to an optional field is absent; a `null` inside a `json` value is data and round-trips (rule 4).",
     "grant": "storage.db",
     "id": "db.query",
     "interaction": "query",

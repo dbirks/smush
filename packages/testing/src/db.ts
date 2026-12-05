@@ -28,6 +28,8 @@ export interface WhereClause {
 export interface OrderClause {
   field: string;
   dir?: "asc" | "desc";
+  /** Declared type of `field` (the primary key counts as `string`); a `json` key orders by canonical text. */
+  fieldType?: FieldDecl["type"];
 }
 
 const NAME_PATTERN = /^[a-z][A-Za-z0-9_]{0,63}$/u;
@@ -138,6 +140,35 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/**
+ * Canonical JSON text of a value: `JSON.stringify` with every object's keys sorted, the form both
+ * device ports write into a `json` TEXT column (Android `canonicalJson(...).toString()`, Apple
+ * `encodeCanonicalJSON` with `.sortedKeys`). ADR-0037 rule 2 compares an ordering clause on a `json`
+ * field over that text, so `10` sorts before `6`.
+ */
+function canonicalJsonText(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJsonText(item)).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const parts: string[] = [];
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record).sort()) {
+      parts.push(`${JSON.stringify(key)}:${canonicalJsonText(record[key])}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value) ?? "null";
+}
+
+/**
+ * Ordering form of one operand: a `json` column holds canonical TEXT on both SQLite ports, where an
+ * ordering compare - a `<`/`>` clause or an `ORDER BY` key - is a text compare (ADR-0037 rule 2,
+ * rereview-39 RR39-003). Absent values stay absent, because SQL NULL still sorts before any text.
+ */
+function orderingValue(value: unknown, fieldType: FieldDecl["type"] | undefined): unknown {
+  if (fieldType !== "json" || value === undefined || value === null) return value;
+  return canonicalJsonText(value);
+}
+
 /** `null` sorts before every value (SQLite ASC semantics); incomparable pairs return null. */
 function compareValues(a: unknown, b: unknown): number | null {
   if (a === undefined || a === null || b === undefined || b === null) {
@@ -175,14 +206,27 @@ function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereCl
         break;
       }
       case "prefix": {
-        if (typeof actual !== "string" || typeof clause.value !== "string") return false;
+        if (typeof clause.value !== "string") return false;
+        // ADR-0037 rule 2: on a `json` field the compare runs over the canonical JSON text, so the
+        // needle carries the value's opening quote exactly as Android's `"text%` LIKE pattern does;
+        // a `json` number, boolean or container therefore never matches a prefix.
+        if ((clause.fieldType ?? "string") === "json") {
+          return canonicalJsonText(actual).startsWith(`"${clause.value}`);
+        }
+        if (typeof actual !== "string") return false;
         if (!actual.startsWith(clause.value)) return false;
         break;
       }
       default: {
         // SQL-like three-valued logic: NULL never satisfies a comparison.
         if (actual === undefined || actual === null || clause.value === undefined || clause.value === null) return false;
-        const order = compareValues(actual, clause.value);
+        // ADR-0037 rule 2: a `json` column stores canonical TEXT and both SQLite ports bind the clause
+        // value as text, so an ordering clause over a `json` field compares that text: `orderingValue`
+        // stringifies both sides, which makes `payload > 6` refuse the row holding `10`.
+        const order = compareValues(
+          orderingValue(actual, clause.fieldType),
+          orderingValue(clause.value, clause.fieldType),
+        );
         if (order === null) return false;
         if (clause.op === "<" && !(order < 0)) return false;
         if (clause.op === "<=" && !(order <= 0)) return false;
@@ -255,7 +299,10 @@ function compareRecords(
   primaryKey: string,
 ): number {
   for (const clause of orderBy) {
-    const order = compareValues(a[clause.field], b[clause.field]);
+    const order = compareValues(
+      orderingValue(a[clause.field], clause.fieldType),
+      orderingValue(b[clause.field], clause.fieldType),
+    );
     if (order === null) continue;
     if (order !== 0) return clause.dir === "desc" ? -order : order;
   }
@@ -454,7 +501,11 @@ function checkOrderBy(collection: MockCollection, orderBy: unknown): readonly Or
     if (dir !== undefined && dir !== "asc" && dir !== "desc") {
       fail("INVALID_ARGUMENT", "orderBy dir must be 'asc' or 'desc'");
     }
-    clauses.push({ field, ...(dir === "asc" || dir === "desc" ? { dir } : {}) });
+    clauses.push({
+      field,
+      ...(dir === "asc" || dir === "desc" ? { dir } : {}),
+      fieldType: collection.fields.find((decl) => decl.name === field)?.type ?? "string",
+    });
   }
   return clauses;
 }

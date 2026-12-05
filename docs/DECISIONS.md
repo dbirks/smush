@@ -1065,15 +1065,31 @@ registry descriptions and pinned by one shared vector file:
    JSON number with no fractional part in the IEEE-754 safe-integer range (`3` and `3.0` are both integers, `3.5` is
    refused), `number` any finite JSON number, `boolean` a JSON boolean, `json` any `jsonValue`. Mismatches on writes
    answer `INVALID_ARGUMENT`. On `where`, a type mismatch is not an error and never matches.
+   `prefix` is a text compare over the **stored text**, so it is legal on `string`, `datetime` and `json` fields and
+   never matches an `integer`, `number` or `boolean` column; on a `json` field the stored text is the canonical JSON,
+   so the needle carries the value's opening quote and only a `json` *string* can match (rereview-39 RR39-002).
+   An ordering compare — a `<`/`<=`/`>`/`>=` clause or an `orderBy` key — likewise runs over the stored text, so on a
+   `json` field both sides compare as canonical TEXT and json numbers sort as text: `payload > 6` refuses the row
+   holding `10`, and no app should order or equality-compare on the text of a `json` number (RR39-003). That text
+   form is not preserved across hosts and precision beyond an IEEE-754 double is undefined: Android keeps the written
+   token (`5.0`, `1e2`), Apple and the JS hosts round-trip through a double, so `payload = 5` after `payload: 5.0` is
+   host-defined (RR39-008).
 3. **Bounds** (writes and every `where` value alike, the registry's existing `jsonValue` limits plus a depth cap):
    strings ≤ 262144 UTF-16 code units, arrays ≤ 1024 items, objects ≤ 1024 properties, object keys ≤ 256 characters,
    nesting depth ≤ 32 (a scalar is depth 0, `[1]` depth 1). Exceeding any bound answers `INVALID_ARGUMENT`.
+   A container is a level of its own, so the cap is checked on the container **before** it is iterated: an empty
+   object or array at level 33 is over the cap exactly like a filled one (RR39-004).
 4. **null.** Writing `null` to an optional field is the same as omitting it: the stored record has no such property and
-   results never carry explicit `null`s. `null` for a `required` field answers `INVALID_ARGUMENT`.
+   results never carry explicit `null`s. `null` for a `required` field answers `INVALID_ARGUMENT`. That sentence is
+   about *field* nulls only: a `null` **inside** a `json` value is data, is stored, and round-trips to the guest on
+   every host (RR39-007).
 5. **Primary key.** On insert, an absent or `null` primary key means "generate one" (a UUID string); `""` answers
    `INVALID_ARGUMENT`; a non-string key answers `INVALID_ARGUMENT`. On update, a patch that sets the primary key to
    a non-string answers `INVALID_ARGUMENT` and to a different string answers `CONFLICT` (the code the registry declares
    for `db.update`); setting it to the same value is a no-op.
+   Argument validation precedes state lookup: the unknown-patch-field `INVALID_ARGUMENT` and the primary-key verdict
+   are answered before any host looks the record up, so `db.update("t", "missing", {"id": "other"})` is `CONFLICT`
+   and `db.update("t", "missing", {"nope": 1})` is `INVALID_ARGUMENT` on all four hosts, never `NOT_FOUND` (RR39-005).
 6. **Limits on query args.** `limit` must be an integer 1..max (as the registry already states); `null` answers
    `INVALID_ARGUMENT` rather than defaulting.
 

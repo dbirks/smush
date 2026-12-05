@@ -305,12 +305,17 @@ struct AppCollections {
 
     /// Rule 3: the registry `jsonValue` bounds plus the depth cap, on a write value and a `where`
     /// value alike. `depth` is the number of containers above `value`: a scalar is 0, `[1]` is 1.
+    /// A container is a level of its own, so the cap is checked on the container *before* it is
+    /// iterated: an empty object or array at level 33 is over the cap, as on the TypeScript hosts.
     static func checkValueBounds(_ value: JSONValue, depth: Int = 0) throws {
         guard depth <= maxValueDepth else {
             throw invalidArg("Value nests deeper than \(maxValueDepth) levels")
         }
         switch value {
         case .array(let items):
+            guard depth < maxValueDepth else {
+                throw invalidArg("Value nests deeper than \(maxValueDepth) levels")
+            }
             guard items.count <= maxValueArrayItems else {
                 throw invalidArg("Value array exceeds \(maxValueArrayItems) items")
             }
@@ -318,6 +323,9 @@ struct AppCollections {
                 try checkValueBounds(item, depth: depth + 1)
             }
         case .object(let properties):
+            guard depth < maxValueDepth else {
+                throw invalidArg("Value nests deeper than \(maxValueDepth) levels")
+            }
             guard properties.count <= maxValueObjectProperties else {
                 throw invalidArg("Value object exceeds \(maxValueObjectProperties) properties")
             }
@@ -1090,26 +1098,34 @@ struct AppCollections {
             guard prefix.utf16.count <= Self.maxStringLength else { // rule 3, counted in UTF-16 units
                 throw Self.invalidArg("prefix exceeds \(Self.maxStringLength) characters")
             }
-            guard fieldType == .string || fieldType == .datetime else {
+            // ADR-0037 rule 2: `prefix` compares the stored text, so it is legal on a `string`, a
+            // `datetime` and a `json` column alike - and on a `json` column the stored text is the
+            // canonical JSON, which for a string value opens with its own quote. That is the pattern
+            // the Android port binds (`"\(prefix)%`, AppCollectionsSqlite.kt `buildWhere`), and it is
+            // why an integer/number/boolean column still answers with an empty page.
+            guard fieldType == .string || fieldType == .datetime || fieldType == .json else {
                 return "0 = 1"
             }
             if fieldType == .datetime, !Self.isValidDatetime(prefix) {
                 // Rule 1: a malformed stamp is not a prefix of any stored stamp.
                 return "0 = 1"
             }
-            if prefix.isEmpty {
+            // On a `json` column the needle is the canonical text of a string value, quote included;
+            // an empty prefix therefore matches json strings only, and never a number or a container.
+            let needle = fieldType == .json ? "\"" + prefix : prefix
+            if needle.isEmpty {
                 return "\(col) IS NOT NULL"
             }
-            if let upper = AppStorageDB.prefixUpperBound(prefix) {
-                params.append(.text(prefix))
+            if let upper = AppStorageDB.prefixUpperBound(needle) {
+                params.append(.text(needle))
                 let lowIdx = params.count
                 params.append(.text(upper))
                 let highIdx = params.count
                 return "(\(col) >= ?\(lowIdx) AND \(col) < ?\(highIdx))"
             } else {
-                params.append(.int64(Int64(prefix.count)))
+                params.append(.int64(Int64(needle.count)))
                 let lenIdx = params.count
-                params.append(.text(prefix))
+                params.append(.text(needle))
                 let valIdx = params.count
                 return "(\(col) IS NOT NULL AND substr(\(col), 1, ?\(lenIdx)) = ?\(valIdx))"
             }
