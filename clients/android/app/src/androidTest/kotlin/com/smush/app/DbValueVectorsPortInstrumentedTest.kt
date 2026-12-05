@@ -1,6 +1,7 @@
 package com.smush.app
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.smush.core.AppCollectionStorage
@@ -13,12 +14,14 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -107,6 +110,92 @@ class DbValueVectorsPortInstrumentedTest {
                 "through AppCollectionsSqlite:\n\n$listed$rest",
         )
     }
+
+    // ---- RR45-001 / RR45-002: the `in` chunk split and the temp-table name it owns ----
+
+    /**
+     * RR45-002: the shared table's largest `in` list is 2 items and 1025 is refused at the bound, so the
+     * 500-item chunk split in [AppCollectionsSqlite]'s `buildWhere` — the line the production `VALUES ?, ?`
+     * bug lived on (RR39-001) and the part no JVM model executes — was exercised by nothing on any leg. 501
+     * values split 500 + 1 and the only matching value sits in the second chunk, so this answers correctly
+     * only when the second `INSERT` lands too.
+     */
+    @Test fun inListOverTheChunkBoundaryMatchesRowsFromEveryChunk() {
+        val hit = 4242
+        val values = JsonArray((1..500).map { JsonPrimitive(hit + it) } + JsonPrimitive(hit))
+        withFreshInstall(CHUNK_SLOT) { call ->
+            declareAndSeed(call) { id -> if (id == "a") hit else hit - 1 }
+            val page = call("db.query", queryArgs(inClause("score", values))).jsonObject
+            assertEquals(listOf("a"), recordIds(page))
+            assertEquals(JsonPrimitive(false), page.getValue("truncated"))
+        }
+    }
+
+    /**
+     * RR45-001: a `buildWhere` that throws after its first `CREATE TEMP TABLE` escapes before the caller's
+     * cleanup, and `wipe()` drops only `c_*` tables, so `dbinN` stays held on the pooled connection and every
+     * later query with an `in` at that clause index fails on `CREATE TEMP TABLE dbinN` for the life of the
+     * connection. No device-reachable failure injects a SQLITE_FULL mid-build, so the leftover is created
+     * directly here: `buildWhere` now drops the name before its own `CREATE`, and the query that follows the
+     * fixed one still answers, which is what its own cleanup on the throw path is for.
+     */
+    @Test fun aTempTableNameLeftHeldByAnInterruptedBuildDoesNotBreakTheNextInQuery() {
+        withFreshInstallAndDatabase(LEFTOVER_SLOT) { call, db ->
+            declareAndSeed(call) { id -> if (id == "a") 7 else 8 }
+            // The leftovers an interrupted build would have left behind, at both clause indexes the query
+            // below uses and with a column type its own CREATE would never have chosen.
+            db.execSQL("CREATE TEMP TABLE dbin0 (v TEXT)")
+            db.execSQL("CREATE TEMP TABLE dbin1 (v TEXT)")
+            val args = queryArgs(
+                inClause("score", JsonArray(listOf(JsonPrimitive(7)))),
+                inClause("title", JsonArray(listOf(JsonPrimitive("row-a")))),
+            )
+            // Before the fix this threw SQLiteException("table dbin0 already exists"); the run has to answer.
+            assertEquals(listOf("a"), recordIds(call("db.query", args).jsonObject))
+            // And the fixed run cleaned up after itself: the same query answers a second time, so the name
+            // it owns is free again rather than held by the query that just ran.
+            assertEquals(listOf("a"), recordIds(call("db.query", args).jsonObject))
+        }
+    }
+
+    /** The two hand-written tests' collection: a required id and title plus an optional indexed-free score. */
+    private fun declareAndSeed(call: Call, scoreOf: (String) -> Int) {
+        requireSuccess(call, "db.createCollection", "$EXTRA_COLLECTION declaration", buildJsonObject {
+            put("name", EXTRA_COLLECTION)
+            put("primaryKey", "id")
+            put("fields", buildJsonObject {
+                put("id", buildJsonObject { put("type", "string"); put("required", true) })
+                put("title", buildJsonObject { put("type", "string"); put("required", true) })
+                put("score", buildJsonObject { put("type", "integer") })
+            })
+        })
+        for (id in listOf("a", "b")) {
+            requireSuccess(
+                call, "db.insert", "$EXTRA_COLLECTION record $id", buildJsonObject {
+                    put("collection", EXTRA_COLLECTION)
+                    put("record", buildJsonObject {
+                        put("id", id)
+                        put("title", "row-$id")
+                        put("score", scoreOf(id))
+                    })
+                },
+            )
+        }
+    }
+
+    private fun inClause(field: String, values: JsonElement): JsonObject =
+        JsonObject(mapOf("field" to JsonPrimitive(field), "op" to JsonPrimitive("in"), "value" to values))
+
+    /** A `db.query` argument object over [clauses], ordered by the primary key so the id list is stable. */
+    private fun queryArgs(vararg clauses: JsonObject): JsonObject = buildJsonObject {
+        put("collection", EXTRA_COLLECTION)
+        put("where", JsonArray(clauses.toList()))
+        put("orderBy", buildJsonArray { add(buildJsonObject { put("field", "id") }) })
+        put("limit", 10)
+    }
+
+    private fun recordIds(page: JsonElement): List<String> =
+        page.jsonObject.getValue("records").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content }
 
     // ---- one vector, one install ----
 
@@ -218,13 +307,20 @@ class DbValueVectorsPortInstrumentedTest {
      * empty and leaves nothing behind. The broker is the shipping dispatch; the port below it is
      * [AppStorage.collections], the one every guest `db.*` call reaches.
      */
-    private fun withFreshInstall(index: Int, block: (Call) -> Unit) {
+    private fun withFreshInstall(index: Int, block: (Call) -> Unit) =
+        withFreshInstallAndDatabase(index) { call, _ -> block(call) }
+
+    /**
+     * [withFreshInstall] plus the install's own [SQLiteDatabase], for a test that has to touch the
+     * connection itself (a temp-table leftover lives on the connection, not in any collection table).
+     */
+    private fun withFreshInstallAndDatabase(index: Int, block: (Call, SQLiteDatabase) -> Unit) {
         val appId = appIdFor(index)
         purge(appId)
         val storage = AppStorage(context, appId)
         try {
             val broker = broker(storage.collections)
-            block { method, args -> broker.call(method, args) }
+            block({ method, args -> broker.call(method, args) }, storage.db)
         } finally {
             discard { storage.close() }
             purge(appId)
@@ -363,5 +459,12 @@ class DbValueVectorsPortInstrumentedTest {
         const val ASSET = "db-value-vectors.json"
         const val MAX_MESSAGE_CHARS = 400
         const val MAX_REPORTED = 12
+
+        /** The collection the two hand-written tests above declare; names are per install, so slots may share it. */
+        const val EXTRA_COLLECTION = "t"
+
+        /** Install slots for those tests: vector slots are 0 until the vector count, which is far below this. */
+        const val CHUNK_SLOT = 900_001
+        const val LEFTOVER_SLOT = 900_002
     }
 }

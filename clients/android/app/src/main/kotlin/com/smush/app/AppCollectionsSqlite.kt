@@ -301,7 +301,7 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
                 }
             } finally {
                 // Temp tables are per-connection and host-named; drop them on every exit path.
-                for (table in tempTables) db.execSQL("DROP TABLE IF EXISTS $table")
+                for (table in tempTables) db.execSQL("DROP TABLE IF EXISTS temp.$table")
             }
             val truncated = rows.size > limit
             buildJsonObject {
@@ -345,59 +345,83 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
      * Builds the ANDed WHERE clause plus the bound values and the temp tables it created. `in`
      * values are materialized in per-clause temp tables so a 1024-element list never exceeds
      * SQLite's bound-parameter limit; temp table names are host-generated, values are bound.
+     *
+     * Every temp table is dropped again before this function throws (RR45-001) as well as by the caller's
+     * `finally`: a name left held by an interrupted build would make the next query's `CREATE TEMP TABLE`
+     * fail for the life of the connection, and each `CREATE` is preceded by a `DROP TABLE IF EXISTS` for
+     * the same reason.
      */
     private fun buildWhere(db: SQLiteDatabase, def: CollectionDef, clauses: List<DbWhereClause>): Triple<String, ArrayList<String>, ArrayList<String>> {
         val parts = ArrayList<String>()
         val args = ArrayList<String>()
         val tempTables = ArrayList<String>()
-        clauses.forEachIndexed { index, clause ->
-            val fieldType = def.columns.getValue(clause.field)
-            val value = clause.value
-            when {
-                value is JsonNull -> parts += when (clause.op) {
-                    "=" -> "\"${clause.field}\" IS NULL"
-                    else -> "\"${clause.field}\" IS NOT NULL" // `!=` with null target
-                }
-                clause.op == "in" -> {
-                    val items = value as? JsonArray ?: error("unreachable: filtered by neverMatches")
-                    val hasNull = items.any { it is JsonNull }
-                    val compatible = items.filter { it !is JsonNull && isCompatibleValue(fieldType, it) }
-                    if (compatible.isEmpty()) {
-                        if (hasNull) parts += "\"${clause.field}\" IS NULL"
-                    } else {
-                        val table = "dbin$index"
-                        db.execSQL("CREATE TEMP TABLE $table (v ${sqlType(fieldType)})")
-                        tempTables += table
-                        var start = 0
-                        while (start < compatible.size) {
-                            val chunk = compatible.subList(start, minOf(start + 500, compatible.size))
-                            // One row per value: `VALUES (?), (?)`. A bare `VALUES ?, ?` is a syntax error, which made every
-                            // non-empty `in` query fail with INTERNAL (found by DbValueVectorsPortInstrumentedTest, RR39-001).
-                            val placeholders = chunk.joinToString(", ") { "(?)" }
-                            db.execSQL("INSERT INTO $table (v) VALUES $placeholders", chunk.map { bindForSql(fieldType, it) }.toTypedArray())
-                            start += 500
+        try {
+            clauses.forEachIndexed { index, clause ->
+                val fieldType = def.columns.getValue(clause.field)
+                val value = clause.value
+                when {
+                    value is JsonNull -> parts += when (clause.op) {
+                        "=" -> "\"${clause.field}\" IS NULL"
+                        else -> "\"${clause.field}\" IS NOT NULL" // `!=` with null target
+                    }
+                    clause.op == "in" -> {
+                        val items = value as? JsonArray ?: error("unreachable: filtered by neverMatches")
+                        val hasNull = items.any { it is JsonNull }
+                        val compatible = items.filter { it !is JsonNull && isCompatibleValue(fieldType, it) }
+                        if (compatible.isEmpty()) {
+                            if (hasNull) parts += "\"${clause.field}\" IS NULL"
+                        } else {
+                            val table = "dbin$index"
+                            // RR45-001: an earlier query that threw mid-build could leave this name held;
+                            // drop it first so the CREATE cannot fail on a leftover of the same name.
+                            db.execSQL("DROP TABLE IF EXISTS temp.$table")
+                            db.execSQL("CREATE TEMP TABLE $table (v ${sqlType(fieldType)})")
+                            tempTables += table
+                            var start = 0
+                            while (start < compatible.size) {
+                                val chunk = compatible.subList(start, minOf(start + 500, compatible.size))
+                                // One row per value: `VALUES (?), (?)`. A bare `VALUES ?, ?` is a syntax error, which made every
+                                // non-empty `in` query fail with INTERNAL (found by DbValueVectorsPortInstrumentedTest, RR39-001).
+                                val placeholders = chunk.joinToString(", ") { "(?)" }
+                                db.execSQL("INSERT INTO $table (v) VALUES $placeholders", chunk.map { bindForSql(fieldType, it) }.toTypedArray())
+                                start += 500
+                            }
+                            val inClause = "\"${clause.field}\" IN (SELECT v FROM $table)"
+                            parts += if (hasNull) "(\"${clause.field}\" IS NULL OR $inClause)" else inClause
                         }
-                        val inClause = "\"${clause.field}\" IN (SELECT v FROM $table)"
-                        parts += if (hasNull) "(\"${clause.field}\" IS NULL OR $inClause)" else inClause
+                    }
+                    clause.op == "prefix" -> {
+                        val text = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            ?: error("unreachable: filtered by neverMatches")
+                        parts += "\"${clause.field}\" LIKE ? ESCAPE '\\'"
+                        args += if (fieldType == "json") "\"${escapeLike(text)}%" else "${escapeLike(text)}%"
+                    }
+                    clause.op == "!=" -> {
+                        // Preview semantics: a null field differs from any non-null value. An incompatible
+                        // value is short-circuited by neverMatches (ADR-0037 rule 2), so it never binds here.
+                        parts += "(\"${clause.field}\" IS NULL OR \"${clause.field}\" != ?)"
+                        args += bindForQuery(fieldType, value)
+                    }
+                    else -> {
+                        parts += "\"${clause.field}\" ${clause.op} ?"
+                        args += bindForQuery(fieldType, value)
                     }
                 }
-                clause.op == "prefix" -> {
-                    val text = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                        ?: error("unreachable: filtered by neverMatches")
-                    parts += "\"${clause.field}\" LIKE ? ESCAPE '\\'"
-                    args += if (fieldType == "json") "\"${escapeLike(text)}%" else "${escapeLike(text)}%"
-                }
-                clause.op == "!=" -> {
-                    // Preview semantics: a null field differs from any non-null value. An incompatible
-                    // value is short-circuited by neverMatches (ADR-0037 rule 2), so it never binds here.
-                    parts += "(\"${clause.field}\" IS NULL OR \"${clause.field}\" != ?)"
-                    args += bindForQuery(fieldType, value)
-                }
-                else -> {
-                    parts += "\"${clause.field}\" ${clause.op} ?"
-                    args += bindForQuery(fieldType, value)
+            }
+        } catch (failure: Throwable) {
+            // RR45-001: a throw from a later clause (a SQLITE_FULL/SQLITE_BUSY on the next
+            // `CREATE TEMP TABLE`, or one of the `error("unreachable")` branches) escapes before the caller
+            // gets a chance to clean up, so this call drops the temp tables it had already made. Drop errors
+            // are swallowed (the connection is already failing) and the original exception is rethrown.
+            for (table in tempTables) {
+                try {
+                    db.execSQL("DROP TABLE IF EXISTS temp.$table")
+                } catch (_: RuntimeException) {
+                    // Best effort: the failure rethrown below decides this query, and the next `buildWhere`
+                    // drops the name itself before its own CREATE, so an undropped leftover cannot outlive it.
                 }
             }
+            throw failure
         }
         return Triple(parts.joinToString(" AND "), args, tempTables)
     }
