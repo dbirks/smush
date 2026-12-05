@@ -58,12 +58,30 @@ func TestMigrationApprovalRoute(t *testing.T) {
 		p.Details["from"] != float64(2) || p.Details["to"] != float64(1) || p.Details["migrations"] == nil {
 		t.Fatalf("problem = %#v", p)
 	}
+	// RR37-001: the refusal names the device the downgrade was refused for.
+	if p.Details["device"] != devWatch {
+		t.Errorf("409 details device = %v, want %s", p.Details["device"], devWatch)
+	}
 	if p := post(`{"deviceId":"` + devWatch + `","generation":1,"rollback":true,"confirm":true,"approveMigration":true}`); p != nil {
 		t.Fatal(p)
 	}
-	var actor, action string
-	if err := s.db.QueryRow(`SELECT actor_id, action FROM audit_events WHERE action = 'deployment.migration_approved'`).Scan(&actor, &action); err != nil || actor != "admin-1" {
+	var actor, action, auditContext string
+	if err := s.db.QueryRow(`SELECT actor_id, action, context FROM audit_events WHERE action = 'deployment.migration_approved'`).Scan(&actor, &action, &auditContext); err != nil || actor != "admin-1" {
 		t.Fatalf("audit actor=%q action=%q err=%v", actor, action, err)
+	}
+	// The approval is per (device, app, generation), so the audit row must say which
+	// device it was approved for (RR37-001) — Target alone is the app UUID.
+	var ctx map[string]any
+	if err := json.Unmarshal([]byte(auditContext), &ctx); err != nil {
+		t.Fatalf("audit context %s: %v", auditContext, err)
+	}
+	if ctx["device"] != devWatch {
+		t.Errorf("audit context device = %v, want %s (context %s)", ctx["device"], devWatch, auditContext)
+	}
+	for _, key := range []string{"from", "to", "reason", "migrations"} {
+		if ctx[key] == nil {
+			t.Errorf("audit context lost %q: %s", key, auditContext)
+		}
 	}
 	// A stale device acknowledgment cannot advance a superseded deployment.
 	if err := s.ackSeq(devWatch, app, 1, DeployDownloading, nil, ""); problemCode(err) != httpx.CodeStaleRevision {

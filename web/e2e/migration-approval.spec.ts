@@ -6,8 +6,8 @@ import { expect, test, type Page } from '@playwright/test';
  *
  * The stub answers the first POST /api/v1/apps/app-1/deployments with the exact
  * body the server sends for an unapproved storage-schema downgrade:
- * internal/releases/deploy.go:212-225 builds a `httpx.CodeConflict` problem whose
- * Details are {from, to, reason:"migration_approval_required",
+ * internal/releases/deploy.go:205-228 builds a `httpx.CodeConflict` problem whose
+ * Details are {device, from, to, reason:"migration_approval_required",
  * migrations:{fromSchemaVersion, toSchemaVersion}}, and httpx.WriteError renders it
  * as {"error":{code,message,retryable,details},"requestId":…} with status 409
  * (httpx.Status maps CONFLICT to 409). The approved resend gets 201 Created.
@@ -63,21 +63,29 @@ const DEPLOYED = {
   createdAt: '2026-01-03T00:00:00Z',
   updatedAt: '2026-01-03T00:00:00Z',
 };
-/** The row the approved downgrade queues (POST /deployments answers 201 with it). */
-const QUEUED_ROLLBACK = {
-  id: 'dep-4',
-  deviceId: 'dev-1',
-  appId: 'app-1',
-  sequence: 4,
-  desiredGeneration: TARGET_GENERATION,
-  observedGeneration: null,
-  status: 'queued',
-  detail: null,
-  isRollback: false,
-  createdBy: 'admin',
-  createdAt: '2026-01-04T00:00:00Z',
-  updatedAt: '2026-01-04T00:00:00Z',
-};
+/**
+ * The row an approved resend queues (POST /deployments answers 201 with it).
+ * `internal/releases/deploy.go:236-241` records `is_rollback` from the request's own
+ * `rollback` flag, so the stub mirrors it instead of hard-coding one shape; the
+ * sequence is the next one after the deployment already on the device and the status
+ * is what a freshly queued deployment has.
+ */
+function queuedDeployment(rollback: boolean) {
+  return {
+    id: rollback ? 'dep-4-rollback' : 'dep-4',
+    deviceId: DEVICE.id,
+    appId: APP.id,
+    sequence: DEPLOYED.sequence + 1,
+    desiredGeneration: TARGET_GENERATION,
+    observedGeneration: null,
+    status: 'queued',
+    detail: null,
+    isRollback: rollback,
+    createdBy: 'admin',
+    createdAt: '2026-01-04T00:00:00Z',
+    updatedAt: '2026-01-04T00:00:00Z',
+  };
+}
 
 /** The 409 body of internal/releases/deploy.go as httpx.WriteError renders it. */
 function migrationConflictBody(requestId: string) {
@@ -87,6 +95,7 @@ function migrationConflictBody(requestId: string) {
       message: 'migration approval is required',
       retryable: false,
       details: {
+        device: DEVICE.id,
         from: DEPLOYED_GENERATION,
         to: TARGET_GENERATION,
         reason: 'migration_approval_required',
@@ -104,10 +113,15 @@ const DEPLOYMENTS_PATH = '/api/v1/apps/app-1/deployments';
 
 /**
  * Installs the console stub. Every POST body sent to the deployments endpoint is
- * recorded in `deployBodies`, so a test can assert both the refused attempt and the
- * approved resend (and that Cancel sends nothing more).
+ * recorded in `deployBodies`, and every row the stub answered 201 with in
+ * `queuedRows`, so a test can assert both the refused attempt and the approved
+ * resend (and that Cancel sends nothing more).
  */
-async function stubConsole(page: Page, deployBodies: Record<string, unknown>[]): Promise<void> {
+async function stubConsole(
+  page: Page,
+  deployBodies: Record<string, unknown>[],
+  queuedRows: Record<string, unknown>[] = [],
+): Promise<void> {
   let logged = false;
   const deployments: unknown[] = [DEPLOYED];
 
@@ -147,8 +161,11 @@ async function stubConsole(page: Page, deployBodies: Record<string, unknown>[]):
         const body = request.postDataJSON() as Record<string, unknown>;
         deployBodies.push(body);
         if (body.approveMigration === true) {
-          deployments.push(QUEUED_ROLLBACK);
-          return route.fulfill({ status: 201, json: QUEUED_ROLLBACK });
+          const rollback = body.rollback === true;
+          const row = queuedDeployment(rollback);
+          deployments.push(row);
+          queuedRows.push(row);
+          return route.fulfill({ status: 201, json: row });
         }
         return route.fulfill({ status: 409, json: migrationConflictBody('req-mig-e2e-1') });
       }
@@ -209,7 +226,8 @@ test('the refused downgrade shows a panel naming both schema versions', async ({
 
 test('Approve resends the same deployment with approveMigration', async ({ page }) => {
   const deployBodies: Record<string, unknown>[] = [];
-  await stubConsole(page, deployBodies);
+  const queuedRows: Record<string, unknown>[] = [];
+  await stubConsole(page, deployBodies, queuedRows);
   await openGenerationsTab(page);
   await deployOlderGeneration(page);
   await expect(panel(page)).toBeVisible();
@@ -225,6 +243,9 @@ test('Approve resends the same deployment with approveMigration', async ({ page 
     rollback: false,
     approveMigration: true,
   });
+  // The row the server answered with is an ordinary (non-rollback) deployment.
+  expect(queuedRows).toHaveLength(1);
+  expect(queuedRows[0]).toMatchObject({ isRollback: false, status: 'queued', sequence: 4 });
 
   // The panel and the plain conflict banner are both gone; the queued deployment
   // that the approved resend created is the state the console now shows.
@@ -236,7 +257,8 @@ test('Approve resends the same deployment with approveMigration', async ({ page 
 
 test('Approve keeps the rollback shape of the refused request', async ({ page }) => {
   const deployBodies: Record<string, unknown>[] = [];
-  await stubConsole(page, deployBodies);
+  const queuedRows: Record<string, unknown>[] = [];
+  await stubConsole(page, deployBodies, queuedRows);
   await openGenerationsTab(page);
 
   // A rollback is the ordinary way to lower the storage schema, so the refused
@@ -263,6 +285,16 @@ test('Approve keeps the rollback shape of the refused request', async ({ page })
     rollback: true,
     confirm: true,
     approveMigration: true,
+  });
+  // A rollback:true deployment is recorded with is_rollback = 1 (deploy.go), so the
+  // row this resend is answered with must say it is a rollback — this is the row a
+  // later assertion would copy.
+  expect(queuedRows).toHaveLength(1);
+  expect(queuedRows[0]).toMatchObject({
+    isRollback: true,
+    status: 'queued',
+    sequence: DEPLOYED.sequence + 1,
+    desiredGeneration: TARGET_GENERATION,
   });
   await expect(panel(page)).toHaveCount(0);
 });

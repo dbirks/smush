@@ -212,7 +212,10 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 			return nil, httpx.Errorf(httpx.CodeInternal, "deployment: stored manifest is corrupt: %v", err)
 		}
 		if m.StorageSchemaVersion < previous.StorageSchemaVersion {
-			details := map[string]any{"from": want, "to": generation, "reason": migrationApprovalReason, "migrations": map[string]int{"fromSchemaVersion": previous.StorageSchemaVersion, "toSchemaVersion": m.StorageSchemaVersion}}
+			// The approval is per (device, app, generation), so the record of it names the
+			// device: two devices approved for the same downgrade are otherwise identical
+			// rows. The same map is the 409's client details, where the echo is harmless.
+			details := map[string]any{"device": deviceID, "from": want, "to": generation, "reason": migrationApprovalReason, "migrations": map[string]int{"fromSchemaVersion": previous.StorageSchemaVersion, "toSchemaVersion": m.StorageSchemaVersion}}
 			if len(approveMigration) == 0 || !approveMigration[0] {
 				// CONFLICT renders 409 through httpx.Status, so no bespoke rendering is needed here.
 				p := httpx.Errorf(httpx.CodeConflict, "migration approval is required")

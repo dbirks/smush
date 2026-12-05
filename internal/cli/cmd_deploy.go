@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -206,7 +207,15 @@ func migrationSchemaVersions(details map[string]any) (string, string) {
 	return schemaVersionText(m["fromSchemaVersion"]), schemaVersionText(m["toSchemaVersion"])
 }
 
+// decimalOnly matches a JSON string that is in fact a plain decimal number, which
+// is the only string form schemaVersionText will echo (RR37-003). It mirrors the web
+// side's versionText in web/src/components/MigrationApproval.tsx.
+var decimalOnly = regexp.MustCompile(`^\d+$`)
+
 // schemaVersionText renders a JSON-decoded schema version without inventing one.
+// Numbers are the shape the server sends; a string is accepted only when it is all
+// digits, so a lying server cannot steer operator-visible text (including ANSI
+// escapes) through a field that nominally holds an integer. Anything else is "?".
 func schemaVersionText(v any) string {
 	switch n := v.(type) {
 	case float64:
@@ -214,9 +223,11 @@ func schemaVersionText(v any) string {
 	case int, int64:
 		return fmt.Sprintf("%d", n)
 	case json.Number:
-		return n.String()
+		return n.String() // a decoded JSON number, so already numeric
 	case string:
-		return n
+		if decimalOnly.MatchString(n) {
+			return n
+		}
 	}
 	return "?"
 }

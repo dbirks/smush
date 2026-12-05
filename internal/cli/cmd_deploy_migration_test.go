@@ -25,7 +25,9 @@ type migStub struct {
 	mu       sync.Mutex
 	bodies   []map[string]any
 	conflict bool
-	genBody  string
+	// conflictBody overrides the migration conflict the stub answers with.
+	conflictBody string
+	genBody      string
 	// devicesBody answers GET /devices for the --all path; empty means the
 	// single active device dev-9.
 	devicesBody string
@@ -60,8 +62,12 @@ func (s *migStub) handler(t *testing.T) http.HandlerFunc {
 			conflict := s.conflict
 			s.mu.Unlock()
 			if conflict {
+				body := s.conflictBody
+				if body == "" {
+					body = migrationConflictBody
+				}
 				w.WriteHeader(http.StatusConflict)
-				_, _ = io.WriteString(w, migrationConflictBody)
+				_, _ = io.WriteString(w, body)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
@@ -102,6 +108,15 @@ func (s *migStub) setConflict(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.conflict = on
+}
+
+// setConflictBody installs the 409 body the stub answers with (and turns the
+// conflict on).
+func (s *migStub) setConflictBody(body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conflict = true
+	s.conflictBody = body
 }
 
 func migServer(t *testing.T, s *migStub) string {
@@ -344,6 +359,80 @@ func TestDeployMigrationConflictAfterUploadStillReports(t *testing.T) {
 	}
 	if stub.count() != 1 {
 		t.Errorf("deployment attempts = %d, want 1", stub.count())
+	}
+}
+
+// TestSchemaVersionTextIsNumericOnly (RR37-003): the two schema versions the CLI
+// prints into the operator's stderr come from server JSON whose fields nominally
+// hold integers. Only decimal strings and numbers are rendered; anything else —
+// including an ANSI-escape string a lying server could use to steer the terminal —
+// renders "?", mirroring the web panel's versionText.
+func TestSchemaVersionTextIsNumericOnly(t *testing.T) {
+	const esc = "\x1b[2J\x1b[H\x1b[31m5\x1b[0m"
+
+	from, to := migrationSchemaVersions(map[string]any{"migrations": map[string]any{
+		"fromSchemaVersion": json.Number("5"), "toSchemaVersion": json.Number("3"),
+	}})
+	if from != "5" || to != "3" {
+		t.Errorf("json.Number versions = %q/%q, want 5/3", from, to)
+	}
+	from, to = migrationSchemaVersions(map[string]any{"migrations": map[string]any{
+		"fromSchemaVersion": float64(5), "toSchemaVersion": float64(3),
+	}})
+	if from != "5" || to != "3" {
+		t.Errorf("float64 versions = %q/%q, want 5/3", from, to)
+	}
+	from, to = migrationSchemaVersions(map[string]any{"migrations": map[string]any{
+		"fromSchemaVersion": "5", "toSchemaVersion": "3",
+	}})
+	if from != "5" || to != "3" {
+		t.Errorf("decimal string versions = %q/%q, want 5/3", from, to)
+	}
+	from, to = migrationSchemaVersions(map[string]any{"migrations": map[string]any{
+		"fromSchemaVersion": esc, "toSchemaVersion": "not-a-number",
+	}})
+	if from != "?" || to != "?" {
+		t.Errorf("non-decimal strings = %q/%q, want ?/?", from, to)
+	}
+	for _, v := range []any{nil, true, []any{5}, map[string]any{"v": 5}, "", "3\n"} {
+		if got := schemaVersionText(v); got != "?" {
+			t.Errorf("schemaVersionText(%#v) = %q, want ?", v, got)
+		}
+	}
+	if got := schemaVersionText(esc); got != "?" {
+		t.Errorf("schemaVersionText(ANSI payload) = %q, want ?", got)
+	}
+}
+
+// TestDeployMigrationConflictRendersQuestionMarkForForeignVersions: the hint the
+// CLI prints for a hostile conflict body contains no server-supplied text at all —
+// the versions are "?" and the escape bytes never reach the terminal.
+func TestDeployMigrationConflictRendersQuestionMarkForForeignVersions(t *testing.T) {
+	const esc = "\\u001b[2J\\u001b[31mOWNED"
+	stub := &migStub{}
+	stub.setConflictBody(`{"error":{"code":"CONFLICT","message":"migration approval is required","retryable":false,` +
+		`"details":{"reason":"migration_approval_required","from":3,"to":1,` +
+		`"migrations":{"fromSchemaVersion":"` + esc + `","toSchemaVersion":"see https://evil.example"}}}}`)
+	srv := migServer(t, stub)
+
+	_, errOut, code := runCLIExit(t, "deploy", "com.example.app", "--generation", "1", "--device", "dev-1",
+		"--server", srv, "--home", t.TempDir())
+	if code != 6 {
+		t.Errorf("exit code = %d, want 6 (conflict, CLI-01)", code)
+	}
+	if strings.ContainsRune(errOut, 0x1b) {
+		t.Errorf("stderr carries an escape byte:\n%q", errOut)
+	}
+	for _, unwanted := range []string{"OWNED", "evil.example"} {
+		if strings.Contains(errOut, unwanted) {
+			t.Errorf("stderr echoed server text %q:\n%q", unwanted, errOut)
+		}
+	}
+	if !strings.Contains(errOut, "schema version ? down to ?") {
+		t.Errorf("stderr must render both versions as ?:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "--approve-migration") {
+		t.Errorf("stderr must still name the remedy:\n%s", errOut)
 	}
 }
 
