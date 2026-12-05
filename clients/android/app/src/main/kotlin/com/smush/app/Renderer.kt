@@ -575,10 +575,12 @@ private fun RenderNode(
                     modifier = styled.size(width, height),
                     contentScale = if (text("fit") == "cover") ContentScale.Crop else ContentScale.Fit
                 )
+                // The tag sits on the placeholder's own child: `styled` already carries the author's testId
+                // as the outer testTag, which would win over a second tag on the same node.
                 AssetImage.Loading -> Box(
-                    styled.size(width, height).testTag(ImageLoadingTag),
+                    styled.size(width, height),
                     contentAlignment = Alignment.Center
-                ) { Text("Image loading", style = MaterialTheme.typography.bodySmall) }
+                ) { Text("Image loading", Modifier.testTag(ImageLoadingTag), style = MaterialTheme.typography.bodySmall) }
                 AssetImage.Missing -> Text("Image unavailable", styled)
             }
         }
