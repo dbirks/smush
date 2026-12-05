@@ -141,10 +141,12 @@ final class ConfigCacheTests: XCTestCase {
         try activate(dbFieldsSchema)
         let goodRecord = DeviceAppConfig(version: 1, values: ["fields": ["name": "a"]], aliases: [:])
         try await cache.updateConfig(goodRecord, for: appId)
-        XCTAssertEqual(try await storedConfig(), goodRecord)
+        let stored1 = try await storedConfig()
+        XCTAssertEqual(stored1, goodRecord)
         try await cache.updateConfig(
             DeviceAppConfig(version: 2, values: ["fields": ["BAD NAME": "x"]], aliases: [:]), for: appId)
-        XCTAssertEqual(try await storedConfig(), goodRecord,
+        let stored2 = try await storedConfig()
+        XCTAssertEqual(stored2, goodRecord,
             "a record field name with a space must not replace the cached config")
 
         // `navigation.push` `params` (protocol/capabilities/navigation.json): every param name is a
@@ -155,10 +157,12 @@ final class ConfigCacheTests: XCTestCase {
             + "\"properties\":{\"a\":{\"type\":\"string\"},\"" + longKey + "\":{\"type\":\"string\"}}}}}")
         let shortParams = DeviceAppConfig(version: 3, values: ["params": ["a": "v"]], aliases: [:])
         try await cache.updateConfig(shortParams, for: appId)
-        XCTAssertEqual(try await storedConfig(), shortParams)
+        let stored3 = try await storedConfig()
+        XCTAssertEqual(stored3, shortParams)
         try await cache.updateConfig(
             DeviceAppConfig(version: 4, values: ["params": [longKey: "v"]], aliases: [:]), for: appId)
-        XCTAssertEqual(try await storedConfig(), shortParams,
+        let stored4 = try await storedConfig()
+        XCTAssertEqual(stored4, shortParams,
             "a param name over maxLength 64 must not replace the cached config")
 
         // `files.read` `path` (protocol/capabilities/files.json) states its traversal rule as `not`;
@@ -167,9 +171,11 @@ final class ConfigCacheTests: XCTestCase {
             + "\"not\":{\"type\":\"string\",\"enum\":[\"..\"]}}}}")
         let insideSandbox = DeviceAppConfig(version: 5, values: ["path": "notes/a.md"], aliases: [:])
         try await cache.updateConfig(insideSandbox, for: appId)
-        XCTAssertEqual(try await storedConfig(), insideSandbox)
+        let stored5 = try await storedConfig()
+        XCTAssertEqual(stored5, insideSandbox)
         try await cache.updateConfig(DeviceAppConfig(version: 6, values: ["path": ".."], aliases: [:]), for: appId)
-        XCTAssertEqual(try await storedConfig(), insideSandbox,
+        let stored6 = try await storedConfig()
+        XCTAssertEqual(stored6, insideSandbox,
             "a value that matches its not-schema must not replace the cached config")
 
         // The registry spells the files.* traversal rule as a bare `not: {pattern: ...}` with no
@@ -177,7 +183,8 @@ final class ConfigCacheTests: XCTestCase {
         // on the server and on Android, rather than being ignored.
         try activate("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"not\":{\"pattern\":\"\\\\.\\\\.\"}}}}")
         try await cache.updateConfig(DeviceAppConfig(version: 7, values: ["path": "notes/a.md"], aliases: [:]), for: appId)
-        XCTAssertEqual(try await storedConfig(), insideSandbox,
+        let stored7 = try await storedConfig()
+        XCTAssertEqual(stored7, insideSandbox,
             "a not-subschema outside the config subset must fail closed, as the server refuses that schema")
     }
 }
