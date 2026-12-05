@@ -6,8 +6,9 @@ import type { ReactElement } from 'react';
 /**
  * Idea Inbox — the §9.1 flow, done properly (EX-01, AC-10, AC-11).
  *
- * start → make sure the `ideas` collection exists → tap → dictate → insert →
- * success haptic → durable outbox entry for the `research` job. Acknowledgement
+ * start → make sure the `ideas` collection exists → tap → dictate → insert (stamped
+ * with the device clock) → success haptic → durable outbox entry for the `research`
+ * job. Acknowledgement
  * is never presented as remote completion: the offline case says
  * `Saved; queued`, the accepted case says `Saved; submitted`. A failure before
  * the insert says `Not saved: CODE`; a failure after it says
@@ -20,6 +21,7 @@ const MAX_ROWS = 5;
 interface IdeaRow {
   text?: string;
   status?: string;
+  createdAt?: string;
 }
 
 export default function IdeaInbox(): ReactElement {
@@ -62,7 +64,7 @@ export default function IdeaInbox(): ReactElement {
         setStatus('Nothing heard');
         return;
       }
-      const ideaId = await db.insert(COLLECTION, { text, status: 'captured' });
+      const ideaId = await db.insert(COLLECTION, { text, status: 'captured', createdAt: nowIso() });
       saved = true;
       setStatus('Saved');
       await haptics.play('success');
@@ -111,6 +113,8 @@ async function ensureIdeas(): Promise<void> {
         id: { type: 'string', indexed: true },
         text: { type: 'string', required: true },
         status: { type: 'string' },
+        // The capture stamp every row carries, and the index `refresh()` sorts on.
+        createdAt: { type: 'datetime', indexed: true, required: true },
       },
     });
   } catch (err: unknown) {
@@ -118,10 +122,22 @@ async function ensureIdeas(): Promise<void> {
   }
 }
 
-/** Newest first, at most MAX_ROWS rows (watch-friendly). */
+/**
+ * Newest first, at most MAX_ROWS rows (watch-friendly). `db.query` has no implicit order: a
+ * host returns rows in its own storage order, so the screen asks for the registry's ordering
+ * clause (`db.query.input.orderBy`, `dir: 'desc'`) instead of assuming the newest idea is last.
+ */
 async function refresh(set: (rows: IdeaRow[]) => void): Promise<void> {
-  const result = await db.query<{ records?: IdeaRow[] }>(COLLECTION, { limit: MAX_ROWS });
+  const result = await db.query<{ records?: IdeaRow[] }>(COLLECTION, {
+    orderBy: [{ field: 'createdAt', dir: 'desc' }],
+    limit: MAX_ROWS,
+  });
   set(result.records ?? []);
+}
+
+/** RFC 3339 UTC stamp from the device clock; the `createdAt` datetime field's registry pattern. */
+function nowIso(): string {
+  return new Date().toISOString();
 }
 
 /**

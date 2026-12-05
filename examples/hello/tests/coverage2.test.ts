@@ -27,6 +27,11 @@ function bridgeRequests(host: Host): Array<{ method: string; args: Record<string
     .map(message => message['request'] as unknown as { method: string; args: Record<string, unknown> });
 }
 
+/** Response status of every bridge reply the host sent, in reply order. */
+function statuses(host: Host): string[] {
+  return host.responses().map(response => (response.ok === true ? 'ok' : String(response.error?.code ?? 'ERROR')));
+}
+
 function childTypes(host: Host): string[] {
   return (host.tree()?.root.children ?? []).flatMap(stack => stack.children.map(child => child.type));
 }
@@ -73,6 +78,11 @@ describe('hello example (coverage 2)', () => {
       // The log line is the app's only side effect and it carries the device it is running on.
       expect(String(calls[1]?.args['message'])).toBe(`hello ready on ${data.deviceInfo.platform} (${data.deviceInfo.screenClass})`);
       expect(JSON.stringify(calls)).not.toMatch(/(api[_-]?key|secret|token)/i);
+      // Every call, the log line included, is answered ok: the memory fakes reply with the
+      // registry output schema `{accepted: true}` (protocol/capabilities/log.json), so the
+      // host does not reject its own answer with INTERNAL.
+      expect(statuses(host)).toEqual(['ok', 'ok']);
+      expect(host.messages().filter(message => message['type'] === 'fatal')).toHaveLength(0);
     } finally {
       host.dispose();
     }

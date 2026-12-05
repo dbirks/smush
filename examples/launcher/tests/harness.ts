@@ -38,9 +38,6 @@ export interface BootOptions {
 export async function bootReact(component: unknown, options: BootOptions = {}): Promise<Host> {
   const host = createMockHost();
   memoryFakes(host, options.dictation ?? []);
-  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
-    host.fake(`log.${level}`, () => ({ written: true }));
-  }
   for (const [method, fake] of Object.entries(options.fakes ?? {})) {
     host.fake(method, fake);
   }
