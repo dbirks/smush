@@ -33,7 +33,12 @@ object DeviceKey {
             if (Build.VERSION.SDK_INT >= 28 && strong) builder.setIsStrongBoxBacked(true)
             generator.initialize(builder.build()); return generator.generateKeyPair()
         }
-        if (Build.VERSION.SDK_INT >= 28) try { return result(generate(true)) } catch (_: java.security.GeneralSecurityException) { }
+        // StrongBox is optional hardware. Its absence surfaces as StrongBoxUnavailableException, a
+        // java.security.ProviderException (a RuntimeException, not a GeneralSecurityException), so both
+        // must fall back to the TEE key; catching only GeneralSecurityException made key creation throw on
+        // every device without StrongBox (found by AckConflictBackoffInstrumentedTest on the CI emulator).
+        if (Build.VERSION.SDK_INT >= 28) try { return result(generate(true)) } catch (_: java.security.GeneralSecurityException) { } catch (_: java.security.ProviderException) { }
+        runCatching { store.deleteEntry(alias) } // a failed StrongBox attempt can leave a partial entry
         return result(generate(false))
     }
 }
