@@ -391,14 +391,14 @@ class MainActivity : ComponentActivity() {
             }
             pendingAlert?.let { alert ->
                 AlertDialog(
-                    onDismissRequest = { hostUI.resolvePendingAlert(null) },
+                    onDismissRequest = { hostUI.resolvePendingAlert(null, alertId = alert.id) },
                     title = { Text(alert.title) },
                     text = alert.message?.takeIf { it.isNotEmpty() }?.let { msg -> { Text(msg) } },
                     confirmButton = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             alert.buttons.forEachIndexed { index, label ->
                                 TextButton(
-                                    onClick = { hostUI.resolvePendingAlert(index) },
+                                    onClick = { hostUI.resolvePendingAlert(index, alertId = alert.id) },
                                     modifier = Modifier.testTag("smush-host-alert-button-$index"),
                                 ) {
                                     Text(label)
@@ -409,7 +409,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.testTag("smush-host-alert"),
                 )
             }
-            activeRecording?.let {
+            activeRecording?.let { recording ->
                 Snackbar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -418,10 +418,10 @@ class MainActivity : ComponentActivity() {
                         .testTag("smush-host-recording"),
                     action = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = true) }) {
+                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = true, recordingId = recording.id) }) {
                                 Text("Cancel")
                             }
-                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = false) }) {
+                            TextButton(onClick = { hostUI.resolvePendingRecording(cancelled = false, recordingId = recording.id) }) {
                                 Text("Stop")
                             }
                         }

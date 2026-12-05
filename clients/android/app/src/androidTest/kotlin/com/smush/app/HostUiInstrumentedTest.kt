@@ -122,8 +122,9 @@ class HostUiInstrumentedTest {
             assertFalse(response.result().bool("dismissed"))
             waitAlert(false)
 
-            // Dismissal: [MainActivity] wires the dialog's `onDismissRequest` to exactly this host
-            // call, so resolving with null is the production dismiss path. It has to map onto the
+            // Dismissal: [MainActivity] wires the dialog's `onDismissRequest` to this host call (with the
+            // id it composed, which the test cannot see), so resolving with no id is the same dismiss path
+            // for "whatever is showing". It has to map onto the
             // registry cancel result {index:-1,dismissed:true} rather than an error.
             val dismissedId = post("ui.alert", """{"title":"Dismiss me?","buttons":["Keep"]}""")
             waitAlert(true)

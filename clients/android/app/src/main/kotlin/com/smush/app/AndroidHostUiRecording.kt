@@ -16,7 +16,10 @@ import kotlinx.coroutines.sync.withLock
 // Split out of AndroidHostUI.kt as a pure move refactor; AndroidHostUI.kt holds the owning
 // class and all of its state.
 // Split out of AndroidHostUI.kt as a pure move refactor; see that file for the owning class.
-// `voice.record`: MediaRecorder setup, the host recording overlay handshake and teardown.
+// `voice.record`: MediaRecorder setup, the host recording overlay handshake and teardown. The overlay
+// state is never written here: `publishRecording`, `clearPendingRecordingState`, `failPendingRecording`
+// and `resolvePendingRecording` on AndroidHostUI publish the slot and the `MutableStateFlow` together on
+// the main thread (RR38-001/RR38-003).
 
 internal suspend fun AndroidHostUI.recordToDestination(appId: String, destination: Path, maxSeconds: Int, maxBytes: Long): RecordResult {
     activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
@@ -47,23 +50,22 @@ internal suspend fun AndroidHostUI.recordToDestination(appId: String, destinatio
                 if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
                     what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
                 ) {
-                    resolvePendingRecording(cancelled = false)
+                    resolvePendingRecording(cancelled = false, recordingId = id)
                 }
             }
             recorder.setOnErrorListener { _, what, _ ->
-                pendingRecording.getAndSet(null)?.let {
-                    publishMain { _recordingState.value = null }
-                    it.deferred.completeExceptionally(CapabilityException("INTERNAL", "Audio recording failed ($what)"))
-                }
+                // Identity-checked inside one publish block: a failure of *this* recorder may not
+                // resolve (or hide) an overlay a newer recording has taken over.
+                failPendingRecording(id, "Audio recording failed ($what)")
             }
             recorder.prepare()
             recorder.start()
             started = true
             startedAtMs = System.currentTimeMillis()
-            pendingRecording.getAndSet(pending)?.deferred?.cancel(CancellationException("Superseded by another recording"))
-            publishMain { _recordingState.value = HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds) }
+            // Slot swap and visible publish happen as one step on the UI thread (RR38-001).
+            publishRecording(pending, HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds))
             timeoutFuture = scheduler.schedule(
-                { resolvePendingRecording(cancelled = false) },
+                { resolvePendingRecording(cancelled = false, recordingId = id) },
                 boundedSeconds * 1000L + 500L,
                 TimeUnit.MILLISECONDS,
             )
@@ -95,11 +97,7 @@ internal suspend fun AndroidHostUI.recordToDestination(appId: String, destinatio
             )
         } finally {
             timeoutFuture?.cancel(false)
-            val current = pendingRecording.get()
-            if (current?.id == id) {
-                pendingRecording.compareAndSet(current, null)
-                publishMain { _recordingState.value = null }
-            }
+            clearPendingRecordingState(id)
             if (started) runCatching { recorder.stop() }
             runCatching { recorder.release() }
         }

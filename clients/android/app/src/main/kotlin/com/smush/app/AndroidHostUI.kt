@@ -55,7 +55,10 @@ import kotlinx.serialization.json.jsonObject
  * (per-app navigation stacks), `AndroidHostUiSpeech.kt` (dictation), `AndroidHostUiRecording.kt`
  * (`voice.record`), `AndroidHostUiNotifications.kt` (notification delivery and the prompt-vs-denied
  * probe) and `HostUiModels.kt` (the state snapshots and callbacks below). All state stays on this
- * class, so the members those extension functions touch are `internal` rather than `private`.
+ * class, so the members those extension functions touch are `internal` rather than `private` — with one
+ * exception: every backing `MutableStateFlow` stays `private`, and the extracted files write them through
+ * the `internal` publishing/teardown members below ([publishNavigationRoute], [publishRecording],
+ * [clearPendingRecordingState], [failPendingRecording]), all [publishMain]-bounded.
  */
 internal class AndroidHostUI(
     context: Context,
@@ -69,7 +72,8 @@ internal class AndroidHostUI(
         HostRepository(context.applicationContext).installedAppSummaries()
     },
 ) : CapabilityHostUI {
-    private data class PendingAlert(
+    // `internal`, not `private`, only so HostUiMainThreadPublishTest can drive the seams below on the JVM.
+    internal data class PendingAlert(
         val id: Long,
         val buttonCount: Int,
         val deferred: CompletableDeferred<Int?>,
@@ -90,7 +94,9 @@ internal class AndroidHostUI(
     internal val pendingSpeechActivity = AtomicReference<CompletableDeferred<String?>?>(null)
     internal val activeSpeechCancel = AtomicReference<(() -> Unit)?>(null)
     private val pendingAlert = AtomicReference<PendingAlert?>(null)
-    internal val pendingRecording = AtomicReference<PendingRecording?>(null)
+    // Private again after RR38-003: `voice.record` reaches the slot only through the four members below,
+    // so nothing can take it out without retiring the visible overlay in the same step.
+    private val pendingRecording = AtomicReference<PendingRecording?>(null)
     private val navigationCallbacksRef = AtomicReference<NavigationHostCallbacks?>(null)
     internal val activeAppIdRef = AtomicReference<String?>(null)
     private val promptMutex = Mutex()
@@ -103,8 +109,8 @@ internal class AndroidHostUI(
     internal val nextRecordingId = AtomicLong(0)
     private val _toastState = MutableStateFlow<HostToastState?>(null)
     private val _alertState = MutableStateFlow<HostAlertState?>(null)
-    internal val _recordingState = MutableStateFlow<HostRecordingState?>(null)
-    internal val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
+    private val _recordingState = MutableStateFlow<HostRecordingState?>(null)
+    private val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
     internal val mainHandler = Handler(Looper.getMainLooper())
     internal val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "smush-notifications").apply { isDaemon = true }
@@ -129,6 +135,15 @@ internal class AndroidHostUI(
         onMainThread = { Looper.myLooper() == Looper.getMainLooper() },
         post = { runnable -> mainHandler.post(runnable) },
     )
+
+    /**
+     * Publish [route] as the shell's active navigation route. The backing flow is `private`, so this
+     * member (and the three writers in this file) is the only way anything — including
+     * `AndroidHostUiNavigation.kt` — can change it, which keeps [publishMain] unavoidable.
+     */
+    internal fun publishNavigationRoute(route: NavigationRoute?) {
+        publishMain { _activeNavigationRoute.value = route }
+    }
 
     override val supportsNavigation: Boolean
         get() = navigationCallbacksRef.get() != null && activeActivity() != null
@@ -180,15 +195,46 @@ internal class AndroidHostUI(
     }
 
     /**
-     * Resolve the currently shown [AlertDialog] with [index] or `null` if dismissed. Safe from any
-     * thread (the compose `onClick` wires it on the UI thread, the bridge tests from theirs); the
-     * visible state is cleared on the main thread and the waiting call resolves immediately.
+     * Install [pending] and show [state] as one UI-visible step (see [publishPending]); a dialog that was
+     * already open is settled with `null`, i.e. superseded, only after the new pair is in place.
      */
-    fun resolvePendingAlert(index: Int?) {
-        val current = pendingAlert.getAndSet(null) ?: return
-        publishMain { _alertState.value = null }
-        val validIndex = index?.takeIf { it in 0 until current.buttonCount }
-        current.deferred.complete(validIndex)
+    private fun publishAlert(pending: PendingAlert, state: HostAlertState) = publishPending(
+        slot = pendingAlert,
+        flow = _alertState,
+        publish = ::publishMain,
+        pending = pending,
+        newState = state,
+        settleSuperseded = { it.deferred.complete(null) },
+    )
+
+    /** Hide the alert dialog if [id] is still the pending alert; used by [showAlert]'s teardown. */
+    private fun clearAlertStateIfCurrent(id: Long) = resolvePending(
+        slot = pendingAlert,
+        flow = _alertState,
+        publish = ::publishMain,
+        identity = { it.id },
+        expectedId = id,
+        settle = {},
+    )
+
+    /**
+     * Resolve the currently shown [AlertDialog] with [index] or `null` if dismissed. Safe from any
+     * thread (the compose `onClick` wires it on the UI thread, the bridge tests from theirs); the slot
+     * and the visible state are retired together inside one [publishMain] block, so no tap can observe
+     * a dialog whose pending call is gone, and the waiting call resolves when that block runs.
+     *
+     * [alertId] is the id the composable was rendered for: when non-null it must still be the pending
+     * alert, so a stale tap on a dialog that a later `ui.alert` already replaced cannot answer (or
+     * clear) its successor. A null id means "whatever is showing" (`clearOverlays`, a test hook).
+     */
+    fun resolvePendingAlert(index: Int?, alertId: Long? = null) = resolvePending(
+        slot = pendingAlert,
+        flow = _alertState,
+        publish = ::publishMain,
+        identity = { it.id },
+        expectedId = alertId,
+    ) { current ->
+        current.deferred.complete(index?.takeIf { i -> i in 0 until current.buttonCount })
     }
 
     /** Deliver the result from [ActivityResultContracts.StartActivityForResult] for [RecognizerIntent]. */
@@ -203,12 +249,52 @@ internal class AndroidHostUI(
         pendingSpeechActivity.getAndSet(null)?.complete(text)
     }
 
-    /** Complete or cancel the active audio recording from the host recording overlay; any thread. */
-    fun resolvePendingRecording(cancelled: Boolean) {
-        val current = pendingRecording.getAndSet(null) ?: return
-        publishMain { _recordingState.value = null }
-        current.deferred.complete(cancelled)
-    }
+    /**
+     * Show the recording overlay for [pending] as one UI-visible step; supersedes any live recording,
+     * whose call is cancelled only after the new pair is published. Used by `AndroidHostUiRecording.kt`.
+     */
+    internal fun publishRecording(pending: PendingRecording, state: HostRecordingState) = publishPending(
+        slot = pendingRecording,
+        flow = _recordingState,
+        publish = ::publishMain,
+        pending = pending,
+        newState = state,
+        settleSuperseded = { it.deferred.cancel(CancellationException("Superseded by another recording")) },
+    )
+
+    /** Hide the recording overlay if [recordingId] is still the pending recording; teardown path. */
+    internal fun clearPendingRecordingState(recordingId: Long) = resolvePending(
+        slot = pendingRecording,
+        flow = _recordingState,
+        publish = ::publishMain,
+        identity = { it.id },
+        expectedId = recordingId,
+        settle = {},
+    )
+
+    /** Hide the overlay and fail the call for [recordingId] if it is still the pending recording. */
+    internal fun failPendingRecording(recordingId: Long, message: String) = resolvePending(
+        slot = pendingRecording,
+        flow = _recordingState,
+        publish = ::publishMain,
+        identity = { it.id },
+        expectedId = recordingId,
+        settle = { it.deferred.completeExceptionally(CapabilityException("INTERNAL", message)) },
+    )
+
+    /**
+     * Complete or cancel the active audio recording from the host recording overlay; any thread. Slot
+     * and visible state are retired together as in [resolvePendingAlert], and [recordingId] (the id the
+     * overlay was composed with) makes a stale Cancel/Stop tap on a superseded overlay a no-op.
+     */
+    fun resolvePendingRecording(cancelled: Boolean, recordingId: Long? = null) = resolvePending(
+        slot = pendingRecording,
+        flow = _recordingState,
+        publish = ::publishMain,
+        identity = { it.id },
+        expectedId = recordingId,
+        settle = { it.deferred.complete(cancelled) },
+    )
 
     /** Detach the destroyed [activity] and cancel any pending prompt or alert waiting on it. */
     fun clearActivity(activity: ComponentActivity) {
@@ -224,9 +310,11 @@ internal class AndroidHostUI(
                 _toastState.value = null
                 _alertState.value = null
                 _recordingState.value = null
+                val alert = pendingAlert.getAndSet(null)
+                val recording = pendingRecording.getAndSet(null)
+                alert?.deferred?.cancel(CancellationException("Host activity destroyed"))
+                recording?.deferred?.cancel(CancellationException("Host activity destroyed"))
             }
-            pendingAlert.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
-            pendingRecording.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
             clearNavigationHost()
         }
     }
@@ -328,24 +416,20 @@ internal class AndroidHostUI(
             val effectiveButtons = if (buttons.isEmpty()) listOf("OK") else buttons.take(CapabilityBroker.MAX_ALERT_BUTTONS)
             val id = nextAlertId.incrementAndGet()
             val deferred = CompletableDeferred<Int?>()
-            pendingAlert.getAndSet(PendingAlert(id, effectiveButtons.size, deferred))?.deferred?.complete(null)
-            publishMain {
-                _alertState.value = HostAlertState(
+            publishAlert(
+                PendingAlert(id, effectiveButtons.size, deferred),
+                HostAlertState(
                     id = id,
                     appId = appId,
                     title = title,
                     message = message,
                     buttons = effectiveButtons,
-                )
-            }
+                ),
+            )
             try {
                 deferred.await()
             } finally {
-                val current = pendingAlert.get()
-                if (current?.id == id) {
-                    pendingAlert.compareAndSet(current, null)
-                    publishMain { _alertState.value = null }
-                }
+                clearAlertStateIfCurrent(id)
             }
         }
 
@@ -425,6 +509,52 @@ internal class AndroidHostUI(
             post: (() -> Unit) -> Unit,
         ) {
             if (onMainThread()) write() else post(write)
+        }
+
+        /**
+         * Take [slot] and publish [flow] together, i.e. inside a single [publish] block, so the pair
+         * (pending call, visible overlay) changes on the UI thread as one step, in FIFO order with the
+         * dismissals queued around it. `showAlert` used to swap the slot first and publish on the next
+         * looper turn, and a tap landing in that window answered the *new* call for a dialog the user had
+         * never seen, then left that dialog on screen with nothing pending (RR38-001). [settleSuperseded]
+         * runs last, so the displaced call's teardown sees its successor and cannot clear this state.
+         */
+        internal fun <P : Any, S : Any> publishPending(
+            slot: AtomicReference<P?>,
+            flow: MutableStateFlow<S?>,
+            publish: (() -> Unit) -> Unit,
+            pending: P,
+            newState: S,
+            settleSuperseded: (P) -> Unit,
+        ) {
+            publish {
+                val superseded = slot.getAndSet(pending)
+                flow.value = newState
+                superseded?.let(settleSuperseded)
+            }
+        }
+
+        /**
+         * Clear [slot] and [flow] together inside one [publish] block, then hand the removed entry to
+         * [settle]. With a non-null [expectedId] the slot must still hold that id (compared through
+         * [identity]), which makes a stale tap on a replaced overlay do nothing at all; [settle] as `{}`
+         * is the "hide it, someone else answers the call" form used by the teardown paths.
+         */
+        internal fun <P : Any, S : Any> resolvePending(
+            slot: AtomicReference<P?>,
+            flow: MutableStateFlow<S?>,
+            publish: (() -> Unit) -> Unit,
+            identity: (P) -> Long,
+            expectedId: Long?,
+            settle: (P) -> Unit,
+        ) {
+            publish {
+                val current = slot.get() ?: return@publish
+                if (expectedId != null && identity(current) != expectedId) return@publish
+                slot.set(null)
+                flow.value = null
+                settle(current)
+            }
         }
 
         /**

@@ -12,7 +12,8 @@ import kotlinx.serialization.json.put
 // class and all of its state.
 // Split out of AndroidHostUI.kt as a pure move refactor; see that file for the owning class.
 // Per-app navigation stack mutation for the `navigation.*` actions; the caller holds no lock,
-// this takes [AndroidHostUI.navLock] itself.
+// this takes [AndroidHostUI.navLock] itself. The active-route flow is `private` on AndroidHostUI, so
+// the publish goes through `publishNavigationRoute`, which routes it through `publishMain` (RR38-003).
 
 internal fun AndroidHostUI.navigateOnStack(appId: String, action: NavigationAction): JsonObject {
     if (!supportsNavigation) {
@@ -32,7 +33,7 @@ internal fun AndroidHostUI.navigateOnStack(appId: String, action: NavigationActi
                 val route = NavigationRoute(action.screen, action.params)
                 stack.add(route)
                 if (activeAppIdRef.get() == appId) {
-                    publishMain { _activeNavigationRoute.value = route }
+                    publishNavigationRoute(route)
                 }
                 buildJsonObject {
                     put("screen", action.screen)
@@ -43,7 +44,7 @@ internal fun AndroidHostUI.navigateOnStack(appId: String, action: NavigationActi
                 val route = NavigationRoute(action.screen, action.params)
                 stack[stack.lastIndex] = route
                 if (activeAppIdRef.get() == appId) {
-                    publishMain { _activeNavigationRoute.value = route }
+                    publishNavigationRoute(route)
                 }
                 buildJsonObject {
                     put("screen", action.screen)
@@ -57,7 +58,7 @@ internal fun AndroidHostUI.navigateOnStack(appId: String, action: NavigationActi
                 }
                 val top = stack.last()
                 if (activeAppIdRef.get() == appId) {
-                    publishMain { _activeNavigationRoute.value = top }
+                    publishNavigationRoute(top)
                 }
                 buildJsonObject {
                     put("canPop", canPop)
