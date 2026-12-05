@@ -132,9 +132,14 @@ rereview-39 (`29df88f`), RR38-007 superseded by the ADR-0037 convergence (`e9737
   rereview-47) joined that pending-closure set and has since been **CLOSED by rereview-48**.
 - **Milestones without a recorded independent review: 0** of M0–M9 (M6/M9 via combined reviews; flagged by
   `milestone-review-audit.md` §1).
-- Latest independent verdicts: rereview-38 (`5c4d650`) and rereview-39 (`29df88f`) — 0 Critical/High each. The
-  heads after `29df88f` (`90c6639`, `7b5d5f9`, `46dc4d7`, `78cf417`, `d609369` incl. the audit trail) have no
-  re-review yet; rereview-40 is owed over `29df88f..HEAD`.
+- Latest independent verdicts: `rereview-48` (`cb8867c`, over `d568d12`) and `milestone-review-audit-3` (over `9d0f67b`)
+  — rereview-48 **CLOSED** `RR47-001` (High) and `RR47-002` (Medium) with no new Critical/High, and audit-3's verdict is
+  **PASS: 0 open / 0 accepted Critical/High**, the only two not-CLOSED Highs being the owner-hardware evidence remainders
+  `M0-002` (`docs/RELEASE-CHECKLIST.md` §1–2) and `NATIVE-013` (§6 Android / §7 Apple). The earlier reading recorded here
+  (heads after `29df88f` unre-reviewed, `rereview-40` owed) is superseded: `rereview-40` (`57a5047`), `41` (`272c075`),
+  `42` (`36d75e0`), `43` (`7192220`), `44` (`a3225fe`), `45` (`57da554`), `46` (`95298a1`), `47` (`c20dc01`) and `48`
+  (`cb8867c`) have all landed, each reporting **0 Critical/High** except `rereview-47`, whose one High (`RR47-001`)
+  `rereview-48` closed.
 
 ## Verification method notes
 
