@@ -470,11 +470,15 @@ class HostRepository internal constructor(
         generations.clear()
     }
     fun bundle(id: String): String? = runCatching { cache(id, pinnedVerifier()).current()?.toFile()?.readText() }.getOrNull()
-    fun asset(id: String, path: String): ByteArray? {
-        if (path.isEmpty() || path.startsWith("/") || path.contains('\\') || path.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
-        val bundle = runCatching { cache(id, pinnedVerifier()).current() }.getOrNull() ?: return null
-        return bundle.parent.resolve("assets").resolve(path).toFile().takeIf { it.isFile }?.readBytes()
-    }
+    /**
+     * Asset [path] of install [id] (NATIVE-014). The release's full verification runs once per generation
+     * inside [ReleaseCache.verifiedAsset], which then checks this one asset's SHA-256 against the hash
+     * recorded when the release verified — so a tampered asset file is still refused (null) without
+     * re-hashing the bundle and every sibling asset. Call on a background dispatcher: this performs disk I/O.
+     */
+    fun asset(id: String, path: String): ByteArray? = runCatching {
+        cache(id, pinnedVerifier()).verifiedAsset(path)
+    }.getOrNull()
     /**
      * Live allow grants of install [id] at the current host clock (NATIVE-001). This is the supplier
      * every consumer is handed — the host bridge asks per dispatched request, the outbox flush asks

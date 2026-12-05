@@ -138,12 +138,23 @@ jobs:
             conformance-android-emulator.json
             conformance-android-emulator.md
           if-no-files-found: warn
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # NATIVE-015: the screenshot evidence gets its own artifact and its own failure mode. The
+      # instrumentation reports are the job's usual output (warn when a lane writes none); a missing
+      # screenshot is a broken lane, so it fails the upload — and ci-emulator-test.sh already names the
+      # expected files, so the run says which one is gone.
+      - name: Upload instrumentation reports
         if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-instrumentation-reports
           path: |
             clients/android/**/build/reports/
             clients/android/**/build/outputs/androidTest-results/
-            clients/android/build/screenshots/
-          if-no-files-found: ignore
+          if-no-files-found: warn
+      - name: Upload emulator screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-screenshots
+          path: clients/android/build/screenshots/
+          if-no-files-found: error

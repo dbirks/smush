@@ -19,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -33,7 +32,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import android.graphics.BitmapFactory
 import com.smush.core.UiNode
 import com.smush.core.UiTree
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -43,6 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private val RootHorizontalPadding = 16.dp
 private val DefaultStackSpacing = 8.dp
+
+/** Test tag of the `Image` placeholder shown while an asset loads off the main thread (NATIVE-014). */
+internal const val ImageLoadingTag = "smush-image-loading"
 
 /** Default of [LocalIsolatedRender]: an ordinary host shows modals in their own window. */
 internal const val DefaultIsolatedRender = false
@@ -560,18 +561,25 @@ private fun RenderNode(
             text("message")?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         }
         "Image" -> {
+            // NATIVE-014: the asset read (release verification, disk I/O) and the bitmap decode run on
+            // Dispatchers.IO behind a placeholder. A host whose `asset` callback blocks still never
+            // verifies or reads a release on the main thread, and a missing or tampered asset renders the
+            // placeholder below instead of throwing.
             val path = text("asset") ?: ""
-            val bytes = remember(path) { asset(path) }
-            val bitmap = remember(bytes) { bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } }
-            if (bitmap == null) Text("Image unavailable", styled) else {
-                val width = RenderMaps.floatProp(node, "width", 1f, 2048f) ?: 128f
-                val height = RenderMaps.floatProp(node, "height", 1f, 2048f) ?: 128f
-                Image(
-                    bitmap.asImageBitmap(),
+            val width = (RenderMaps.floatProp(node, "width", 1f, 2048f) ?: 128f).dp
+            val height = (RenderMaps.floatProp(node, "height", 1f, 2048f) ?: 128f).dp
+            when (val image = rememberAssetImage(path, asset)) {
+                is AssetImage.Ready -> Image(
+                    image.bitmap,
                     contentDescription = text("accessibilityLabel"),
-                    modifier = styled.size(width.dp, height.dp),
+                    modifier = styled.size(width, height),
                     contentScale = if (text("fit") == "cover") ContentScale.Crop else ContentScale.Fit
                 )
+                AssetImage.Loading -> Box(
+                    styled.size(width, height).testTag(ImageLoadingTag),
+                    contentAlignment = Alignment.Center
+                ) { Text("Image loading", style = MaterialTheme.typography.bodySmall) }
+                AssetImage.Missing -> Text("Image unavailable", styled)
             }
         }
         "Icon" -> {

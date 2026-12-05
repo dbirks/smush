@@ -34,9 +34,14 @@ object RealCacheIo : CacheIo {
     override fun delete(path: Path) { Files.deleteIfExists(path) }
 }
 
-/** Immutable release directories and atomically replaced pointer files. */
-class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null, private val io: CacheIo = RealCacheIo) {
-    internal constructor(root: Path, verifier: ReleaseVerifier, io: CacheIo) : this(root, verifier, System::currentTimeMillis, null, io)
+/**
+ * Immutable release directories and atomically replaced pointer files.
+ *
+ * NATIVE-014: [onFullVerify] is a test seam counting the expensive verifications (bundle plus every
+ * manifest asset) this process actually performed; it fires once per fully checked release directory.
+ */
+class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier, private val clock: () -> Long = System::currentTimeMillis, private val appId: String? = null, private val io: CacheIo = RealCacheIo, private val onFullVerify: (String) -> Unit = {}) {
+    internal constructor(root: Path, verifier: ReleaseVerifier, io: CacheIo) : this(root, verifier, System::currentTimeMillis, null, io, {})
     init { io.directories(root) }
     private fun pointer(name: String): String? = root.resolve(name).takeIf(Files::exists)?.let { String(Files.readAllBytes(it), Charsets.UTF_8) }
     private fun setPointer(name: String, value: String) {
@@ -133,36 +138,62 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         writeJournal(Journal(parts[0], old.current, sequence, appId ?: old.appId, name ?: old.name))
         io.delete(root.resolve("boot")); io.delete(root.resolve("staged"))
     }
-    private fun verifyCached(id: String): Path {
-        require(id.matches(Regex("[0-9a-f]{64}")))
+    /** Manifest asset paths are relative, backslash-free and carry no empty, `.` or `..` segment. */
+    private fun safeAssetPath(path: String) = path.isNotEmpty() && !path.startsWith("/") && !path.contains('\\') &&
+        path.split('/').none { it.isEmpty() || it == "." || it == ".." }
+
+    private fun checkFile(path: Path, expected: String, size: Long) {
+        require(Files.isRegularFile(path) && Files.size(path) == size)
+        require(expected == "sha256:${sha256Hex(Files.readAllBytes(path))}")
+    }
+
+    /**
+     * Verify release directory [id]: the content-addressed directory name, the signature over the
+     * manifest, the manifest's binding to this install and target, the bundle and every asset.
+     *
+     * NATIVE-014: the expensive sweep over every asset's content runs once per (directory, release id) per
+     * process ([VerifiedReleases]). Every call — memoised or not — re-reads `release.json`, re-checks its
+     * digest against the directory name, re-verifies the signature with the current [verifier], re-hashes
+     * `bundle.js` and stat-checks every manifest asset's recorded size, so an altered executable, an altered
+     * trust root and a truncated or replaced asset are never accepted from the memo. An asset's content is
+     * hashed against the verified manifest when it is read, see [verifiedAsset].
+     */
+    private fun verifyCached(id: String): Pair<Path, Manifest> {
+        require(id.matches(HEX64))
         val dir = root.resolve(id)
         val releaseText = String(Files.readAllBytes(dir.resolve("release.json")), Charsets.UTF_8)
-        val releaseId = MessageDigest.getInstance("SHA-256").digest(releaseText.toByteArray()).joinToString("") { "%02x".format(it) }
-        require(id == releaseId)
+        require(id == sha256Hex(releaseText.toByteArray(Charsets.UTF_8)))
         val manifest = verifier.verify(Json.decodeFromString<SignedRelease>(releaseText))
         require(manifest.schemaVersion == 1 && (appId == null || manifest.appUuid == appId) && "android" in manifest.targets)
-        fun checkFile(path: Path, expected: String, size: Long) {
-            require(Files.isRegularFile(path) && Files.size(path) == size)
-            val hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)).joinToString("") { "%02x".format(it) }
-            require(expected == "sha256:$hash")
-        }
+        require(manifest.assets.map { it.path }.distinct().size == manifest.assets.size)
         val bundle = dir.resolve("bundle.js")
         checkFile(bundle, manifest.entryObject, manifest.entryBytes)
-        require(manifest.assets.map { it.path }.distinct().size == manifest.assets.size)
+        if (VerifiedReleases.checked(dir)) {
+            manifest.assets.forEach {
+                require(safeAssetPath(it.path))
+                val asset = dir.resolve("assets").resolve(it.path)
+                require(Files.isRegularFile(asset) && Files.size(asset) == it.bytes)
+            }
+            return bundle to manifest
+        }
         manifest.assets.forEach {
-            require(it.path.isNotEmpty() && !it.path.startsWith("/") && !it.path.contains('\\') && it.path.split('/').none { part -> part.isEmpty() || part == "." || part == ".." })
+            require(safeAssetPath(it.path))
             checkFile(dir.resolve("assets").resolve(it.path), it.hash, it.bytes)
         }
-        return bundle
+        VerifiedReleases.remember(dir)
+        onFullVerify(id)
+        return bundle to manifest
     }
-    fun current(): Path? {
+
+    /** The activated release after verification, with the manifest it verified against (null when none verifies). */
+    private fun active(): Pair<Path, Manifest>? {
         val state = journal()
         var selected: String? = null
-        var verified: Path? = null
+        var verified: Pair<Path, Manifest>? = null
         for (id in listOfNotNull(state.current, state.previous).distinct()) {
             verified = runCatching { verifyCached(id) }.getOrNull()
             if (verified != null) { selected = id; break }
-            if (id.matches(Regex("[0-9a-f]{64}"))) quarantine(root.resolve(id))
+            if (id.matches(HEX64)) quarantine(root.resolve(id))
         }
         if (selected != state.current) {
             val name = selected?.let {
@@ -173,8 +204,55 @@ class ReleaseCache(private val root: Path, private val verifier: ReleaseVerifier
         }
         return verified
     }
+
+    /**
+     * Bytes of asset [path] of the activated release, checked against the hash recorded in the verified
+     * manifest (NATIVE-014). Returns null instead of throwing when no release verifies, [path] is not in
+     * the verified manifest, or the file on disk no longer matches it — a tampered asset is refused here
+     * even after the release's one full verification. The bundle and the other assets are not re-read.
+     */
+    fun verifiedAsset(path: String): ByteArray? {
+        if (!safeAssetPath(path)) return null
+        val active = runCatching { active() }.getOrNull() ?: return null
+        val entry = active.second.assets.firstOrNull { it.path == path } ?: return null
+        val file = active.first.parent.resolve("assets").resolve(path)
+        // Size is checked before the read so an altered file cannot make the host allocate without bound.
+        if (!Files.isRegularFile(file) || Files.size(file) != entry.bytes) return null
+        val bytes = runCatching { Files.readAllBytes(file) }.getOrNull() ?: return null
+        return bytes.takeIf { entry.hash == "sha256:${sha256Hex(it)}" }
+    }
+
+    /** Path of the activated release's bundle, or null when no release verifies (NATIVE-014: see `verifyCached`). */
+    fun current(): Path? = active()?.first
     fun recover(): Path? {
         if (Files.exists(root.resolve("boot"))) { io.delete(root.resolve("boot")); io.delete(root.resolve("staged")) }
         return current()
     }
+
+    private companion object {
+        val HEX64 = Regex("[0-9a-f]{64}")
+    }
 }
+
+/** Absolute, normalised path of a release directory — the key of [VerifiedReleases]. */
+private fun memoKey(dir: Path): String = dir.toAbsolutePath().normalize().toString()
+
+private fun sha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+/**
+ * Release directories whose full verification (bundle plus every manifest asset, NATIVE-014) already ran
+ * in this process. Content-addressed directory names make a new generation a new key, so an entry stands
+ * for "verified once per generation"; [forgetVerifiedReleases] simulates a fresh process.
+ */
+private object VerifiedReleases {
+    val done = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    fun checked(dir: Path): Boolean = done.containsKey(memoKey(dir))
+    fun remember(dir: Path) { done[memoKey(dir)] = true }
+}
+
+/**
+ * Forget every memoised full verification (NATIVE-014): the next read of each release re-hashes its bundle
+ * and all of its assets, as a fresh process would. Tests and a trust-root change use this.
+ */
+fun forgetVerifiedReleases() { VerifiedReleases.done.clear() }

@@ -45,7 +45,33 @@ fi
 rm -rf build/screenshots
 if ! adb pull /sdcard/Android/data/com.smush.app/files/screenshots build/screenshots; then
   rm -rf build/screenshots
-  adb pull /storage/emulated/0/Android/data/com.smush.app/files/screenshots build/screenshots || true
+  # NATIVE-015: the fallback is reported, never swallowed — the expected-file check below decides.
+  if ! adb pull /storage/emulated/0/Android/data/com.smush.app/files/screenshots build/screenshots; then
+    rm -rf build/screenshots
+    echo '::warning::no screenshot directory could be pulled from the device' >&2
+  fi
 fi
-ls -la build/screenshots || true
+ls -la build/screenshots 2>/dev/null || true
+
+# NATIVE-015: every screenshot the instrumented tests promise to write must have arrived. The expected list
+# is read from the tests themselves, so a lane that produces no visual evidence fails loudly instead of
+# uploading an empty artifact directory (docs/reviews/mediums-rereview-2026-12-05.md).
+mapfile -t expected_screenshots < <(
+  grep -rhoE 'captureScreenshot\("[^"]+"\)' app/src/androidTest 2>/dev/null |
+    sed -E 's/^captureScreenshot\("(.*)"\)$/\1/' | sort -u
+)
+if [ "${#expected_screenshots[@]}" -eq 0 ]; then
+  echo '::error::no captureScreenshot call found in app/src/androidTest; the expected screenshot list is empty' >&2
+  test_status=1
+fi
+for name in "${expected_screenshots[@]}"; do
+  # `adb pull` may keep or drop the remote directory name, so search the pulled tree for the file.
+  pulled=$(find build/screenshots -name "$name.png" -size +0c 2>/dev/null | head -n 1)
+  if [ -z "$pulled" ]; then
+    echo "::error::expected screenshot artifact missing or empty: clients/android/build/screenshots/$name.png" >&2
+    test_status=1
+  else
+    echo "screenshot artifact: clients/android/$pulled ($(wc -c < "$pulled") bytes)"
+  fi
+done
 exit "$test_status"
