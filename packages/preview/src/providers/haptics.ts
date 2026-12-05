@@ -1,6 +1,13 @@
 import { fail, ok, type MethodMetadata } from "./types.js";
 
-const PATTERNS = new Set(["tap", "click", "success", "warning", "error", "notification"]);
+/**
+ * The registry pattern enum: protocol/capabilities/haptics.json,
+ * `methods[haptics.play].input.properties.pattern.enum`. The same set the Android broker checks
+ * (clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt `HAPTIC_PATTERNS`) and
+ * that the Apple host maps onto WKHapticType / UINotificationFeedbackGenerator
+ * (clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift `triggerHaptic(pattern:)`).
+ */
+const PATTERNS = new Set(["success", "failure", "warning", "click", "start", "stop"]);
 
 export const hapticsMethods: MethodMetadata[] = [
   {

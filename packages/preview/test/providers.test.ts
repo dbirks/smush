@@ -56,7 +56,7 @@ describe("capability providers", () => {
     });
     expect(host.invokeProvider("capabilities.status", { method: "ai.chat" })).toMatchObject({
       ok: true,
-      result: { supported: true, configured: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, configured: true, granted: false, available: false, reason: "not_granted" },
     });
     // permissions.request cannot elevate a denied capability
     expect(host.invokeProvider("permissions.request", { capability: "ai.chat" })).toEqual({

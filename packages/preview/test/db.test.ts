@@ -113,7 +113,7 @@ describe("db.* preview providers (Step 0 of docs/research/db-capability.md)", ()
     }
     expect(invoke(host, "capabilities.status", { method: "db.query" })).toMatchObject({
       ok: true,
-      result: { supported: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, granted: false, available: false, reason: "not_granted" },
     });
 
     host.configure({ profile: "watch", manifest: { grants: ["storage.db"] } });

@@ -1,4 +1,13 @@
+import { rejectUnexpectedKeys } from "./log.js";
 import { ok, type MethodMetadata } from "./types.js";
+
+/**
+ * Both device methods declare `input: { type: "object", properties: {}, additionalProperties: false }`
+ * (protocol/capabilities/device.json), so any argument key is INVALID_ARGUMENT — the same unknown-key
+ * check `providers/remote.ts` applies to ai.models / connections.list and `providers/log.ts` to log.*,
+ * reached through the shared `rejectUnexpectedKeys` helper.
+ */
+const NO_ARGUMENTS: ReadonlySet<string> = new Set();
 
 export const deviceMethods: MethodMetadata[] = [
   {
@@ -7,7 +16,9 @@ export const deviceMethods: MethodMetadata[] = [
     grant: null,
     location: "device",
     offline: "works",
-    handler(_args, ctx) {
+    handler(args, ctx) {
+      const unexpected = rejectUnexpectedKeys(args, NO_ARGUMENTS, "device.info");
+      if (unexpected) return unexpected;
       return ok({
         platform: "preview",
         screenClass: ctx.profile === "watch" ? "compact" : "regular",
@@ -23,7 +34,9 @@ export const deviceMethods: MethodMetadata[] = [
     grant: null,
     location: "device",
     offline: "works",
-    handler() {
+    handler(args) {
+      const unexpected = rejectUnexpectedKeys(args, NO_ARGUMENTS, "device.capabilities");
+      if (unexpected) return unexpected;
       return ok({
         targets: ["watchos", "ios", "android", "preview"],
         protocolVersion: 1,

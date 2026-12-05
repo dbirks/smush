@@ -191,7 +191,7 @@ describe("ai.models provider", () => {
     });
     expect(host.invokeProvider("capabilities.status", { method: "ai.models" })).toMatchObject({
       ok: true,
-      result: { supported: true, configured: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, configured: true, granted: false, available: false, reason: "not_granted" },
     });
     // A manifest may request the capability by method id; that resolves to the registry grant.
     host.configure({ profile: "watch", manifest: { grants: ["ai.models"] }, fixtures });
@@ -250,7 +250,7 @@ describe("connections.list provider", () => {
     expect(errorCode(host.invokeProvider("connections.list", {}))).toBe("DENIED");
     expect(host.invokeProvider("capabilities.status", { method: "connections.list" })).toMatchObject({
       ok: true,
-      result: { supported: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, granted: false, available: false, reason: "not_granted" },
     });
     // A manifest may request the capability by method id; that resolves to the registry grant.
     host.configure({ profile: "watch", manifest: { grants: ["connections.list"] }, fixtures: connectionFixtures() });

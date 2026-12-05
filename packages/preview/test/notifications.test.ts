@@ -63,7 +63,7 @@ describe("notifications.* preview provider", () => {
     });
     expect(host.invokeProvider("capabilities.status", { method: "notifications.request" })).toMatchObject({
       ok: true,
-      result: { supported: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, granted: false, available: false, reason: "not_granted" },
     });
 
     // permissions.request cannot elevate a denied capability

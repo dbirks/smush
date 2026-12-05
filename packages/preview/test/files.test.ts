@@ -307,7 +307,7 @@ describe("files.* preview provider (Step 0 of docs/research/files-capability.md)
     expect(errorCode(invoke(host, "files.write", { path: "a.txt", data: "x" }))).toBe("DENIED");
     expect(invoke(host, "capabilities.status", { method: "files.read" })).toMatchObject({
       ok: true,
-      result: { supported: true, configured: true, granted: false, available: false, reason: "denied" },
+      result: { supported: true, configured: true, granted: false, available: false, reason: "not_granted" },
     });
 
     // Granted through manifest.grants (by grant name).

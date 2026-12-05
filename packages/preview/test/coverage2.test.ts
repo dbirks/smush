@@ -9,7 +9,7 @@
  * `vendor/` or the `e2e/` Playwright specs (W-02, W-03, J-01, J-02, K-03, M1-R-009).
  */
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "jsdom";
 import { MAX_LOG_RING, PreviewHost } from "../src/host.js";
@@ -976,33 +976,151 @@ describe("provider registry metadata (providers/index.ts)", () => {
   });
 });
 
+/**
+ * Minimal JSON-Schema subset validator for registry schemas, the same shape as the ones in
+ * test/ai-connections.test.ts and test/outbox.test.ts (the registry uses only these keywords).
+ */
+interface Schema {
+  type?: string | string[];
+  enum?: unknown[];
+  pattern?: string;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  properties?: Record<string, Schema>;
+  required?: string[];
+  additionalProperties?: boolean | Schema;
+  items?: Schema;
+}
+
+function schemaErrors(value: unknown, schema: Schema, path = "$"): string[] {
+  const errors: string[] = [];
+  if (Array.isArray(schema.type)) {
+    if (!schema.type.some((t) => matchesType(value, t))) return [`${path}: type ${schema.type.join("|")}`];
+  } else if (typeof schema.type === "string") {
+    if (!matchesType(value, schema.type)) return [`${path}: type ${schema.type}`];
+  }
+  if (schema.enum !== undefined && !schema.enum.some((v) => v === value)) errors.push(`${path}: enum`);
+  if (typeof value === "string") {
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern`);
+    if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${path}: minLength`);
+    if (schema.maxLength !== undefined && value.length > schema.maxLength) errors.push(`${path}: maxLength`);
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${path}: minItems`);
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) errors.push(`${path}: maxItems`);
+    if (schema.items !== undefined) {
+      value.forEach((item, index) => errors.push(...schemaErrors(item, schema.items as Schema, `${path}[${index}]`)));
+    }
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    for (const key of schema.required ?? []) {
+      if (!(key in record)) errors.push(`${path}.${key}: required`);
+    }
+    const props = schema.properties ?? {};
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(record)) {
+        if (!(key in props)) errors.push(`${path}.${key}: additionalProperties`);
+      }
+    }
+    for (const [key, child] of Object.entries(props)) {
+      if (key in record) errors.push(...schemaErrors(record[key], child, `${path}.${key}`));
+    }
+  }
+  return errors;
+}
+
+function matchesType(value: unknown, type: string): boolean {
+  switch (type) {
+    case "object":
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    case "array":
+      return Array.isArray(value);
+    case "null":
+      return value === null;
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "string":
+    case "number":
+    case "boolean":
+      return typeof value === type;
+    default:
+      return true;
+  }
+}
+
+interface RegistryMethodDoc {
+  methods: Array<Record<string, unknown> & { id: string; input?: Schema; output?: Schema }>;
+}
+
+function registryDoc(file: string): RegistryMethodDoc {
+  return JSON.parse(
+    readFileSync(new URL(`../../../protocol/capabilities/${file}`, import.meta.url), "utf8"),
+  ) as RegistryMethodDoc;
+}
+
+const capabilityFiles = readdirSync(new URL("../../../protocol/capabilities/", import.meta.url))
+  .filter((name) => name.endsWith(".json") && name !== "catalog.json")
+  .sort();
+
+/** The twelve required describe fields (+ optional consent) of every registry method, read back from the canonical files. */
+const canonicalDescribeRows: Map<string, Record<string, unknown>> = new Map(
+  capabilityFiles
+    .flatMap((file) => registryDoc(file).methods)
+    .map((method) => {
+      const row: Record<string, unknown> = {};
+      for (const field of [
+        "id", "version", "grant", "targets", "location", "interaction", "offline", "timeoutMs",
+        "errors", "sensitive", "consent", "idempotent", "description",
+      ]) {
+        if (method[field] !== undefined) row[field] = method[field];
+      }
+      return [method.id, row] as const;
+    }),
+);
+
 describe("BUG candidates pinned against protocol/capabilities", () => {
-  it.skip("BUG: haptics.play accepts a pattern set that is not the registry enum (packages/preview/src/providers/haptics.ts:3)", () => {
+  it("haptics.play accepts exactly the registry pattern enum (packages/preview/src/providers/haptics.ts)", () => {
     // Registry (protocol/capabilities/haptics.json) declares the input enum
     //   ["success","failure","warning","click","start","stop"].
-    // The preview fake accepts ["tap","click","success","warning","error","notification"] instead,
-    // so the registry-valid patterns fail and three registry-unknown patterns succeed.
+    // The preview fake used to accept ["tap","click","success","warning","error","notification"],
+    // so registry-valid patterns failed and three registry-unknown patterns succeeded.
     const doc = JSON.parse(
       readFileSync(new URL("../../../protocol/capabilities/haptics.json", import.meta.url), "utf8"),
     ) as { methods: Array<{ id: string; input: { properties: { pattern: { enum: string[] } } } }> };
     const declared = doc.methods[0]!.input.properties.pattern.enum;
     const { host } = makeHost();
     for (const pattern of declared) {
-      expect(host.invokeProvider("haptics.play", { pattern })).toMatchObject({
+      // A successful ProviderResult carries no `error` key at all, so the equality form of the
+      // pinned `{ ok: true, error: undefined }` matcher is spelled out here instead.
+      expect(host.invokeProvider("haptics.play", { pattern }), pattern).toEqual({
         ok: true,
-        error: undefined,
+        result: { played: true, simulated: true },
       });
     }
+    // The three patterns only the preview invented are gone: the registry answers INVALID_ARGUMENT.
+    for (const pattern of ["tap", "error", "notification"]) {
+      expect(host.invokeProvider("haptics.play", { pattern }), pattern).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      });
+    }
+    expect(host.invokeProvider("haptics.play", {})).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
   });
 
-  it.skip("BUG: capabilities.status/describe results violate their registry output schema (packages/preview/src/providers/capabilities.ts:49)", () => {
+  it("capabilities.status/describe results satisfy their registry output schemas (packages/preview/src/providers/capabilities.ts)", () => {
     // protocol/capabilities/capabilities.json: `reason` is the enum
     //   [not_supported, not_configured, not_granted, offline, user_denied, os_denied, rate_limited, platform_unavailable]
     // and each describe row requires [id, version, grant, targets, location, interaction, offline,
     //   timeoutMs, errors, sensitive, idempotent, description] with additionalProperties: false.
-    // Preview answers reason "unsupported" (should be "not_supported") and reason "denied" (should be
-    // "not_granted"), and describe rows carry none of interaction/timeoutMs/errors/sensitive/
-    // idempotent/description. `packages/sdk` hands both results straight to apps.
+    // Preview used to answer reason "unsupported" and "denied", and describe rows carried none of
+    // interaction/timeoutMs/errors/sensitive/idempotent/description. `packages/sdk` hands both
+    // results straight to apps.
     const { host } = makeHost();
     expect(host.invokeProvider("capabilities.status", { method: "zz.no" })).toMatchObject({
       ok: true,
@@ -1020,9 +1138,56 @@ describe("BUG candidates pinned against protocol/capabilities", () => {
     expect(Object.keys(described.result.methods[0]!).sort()).toEqual(
       ["description", "errors", "grant", "id", "idempotent", "interaction", "location", "offline", "sensitive", "targets", "timeoutMs", "version"].sort(),
     );
+
+    // Every row the preview describes validates against the registry's own output schema and equals
+    // the canonical registry row; this is the drift guard for the committed table in
+    // src/providers/registry-rows.ts (as CapabilityContractTest is for the Android host).
+    const describeMethodsSchema = registryDoc("capabilities.json").methods
+      .find((m) => m.id === "capabilities.describe")!
+      .output!.properties!.methods as Schema;
+    const itemSchema = describeMethodsSchema.items as Schema;
+    expect(canonicalDescribeRows.size).toBeGreaterThan(40);
+    for (const [id, canonical] of canonicalDescribeRows) {
+      const answer = host.invokeProvider("capabilities.describe", { method: id }) as {
+        ok: boolean;
+        result?: { methods: Array<Record<string, unknown>> };
+      };
+      expect(answer.ok, id).toBe(true);
+      const rows = answer.result!.methods;
+      expect(rows, id).toHaveLength(1);
+      expect(schemaErrors(rows[0], itemSchema), id).toEqual([]);
+      expect(rows[0], id).toEqual(canonical);
+    }
+
+    // A namespace filter answers its methods, still inside the item schema (maxItems 32); an unknown
+    // filter is NOT_FOUND and a missing filter INVALID_ARGUMENT, as both native hosts answer.
+    const storage = host.invokeProvider("capabilities.describe", { method: "storage" }) as {
+      ok: true;
+      result: { methods: Array<Record<string, unknown>> };
+    };
+    expect(storage.result.methods.map((row) => row["id"])).toEqual([
+      "storage.delete",
+      "storage.get",
+      "storage.keys",
+      "storage.set",
+      "storage.transaction",
+    ]);
+    expect(schemaErrors(storage.result.methods, describeMethodsSchema)).toEqual([]);
+    expect(host.invokeProvider("capabilities.describe", { method: "nope.no" })).toMatchObject({
+      ok: false,
+      error: { code: "NOT_FOUND" },
+    });
+    expect(host.invokeProvider("capabilities.describe", {})).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+    expect(host.invokeProvider("capabilities.describe", { method: "device", extra: 1 })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
   });
 
-  it.skip("BUG: config.get/device.info/device.capabilities accept the arguments their registry forbids (packages/preview/src/providers/config.ts:10)", () => {
+  it("config.get/device.info/device.capabilities reject the arguments their registry forbids (packages/preview/src/providers/config.ts)", () => {
     // All three declare input `{type:"object", properties:{}, additionalProperties:false}`, so any
     // argument key is INVALID_ARGUMENT — the check `providers/remote.ts` implements for ai.models and
     // connections.list via rejectArguments(), and the check Apple applies to config.get
