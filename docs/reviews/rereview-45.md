@@ -294,3 +294,17 @@ accepts and omits the third residual that rereview-27 and the register record.
 * CI reads: `gh run view 47525443537 --json conclusion,headSha,name` → `success` at `2fdfc45` (Android, contains
   `8147d88`); `gh run view 47520620873 --json conclusion,headSha` → `failure` at `38cac0d`;
   `gh run view 47525443490 --log` for the Apple disposition vectors.
+
+## Dispositions (orchestrator, after the fix workers)
+
+| ID | Disposition | Evidence |
+|----|-------------|----------|
+| RR45-001 | FIXED `d799ae4` | `buildWhere` drops its temp tables before rethrowing and drops `temp.dbinN` before each `CREATE`; instrumented `aTempTableNameLeftHeldByAnInterruptedBuildDoesNotBreakTheNextInQuery` passed on the CI emulator, Android run `47541898924` (`android-instrumentation-reports`) |
+| RR45-002 | FIXED `d799ae4` | instrumented `inListOverTheChunkBoundaryMatchesRowsFromEveryChunk` (501 values, 500 + 1) passed in the same run |
+| RR45-003 | FIXED `684eb59` | contradicting duplicate pair now fails the gate (worker negative probe); Linux core green at `d799ae4` (`47541898947`) |
+| RR45-004 | OPEN (Info) | fourth hard-coded status list; no behaviour change |
+| RR45-005 | OPEN (Info) | label difference only, same disposition; already recorded by rereview-42 |
+| RR45-006 | FIXED `684eb59` | ADR-0038 amended with residual (c) |
+| RR45-007 | FIXED `684eb59` | THREAT-MODEL, open-findings and STATUS AC-20 read ACCEPTED-RISK (ADR-0038) |
+
+These closures were made by the orchestrator, not re-verified by an independent reviewer; the Android two are backed by the CI device run above.
