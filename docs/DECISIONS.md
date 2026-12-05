@@ -1039,3 +1039,47 @@ Related: ADR-0009, ADR-0026 (enforcement-of-declared-surface lineage), ADR-0032 
 `docs/THREAT-MODEL.md` (*Capability argument schemas* control row, *SDK validator gap on `propertyNames`/`not`*
 register row and the closing note on capability argument shapes), `docs/TEST-MATRIX.md` (registry-keyword suite),
 `docs/RELEASE-CHECKLIST.md`.
+
+## ADR-0037 One db value contract for every host: datetime grammar, value bounds, null and primary-key rules
+
+Status: accepted (2026-12-05). Context: `docs/research/db-host-divergence-2026-12-05.md` (`research-db-host-divergence`)
+read the preview provider, the Android SQLite port and the Apple store side by side and found that the same guest call
+is accepted by one host and refused by another. The root cause is that `protocol/capabilities/db.json` names a
+`datetime` field type and a `jsonValue` shape but never states the datetime grammar, how deep a value may nest, or what
+a `null` write, an empty primary key or a non-string primary-key patch means, so each host hand-rolled its own verdict
+(SDK-03, spec §6: the registry is the single machine-readable contract). Concretely: the preview requires
+`…Z` with 1–6 fraction digits, Android also accepts `±HH:MM` offsets and 1–9 digits, Apple checks nothing; the preview
+bounds values on `where` but not on records; Android alone caps nesting at 32 and refuses `3.0` for an `integer`;
+the preview returns explicit `null`s the devices omit; Apple refuses `record[pk]: null` and Android accepts `""`.
+
+Decision — the contract every host (preview, Android, Apple, `@smush/testing` fakes) implements, stated once in the
+registry descriptions and pinned by one shared vector file:
+
+1. **datetime** is RFC 3339 `date-time` with an explicit offset: `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$`
+   with month 01–12, day valid for the month, hour 00–23, minute 00–59, second 00–60 (leap second accepted), offset hour
+   00–23. Lowercase `t`/`z` and a missing offset are refused. Writes (insert, update, transaction) that violate it answer
+   `INVALID_ARGUMENT`; a `where` value on a datetime field is only length-bounded (see 3) and a malformed one never
+   matches — it is not an error. Values are stored as written (no normalisation to UTC); ordering compares the stored
+   text, so apps that sort by a datetime field should write `Z` stamps (the SDK's `new Date().toISOString()` does).
+2. **Typed values.** A record value must match its declared field type: `string`/`datetime` a JSON string, `integer` a
+   JSON number with no fractional part in the IEEE-754 safe-integer range (`3` and `3.0` are both integers, `3.5` is
+   refused), `number` any finite JSON number, `boolean` a JSON boolean, `json` any `jsonValue`. Mismatches on writes
+   answer `INVALID_ARGUMENT`. On `where`, a type mismatch is not an error and never matches.
+3. **Bounds** (writes and every `where` value alike, the registry's existing `jsonValue` limits plus a depth cap):
+   strings ≤ 262144 UTF-16 code units, arrays ≤ 1024 items, objects ≤ 1024 properties, object keys ≤ 256 characters,
+   nesting depth ≤ 32 (a scalar is depth 0, `[1]` depth 1). Exceeding any bound answers `INVALID_ARGUMENT`.
+4. **null.** Writing `null` to an optional field is the same as omitting it: the stored record has no such property and
+   results never carry explicit `null`s. `null` for a `required` field answers `INVALID_ARGUMENT`.
+5. **Primary key.** On insert, an absent or `null` primary key means "generate one" (a UUID string); `""` answers
+   `INVALID_ARGUMENT`; a non-string key answers `INVALID_ARGUMENT`. On update, a patch that sets the primary key to
+   a non-string answers `INVALID_ARGUMENT` and to a different string answers `CONFLICT` (the code the registry declares
+   for `db.update`); setting it to the same value is a no-op.
+6. **Limits on query args.** `limit` must be an integer 1..max (as the registry already states); `null` answers
+   `INVALID_ARGUMENT` rather than defaulting.
+
+Consequences: the registry text changes (descriptions only, plus a `maxDepth`-style note — no new keyword), so the
+protocol fixtures are regenerated per the repo rule. Each host converges in its own commit with tests, and a
+byte-identical `db-value-vectors.json` (preview test + Android core test resource + Apple test resource, copies
+asserted identical by a Go test like `TestSharedConfigSchemaVectorsCopiesAreIdentical`) carries one vector per rule
+above, so a future regex edit in one host fails CI in the others. Results validation stays host-specific (only Android
+validates results against output schemas); that is recorded, not changed.
