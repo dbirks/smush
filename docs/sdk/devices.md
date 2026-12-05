@@ -102,8 +102,10 @@ target-matrix: OK
 **Both native brokers dispatch 52 of the 53 registry methods — the same 52, method for
 method.** `ai.models` is the only native gap left (`Admin-only route; no device API`, owner
 task `native-ai-models`): both hosts know its registry row, so it still shows up in
-`capabilities.describe`, but a call answers `UNAVAILABLE`. Preview has no holes: it
-dispatches all 53.
+`capabilities.describe`, but a call answers `UNAVAILABLE`. Preview dispatches all 53
+(so a call to `ai.models` still answers there), but since `eb8b8ae` its `capabilities.status`
+reports `supported:false` / `not_supported` for `ai.models`, matching both devices, so code that checks
+status first behaves the same in preview and on hardware.
 
 | Namespace | watchOS / iOS host (`CapabilityBroker.swift`) | Android host (`CapabilityBroker.kt`) |
 | --- | --- | --- |
