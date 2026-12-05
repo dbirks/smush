@@ -26,6 +26,16 @@ type migStub struct {
 	bodies   []map[string]any
 	conflict bool
 	genBody  string
+	// devicesBody answers GET /devices for the --all path; empty means the
+	// single active device dev-9.
+	devicesBody string
+}
+
+func (s *migStub) devices() string {
+	if s.devicesBody != "" {
+		return s.devicesBody
+	}
+	return `{"items":[{"id":"dev-9","status":"active"}]}`
 }
 
 // migrationConflictBody is the server's answer to an unapproved storage-schema
@@ -56,6 +66,8 @@ func (s *migStub) handler(t *testing.T) http.HandlerFunc {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"id":"dep-1","status":"queued"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/devices":
+			_, _ = io.WriteString(w, s.devices())
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/generations"):
 			_, _ = io.Copy(io.Discard, r.Body)
 			gen := s.genBody
@@ -159,6 +171,87 @@ func TestDeployApproveMigrationFlagSendsTheField(t *testing.T) {
 			t.Errorf("release path sent approval it never got: %v", body)
 		}
 	})
+}
+
+// TestDeployApproveMigrationWithoutTargetIsAUsageError: on a project dir with
+// neither --device nor --all the release path posts no deployment, so the flag
+// would be a silent no-op. It fails as a usage error (exit 2) instead, before
+// anything is built or uploaded, and names the flags that do make it apply.
+func TestDeployApproveMigrationWithoutTargetIsAUsageError(t *testing.T) {
+	dir := guestProject(t, fillerSource(2))
+	stub := &migStub{}
+	srv := migServer(t, stub)
+
+	_, errOut, code := runCLIExit(t, "deploy", dir, "--approve-migration",
+		"--server", srv, "--home", t.TempDir())
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2 (usage, CLI-01)", code)
+	}
+	if !strings.Contains(errOut, "--approve-migration") {
+		t.Errorf("stderr must name the rejected flag:\n%s", errOut)
+	}
+	for _, want := range []string{"--device", "--all"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr must name the flag that makes it apply (%q):\n%s", want, errOut)
+		}
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("deployment requests = %d, want 0", n)
+	}
+
+	// --json gets the same usage failure as an ordinary INVALID_ARGUMENT
+	// envelope, with no partial work done.
+	out, _, code := runCLIExit(t, "deploy", dir, "--approve-migration", "--json",
+		"--server", srv, "--home", t.TempDir())
+	if code != 2 {
+		t.Errorf("--json exit code = %d, want 2", code)
+	}
+	var envelope struct {
+		OK    bool           `json:"ok"`
+		Error *httpx.Problem `json:"error"`
+	}
+	if jsonErr := json.Unmarshal([]byte(out), &envelope); jsonErr != nil {
+		t.Fatalf("--json stdout is not the envelope: %v\n%s", jsonErr, out)
+	}
+	if envelope.OK || envelope.Error == nil || envelope.Error.Code != httpx.CodeInvalidArgument {
+		t.Fatalf("--json envelope = %s", out)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("requests after the usage failure = %d, want 0", n)
+	}
+}
+
+// TestDeployApproveMigrationAcceptsEitherTarget: --all is a target too, so the
+// usage check must not reject it, and the approval still reaches the server.
+func TestDeployApproveMigrationAcceptsEitherTarget(t *testing.T) {
+	dir := guestProject(t, fillerSource(2))
+	stub := &migStub{}
+	_, _ = mustRunCLI(t, "deploy", dir, "--all", "--approve-migration",
+		"--server", migServer(t, stub), "--home", t.TempDir())
+	if stub.count() != 1 {
+		t.Fatalf("deployment requests = %d, want 1", stub.count())
+	}
+	if body := stub.last(t); body["approveMigration"] != true || body["deviceId"] != "dev-9" {
+		t.Errorf("--all body = %v, want approveMigration true on dev-9", body)
+	}
+}
+
+// TestDeployApproveMigrationAppIDFormStillRequiresDevice: the APP_ID form
+// cannot post a deployment without --device either; its pre-existing usage
+// message is unchanged and still exits 2.
+func TestDeployApproveMigrationAppIDFormStillRequiresDevice(t *testing.T) {
+	stub := &migStub{}
+	_, errOut, code := runCLIExit(t, "deploy", "com.example.app", "--approve-migration",
+		"--server", migServer(t, stub), "--home", t.TempDir())
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2 (usage, CLI-01)", code)
+	}
+	if !strings.Contains(errOut, "app deployment requires APP_ID --generation N --device ID") {
+		t.Errorf("APP_ID form changed its usage message:\n%s", errOut)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("deployment requests = %d, want 0", n)
+	}
 }
 
 // TestDeployMigrationConflictNamesTheRemedy: the human path explains the schema

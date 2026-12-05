@@ -50,6 +50,16 @@ func addDeploy(root *cobra.Command, app *App) {
 		if cmd.Flags().Changed("generation") {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "--generation requires an app ID")
 		}
+		// --approve-migration approves the migration of a specific deployment.
+		// A project dir with neither --device nor --all uploads a generation and
+		// POSTs no deployment at all, so the flag would be a silent no-op and the
+		// operator would believe an approval had been granted. Fail as a usage
+		// error (exit 2) before building or uploading anything. The APP_ID form
+		// already requires --device above, so it cannot reach this state.
+		if approveMigration && device == "" && !all {
+			return httpx.Errorf(httpx.CodeInvalidArgument,
+				"--approve-migration approves a deployment, so it needs a target: add --device ID or --all")
+		}
 		p, err := build.LoadProject(path)
 		if err != nil {
 			return err
@@ -149,7 +159,7 @@ func addDeploy(root *cobra.Command, app *App) {
 	cmd.Flags().StringVar(&device, "device", "", "Device ID")
 	cmd.Flags().BoolVar(&all, "all", false, "Deploy to all active devices")
 	cmd.Flags().BoolVar(&approveMigration, "approve-migration", false,
-		"Approve the storage-schema migration a deployment needs (G-02): back up the server data first")
+		"Approve the storage-schema migration a deployment needs (G-02): back up the server data first; requires --device or --all")
 	root.AddCommand(cmd)
 }
 
