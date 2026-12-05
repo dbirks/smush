@@ -9,7 +9,9 @@ package api
 // has JSON tags for, in both directions.
 //
 // The table can only hold request bodies whose handler decodes into a *named, exported* Go type, since
-// that is what `reflect` can reach from this package.
+// that is what `reflect` can reach from this package. Responses are pinned by its sibling,
+// openapi_response_bodies_test.go, which covers the 2xx bodies this one cannot see (that sweep is where
+// the `Enrollment` schema found in the drift notes turned out to describe no Go struct at all).
 //
 // Covered (6): DeploymentCreateRequest (internal/releases — a named type it gained for this test),
 // ChatRequest and Provider (internal/providers), Connection and ConnectionRequest

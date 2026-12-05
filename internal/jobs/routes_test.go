@@ -164,7 +164,7 @@ func TestRoutesSubmitAndGetAndCancel(t *testing.T) {
 		t.Fatalf("list status=%d body=%s", code, body)
 	} else {
 		var page struct {
-			Items []jobView `json:"items"`
+			Items []JobView `json:"items"`
 		}
 		if err := json.Unmarshal([]byte(body), &page); err != nil {
 			t.Fatal(err)

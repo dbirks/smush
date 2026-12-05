@@ -533,7 +533,7 @@ func TestQRRouteWithoutTLSAsksForHTTPS(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	var reply qrReply
+	var reply QRReply
 	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
 		t.Fatalf("decode reply: %v", err)
 	}
@@ -563,7 +563,7 @@ func TestQRRouteWithTLSReturnsPayloadAndSVG(t *testing.T) {
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("cache-control = %q, want no-store", cc)
 	}
-	var reply qrReply
+	var reply QRReply
 	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
 		t.Fatalf("decode reply: %v", err)
 	}

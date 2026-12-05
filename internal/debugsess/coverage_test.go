@@ -355,7 +355,7 @@ func TestCreateBoundsScopeAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got session
+	var got Session
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
@@ -410,7 +410,7 @@ func TestCreateBoundsScopeAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var again session
+	var again Session
 	if err := json.Unmarshal(w2.Body.Bytes(), &again); err != nil {
 		t.Fatal(err)
 	}

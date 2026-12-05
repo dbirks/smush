@@ -422,11 +422,14 @@ func (s *Service) CreateEnrollment(ctx context.Context, req CreateEnrollmentRequ
 type PollOutcome struct {
 	State  string // authorization_pending | slow_down | approved
 	Device string // approved only: device id
-	Tokens *tokenResult
+	Tokens *TokenResult
 }
 
-// tokenResult is the redeemed key-bound token pair returned on approval.
-type tokenResult struct {
+// TokenResult is the redeemed key-bound token pair returned on approval, plus the device id,
+// server id and trust root the device must bind it to. Exported as a pure rename of the former
+// package-private tokenResult, no behaviour change, so internal/api can pin its JSON tags
+// against the EnrollmentPollResponse schema in api/openapi.json.
+type TokenResult struct {
 	DeviceID     string `json:"deviceId"`
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
@@ -545,7 +548,7 @@ func (s *Service) redeem(ctx context.Context, enr *enrollment, now time.Time) (*
 	return &PollOutcome{
 		State:  "approved",
 		Device: enr.DeviceID,
-		Tokens: &tokenResult{
+		Tokens: &TokenResult{
 			DeviceID:     enr.DeviceID,
 			AccessToken:  access,
 			RefreshToken: refresh,

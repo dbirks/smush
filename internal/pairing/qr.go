@@ -109,7 +109,7 @@ func (o QROptions) handleQR(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err == nil || errors.Is(err, ErrTLSRequired) {
 		// No keypair configured: the console shows the message instead of a code.
-		return httpx.WriteJSON(w, http.StatusOK, qrReply{RequiresTLS: true, Message: QRHTTPSRequiredMessage})
+		return httpx.WriteJSON(w, http.StatusOK, QRReply{RequiresTLS: true, Message: QRHTTPSRequiredMessage})
 	}
 	return httpx.Errorf(httpx.CodeInternal, "load TLS keypair for pairing QR: %v", err)
 }
@@ -127,7 +127,7 @@ func (o QROptions) writeQR(w http.ResponseWriter, leaf *x509.Certificate) error 
 	if err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "encode pairing QR: %v", err)
 	}
-	return httpx.WriteJSON(w, http.StatusOK, qrReply{
+	return httpx.WriteJSON(w, http.StatusOK, QRReply{
 		Payload:     payload,
 		SVG:         sym.svg(qrQuietZone),
 		Version:     sym.Version,
@@ -161,9 +161,11 @@ func (s *qrSymbol) svg(quiet int) string {
 	return b.String()
 }
 
-// qrReply is the GET /admin/pairing/qr response. payload and svg are empty when
-// requiresTls is true; message then explains why there is no code.
-type qrReply struct {
+// QRReply is the GET /admin/pairing/qr response. payload and svg are empty when
+// requiresTls is true; message then explains why there is no code. Exported as a pure rename of
+// the former package-private qrReply, no behaviour change, so internal/api can pin its JSON tags
+// against the PairingQR schema in api/openapi.json.
+type QRReply struct {
 	Payload     string `json:"payload"`
 	SVG         string `json:"svg"`
 	Version     int    `json:"version,omitempty"`

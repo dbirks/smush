@@ -36,7 +36,10 @@ func Routes(d *httpx.Deps) []httpx.Route {
 	}
 }
 
-type session struct {
+// Session is the debug-session record as the API answers it (D-01). Exported as a pure
+// rename of the former package-private `session`, with no behaviour change, so internal/api
+// can pin these JSON tags against the DebugSession schema in api/openapi.json.
+type Session struct {
 	ID        string `json:"id"`
 	AppID     string `json:"appId"`
 	DeviceID  string `json:"deviceId"`
@@ -62,8 +65,8 @@ const (
 )
 
 // load reads a session by id whatever its status. Only an unknown id is a 404 here.
-func (s *Service) load(ctx context.Context, id string) (session, error) {
-	var v session
+func (s *Service) load(ctx context.Context, id string) (Session, error) {
+	var v Session
 	err := s.db.QueryRowContext(ctx, `SELECT id,app_id,device_id,status,created_at,expires_at FROM debug_sessions WHERE id=?`, id).
 		Scan(&v.ID, &v.AppID, &v.DeviceID, &v.Status, &v.CreatedAt, &v.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -75,14 +78,14 @@ func (s *Service) load(ctx context.Context, id string) (session, error) {
 // lapsed reports whether a session's approval window is behind the service clock. The comparison is
 // the textual one the SQL guards in this file use, so the Go-side judgement and the SQL-side guard
 // can never disagree about the same row.
-func lapsed(v session, now time.Time) bool {
+func lapsed(v Session, now time.Time) bool {
 	return v.ExpiresAt <= now.UTC().Format(time.RFC3339Nano)
 }
 
 // active returns a session only while it may still be used: approved, not revoked, and inside its
 // window. A window that has passed is written down as 'expired' before the 404, so the stored status
 // stops reading 'active' forever and nothing the device never took stays queued.
-func (s *Service) active(ctx context.Context, id string) (session, error) {
+func (s *Service) active(ctx context.Context, id string) (Session, error) {
 	v, err := s.load(ctx, id)
 	if err != nil {
 		return v, err
@@ -99,7 +102,7 @@ func (s *Service) active(ctx context.Context, id string) (session, error) {
 // retire records that a session's window has passed: the row stops saying 'active', and the commands
 // no device ever ran or answered go with it. Idempotent, and a no-op for a session that is live or
 // that an operator already revoked (close leaves its queue as it is).
-func (s *Service) retire(ctx context.Context, v session, now time.Time) error {
+func (s *Service) retire(ctx context.Context, v Session, now time.Time) error {
 	if v.Status == "revoked" || v.Status == "pending" {
 		return nil
 	}
@@ -127,7 +130,7 @@ func (s *Service) expireQueued(ctx context.Context, id string, now time.Time) er
 	}
 	return nil
 }
-func allowed(r *http.Request, v session) error {
+func allowed(r *http.Request, v Session) error {
 	if !httpx.ActorFrom(r.Context()).AllowsApp(v.AppID) {
 		return httpx.Errorf(httpx.CodeForbidden, "app not allowed")
 	}
@@ -164,7 +167,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) error {
 		return e
 	}
 	now := s.now().UTC()
-	v := session{id.String(), in.AppID, in.DeviceID, "active", now.Format(time.RFC3339Nano), now.Add(time.Duration(in.TTL) * time.Second).Format(time.RFC3339Nano)}
+	v := Session{id.String(), in.AppID, in.DeviceID, "active", now.Format(time.RFC3339Nano), now.Add(time.Duration(in.TTL) * time.Second).Format(time.RFC3339Nano)}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
 		return e
@@ -196,9 +199,9 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) error {
 		return e
 	}
 	defer rows.Close()
-	out := []session{}
+	out := []Session{}
 	for rows.Next() {
-		var v session
+		var v Session
 		if e = rows.Scan(&v.ID, &v.AppID, &v.DeviceID, &v.Status, &v.CreatedAt, &v.ExpiresAt); e != nil {
 			return e
 		}

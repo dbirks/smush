@@ -437,11 +437,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Token metadata.",
+            "description": "Token metadata (no plaintext).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageOfTokens"
+                  "$ref": "#/components/schemas/TokenList"
                 }
               }
             }
@@ -1639,11 +1639,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Providers.",
+            "description": "Providers (secret references only).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageOfProviders"
+                  "$ref": "#/components/schemas/ProviderList"
                 }
               }
             }
@@ -2303,11 +2303,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Version history.",
+            "description": "Version history, newest first.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageOfConfigVersions"
+                  "$ref": "#/components/schemas/ConfigVersionList"
                 }
               }
             }
@@ -2911,6 +2911,9 @@
               }
             }
           },
+          "204": {
+            "description": "No command queued within the wait window; poll again."
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -2975,6 +2978,9 @@
                 }
               }
             }
+          },
+          "204": {
+            "description": "No command queued within the wait window; poll again."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3189,18 +3195,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "items"
-                  ],
-                  "properties": {
-                    "items": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/DebugSession"
-                      }
-                    }
-                  }
+                  "$ref": "#/components/schemas/DebugSessionList"
                 }
               }
             }
@@ -4589,11 +4584,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Capability record.",
+            "description": "Capability descriptor as published in protocol/capabilities.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Capability"
+                  "$ref": "#/components/schemas/CapabilityMethod"
                 }
               }
             }
@@ -5199,11 +5194,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Config export document.",
+            "description": "Decrypted config export document of the snapshot.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ConfigExport"
                 }
               }
             }
@@ -6556,11 +6551,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Revoked device.",
+            "description": "Revoked: {id, status:\"revoked\"}.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Device"
+                  "$ref": "#/components/schemas/DeviceRevokeResponse"
                 }
               }
             }
@@ -6685,11 +6680,11 @@
         ],
         "responses": {
           "201": {
-            "description": "Pending enrollment plus the code to show the user.",
+            "description": "Enrollment started: poll with deviceCode and show userPhrase to the admin.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Enrollment"
+                  "$ref": "#/components/schemas/EnrollmentCreateResponse"
                 }
               }
             }
@@ -6744,11 +6739,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Approved; token pair issued on proof of possession.",
+            "description": "Approved: key-bound token pair plus the device id and trust root to bind it to.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TokenPair"
+                  "$ref": "#/components/schemas/EnrollmentPollResponse"
                 }
               }
             }
@@ -6807,11 +6802,14 @@
         ],
         "responses": {
           "200": {
-            "description": "Pending enrollments.",
+            "description": "Enrollments in the requested state, as a bare array.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageOfEnrollments"
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EnrollmentView"
+                  }
                 }
               }
             }
@@ -6869,12 +6867,12 @@
           "QUOTA"
         ],
         "responses": {
-          "201": {
+          "200": {
             "description": "Approved enrollment.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Enrollment"
+                  "$ref": "#/components/schemas/EnrollmentView"
                 }
               }
             }
@@ -6943,12 +6941,12 @@
           "INTERNAL"
         ],
         "responses": {
-          "201": {
+          "200": {
             "description": "Approved enrollment.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Enrollment"
+                  "$ref": "#/components/schemas/EnrollmentView"
                 }
               }
             }
@@ -7016,7 +7014,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Enrollment"
+                  "$ref": "#/components/schemas/EnrollmentView"
                 }
               }
             }
@@ -7159,9 +7157,9 @@
                     "capabilities": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "additionalProperties": true
-                      }
+                        "$ref": "#/components/schemas/Capability"
+                      },
+                      "description": "Catalog rows for the device platform, the same nine-field projection GET /sdk/capabilities answers."
                     }
                   }
                 }
@@ -7215,7 +7213,14 @@
         ],
         "responses": {
           "200": {
-            "description": "Backup key inventory."
+            "description": "Backup master-key inventory: ids and dependent counts, never key material.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupKeyList"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -7299,7 +7304,14 @@
         ],
         "responses": {
           "200": {
-            "description": "Rekey counts (activeKeyId, checked, rekeyed, skipped; dry runs add dryRun and wouldRekey). failedBackupId is present only when a confirmed pass stopped part-way, and it is null on success."
+            "description": "Rekey counts (activeKeyId, checked, rekeyed, skipped; a dry run adds dryRun and wouldRekey).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyResponse"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -7416,9 +7428,10 @@
       "Page": {
         "type": "object",
         "required": [
-          "items"
+          "items",
+          "nextCursor"
         ],
-        "description": "Standard paginated list envelope: {\"items\":[…],\"nextCursor\":…|null}. Lists take ?cursor=&limit= where limit defaults to 50 and is capped at 100 (API-01, docs/ARCHITECTURE.md §4).",
+        "description": "Standard paginated list envelope: {\"items\":[…],\"nextCursor\":…|null}. Both keys are always present (httpx.Page has no omitempty on either), so nextCursor is required and null when the list is exhausted. Lists take ?cursor=&limit= where limit defaults to 50 and is capped at 100 (API-01, docs/ARCHITECTURE.md §4). Endpoints that answer a bare {\"items\":[…]} have their own schema and are named *List, not PageOf*.",
         "properties": {
           "items": {
             "type": "array",
@@ -7700,6 +7713,21 @@
           }
         }
       },
+      "TokenList": {
+        "type": "object",
+        "description": "GET /admin/tokens body. Not a Page: the token table is answered as {\"items\":[…]} with no cursor, so ?cursor= does not apply.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminToken"
+            }
+          }
+        }
+      },
       "TokenCreateRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -7839,12 +7867,22 @@
           "alias",
           "origin",
           "pathPrefixes",
-          "methods"
+          "methods",
+          "id",
+          "inject",
+          "allowPrivate",
+          "allowedCidrs",
+          "maxBytes",
+          "timeoutMs",
+          "appIds",
+          "createdAt",
+          "updatedAt"
         ],
-        "description": "internal/connections.Connection: an approved outbound endpoint plus its policy.",
+        "description": "connections.Connection as stored and as POST /admin/connections answers it. `required` is the Go truth: encoding/json emits every property except secretName, which is omitted when the connection needs no credential. The three server-assigned properties are marked readOnly, so a request body only needs alias, origin, pathPrefixes and methods — id, createdAt and updatedAt are generated by the upsert and any client value is ignored.",
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "readOnly": true
           },
           "alias": {
             "type": "string"
@@ -7895,11 +7933,13 @@
           },
           "createdAt": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "readOnly": true
           },
           "updatedAt": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "readOnly": true
           }
         }
       },
@@ -7990,15 +8030,18 @@
       "Provider": {
         "type": "object",
         "required": [
+          "id",
           "alias",
           "kind",
           "driver",
-          "model"
+          "model",
+          "options"
         ],
-        "description": "internal/providers.Provider. Secret material is referenced by vault alias only.",
+        "description": "providers.Provider as stored and as POST /admin/providers answers it. `required` is the Go truth: only secretName and baseUrl are omitted when unset. `id` is readOnly (derived from the alias by the upsert) and `options` is always present, null when the provider was saved with none.",
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "readOnly": true
           },
           "alias": {
             "type": "string"
@@ -8026,6 +8069,21 @@
           "options": {
             "type": "object",
             "additionalProperties": true
+          }
+        }
+      },
+      "ProviderList": {
+        "type": "object",
+        "description": "GET /admin/providers body. Not a Page: answered as {\"items\":[…]} with no cursor.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Provider"
+            }
           }
         }
       },
@@ -8230,6 +8288,21 @@
           },
           "createdAt": {
             "type": "string"
+          }
+        }
+      },
+      "ConfigVersionList": {
+        "type": "object",
+        "description": "GET /apps/{id}/config/history body. Not a Page: answered as {\"items\":[…]} with no cursor.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigVersion"
+            }
           }
         }
       },
@@ -8553,6 +8626,7 @@
         "required": [
           "id",
           "appId",
+          "deviceId",
           "source",
           "level",
           "message",
@@ -8697,6 +8771,43 @@
           }
         }
       },
+      "BackupKey": {
+        "type": "object",
+        "description": "One backup master-key row of GET /admin/backups/keys: key ids and counts only, never key material.",
+        "required": [
+          "keyId",
+          "active",
+          "dependentBackups"
+        ],
+        "properties": {
+          "keyId": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean",
+            "description": "True for the key new backups are encrypted under."
+          },
+          "dependentBackups": {
+            "type": "integer",
+            "description": "Backups still encrypted under this key."
+          }
+        }
+      },
+      "BackupKeyList": {
+        "type": "object",
+        "description": "GET /admin/backups/keys body.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackupKey"
+            }
+          }
+        }
+      },
       "DebugSessionCreateRequest": {
         "type": "object",
         "required": [
@@ -8788,6 +8899,21 @@
           }
         }
       },
+      "DebugSessionList": {
+        "type": "object",
+        "description": "GET /debug/sessions body. Not a Page: answered as {\"items\":[…]} with no cursor.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DebugSession"
+            }
+          }
+        }
+      },
       "DebugCommandEnvelope": {
         "type": "object",
         "required": [
@@ -8833,34 +8959,6 @@
             "description": "Payload when not ok (max 2 MiB)."
           }
         }
-      },
-      "PageOfTokens": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Page"
-          },
-          {
-            "type": "object",
-            "required": [
-              "items"
-            ],
-            "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/AdminToken"
-                }
-              },
-              "nextCursor": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Opaque cursor; pass back as ?cursor= to continue, null when exhausted."
-              }
-            }
-          }
-        ]
       },
       "PageOfSecrets": {
         "allOf": [
@@ -8946,62 +9044,6 @@
           }
         ]
       },
-      "PageOfProviders": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Page"
-          },
-          {
-            "type": "object",
-            "required": [
-              "items"
-            ],
-            "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Provider"
-                }
-              },
-              "nextCursor": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Opaque cursor; pass back as ?cursor= to continue, null when exhausted."
-              }
-            }
-          }
-        ]
-      },
-      "PageOfConfigVersions": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Page"
-          },
-          {
-            "type": "object",
-            "required": [
-              "items"
-            ],
-            "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/ConfigVersion"
-                }
-              },
-              "nextCursor": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Opaque cursor; pass back as ?cursor= to continue, null when exhausted."
-              }
-            }
-          }
-        ]
-      },
       "Device": {
         "type": "object",
         "required": [
@@ -9027,8 +9069,11 @@
             "enum": [
               "watchos",
               "ios",
-              "android"
-            ]
+              "android",
+              "preview",
+              "test"
+            ],
+            "description": "Reported platform; the enrollment handler accepts preview and test as well, so a device row can carry any of the five."
           },
           "jwkThumbprint": {
             "type": "string",
@@ -9107,6 +9152,25 @@
           }
         }
       },
+      "DeviceRevokeResponse": {
+        "type": "object",
+        "description": "POST /devices/{id}/revoke receipt: the handler confirms the row it revoked, it does not re-read the device record.",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "revoked"
+            ]
+          }
+        }
+      },
       "TokenPair": {
         "type": "object",
         "required": [
@@ -9142,35 +9206,6 @@
         ],
         "properties": {
           "refreshToken": {
-            "type": "string"
-          }
-        }
-      },
-      "Enrollment": {
-        "type": "object",
-        "required": [
-          "id",
-          "phrase",
-          "status",
-          "expiresAt"
-        ],
-        "description": "Pending enrollment created from a device's public key (A-02).",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "phrase": {
-            "type": "string",
-            "description": "Short human code read aloud on the device and typed by the admin."
-          },
-          "status": {
-            "type": "string",
-            "description": "pending | approved | denied | expired"
-          },
-          "createdAt": {
-            "type": "string"
-          },
-          "expiresAt": {
             "type": "string"
           }
         }
@@ -9248,6 +9283,100 @@
           }
         }
       },
+      "EnrollmentCreateResponse": {
+        "type": "object",
+        "description": "pairing.CreateEnrollmentResponse: the 201 body of POST /enrollments (A-02). The device keeps deviceCode and polls with it; the admin reads userPhrase aloud/off-screen and approves it. Nothing here is a bearer credential: the codes are single-use, hash-stored and short-lived.",
+        "required": [
+          "enrollmentId",
+          "deviceCode",
+          "userPhrase",
+          "expiresAt",
+          "interval",
+          "serverId",
+          "verificationHint"
+        ],
+        "properties": {
+          "enrollmentId": {
+            "type": "string",
+            "description": "Enrollment row id; the path segment of /admin/enrollments/{id}/approve|deny."
+          },
+          "deviceCode": {
+            "type": "string",
+            "description": "Opaque polling code; only its sha256 is stored."
+          },
+          "userPhrase": {
+            "type": "string",
+            "description": "Four-word human code the admin types at POST /admin/enrollments/approve-phrase; only its sha256 is stored."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "interval": {
+            "type": "integer",
+            "description": "Minimum seconds between polls; a faster poll answers CONFLICT/slow_down."
+          },
+          "serverId": {
+            "type": "string",
+            "description": "Server UUID the device must see again at /info before approving (trust-on-first-use)."
+          },
+          "verificationHint": {
+            "type": "string",
+            "description": "Short text shown next to the phrase so the admin can confirm which device is asking."
+          }
+        }
+      },
+      "EnrollmentView": {
+        "type": "object",
+        "description": "pairing.EnrollmentView: what an admin sees about an enrollment (A-02). GET /admin/enrollments answers a bare array of these; approve/deny answer one. There is no `phrase` or `status` on the wire — the phrase is only ever sent by the device that created the enrollment and its hash is never read back, and the row's state is implied by the endpoint the caller used. Mirrors Enrollment in web/src/api/types.ts.",
+        "required": [
+          "id",
+          "label",
+          "platform",
+          "runtimeVersion",
+          "fingerprint",
+          "createdAt",
+          "expiresAt",
+          "clientIp"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "watchos",
+              "ios",
+              "android",
+              "preview",
+              "test"
+            ]
+          },
+          "runtimeVersion": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "SHA-256 thumbprint of the device's public key."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "clientIp": {
+            "type": "string",
+            "description": "Peer address of the POST /enrollments request (host part)."
+          }
+        }
+      },
       "EnrollmentPollRequest": {
         "type": "object",
         "description": "POST /enrollments/poll body: the device code POST /enrollments returned. The body decodes strictly, so `enrollmentId` is rejected — the code, not the id, is what the pending device holds.",
@@ -9261,33 +9390,52 @@
           }
         }
       },
-      "PageOfEnrollments": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Page"
+      "EnrollmentPollResponse": {
+        "type": "object",
+        "description": "pairing.TokenResult: the 200 body of POST /enrollments/poll once the enrollment is approved. A superset of TokenPair: the device also gets the id its key was bound to, the server id and the current trust root to compare against the one it stored at enrollment time. Pending and slow_down are 400/CONFLICT, not a 2xx body.",
+        "required": [
+          "deviceId",
+          "accessToken",
+          "refreshToken",
+          "tokenType",
+          "expiresIn",
+          "trustRoot",
+          "serverId"
+        ],
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "description": "Device row created by the approval."
           },
-          {
-            "type": "object",
-            "required": [
-              "items"
-            ],
-            "properties": {
-              "items": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Enrollment"
-                }
-              },
-              "nextCursor": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Opaque cursor; pass back as ?cursor= to continue, null when exhausted."
-              }
-            }
+          "accessToken": {
+            "type": "string",
+            "description": "DPoP-bound access token (smush_dev_...)."
+          },
+          "refreshToken": {
+            "type": "string",
+            "description": "Single-use refresh token; rotate it at POST /auth/refresh."
+          },
+          "tokenType": {
+            "type": "string",
+            "enum": [
+              "DPoP"
+            ]
+          },
+          "expiresIn": {
+            "type": "integer",
+            "description": "Access-token lifetime in seconds."
+          },
+          "trustRoot": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Current signing trust root, same shape as GET /device/sync trustRoot."
+          },
+          "serverId": {
+            "type": "string"
           }
-        ]
+        }
       },
       "EnrollmentApproveByPhraseRequest": {
         "type": "object",
@@ -9418,6 +9566,7 @@
           "appId",
           "sequence",
           "desiredGeneration",
+          "observedGeneration",
           "status",
           "isRollback",
           "createdBy",
@@ -9535,6 +9684,7 @@
         "type": "object",
         "required": [
           "generation",
+          "parentGeneration",
           "manifestHash",
           "signature",
           "keyId",
@@ -9543,7 +9693,7 @@
           "createdBy",
           "createdAt"
         ],
-        "description": "internal/releases generation view (B-03, G-01); the manifest blob is only returned by the single-generation endpoint.",
+        "description": "releases.GenerationView (B-03, G-01): the wire form of a Generation row; the manifest blob is only returned by the single-generation endpoint. parentGeneration is always present and null for generation 1; backendObject and sourceObject are omitted when the generation has none.",
         "properties": {
           "generation": {
             "type": "integer",
@@ -9593,6 +9743,7 @@
           "manifest",
           "signature",
           "keyId",
+          "alg",
           "generation",
           "signedRecord"
         ],
@@ -9677,9 +9828,7 @@
       "BackendResponse": {
         "type": "object",
         "required": [
-          "status",
-          "headers",
-          "body"
+          "status"
         ],
         "properties": {
           "status": {
@@ -9694,14 +9843,16 @@
             }
           },
           "body": {}
-        }
+        },
+        "description": "backend.Response from the app's backend driver. Only `status` is always present: the driver marshals `headers` and `body` with omitempty, so a headerless or empty-bodied answer omits the key."
       },
       "SyncDeployment": {
         "type": "object",
         "required": [
           "sequence",
           "desiredGeneration",
-          "isRollback"
+          "isRollback",
+          "status"
         ],
         "properties": {
           "sequence": {
@@ -9733,8 +9884,10 @@
       "SyncApp": {
         "type": "object",
         "required": [
-          "appUuid",
           "appId",
+          "appUuid",
+          "name",
+          "isLauncher",
           "deployment",
           "release",
           "objects"
@@ -9776,6 +9929,7 @@
           "serverId",
           "serverTime",
           "trustRoot",
+          "trustRotations",
           "apps",
           "grants",
           "configVersion"
@@ -9814,6 +9968,16 @@
           },
           "configVersion": {
             "type": "integer"
+          },
+          "trustRotations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            },
+            "description": "Signed rotation statements of the current trust root, null when there are none (protocol/schemas/rotation-statement.v1.json)."
           }
         }
       },
@@ -9858,9 +10022,12 @@
           "attempt",
           "maxAttempts",
           "createdAt",
-          "updatedAt"
+          "updatedAt",
+          "finishedAt",
+          "result",
+          "error"
         ],
-        "description": "internal/jobs job view; the payload, lease and idempotency key are never exposed (J-01).",
+        "description": "internal/jobs.JobView; the payload, lease and idempotency key are never exposed (J-01). Every key is always present — finishedAt, result and error are null until the job reaches a terminal state.",
         "properties": {
           "id": {
             "type": "string"
@@ -9980,6 +10147,7 @@
           "appId",
           "capability",
           "decision",
+          "constraints",
           "createdBy",
           "createdAt"
         ],
@@ -10126,7 +10294,7 @@
       },
       "Capability": {
         "type": "object",
-        "description": "One capability registry record (canonical shape: protocol/schemas/capability.v1.json).",
+        "description": "One row of the capability catalog as GET /sdk/capabilities answers it (permissions.Registry.Catalog): nine fields, always present. The full method descriptor, including input/output schemas, is CapabilityMethod. `offline` is a string enum from protocol/schemas/capability.v1.json, not a boolean.",
         "properties": {
           "id": {
             "type": "string"
@@ -10153,7 +10321,13 @@
             "type": "string"
           },
           "offline": {
-            "type": "boolean"
+            "type": "string",
+            "enum": [
+              "works",
+              "queued",
+              "unavailable",
+              "platform-dependent"
+            ]
           },
           "sensitive": {
             "type": "boolean"
@@ -10161,7 +10335,112 @@
           "description": {
             "type": "string"
           }
-        }
+        },
+        "required": [
+          "id",
+          "version",
+          "grant",
+          "targets",
+          "location",
+          "interaction",
+          "offline",
+          "sensitive",
+          "description"
+        ]
+      },
+      "CapabilityMethod": {
+        "type": "object",
+        "description": "One capability descriptor, echoed verbatim from protocol/capabilities/<ns>.json by GET /sdk/capabilities/{method} — the full method object, unlike the nine-field catalog row (Capability) that GET /sdk/capabilities answers. The same document the SDK code generator consumes (canonical shape: protocol/schemas/capability.v1.json).",
+        "required": [
+          "id",
+          "version",
+          "grant",
+          "targets",
+          "location",
+          "interaction",
+          "offline",
+          "timeoutMs",
+          "errors",
+          "sensitive",
+          "idempotent",
+          "description",
+          "input",
+          "output",
+          "examples"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "grant": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "location": {
+            "type": "string"
+          },
+          "interaction": {
+            "type": "string"
+          },
+          "offline": {
+            "type": "string",
+            "enum": [
+              "works",
+              "queued",
+              "unavailable",
+              "platform-dependent"
+            ]
+          },
+          "timeoutMs": {
+            "type": "integer"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "idempotent": {
+            "type": "boolean"
+          },
+          "consent": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": {
+            "type": "string"
+          },
+          "input": {
+            "type": "object",
+            "description": "JSON Schema of the call arguments."
+          },
+          "output": {
+            "type": "object",
+            "description": "JSON Schema of the result."
+          },
+          "examples": {
+            "type": "array",
+            "description": "Worked call examples."
+          }
+        },
+        "additionalProperties": true
       },
       "Snapshot": {
         "type": "object",
@@ -10335,6 +10614,105 @@
           }
         }
       },
+      "RekeyResponse": {
+        "type": "object",
+        "description": "POST /admin/backups/rekey result. An unconfirmed request is a dry run and adds dryRun/wouldRekey; a confirmed pass answers snapshots.RekeyResult, whose failedBackupId is present only when the run stopped part-way (the error body then carries the same fields).",
+        "required": [
+          "activeKeyId",
+          "checked",
+          "rekeyed",
+          "skipped"
+        ],
+        "properties": {
+          "activeKeyId": {
+            "type": "string"
+          },
+          "checked": {
+            "type": "integer"
+          },
+          "rekeyed": {
+            "type": "integer"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "failedBackupId": {
+            "type": "string",
+            "description": "Only when a confirmed pass failed part-way."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "True on the unconfirmed dry run."
+          },
+          "wouldRekey": {
+            "type": "integer",
+            "description": "Dry run only: backups that would be rewritten."
+          }
+        }
+      },
+      "ConfigExport": {
+        "type": "object",
+        "description": "GET /backups/{id}/config body: the config export document of a kind=config snapshot (snapshots.configExportDoc), decrypted and echoed as stored. Table rows keep their SQL column names here; this endpoint is the audit/debug view, not a restore input (restore reads the encrypted object).",
+        "required": [
+          "format",
+          "exportedAt",
+          "appUuid",
+          "apps",
+          "generations",
+          "grants",
+          "deployments",
+          "appConfigs",
+          "omitted"
+        ],
+        "properties": {
+          "format": {
+            "type": "string"
+          },
+          "exportedAt": {
+            "type": "string"
+          },
+          "appUuid": {
+            "type": "string"
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "generations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "deployments": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "appConfigs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "omitted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tables the export deliberately left out."
+          }
+        }
+      },
       "ConfigRestorePlan": {
         "type": "object",
         "required": [
@@ -10399,8 +10777,9 @@
           "removed": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Snapshot"
-            }
+              "type": "string"
+            },
+            "description": "Ids of the snapshots deleted (dry run: the ids that would be deleted) — snapshots.Prune returns ids, not records."
           },
           "keep": {
             "type": "integer"

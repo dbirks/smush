@@ -18,7 +18,12 @@ func (s *Service) Routes() []httpx.Route {
 	}
 }
 
-type tokenPairResponse struct {
+// TokenPairResponse is the body of POST /auth/refresh: the rotated key-bound pair.
+// It is exported (a pure rename of the former package-private tokenPairResponse, no
+// behaviour change) so internal/api can reflect over it and pin its field set against the
+// TokenPair schema in api/openapi.json — an unexported literal there could drift from the
+// spec in either direction with every gate green.
+type TokenPairResponse struct {
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
 	TokenType    string `json:"tokenType"`
@@ -117,7 +122,7 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return httpx.WriteJSON(w, http.StatusOK, tokenPairResponse{
+	return httpx.WriteJSON(w, http.StatusOK, TokenPairResponse{
 		AccessToken:  access,
 		RefreshToken: refresh,
 		TokenType:    "DPoP",

@@ -24,9 +24,11 @@ type submitBody struct {
 	TimeoutMs      int             `json:"timeoutMs"`
 }
 
-// jobView is the client-visible job representation. Internal fields (payload, lease,
-// idempotency key) are not exposed.
-type jobView struct {
+// JobView is the client-visible job representation. Internal fields (payload, lease,
+// idempotency key) are not exposed. Exported as a pure rename of the former package-private
+// jobView, no behaviour change, so internal/api can pin its JSON tags against the Job schema
+// in api/openapi.json.
+type JobView struct {
 	ID          string          `json:"id"`
 	AppID       string          `json:"appId"`
 	Type        string          `json:"type"`
@@ -40,8 +42,8 @@ type jobView struct {
 	Error       *httpx.Problem  `json:"error"`
 }
 
-func viewJob(j *Job) jobView {
-	return jobView{
+func viewJob(j *Job) JobView {
+	return JobView{
 		ID:          j.ID,
 		AppID:       j.AppID,
 		Type:        j.Type,
@@ -56,8 +58,8 @@ func viewJob(j *Job) jobView {
 	}
 }
 
-func viewJobs(js []Job) []jobView {
-	out := make([]jobView, 0, len(js))
+func viewJobs(js []Job) []JobView {
+	out := make([]JobView, 0, len(js))
 	for i := range js {
 		out = append(out, viewJob(&js[i]))
 	}
@@ -195,7 +197,7 @@ func Routes(q *Queue, deps RouteDeps) []httpx.Route {
 		if err != nil {
 			return err
 		}
-		return httpx.WriteJSON(w, http.StatusOK, httpx.Page[jobView]{Items: viewJobs(jobList)})
+		return httpx.WriteJSON(w, http.StatusOK, httpx.Page[JobView]{Items: viewJobs(jobList)})
 	}
 
 	return []httpx.Route{

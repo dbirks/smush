@@ -125,11 +125,11 @@ func (h *deployHandler) handleGenerationList(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return err
 	}
-	items := make([]generationView, 0, len(list))
+	items := make([]GenerationView, 0, len(list))
 	for _, g := range list {
 		items = append(items, viewOf(&g))
 	}
-	return httpx.WriteJSON(w, http.StatusOK, httpx.Page[generationView]{Items: items})
+	return httpx.WriteJSON(w, http.StatusOK, httpx.Page[GenerationView]{Items: items})
 }
 
 // handleGenerationGet: GET /apps/{id}/generations/{gen} — the stored manifest plus
@@ -196,9 +196,11 @@ func (h *deployHandler) generationFor(r *http.Request) (*Generation, error) {
 	return h.gens.Get(r.Context(), app.uuid, gen)
 }
 
-// generationView is the wire form of a Generation row: the canonical manifest text
-// is a blob and is only returned by the single-generation endpoint.
-type generationView struct {
+// GenerationView is the wire form of a Generation row: the canonical manifest text
+// is a blob and is only returned by the single-generation endpoint. Exported as a pure rename
+// of the former package-private generationView, no behaviour change, so internal/api can pin
+// its JSON tags against the Generation schema in api/openapi.json.
+type GenerationView struct {
 	Generation       int64     `json:"generation"`
 	ParentGeneration *int64    `json:"parentGeneration"`
 	ManifestHash     string    `json:"manifestHash"`
@@ -212,8 +214,8 @@ type generationView struct {
 	CreatedAt        time.Time `json:"createdAt"`
 }
 
-func viewOf(g *Generation) generationView {
-	return generationView{
+func viewOf(g *Generation) GenerationView {
+	return GenerationView{
 		Generation: g.Generation, ParentGeneration: g.Parent, ManifestHash: g.ManifestHash,
 		Signature: g.Signature, KeyID: g.KeyID, Pinned: g.Pinned,
 		BundleObject: g.BundleObject, BackendObject: g.BackendObject, SourceObject: g.SourceObject,

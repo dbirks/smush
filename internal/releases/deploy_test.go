@@ -626,7 +626,7 @@ func TestDeployRoutes(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("generations = %d: %s", rec.Code, rec.Body.String())
 	}
-	var gens httpx.Page[generationView]
+	var gens httpx.Page[GenerationView]
 	if err := json.Unmarshal(rec.Body.Bytes(), &gens); err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +668,7 @@ func TestDeployRoutes(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pin = %d: %s", rec.Code, rec.Body.String())
 	}
-	var view generationView
+	var view GenerationView
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || !view.Pinned {
 		t.Errorf("pinned view = %+v %v", view, err)
 	}
@@ -707,7 +707,7 @@ func TestGenerationUploadRoute(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("upload = %d: %s", rec.Code, rec.Body.String())
 	}
-	var view generationView
+	var view GenerationView
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
 	}

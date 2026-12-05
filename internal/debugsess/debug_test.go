@@ -38,7 +38,7 @@ func TestDeviceIsolationAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var session session
+	var session Session
 	if e := json.Unmarshal(w.Body.Bytes(), &session); e != nil {
 		t.Fatal(e)
 	}
