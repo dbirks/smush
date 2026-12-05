@@ -29,7 +29,10 @@ import java.io.File
  * What is exercised is everything the JVM can reach: the broker's argument layer ([DbArgs]), then the
  * [VectorCollections] mirror applying the core verdicts ([DbValues]) at the same points
  * `app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt` does - the device port differs only in
- * turning an accepted value into a bound SQL parameter instead of a map entry.
+ * turning an accepted value into a bound SQL parameter instead of a map entry. Since `RR39-006` the file
+ * also carries `db.transaction` vectors, so the mirror's `transaction` has to hold the port's
+ * all-or-nothing contract by hand: it snapshots the row map and puts it back when any op is refused,
+ * which is what `inWriteTx` gets from SQLite.
  */
 class DbValueVectorsTest {
 
@@ -185,13 +188,26 @@ class DbValueVectorsTest {
             }
         }
 
+        /**
+         * All-or-nothing, the way the port's `inWriteTx` wrapper is: the row map is snapshotted and put
+         * back verbatim when any op is refused, so a refused batch leaves nothing applied. The port gets
+         * this from SQLite; the model has to hold it by hand, and `txn-rollback-*` vectors are what prove
+         * the model and the port agree on it.
+         */
         override fun transaction(ops: List<DbTransactionOp>): JsonElement {
-            for (op in ops) {
-                when (op.op) {
-                    "insert" -> insert(op.collection, requireNotNull(op.record))
-                    "update" -> update(op.collection, requireNotNull(op.id), requireNotNull(op.patch))
-                    else -> delete(op.collection, requireNotNull(op.id))
+            val saved = LinkedHashMap(rows)
+            try {
+                for (op in ops) {
+                    when (op.op) {
+                        "insert" -> insert(op.collection, requireNotNull(op.record))
+                        "update" -> update(op.collection, requireNotNull(op.id), requireNotNull(op.patch))
+                        else -> delete(op.collection, requireNotNull(op.id))
+                    }
                 }
+            } catch (refused: CapabilityException) {
+                rows.clear()
+                rows.putAll(saved)
+                throw refused
             }
             return buildJsonObject {
                 put("applied", true)
@@ -482,8 +498,22 @@ class DbValueVectorsTest {
             )
         }
         val args = expandArgs(vector.getValue("args").jsonObject, definition)
-        val expected = vector.getValue("expect").jsonObject
         val produced = runCatching { subject.call("db." + vector.getValue("op").jsonPrimitive.content, args) }
+        verdict(label, vector.getValue("expect").jsonObject, produced)
+        // An `after` entry is an ordinary follow-up call judged by its own `expect` — the shape the file
+        // uses to pin state the call under test left behind (a refused db.transaction applies nothing).
+        for (element in (vector["after"] as? JsonArray).orEmpty()) {
+            val item = element.jsonObject
+            val stepOp = item.getValue("op").jsonPrimitive.content
+            val follow = runCatching {
+                subject.call("db.$stepOp", expandArgs(item.getValue("args").jsonObject, definition))
+            }
+            verdict("$label: after db.$stepOp", item.getValue("expect").jsonObject, follow)
+        }
+    }
+
+    /** Asserts one call's [produced] outcome against a vector's (or an `after` step's) `expect`. */
+    private fun verdict(label: String, expected: JsonObject, produced: Result<JsonElement>) {
         val failure = produced.exceptionOrNull()
         if ("code" in expected) {
             assertEquals(
@@ -512,6 +542,8 @@ class DbValueVectorsTest {
      * value's destination: an `in` value and a `json` field hold an array, every other field a string.
      * `{"$props":1025}` is an object of 1025 properties `k0..k1024` each the integer 1, `{"$depth":33}` an
      * object nested 33 levels deep (`{"k":{"k":…1}}`), whose leaf sits at depth 33 counting a scalar as 0.
+     * `db.transaction` carries nested `record`/`patch` bodies, so its `ops` entries are expanded by the
+     * same rule against the same declaration — as `DbValueVectorsPortInstrumentedTest` expands them too.
      */
     private fun expandArgs(args: JsonObject, definition: JsonObject): JsonObject {
         val expanded = LinkedHashMap<String, JsonElement>(args)
@@ -528,6 +560,9 @@ class DbValueVectorsTest {
                     if (name == "value") expand(value, kindOf(declaredType(definition, field), op)) else value
                 })
             })
+        }
+        (args["ops"] as? JsonArray)?.let { ops ->
+            expanded["ops"] = JsonArray(ops.map { op -> if (op is JsonObject) expandArgs(op, definition) else op })
         }
         return JsonObject(expanded)
     }

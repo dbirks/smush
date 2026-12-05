@@ -11,9 +11,11 @@ import XCTest
 /// which is the point: a grammar or bound edited in one host then fails CI in the other three.
 ///
 /// Each vector gets a fresh broker over an empty temporary directory, declares its collection with an
-/// ordinary `db.createCollection`, applies its `setup` calls, and then makes the call under test, so
-/// what is exercised is the guest-facing path: `CapabilityBroker.handleDB` (argument layer, rule 3 on
-/// every `where` value, rule 6 on `limit`) and the SQLite store behind it (rules 1-2, 4, 5).
+/// ordinary `db.createCollection`, applies its `setup` calls, makes the call under test and then applies
+/// any `after` follow-up calls (`RR39-006`'s shape for pinning that a refused `db.transaction` applied
+/// none of its ops), so what is exercised is the guest-facing path: `CapabilityBroker.handleDB` (argument
+/// layer, rule 3 on every `where` value, rule 6 on `limit`) and the SQLite store behind it (rules 1-2,
+/// 4, 5, plus the all-or-nothing `inTransaction` wrapper a batch runs inside).
 ///
 /// UNVERIFIED until the Apple core lane runs this file: there is no Swift toolchain in the worker
 /// sandbox, so this runner was reviewed by hand rather than executed.
@@ -68,6 +70,22 @@ final class DbValueVectorsTests: XCTestCase {
             }
             return response.error?.code.rawValue ?? "UNKNOWN"
         }
+        // One call's verdict against its `expect`: `{code}` for the registry error the call must answer,
+        // otherwise success plus every key `result` names. Used for the call under test and for `after`.
+        func assertVerdict(
+            _ response: BridgeResponse, _ expectation: [String: JSONValue], _ what: String
+        ) {
+            if let wantCode = expectation["code"]?.stringValue {
+                XCTAssertEqual(verdict(response), wantCode, "\(label): \(what) verdict")
+                return
+            }
+            XCTAssertEqual(verdict(response), "OK", "\(label): \(what) must succeed")
+            guard let result = response.result?.objectValue else {
+                XCTFail("\(label): \(what) returned a non-object result")
+                return
+            }
+            DbValueVectorsTests.assertResult(result, expected: expectation["result"]?.objectValue, label: "\(label): \(what)")
+        }
 
         // The declaration under test is itself an ordinary call, except for the vectors whose call under
         // test *is* the declaration (rule 1 constrains writes, not the declaration of a field type).
@@ -102,17 +120,29 @@ final class DbValueVectorsTests: XCTestCase {
         let response = await invoke(
             "db.\(op)", Self.expandArgs(callArgs, definition: definition), requestId: "call"
         )
+        assertVerdict(response, expected, "db.\(op)")
 
-        if let wantCode = expected["code"]?.stringValue {
-            XCTAssertEqual(verdict(response), wantCode, "\(label): db.\(op) verdict")
-            return
+        // An `after` entry is an ordinary follow-up call judged by its own `expect` — the shape the file
+        // uses to pin the state a call left behind (a refused db.transaction applies none of its ops).
+        for step in vector["after"]?.arrayValue ?? [] {
+            guard let item = step.objectValue else {
+                XCTFail("\(label): an after step is not an object")
+                return
+            }
+            let stepOp = try XCTUnwrap(item["op"]?.stringValue, "\(label): an after step has no op")
+            let stepArgs = try XCTUnwrap(
+                item["args"]?.objectValue, "\(label): an after step has no args"
+            )
+            let stepExpect = try XCTUnwrap(
+                item["expect"]?.objectValue, "\(label): an after step has no expect"
+            )
+            let follow = await invoke(
+                "db.\(stepOp)",
+                Self.expandArgs(stepArgs, definition: definition),
+                requestId: "after-\(stepOp)"
+            )
+            assertVerdict(follow, stepExpect, "after db.\(stepOp)")
         }
-        XCTAssertEqual(verdict(response), "OK", "\(label): db.\(op) must succeed")
-        guard let result = response.result?.objectValue else {
-            XCTFail("\(label): db.\(op) returned a non-object result")
-            return
-        }
-        Self.assertResult(result, expected: expected["result"]?.objectValue, label: "\(label): db.\(op)")
     }
 
     /// The `db.createCollection` arguments of a vector's `collection` declaration.
@@ -211,6 +241,18 @@ final class DbValueVectorsTests: XCTestCase {
                 items.append(.object(mapped))
             }
             expanded["where"] = .array(items)
+        }
+        // `db.transaction` carries nested `record`/`patch` bodies, so an `ops` entry is expanded by the
+        // same rule against the same declaration (as `DbValueVectorsPortInstrumentedTest` expands it too).
+        if let ops = args["ops"]?.arrayValue {
+            expanded["ops"] = .array(
+                ops.map { item in
+                    guard let op = item.objectValue else {
+                        return item
+                    }
+                    return .object(expandArgs(op, definition: definition))
+                }
+            )
         }
         return expanded
     }

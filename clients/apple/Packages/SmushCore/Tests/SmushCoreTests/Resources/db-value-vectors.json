@@ -1,5 +1,5 @@
 {
-  "note": "Shared db value vectors (ADR-0037, docs/DECISIONS.md): one value contract, every host. Read by packages/preview/test/db-value-vectors.test.ts (the preview fake) and packages/testing/test/db-value-vectors.test.ts (the @smush/testing dbFakes) on this copy; the Android core suite and the Apple suite read their byte-identical copies at clients/android/core/src/test/resources/db-value-vectors.json and clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/db-value-vectors.json, so the file is one contract and four executors; TestSharedDbValueVectorsCopiesAreIdentical in internal/appconfig/db_value_vectors_test.go fails the build when the three copies drift, which is the whole point: a regex edited in one host then fails CI in the other two. `rule` names the ADR-0037 rule the vector pins and `op` the db method under test. A host runs each vector against a fresh store: it declares `collection` with an ordinary db.createCollection (except when `op` is createCollection, where the call under test *is* that declaration against an empty store), applies every `setup` entry in order as its own call - a setup call that does not succeed is a failure of the host running the file, never an expected outcome - and then makes the call with `args`. `expect` is the verdict: {ok:true} with an optional `result`, of which only the keys named here are compared (a host may return more), where `records` is compared element-wise and in full so an absent property is observable; or {code} for the registry error code the call must answer. EXPANSION - three markers keep this file small enough to review and each reader expands them before the call: {\"$repeat\":[\"a\",262145]} is the string \"a\" repeated 262145 times, or, when the first element is not a string, an array holding that value 262145 times; {\"$props\":1025} is an object with 1025 properties named k0..k1024, each the integer 1; {\"$depth\":33} is an object nested 33 levels deep, {\"k\":{\"k\":…1}}, whose leaf sits at depth 33 counting a scalar as 0. In `expect.result` a {\"$match\":\"regex\"} value means \"any string matching this pattern\", used for host-generated primary keys, which are deliberately not pinned to a literal. A handful of numbers are written as raw JSON tokens (3.0, 1e30, 9007199254740992) rather than folded into JS literals, so a host that parses to a double and checks integrality agrees with one that reads the token.",
+  "note": "Shared db value vectors (ADR-0037, docs/DECISIONS.md): one value contract, every host. Read by packages/preview/test/db-value-vectors.test.ts (the preview fake) and packages/testing/test/db-value-vectors.test.ts (the @smush/testing dbFakes) on this copy; the Android core suite and the Apple suite read their byte-identical copies at clients/android/core/src/test/resources/db-value-vectors.json and clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/db-value-vectors.json, and the Android device port's instrumented suite reads a fourth copy at clients/android/app/src/androidTest/assets/db-value-vectors.json, so the file is one contract and five executors; TestSharedDbValueVectorsCopiesAreIdentical in internal/appconfig/db_value_vectors_test.go fails the build when the copies drift, which is the whole point: a regex edited in one host then fails CI in the other two. `rule` names the ADR-0037 rule the vector pins and `op` the db method under test. A host runs each vector against a fresh store: it declares `collection` with an ordinary db.createCollection (except when `op` is createCollection, where the call under test *is* that declaration against an empty store), applies every `setup` entry in order as its own call - a setup call that does not succeed is a failure of the host running the file, never an expected outcome - and then makes the call with `args`. A vector may also carry `after`: an ordered list of further calls, each `{op,args,expect}`, applied after the call under test and judged by its own `expect` exactly as the call under test is - the shape that pins what a call left behind, e.g. that a refused `db.transaction` applied none of its ops; `after` is additive, so a leg that does not read it still judges the call under test and simply pins less. `expect` is the verdict: {ok:true} with an optional `result`, of which only the keys named here are compared (a host may return more), where `records` is compared element-wise and in full so an absent property is observable; or {code} for the registry error code the call must answer. EXPANSION - three markers keep this file small enough to review and each reader expands them before the call: {\"$repeat\":[\"a\",262145]} is the string \"a\" repeated 262145 times, or, when the first element is not a string, an array holding that value 262145 times; {\"$props\":1025} is an object with 1025 properties named k0..k1024, each the integer 1; {\"$depth\":33} is an object nested 33 levels deep, {\"k\":{\"k\":…1}}, whose leaf sits at depth 33 counting a scalar as 0. In `expect.result` a {\"$match\":\"regex\"} value means \"any string matching this pattern\", used for host-generated primary keys, which are deliberately not pinned to a literal. A handful of numbers are written as raw JSON tokens (3.0, 1e30, 9007199254740992) rather than folded into JS literals, so a host that parses to a double and checks integrality agrees with one that reads the token.",
   "vectors": [
     {
       "id": "dt-z-accepted",
@@ -6369,6 +6369,730 @@
         }
       },
       "note": "rule 4 is about field nulls: `null` written to an optional field is absent, but a `null` inside a `json` value is data and round-trips on every host (rereview-39 RR39-007)"
+    },
+    {
+      "id": "transaction-insert-malformed-datetime-refused",
+      "rule": 1,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "tx",
+              "title": "row",
+              "at": "2026-06-31T10:00:00Z"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 1 covers transaction writes: a batch op is validated exactly like db.insert, and nothing may be applied"
+    },
+    {
+      "id": "txn-insert-malformed-datetime-refused",
+      "rule": 1,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "t1",
+              "title": "row",
+              "at": "2026-02-30T10:00:00Z"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "the batch record takes rule 1's calendar check too (Feb 30 is not a date), on the registry-clean `ops`-only argument shape"
+    },
+    {
+      "id": "txn-update-patch-malformed-datetime-refused",
+      "rule": 1,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "at": "2026-12-05T10:00:00Z"
+            }
+          }
+        }
+      ],
+      "args": {
+        "ops": [
+          {
+            "op": "update",
+            "collection": "t",
+            "id": "r1",
+            "patch": {
+              "at": "2026-06-31T10:00:00Z"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 1 names transaction updates: a batch patch is validated as db.update validates one"
+    },
+    {
+      "id": "txn-insert-null-required-refused",
+      "rule": 4,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "t1",
+              "title": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 4 inside a batch: null for a required field is refused, neither stored nor treated as absent"
+    },
+    {
+      "id": "txn-insert-empty-pk-refused",
+      "rule": 5,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "",
+              "title": "row"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 5 inside a batch: an empty primary key is refused, not generated"
+    },
+    {
+      "id": "txn-insert-non-string-pk-refused",
+      "rule": 5,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": 42,
+              "title": "row"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 5 inside a batch: a non-string primary key is refused rather than stringified"
+    },
+    {
+      "id": "txn-insert-depth-33-refused",
+      "rule": 3,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "t1",
+              "title": "row",
+              "payload": {
+                "$depth": 33
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 3's depth cap bounds a batch record too; every reader expands the marker inside `ops`, as it does inside a plain record"
+    },
+    {
+      "id": "txn-update-pk-move-conflict",
+      "rule": 5,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "args": {
+        "ops": [
+          {
+            "op": "update",
+            "collection": "t",
+            "id": "r1",
+            "patch": {
+              "id": "other"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "CONFLICT"
+      },
+      "note": "the CONFLICT rule 5 declares for a patch that moves the primary key is the same verdict inside db.transaction"
+    },
+    {
+      "id": "txn-batch-commits-typed-values",
+      "rule": 2,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "score": 1
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": "gone"
+            }
+          }
+        }
+      ],
+      "args": {
+        "ops": [
+          {
+            "op": "update",
+            "collection": "t",
+            "id": "r1",
+            "patch": {
+              "score": 3.0,
+              "payload": {
+                "a": [
+                  1,
+                  null
+                ]
+              }
+            }
+          },
+          {
+            "op": "delete",
+            "collection": "t",
+            "id": "r2"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "applied": true,
+          "count": 2
+        }
+      },
+      "note": "a legal batch commits every op with the declared result shape, and the follow-up query reads the patched row with its values intact",
+      "after": [
+        {
+          "op": "query",
+          "args": {
+            "collection": "t",
+            "where": [
+              {
+                "field": "id",
+                "op": "=",
+                "value": "r1"
+              }
+            ]
+          },
+          "expect": {
+            "ok": true,
+            "result": {
+              "records": [
+                {
+                  "id": "r1",
+                  "title": "row",
+                  "score": 3,
+                  "payload": {
+                    "a": [
+                      1,
+                      null
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "txn-rollback-invalid-insert-empties-collection",
+      "rule": 1,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "ops": [
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row"
+            }
+          },
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": "row",
+              "at": "2026-06-31T10:00:00Z"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "all-or-nothing: the first op is legal and the second is not, so nothing commits and the follow-up query reads an empty collection",
+      "after": [
+        {
+          "op": "query",
+          "args": {
+            "collection": "t"
+          },
+          "expect": {
+            "ok": true,
+            "result": {
+              "records": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "txn-rollback-restores-patched-row",
+      "rule": 4,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "score": 1
+            }
+          }
+        }
+      ],
+      "args": {
+        "ops": [
+          {
+            "op": "update",
+            "collection": "t",
+            "id": "r1",
+            "patch": {
+              "title": "changed",
+              "score": 2
+            }
+          },
+          {
+            "op": "insert",
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "the rollback undoes the work the batch already did: the patched row comes back exactly as the setup left it",
+      "after": [
+        {
+          "op": "query",
+          "args": {
+            "collection": "t",
+            "where": [
+              {
+                "field": "id",
+                "op": "=",
+                "value": "r1"
+              }
+            ]
+          },
+          "expect": {
+            "ok": true,
+            "result": {
+              "records": [
+                {
+                  "id": "r1",
+                  "title": "row",
+                  "score": 1
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

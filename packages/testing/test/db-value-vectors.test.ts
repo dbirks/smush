@@ -3,8 +3,11 @@
  * a live call against a fresh fake host. `protocol/fixtures/db-value-vectors.json` is the same
  * byte-identical file the Android core suite and the Apple suite read (and the preview suite reads
  * here), so a fake that drifts from the registry verdict fails like a device would; see the `note`
- * in the file for the conventions, and `TestSharedDbValueVectorsCopiesAreIdentical` in
- * `internal/appconfig/db_value_vectors_test.go` for the copy assertion.
+ * in the file for the conventions (the expansion markers, the `{"$match": …}` matcher and the optional
+ * `after` follow-up calls), and `TestSharedDbValueVectorsCopiesAreIdentical` in
+ * `internal/appconfig/db_value_vectors_test.go` for the copy assertion. `op` names the db method under
+ * test and includes `transaction` since rereview-39 `RR39-006`: rules 1 and 5 cover batch writes, so
+ * this fake is pinned on `db.transaction` exactly as it is on a single `db.insert`.
  */
 
 import { readFileSync } from "node:fs";
@@ -15,11 +18,13 @@ import type { Fake } from "../src/index.js";
 interface Vector {
   id: string;
   rule: number;
-  op: "insert" | "update" | "query" | "createCollection";
+  op: "insert" | "update" | "query" | "createCollection" | "transaction";
   setup?: { op: string; args: Record<string, unknown> }[];
   collection: { name: string; primaryKey: string; fields: Record<string, unknown> };
   args: Record<string, unknown>;
   expect: { ok?: true; result?: Record<string, unknown>; code?: string };
+  /** Follow-up calls that pin the state the call under test left behind (see the file's `note`). */
+  after?: { op: string; args: Record<string, unknown>; expect: { ok?: true; result?: Record<string, unknown>; code?: string } }[];
   note?: string;
 }
 
@@ -105,7 +110,22 @@ function runVector(vector: Vector): { result?: Record<string, unknown>; code?: s
     const applied = attempt(`db.${step.op}`, expand(step.args) as Record<string, unknown>);
     if (applied.code !== undefined) throw new Error(`setup ${step.op} failed: ${applied.code}`);
   }
-  return attempt(`db.${vector.op}`, expand(vector.args) as Record<string, unknown>);
+  const outcome = attempt(`db.${vector.op}`, expand(vector.args) as Record<string, unknown>);
+  // An `after` step is an ordinary follow-up call judged by its own `expect`; it is how the file pins
+  // state a call left behind, e.g. that a refused db.transaction applied none of its ops.
+  for (const step of vector.after ?? []) {
+    const follow = attempt(`db.${step.op}`, expand(step.args) as Record<string, unknown>);
+    const label = `${vector.id}: after db.${step.op}`;
+    if (step.expect.code !== undefined) {
+      expect(follow.code, label).toBe(step.expect.code);
+      continue;
+    }
+    expect(follow.code, `${label}: ${follow.code ?? "no error"}`).toBeUndefined();
+    if (step.expect.result !== undefined) {
+      expectSubset(follow.result, expand(step.expect.result), label);
+    }
+  }
+  return outcome;
 }
 
 describe("db value vectors (protocol/fixtures/db-value-vectors.json, ADR-0037)", () => {

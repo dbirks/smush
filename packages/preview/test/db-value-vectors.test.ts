@@ -6,7 +6,10 @@
  * (`clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/db-value-vectors.json`);
  * `TestSharedDbValueVectorsCopiesAreIdentical` in `internal/appconfig/db_value_vectors_test.go`
  * fails the build when the copies drift, and the `note` in the file documents the expansion
- * markers (`$repeat`, `$props`, `$depth`) and the `{"$match": pattern}` result matcher.
+ * markers (`$repeat`, `$props`, `$depth`), the `{"$match": pattern}` result matcher and the optional
+ * `after` follow-up calls. `op` names the db method under test, `transaction` included since
+ * rereview-39 `RR39-006`: ADR-0037 rules 1 and 5 cover batch writes, so a host that starts trusting
+ * `db.transaction` records now fails here.
  */
 
 import { readFileSync } from "node:fs";
@@ -16,11 +19,13 @@ import { PreviewHost } from "../src/host.js";
 interface Vector {
   id: string;
   rule: number;
-  op: "insert" | "update" | "query" | "createCollection";
+  op: "insert" | "update" | "query" | "createCollection" | "transaction";
   setup?: { op: string; args: Record<string, unknown> }[];
   collection: { name: string; primaryKey: string; fields: Record<string, unknown> };
   args: Record<string, unknown>;
   expect: { ok?: true; result?: Record<string, unknown>; code?: string };
+  /** Follow-up calls that pin the state the call under test left behind (see the file's `note`). */
+  after?: { op: string; args: Record<string, unknown>; expect: { ok?: true; result?: Record<string, unknown>; code?: string } }[];
   note?: string;
 }
 
@@ -109,7 +114,20 @@ function runVector(vector: Vector): { result?: Record<string, unknown>; code?: s
     const applied = attempt(`db.${step.op}`, expand(step.args));
     if (applied.code !== undefined) throw new Error(`setup ${step.op} failed: ${applied.code}`);
   }
-  return attempt(`db.${vector.op}`, expand(vector.args));
+  const outcome = attempt(`db.${vector.op}`, expand(vector.args));
+  // An `after` step is an ordinary follow-up call judged by its own `expect`; it is how the file pins
+  // state a call left behind, e.g. that a refused db.transaction applied none of its ops.
+  for (const step of vector.after ?? []) {
+    const follow = attempt(`db.${step.op}`, expand(step.args));
+    const label = `${vector.id}: after db.${step.op}`;
+    if (step.expect.code !== undefined) {
+      expect(follow.code, label).toBe(step.expect.code);
+      continue;
+    }
+    expect(follow.code, `${label}: ${follow.code ?? "no error"}`).toBeUndefined();
+    if (step.expect.result !== undefined) expectSubset(follow.result, expand(step.expect.result), label);
+  }
+  return outcome;
 }
 
 describe("db value vectors (protocol/fixtures/db-value-vectors.json, ADR-0037)", () => {
