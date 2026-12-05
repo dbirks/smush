@@ -86,7 +86,10 @@ func MapError(err error) error {
 		strings.Contains(lower, "check constraint failed"),
 		strings.Contains(lower, "constraint failed: check"):
 		return mapped(httpx.Errorf(httpx.CodeInvalidArgument, "value fails a storage constraint"), err)
-	case strings.Contains(lower, "database is locked"), strings.Contains(lower, "database table is busy"):
+	case httpx.IsRetryableDBError(err):
+		// One classifier for the whole repo (RR35-004): httpx matches the driver's result code first
+		// (SQLITE_BUSY, SQLITE_LOCKED and their extended codes), so a busy error whose text a driver or
+		// a middleware changed on the way here still gets this verdict.
 		return mapped(httpx.Errorf(httpx.CodeUnavailable, "database is busy; retry"), err)
 	case strings.Contains(lower, "database or disk is full"), strings.Contains(lower, "disk i/o error"):
 		return mapped(httpx.Errorf(httpx.CodeUnavailable, "database cannot be written"), err)
@@ -141,7 +144,11 @@ func connBusy(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 }
 
 // isBusy reports a lock-contention error that retrying can clear. The DSN already sets
-// busy_timeout(5000), so this only covers waits that outlived it.
+// busy_timeout(5000), so this only covers waits that outlived it. The predicate is deliberately
+// narrower than httpx.IsRetryableDBError, which owns the client-visible verdict and also reads the
+// driver result code: this one only ever sees the raw driver error straight off a store call (so the
+// text the driver prints is always intact), and the retry loops must not start waiting on the
+// SQLITE_LOCKED class the shared classifier accepts for UNAVAILABLE.
 func isBusy(err error) bool {
 	if err == nil {
 		return false

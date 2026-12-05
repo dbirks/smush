@@ -135,37 +135,156 @@ const (
 	loggerKey
 )
 
-// retryableDBTexts are the driver messages for SQLite lock contention: SQLITE_BUSY ("database is
+// SQLite primary result codes for the two lock-contention classes. Every extended code in a class
+// keeps the primary class in its low byte (SQLITE_BUSY_RECOVERY 261, SQLITE_BUSY_SNAPSHOT 517,
+// SQLITE_BUSY_TIMEOUT 773; SQLITE_LOCKED_SHAREDCACHE 262, SQLITE_LOCKED_VTAB 518), so masking the
+// driver's code with 0xff answers for the whole class.
+const (
+	sqliteBusyCode   = 0x05
+	sqliteLockedCode = 0x06
+)
+
+// sqliteCoder is the shape of the error the SQLite driver returns: modernc.org/sqlite's *Error
+// reports the result code through Code() int (verified against the pinned v1.64.0, where
+// `go doc modernc.org/sqlite.Error` shows Error() string and Code() int on *Error, and a real
+// contended BEGIN surfaces as *sqlite.Error "database is locked (5) (SQLITE_BUSY)", Code()==5).
+// httpx must not import the driver — store owns that dependency, and the packages that reach
+// WriteError with a raw storage failure (vault, connections, auth, appdata) import neither — so the
+// classifier asks for the method instead of the type and reaches it through errors.As, which also
+// finds it under the `fmt.Errorf("vault: %s: %w", op, err)` wrapping those packages apply. Nothing
+// else in this repo, or in the database/sql plumbing above the driver, has a Code() int method, so
+// no foreign code can be mistaken for a SQLite result code.
+type sqliteCoder interface {
+	error
+	Code() int
+}
+
+// retryableDBPhrases are the messages SQLite prints for lock contention: SQLITE_BUSY ("database is
 // locked"), its SQLITE_BUSY_SNAPSHOT escalation ("database table is busy") and SQLITE_LOCKED
-// ("database table is locked"). Some drivers print the result code instead of the message.
-var retryableDBTexts = []string{
+// ("database table is locked"). driverBusyText only accepts them where a driver puts them.
+var retryableDBPhrases = []string{
 	"database is locked",
 	"database table is busy",
 	"database table is locked",
-	"sqlite_busy",
-	"sqlite_locked",
 }
 
+// retryableDBCodes are the result-code spellings drivers print in place of, or next to, the message.
+var retryableDBCodes = []string{"sqlite_busy", "sqlite_locked"}
+
 // IsRetryableDBError reports whether err is a SQLite lock-contention failure that retrying the same
-// operation can clear. That is the only class it answers true for: the texts overlap the two lock
-// cases store.MapError turns into UNAVAILABLE and add the "database table is locked" and result-code
-// spellings that mapper does not test for. It matches driver text rather than error types because the
-// sqlite driver is not imported here; any other storage failure (a missing table, a constraint
-// violation) is outside this set, so it stays INTERNAL when it reaches WriteError unmapped. Capacity
-// failures are not uniformly non-retryable in this repo: store.MapError, on the paths that run it,
-// sends `database or disk is full` and `disk I/O error` to UNAVAILABLE too, and Errorf marks every
-// UNAVAILABLE retryable. Callers that retry internally keep their own predicates.
+// operation can clear. That is the only class it answers true for: it covers the two lock cases
+// store.MapError turns into UNAVAILABLE plus the SQLITE_LOCKED spellings that mapper's own text test
+// did not cover, and store.MapError calls this function so the two can never disagree (RR35-004).
+// Classification is by driver result code where one is available; the text scan is the fallback for
+// errors whose code has been flattened away, and it is anchored (see driverBusyText) so prose that
+// merely mentions a lock — a file name, a user-supplied notification title — is not lock contention.
+// Any other storage failure is outside this set and stays INTERNAL when it reaches WriteError
+// unmapped; that includes capacity failures, which this function does not answer for even though
+// store.MapError, on the paths that run it, does send `database or disk is full` and `disk I/O
+// error` to UNAVAILABLE (and Errorf marks every UNAVAILABLE retryable). Callers that retry internally
+// (internal/objects, internal/auth, internal/appconfig) keep their own predicates.
 func IsRetryableDBError(err error) bool {
 	if err == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
-	for _, s := range retryableDBTexts {
-		if strings.Contains(lower, s) {
+	// A verdict already recorded downstream wins: store.MapError wraps the driver error under the
+	// Problem it chose, and re-reading the busy code there would invite a second retry.
+	var p *Problem
+	if errors.As(err, &p) {
+		return false
+	}
+	var coder sqliteCoder
+	if errors.As(err, &coder) {
+		code := coder.Code()
+		return code&0xff == sqliteBusyCode || code&0xff == sqliteLockedCode
+	}
+	return linkHasBusyText(err)
+}
+
+// linkHasBusyText applies the text fallback to every error in the chain rather than to the joined
+// message, so a wrapper that appends its own context after the driver text cannot create (or hide)
+// a match, and a path or user string in a wrapper cannot either.
+func linkHasBusyText(err error) bool {
+	if err == nil {
+		return false
+	}
+	if driverBusyText(err.Error()) {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		return linkHasBusyText(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, sub := range e.Unwrap() {
+			if linkHasBusyText(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// driverBusyText is the code-free fallback, narrowed to what the driver actually prints (RR35-004):
+// an unbounded substring test on the whole message answered 503/retryable for
+// "files.remove: remove /data/…/database is locked.txt: no such file or directory" and
+// "notify: title \"database is locked\" rejected", because both quote the lock message inside a
+// longer sentence. A real driver message ends with the lock phrase (possibly followed by the
+// "(5)"/"(SQLITE_BUSY)" code decorations) — fmt.Errorf wraps append the cause last — or opens with
+// the result-code name. So the phrase must be the tail of this error's own message, and a bare
+// "sqlite_busy"/"sqlite_locked" must be the message's first word or the parenthesised decoration at
+// its end. The trade-off is stated for what it is: a lock error stored in some other shape (a log
+// line that puts the cause in the middle) is now missed, and the cost of missing it is one INTERNAL
+// instead of a spurious UNAVAILABLE.
+func driverBusyText(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, phrase := range retryableDBPhrases {
+		for i := strings.LastIndex(lower, phrase); i >= 0; i = strings.LastIndex(lower[:i], phrase) {
+			if restIsDriverCodeTail(lower[i+len(phrase):]) {
+				return true
+			}
+		}
+	}
+	for _, code := range retryableDBCodes {
+		if strings.HasPrefix(lower, code) {
+			return true
+		}
+		if i := strings.LastIndex(lower, "("+code); i >= 0 && strings.HasSuffix(lower, ")") {
 			return true
 		}
 	}
 	return false
+}
+
+// restIsDriverCodeTail reports whether everything after a lock phrase is only the decorations the
+// driver prints with it: parenthesised result codes and code names, e.g. " (5) (SQLITE_BUSY)".
+func restIsDriverCodeTail(rest string) bool {
+	for rest != "" {
+		if !strings.HasPrefix(rest, " (") {
+			return false
+		}
+		end := strings.IndexByte(rest, ')')
+		if end < 0 {
+			return false
+		}
+		token := rest[2:end]
+		if !strings.HasPrefix(token, "sqlite_") && !allDigits(token) {
+			return false
+		}
+		rest = rest[end+1:]
+	}
+	return true
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // internalClientMessage is the only text an INTERNAL problem ever sends to a client; the real cause
@@ -310,9 +429,11 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			p = Errorf(CodeCancelled, "request cancelled")
 		case IsRetryableDBError(err):
 			// A busy/locked database error that a handler returned unmapped is lock contention, not a
-			// server bug: the client gets UNAVAILABLE + retryable, the verdict store.MapError returns for
-			// "database is locked" and "database table is busy", so the caller backs off instead of
-			// treating it as INTERNAL, and the driver text stays server-side.
+			// server bug: the client gets UNAVAILABLE + retryable — the same verdict store.MapError
+			// produces, because that mapper calls this classifier — so the caller backs off instead of
+			// treating it as INTERNAL, and the driver text stays server-side. The mapper's other
+			// UNAVAILABLE branch (a full disk, a failed write) is not reached from here: this
+			// classifier answers for lock contention only.
 			Logger(r.Context()).Warn("unmapped database busy error",
 				"requestId", RequestID(r.Context()), "detail", err.Error())
 			p = Errorf(CodeUnavailable, "database is busy; retry")
