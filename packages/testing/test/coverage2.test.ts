@@ -221,12 +221,16 @@ describe("db fakes: argument validation (INVALID_ARGUMENT vectors)", () => {
     const db = seeded();
     run(db.fakes, "db.insert", { collection: "notes", record: { id: "a", body: "text", score: 1 } });
     const query = (args: Record<string, unknown>): string => codeOfFake(db.fakes, "db.query", { collection: "notes", ...args });
-    expect(query({ where: [] })).toBe("(no error)");
-    for (const where of ["nope", {}, 7, null, [{ op: "=", value: 1 }], [{ field: "1bad", op: "=", value: 1 }], [{ field: "id", op: "~", value: 1 }], [{ field: "id", op: "IN", value: [] }], [{ field: "id", op: "=" }], [{ field: "id" }], [[]]]) expect(query({ where }), JSON.stringify(where)).toBe("INVALID_ARGUMENT");
-    // `in` needs an array value; `prefix` needs strings on both sides but is not a schema error.
+    // An empty clause list is a refusal on every host (see db-where.test.ts), not "no filter".
+    expect(query({ where: [] })).toBe("INVALID_ARGUMENT");
+    for (const where of ["nope", {}, 7, null, [{ op: "=", value: 1 }], [{ field: "1bad", op: "=", value: 1 }], [{ field: "createdAt", op: "=", value: 1 }], [{ field: "id", op: "=", value: 1, extra: 1 }], [{ field: "id", op: "~", value: 1 }], [{ field: "id", op: "IN", value: [] }], [{ field: "id", op: "=" }], [{ field: "id" }], [[]]]) expect(query({ where }), JSON.stringify(where)).toBe("INVALID_ARGUMENT");
+    // `in` needs an array value and `prefix` a string value; both hosts-refused shapes.
     expect(query({ where: [{ field: "id", op: "in", value: "a" }] })).toBe("INVALID_ARGUMENT");
     expect(query({ where: [{ field: "id", op: "in", value: [] }] })).toBe("(no error)");
-    expect(query({ where: [{ field: "body", op: "prefix", value: 3 }] })).toBe("(no error)");
+    expect(query({ where: [{ field: "body", op: "prefix", value: 3 }] })).toBe("INVALID_ARGUMENT");
+    // A value whose type contradicts the declaration is still not a schema error: like the hosts,
+    // the fake answers with an empty page (db-where.test.ts pins the host behaviour).
+    expect(query({ where: [{ field: "body", op: "=", value: 3 }] })).toBe("(no error)");
     for (const orderBy of ["nope", 7, [{ field: "1bad" }], [{ field: "id", dir: "DESC" }], [{ field: "id", dir: "sideways" }], [{}]]) expect(query({ orderBy }), JSON.stringify(orderBy)).toBe("INVALID_ARGUMENT");
     expect(query({ orderBy: [{ field: "id", dir: "asc" }] })).toBe("(no error)");
     expect(query({ where: {}, orderBy: [] })).toBe("INVALID_ARGUMENT"); // `{}` is not an array of clauses

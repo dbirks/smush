@@ -94,7 +94,9 @@ function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereCl
         if (deepEqual(actual ?? null, clause.value ?? null)) return false;
         break;
       case "in": {
-        if (!Array.isArray(clause.value)) fail("INVALID_ARGUMENT", `where op "in" needs an array value, got ${typeof clause.value}`);
+        // `checkWhere` refused a non-array value before any row was looked at; the guard stays for
+        // a hand-built clause list and mirrors the preview's `Array.isArray(target) && ...` filter.
+        if (!Array.isArray(clause.value)) return false;
         if (!(clause.value as unknown[]).some((candidate) => deepEqual(actual ?? null, candidate ?? null))) return false;
         break;
       }
@@ -153,20 +155,86 @@ function generatedId(counter: number): string {
   return `00000000-0000-4000-8000-${counter.toString(16).padStart(12, "0")}`;
 }
 
-function checkFieldTypes(where: unknown): readonly WhereClause[] {
+/** The registry `db.query` where-op vocabulary (`input.properties.where.items.properties.op.enum`). */
+const WHERE_OPS: readonly string[] = ["=", "!=", "<", "<=", ">", ">=", "in", "prefix"];
+
+/**
+ * Registry `db.query` input `where.maxItems` (32): the clause-list bound every host applies.
+ * Read from the registry like the other budgets, with the shipped constant as the fallback.
+ */
+function maxWhereClauses(): number {
+  const input = capabilityRow("db.query")?.input as { properties?: { where?: { maxItems?: number } } } | undefined;
+  return input?.properties?.where?.maxItems ?? 32;
+}
+
+/**
+ * Validate a `where` clause list the way the three hosts do, so a test written against this fake
+ * refuses exactly the filters a device refuses (INVALID_ARGUMENT, never a silently-empty result
+ * set). Rules and the sources checked for them; the messages are the preview's wording:
+ *
+ *  - an omitted `where` means no filter — preview `packages/preview/src/providers/db.ts:356`,
+ *    Android `clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt:168`, Apple
+ *    `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1259`;
+ *  - the list is an array of 1..maxItems clauses (so `where: []` is a refusal, as on every host:
+ *    preview `:357`, Android `AppCollections.kt:126`, Apple `CapabilityBroker.swift:1260-1265`,
+ *    registry `where.minItems` 1) —
+ *    `where must be an array of 1..N clauses`;
+ *  - each clause is an object carrying only `field`, `op` and `value` — preview `:361-364`,
+ *    Android `AppCollections.kt:128-131`, Apple `CapabilityBroker.swift:1267-1276`, registry
+ *    `additionalProperties: false` — `where clause must be an object with field, op and value`;
+ *  - `field` is a lowercase identifier — preview `:366`, Android `AppCollections.kt:134`, Apple
+ *    `AppCollections.swift:270` (`isValidSQLIdentifier`), registry field pattern;
+ *  - `field` is declared by the collection (the primary key counts) — preview `:370`, Android
+ *    `AppCollectionsSqlite.kt:271-275`, Apple `AppCollections.swift:269-273`;
+ *  - `op` is one of the eight registry operators — preview `:371`, Android `AppCollections.kt:137`,
+ *    Apple `AppCollections.swift:874`;
+ *  - `value` is present (`null` is a legal value: `=`/`!=` compare against SQL NULL on all three) —
+ *    preview `:372-374`, Android `AppCollections.kt:138`, Apple `CapabilityBroker.swift:1275`;
+ *  - `in` needs an array value and `prefix` a string value — preview `:376-378`, Android
+ *    `AppCollections.kt:139-142`, Apple `AppCollections.swift:822,848`.
+ *
+ * Two things the hosts do *not* refuse, and so neither does this fake: a value whose type does not
+ * match the declared field type (Android `AppCollectionsSqlite.kt:319-341` and Apple
+ * `AppCollections.swift:795,805,812-815,854` answer with an empty page, the preview with a non-matching
+ * filter), and the registry `jsonValue` size bounds (Android `AppCollections.kt:237-259` and Apple
+ * `AppCollections.swift:824,850` check them, the preview provider does not).
+ */
+function checkWhere(collection: MockCollection, where: unknown): readonly WhereClause[] {
   if (where === undefined) return [];
-  if (!Array.isArray(where)) fail("INVALID_ARGUMENT", "where must be an array of clauses");
-  return (where as unknown[]).map((raw) => {
-    const clause = raw as Partial<WhereClause>;
-    if (typeof clause?.field !== "string" || !NAME_PATTERN.test(clause.field)) {
-      fail("INVALID_ARGUMENT", `where clause field name is not a valid identifier: ${String(clause?.field)}`);
+  const maxClauses = maxWhereClauses();
+  if (!Array.isArray(where) || where.length < 1 || where.length > maxClauses) {
+    fail("INVALID_ARGUMENT", `where must be an array of 1..${String(maxClauses)} clauses`);
+  }
+  const clauses: WhereClause[] = [];
+  for (const raw of where as unknown[]) {
+    const shapeOk =
+      raw !== null && typeof raw === "object" && !Array.isArray(raw) &&
+      Object.keys(raw as Record<string, unknown>).every((key) => key === "field" || key === "op" || key === "value");
+    if (!shapeOk) fail("INVALID_ARGUMENT", "where clause must be an object with field, op and value");
+    const clause = raw as Record<string, unknown>;
+    const field = clause["field"];
+    if (typeof field !== "string" || !NAME_PATTERN.test(field)) {
+      fail("INVALID_ARGUMENT", `where field name must be a lowercase identifier, got '${String(field)}'`);
     }
-    if (typeof clause.op !== "string" || !["=", "!=", "<", "<=", ">", ">=", "in", "prefix"].includes(clause.op)) {
-      fail("INVALID_ARGUMENT", `unsupported where op: ${String(clause.op)}`);
+    const declared = field === collection.primaryKey || collection.fields.some((decl) => decl.name === field);
+    if (!declared) fail("INVALID_ARGUMENT", `${collection.name}: where field '${field}' is not declared`);
+    const op = clause["op"];
+    if (typeof op !== "string" || !WHERE_OPS.includes(op)) {
+      fail("INVALID_ARGUMENT", `unsupported where op '${String(op)}'`);
     }
-    if (!("value" in clause)) fail("INVALID_ARGUMENT", `where clause ${clause.field} is missing its value`);
-    return { field: clause.field, op: clause.op as WhereClause["op"], value: clause.value };
-  });
+    if (!Object.prototype.hasOwnProperty.call(clause, "value")) {
+      fail("INVALID_ARGUMENT", `where clause for '${field}' is missing a value`);
+    }
+    const value = clause["value"];
+    if (op === "in" && !Array.isArray(value)) {
+      fail("INVALID_ARGUMENT", `where op 'in' on '${field}' needs an array value`);
+    }
+    if (op === "prefix" && typeof value !== "string") {
+      fail("INVALID_ARGUMENT", `where op 'prefix' on '${field}' needs a string value`);
+    }
+    clauses.push({ field, op: op as WhereClause["op"], value });
+  }
+  return clauses;
 }
 
 /**
@@ -447,7 +515,7 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
 
     "db.query": (args) => {
       const collection = need(args["collection"]);
-      const where = checkFieldTypes(args["where"]);
+      const where = checkWhere(collection, args["where"]);
       const orderBy = checkOrderBy(collection, args["orderBy"]);
       const maxLimit = maxQueryLimit();
       const rawLimit = args["limit"];
