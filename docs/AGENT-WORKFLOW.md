@@ -4,7 +4,7 @@ The command sequence an AI coding agent follows to go from a fresh checkout to a
 deployed app it can inspect, interact with, fix and redeploy. Every command and
 flag below exists in the current CLI (`smush <cmd> --help`), and every expected
 output was captured from a real run of this flow (Linux, Node 26.13.1,
-pnpm 12.23.0, pin now 12.26.0). **AC-18 gate:** `scripts/test-agent-workflow.sh` extracts every
+pnpm 12.23.0, pin now 12.27.0). **AC-18 gate:** `scripts/test-agent-workflow.sh` extracts every
 line starting with `$ ` from the `console` blocks below and runs it literally,
 in order, in a throwaway home and project directory — so the blocks are an
 executable script, not an illustration (ids, ports, sizes and times differ per

@@ -31,7 +31,7 @@ checked-in `scripts/license-map-native.json` (SPDX ids read from published Maven
 | github.com/mattn/go-isatty | v0.0.24 | MIT | TTY detection for CLI output (internal/cli) |
 | github.com/santhosh-tekuri/jsonschema/v6 | v6.0.3 | Apache-2.0 | wire-schema validation |
 | github.com/spf13/cobra | v1.10.2 | Apache-2.0 | CLI command tree |
-| golang.org/x/crypto | v0.59.0 | BSD-3-Clause | Argon2id password hashing |
+| golang.org/x/crypto | v0.60.0 | BSD-3-Clause | Argon2id password hashing |
 | modernc.org/sqlite | v1.64.0 | BSD-3-Clause | pure-Go SQLite driver (driver name "sqlite") |
 
 ## Indirect Go requires (`// indirect` in `go.mod`)
@@ -70,7 +70,7 @@ shipped only if a built package imports them.
 | github.com/stretchr/testify | v1.12.1 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.5 | MIT |
 | golang.org/x/mod | v0.42.0 | BSD-3-Clause |
-| golang.org/x/net | v0.62.0 | BSD-3-Clause |
+| golang.org/x/net | v0.63.0 | BSD-3-Clause |
 | golang.org/x/sync | v0.25.0 | BSD-3-Clause |
 | golang.org/x/term | v0.48.0 | BSD-3-Clause |
 | golang.org/x/tools | v0.52.0 | BSD-3-Clause |

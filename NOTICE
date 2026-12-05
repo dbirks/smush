@@ -22,7 +22,7 @@ Go modules directly required by the server binary (indirect and transitive requi
   - github.com/mattn/go-isatty v0.0.24 — MIT
   - github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 — Apache-2.0
   - github.com/spf13/cobra v1.10.2 — Apache-2.0
-  - golang.org/x/crypto v0.59.0 — BSD-3-Clause
+  - golang.org/x/crypto v0.60.0 — BSD-3-Clause
   - modernc.org/sqlite v1.64.0 — BSD-3-Clause
 
 Go modules required indirectly (still linked into the server binary):
