@@ -112,6 +112,8 @@ func NormaliseOrigin(raw string) (string, error) {
 		}
 		if !isDefaultPort(scheme, p) {
 			host = net.JoinHostPort(host, p)
+		} else if strings.Contains(host, ":") { // default port dropped: the IPv6 literal still needs its brackets
+			host = "[" + host + "]"
 		}
 	} else if strings.Contains(host, ":") { // bare IPv6 literal needs its brackets back
 		host = "[" + host + "]"
