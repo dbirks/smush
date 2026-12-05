@@ -211,6 +211,31 @@ jobs:
           swift test --xunit-output "$build_dir/smush-core-macos-tests.xml" \
             2>&1 | tee "$build_dir/smush-core-macos-tests.log"
 
+      # LiveTLS flake evidence (docs/research/watchos-livetls-flake.md §5.2): the server-side
+      # "http: TLS handshake error from ..." line is what settled the -1200/-9816 diagnosis, and
+      # it was only ever dumped when the server died during startup. Dump it whenever the lane
+      # failed, before the teardown step below removes $tls_dir.
+      - name: Dump live TLS server log on failure
+        if: failure()
+        run: |
+          set +e
+          tls_dir="${SMUSH_TLS_DIR:-$RUNNER_TEMP/livetls}"
+          if [ ! -f "$tls_dir/server.log" ]; then
+            echo "no live TLS server log at $tls_dir/server.log"
+            exit 0
+          fi
+          echo "::group::live TLS server log ($tls_dir/server.log)"
+          cat "$tls_dir/server.log"
+          if [ -f "$tls_dir/server.pid" ]; then
+            pid="$(cat "$tls_dir/server.pid")"
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "-- server process $pid still alive"
+            else
+              echo "-- server process $pid gone"
+            fi
+          fi
+          echo "::endgroup::"
+
       - name: Stop real replay test server
         if: always()
         run: |

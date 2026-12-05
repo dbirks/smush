@@ -174,12 +174,16 @@ sits inside the lane's 300 s per-test execution allowance
    handler (nothing reads it) and the `http: TLS handshake error from` line is logged by
    `handshake.go` rather than by `net/http`. The servers advertise no ALPN protocols, so both before
    and after this change the lanes speak HTTP/1.1 over TLS.
-2. **Partly done (same worker).** `.github/workflows/apple-simulator.yml` now has a
-   `if: failure()` step named *Dump live TLS server log on failure* in both the `ios` and the `watch`
-   lane, placed after the core-test step and before the teardown step that deletes `$tls_dir`. It
-   `cat`s `$SMUSH_TLS_DIR/server.log` (with the server pid's liveness) inside an `::group::`, adds
-   no permissions and leaves the pinned actions untouched; `bash scripts/actionlint.sh` is clean.
-   Still open: `apple-core-macos.yml` launches the same server and has no equivalent dump.
+2. **Done (workers `livetls-server-budget`, then `apple-core-tls-dump`).**
+   `.github/workflows/apple-simulator.yml` now has an `if: failure()` step named *Dump live TLS
+   server log on failure* in both the `ios` and the `watch` lane, placed after the core-test step
+   and before the teardown step that deletes `$tls_dir`. `.github/workflows/apple-core-macos.yml`
+   now has the equivalent step: it sits right after *Run SmushCoreTests on macOS host* and before
+   *Stop live TLS test server and remove throwaway certs*, reads that workflow's own
+   `${SMUSH_TLS_DIR:-$RUNNER_TEMP/livetls}` (the dir *Start live TLS test server* creates and
+   exports), and `cat`s `server.log` plus the server pid's liveness inside an `::group::`. Both
+   dumps add no permissions and leave the pinned actions untouched; `bash scripts/actionlint.sh`
+   is clean.
 3. `docs/research/ci-flakes.md` residual risk 3: superseded by this change; its
    "server-side keep-alive" suggestion is not needed — the client-side warm-up subsumes it.
 4. Re-check the Apple Simulator CI warnings report (`Report retried (flaky) UI tests`) after a few
