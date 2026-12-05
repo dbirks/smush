@@ -189,9 +189,13 @@ describe("ai.models provider", () => {
       ok: true,
       result: { capability: "ai.chat", state: "denied" },
     });
+    // RR36-008: `ai.models` is an accepted gap on all three native targets
+    // (protocol/target-gaps.json), so `capabilities.status` answers like both hosts do —
+    // `supported:false`/`reason:"not_supported"` — before grant or fixture state is even consulted.
+    // The grant check above (`ai.models` → DENIED) still proves the provider enforces `ai.chat`.
     expect(host.invokeProvider("capabilities.status", { method: "ai.models" })).toMatchObject({
       ok: true,
-      result: { supported: true, configured: true, granted: false, available: false, reason: "not_granted" },
+      result: { supported: false, configured: false, granted: false, available: false, reason: "not_supported" },
     });
     // A manifest may request the capability by method id; that resolves to the registry grant.
     host.configure({ profile: "watch", manifest: { grants: ["ai.models"] }, fixtures });
@@ -201,9 +205,11 @@ describe("ai.models provider", () => {
   it("is UNAVAILABLE without ai fixtures and OFFLINE when offline is simulated", () => {
     const host = makeHost({ grants: ["ai.chat"] });
     expect(errorCode(host.invokeProvider("ai.models", {}))).toBe("UNAVAILABLE");
+    // RR36-008: same recorded-gap answer as above; the provider itself still answers UNAVAILABLE
+    // without fixtures and OFFLINE when the simulator says offline.
     expect(host.invokeProvider("capabilities.status", { method: "ai.models" })).toMatchObject({
       ok: true,
-      result: { configured: false, granted: true, available: false, reason: "not_configured" },
+      result: { supported: false, configured: false, granted: false, available: false, reason: "not_supported" },
     });
     host.configure({ profile: "watch", manifest: { grants: ["ai.chat"] }, fixtures: { ai: { models: AI_MODELS } } });
     host.updateSim({ offline: true });

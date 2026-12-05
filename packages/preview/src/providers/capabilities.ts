@@ -1,6 +1,10 @@
+/// <reference types="vite/client" />
+
+import targetGapsRaw from "../../../../protocol/target-gaps.json?raw";
 import { rejectUnexpectedKeys } from "./log.js";
 import { PREVIEW_REGISTRY_ROWS, type DescribeRow } from "./registry-rows.js";
 import { fail, ok, type MethodMetadata } from "./types.js";
+import type { PreviewProfile } from "../protocol/types.js";
 
 /**
  * `capabilities.describe` filter (protocol/capabilities/capabilities.json, input.method): a string
@@ -18,6 +22,82 @@ const STATUS_KEYS: ReadonlySet<string> = new Set(["method"]);
 const MAX_DESCRIBE_ROWS = 32;
 /** `targets` of every registry method the preview registers (all four targets). */
 const PREVIEW_TARGETS = ["watchos", "ios", "android", "preview"];
+
+/**
+ * Accepted device gaps (protocol/target-gaps.json, read as a raw string so the browser bundle carries
+ * the file and not a hand-copied list — same `?raw` import web/src/pages/Sdk.tsx uses).
+ *
+ * `capabilities.status` consults it (RR36-008). Both native hosts answer `supported:false` /
+ * `reason:"not_supported"` for the methods they do not dispatch, while the preview registers every
+ * registry row, so without this the preview would advertise `supported:true` for a method a watch
+ * refuses with `UNAVAILABLE` — today exactly one method: `ai.models`, an admin-only route with no
+ * device API (docs/DECISIONS.md, `node scripts/check-target-matrix.mjs`).
+ */
+type GapTarget = "watchos" | "ios" | "android" | "preview";
+type TargetGaps = { [method: string]: { [target in GapTarget]?: string } };
+
+/** Registry target for each preview profile; the preview emulates one device per session. */
+const GAP_TARGET_BY_PROFILE: Record<PreviewProfile, GapTarget> = {
+  watch: "watchos",
+  iphone: "ios",
+  android: "android",
+};
+
+/** The other host family for a preview profile: Apple is one host for watchOS + iOS. */
+const OTHER_HOST_TARGETS: Record<GapTarget, readonly GapTarget[]> = {
+  watchos: ["ios", "android"],
+  ios: ["watchos", "android"],
+  android: ["watchos", "ios"],
+  preview: ["watchos", "ios", "android"],
+};
+
+const targetGaps: TargetGaps = parseTargetGaps(targetGapsRaw);
+
+/** Parse the gap file; malformed or missing data must not break the host, it only means "no gaps". */
+function parseTargetGaps(raw: string): TargetGaps {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    return parsed as TargetGaps;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * True when the hosts this session stands in for both record the method as an accepted gap, so the
+ * preview must report it unsupported too. An explicit `preview` entry is authoritative on its own;
+ * a gap only one host family recorded is not enough — the preview then keeps advertising the method
+ * it does implement (RR36-008: "only diverge where the devices agree").
+ */
+function gappedForProfile(methodId: string, profile: PreviewProfile): boolean {
+  const entry = targetGaps[methodId];
+  if (!entry) return false;
+  if (typeof entry["preview"] === "string" && entry["preview"]!.length > 0) return true;
+  const own = GAP_TARGET_BY_PROFILE[profile];
+  if (typeof entry[own] !== "string" || entry[own] === "") return false;
+  return OTHER_HOST_TARGETS[own].some(
+    (other) => typeof entry[other] === "string" && (entry[other] as string).length > 0,
+  );
+}
+
+/**
+ * The `supported:false` / `reason:"not_supported"` availability report both native hosts give for a
+ * registered method outside their implemented set (CapabilityContractTest
+ * `.statusAdvertisesExactlyTheMethodsThisHostSupports`), reused for the recorded-gap case.
+ */
+function unsupportedRow(online: boolean) {
+  return {
+    supported: false,
+    configured: false,
+    granted: false,
+    online,
+    available: false,
+    // Registry enum value (capabilities.status output.reason), as on Android
+    // (CapabilityBroker.kt `capabilitiesStatusResult`) and Apple (CapabilityBroker.swift).
+    reason: "not_supported",
+  };
+}
 
 const rowsById = new Map<string, DescribeRow>(PREVIEW_REGISTRY_ROWS.map((row) => [row.id, row] as const));
 
@@ -110,16 +190,13 @@ export function createCapabilitiesMethods(getCatalog: () => MethodMetadata[]): M
           // an ordinary availability report with the registry's `not_supported` reason, exactly
           // what the hosts answer for a registered method outside their implemented set
           // (CapabilityContractTest.statusAdvertisesExactlyTheMethodsThisHostSupports).
-          return ok({
-            supported: false,
-            configured: false,
-            granted: false,
-            online,
-            available: false,
-            // Registry enum value (capabilities.status output.reason), as on Android
-            // (CapabilityBroker.kt `capabilitiesStatusResult`) and Apple (CapabilityBroker.swift).
-            reason: "not_supported",
-          });
+          return ok(unsupportedRow(online));
+        }
+        if (gappedForProfile(methodId, ctx.profile)) {
+          // RR36-008: the preview registers all 53 rows, so a method both native hosts deliberately
+          // do not dispatch (protocol/target-gaps.json) would otherwise be advertised `supported:true`
+          // here while the device refuses it with `UNAVAILABLE`. Answer like the hosts do.
+          return ok(unsupportedRow(online));
         }
         const granted = meta.grant ? ctx.getPermissionState(meta.grant) === "granted" : true;
         let configured = true;

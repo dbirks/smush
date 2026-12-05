@@ -56,6 +56,13 @@ final class LiveTLSTests: XCTestCase {
     // unchanged. Nothing is hidden: a wrong pin, a broken pin validator, a refused self-signed
     // leaf or a dead server all still fail the test - only the cold-start transient codes
     // below are retried, and only inside this helper, and exhausting the budget is a failure.
+    //
+    // RR36-005 sharpens the failure text: -1200 is also the shape a *rejected pin* takes when the
+    // task is cancelled before the trust error is promoted, so a pin regression must not be able to
+    // report itself as "cold start exhausted the budget". The exhausted-budget message therefore
+    // quotes the last underlying error and, whenever that error was -1200, says explicitly that this
+    // may be a pin/trust rejection and prints the pin in force. See the note in
+    // `warmedPinnedClient` for why the helper cannot simply read the recorded trust error.
 
     /// Per-attempt request timeout: roomy for a cold first handshake, bounded well inside the
     /// 300 s per-test execution allowance instead of URLSession's 60 s default.
@@ -74,16 +81,19 @@ final class LiveTLSTests: XCTestCase {
         var errorDescription: String? { message }
     }
 
+    /// The `NSURLErrorDomain` code of `error`, whether it arrives as a `URLError` or as a bridged
+    /// `NSError` from the same domain. Shared by the two predicates below.
+    private static func coldStartURLErrorCode(_ error: Error) -> URLError.Code? {
+        if let urlError = error as? URLError {
+            return urlError.code
+        }
+        let bridge = error as NSError
+        return bridge.domain == NSURLErrorDomain ? URLError.Code(rawValue: bridge.code) : nil
+    }
+
     /// Cold-start transients retried by `warmedPinnedClient(baseURL:pin:)`, and nothing else.
     private static func isColdStartTransient(_ error: Error) -> Bool {
-        let code: URLError.Code?
-        if let urlError = error as? URLError {
-            code = urlError.code
-        } else {
-            let bridge = error as NSError
-            code = bridge.domain == NSURLErrorDomain ? URLError.Code(rawValue: bridge.code) : nil
-        }
-        guard let code else { return false }
+        guard let code = coldStartURLErrorCode(error) else { return false }
         switch code {
         case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
              .dnsLookupFailed, .notConnectedToInternet, .dataNotAllowed, .secureConnectionFailed:
@@ -91,6 +101,14 @@ final class LiveTLSTests: XCTestCase {
         default:
             return false
         }
+    }
+
+    /// `NSURLError -1200` specifically. RR36-005: unlike the other transients above, -1200 is also what
+    /// a *rejected pin* looks like when the task is torn down before `APIClient.performRequest`
+    /// (APIClient.swift, the `performRequest` catch) can promote the recorded trust error, so the
+    /// failure text has to say so instead of blaming the cold start.
+    private static func isSecureConnectionFailure(_ error: Error) -> Bool {
+        coldStartURLErrorCode(error) == .secureConnectionFailed
     }
 
     /// Returns a client pinned to `pin` for `baseURL`, and returns it only after one
@@ -108,7 +126,13 @@ final class LiveTLSTests: XCTestCase {
         let startedAt = clock.now
         var attempts = 0
         var lastError: Error?
-        while clock.now - startedAt < Self.warmUpBudget {
+        // Bound the loop by the budget minus one request timeout, so the wall clock is capped by
+        // construction instead of overshooting by a whole attempt (RR36-005).
+        let lastStartAllowed = Swift.max(
+            Duration.zero,
+            Self.warmUpBudget - Duration.seconds(Self.warmUpRequestTimeout)
+        )
+        while clock.now - startedAt < lastStartAllowed {
             attempts += 1
             do {
                 let info = try await client.fetchServerInfo(baseURL: baseURL)
@@ -122,11 +146,25 @@ final class LiveTLSTests: XCTestCase {
             }
         }
         let detail = lastError.map { String(describing: $0) } ?? "none recorded"
-        throw TLSWarmUpFailed(
-            message: "TLS warm-up to \(baseURL.absoluteString) made \(attempts) attempt(s) in "
-                + "\(Self.warmUpBudget.components.seconds)s without a successful pinned request; "
-                + "last error: \(detail)"
-        )
+        var message = "TLS warm-up to \(baseURL.absoluteString) made \(attempts) attempt(s) in "
+            + "\(Self.warmUpBudget.components.seconds)s without a successful pinned request; "
+            + "last error: \(detail)"
+        if let lastError, Self.isSecureConnectionFailure(lastError) {
+            // RR36-005: the product code promotes a recorded trust error into
+            // `APIClientError.untrustedServerCertificate` only when the request finishes (APIClient.swift,
+            // the `performRequest` catch), and a trust rejection that cancels the task first arrives here
+            // as -1200 / stream error -9816 — the same shape as the cold-start transient this loop retries.
+            // `APIClient` exposes no accessor for the recorded trust error (`takeTrustError(for:)` lives on
+            // the private `APIClientState`, and `performRequest` already drains it), so this helper cannot
+            // tell the two apart; the least it can do is name both readings and show the pin in force
+            // (the only public window onto the trust configuration) rather than a bare "warm-up failed".
+            let pinDescription = client.pinnedServerSPKI(for: baseURL) ?? "<none recorded>"
+            message += " — the last error was NSURLError -1200 (Secure Connection Failed), which is also "
+                + "how a rejected pin or an untrusted leaf surfaces when the task is cancelled before the "
+                + "trust error is promoted. This may be a pin/trust rejection, not a cold start: the client "
+                + "is pinned to \(pinDescription) for this origin, compare it with the descriptor."
+        }
+        throw TLSWarmUpFailed(message: message)
     }
 
     func testMatchingPinPingAndServerInfoSucceed() async throws {

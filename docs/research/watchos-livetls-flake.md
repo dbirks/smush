@@ -22,6 +22,14 @@ Test Case '... testCrossOriginHostRedirectRefused]' started (Iteration 2 of 2).
 Test Case '... testCrossOriginHostRedirectRefused]' passed (0.078 seconds).
 ```
 
+The `LiveTLSTests.swift:185` in that log line is **not a stable pointer** (RR36-010): it was the line
+number of the failing assertion at the commit the log came from, and the warm-up commit's own +100 lines
+moved it. Anchor on the case and the assertion text instead: the failure is
+`testCrossOriginHostRedirectRefused`, which fails on
+`XCTFail("Expected APIClientError.httpError(statusCode: 302), got: \(error)")` — a text three of the
+redirect cases share (`testCrossOriginPortRedirectRefusedAndNeverContacted`, `testCrossOriginHost…`,
+`testHTTPDowngradeRedirect…`), so never cite a bare line number for it.
+
 Facts pulled from that log (`gh run view 47463980361 --log`) and the older occurrence
 (`gh run view 47271029010 --log`, `docs/research/ci-flakes.md`):
 
@@ -129,6 +137,27 @@ In `LiveTLSTests.swift`:
    correctly pinned request, because their expected error only exists once the handshake reaches
    the challenge callback. `testPlainHTTPToNonLoopbackHostRefused` is untouched: it never opens a
    socket.
+4. RR36-005 tightened the helper's failure path, which can rename a security regression. `isColdStartTransient`
+   accepts `-1200`, and the trust error `APIClient` records on a pin mismatch is only promoted into
+   `APIClientError.untrustedServerCertificate` when the request finishes (`APIClient.swift`, the
+   `performRequest` catch, which drains `takeTrustError(for:)`) — so a rejection that tears the task down
+   first arrives as `-1200` / stream error `-9816`, the same shape as the cold-start transient. A pin-validator
+   regression therefore used to print a bare `TLS warm-up failed after N attempts`. This is also why
+   `testMismatchedPinRejectedWithPinMismatchError` warms the process first: "a mismatch error here is a policy
+   decision and not a cold-start handshake failure". Now:
+   * the exhausted-budget message quotes the **last underlying error** verbatim and, when that error was
+     `-1200`, says outright that this **may be a pin/trust rejection rather than a cold start** and prints
+     the pin in force via `APIClient.pinnedServerSPKI(for:)`;
+   * the retry loop stops starting new attempts once less than one request timeout (45 s) of the 150 s budget
+     remains, so the warm-up's wall clock is capped by construction instead of overshooting by a whole attempt
+     into the lane's 300 s execution allowance.
+
+   Reading the trust error directly (the review's preferred fix) is **not possible from the test target**
+   without touching product code: `takeTrustError(for:)` and `lastTrustError` live on the private
+   `APIClientState`, and `performRequest` already consumes the entry before the helper could see it. The
+   only public window onto the trust configuration is `pinnedServerSPKI(for:)`, which the message now uses.
+   The retry flags are still in place, so a mislabelled pin failure remains a failure — it just no longer
+   looks like a cold start.
 
 Why this keeps the asserted security property intact:
 
@@ -149,7 +178,8 @@ Why this keeps the asserted security property intact:
 Deliberately **not** changed: the product code, `scripts/livetls`, and the workflow's retry flags.
 The watch step keeps `-retry-tests-on-failure -test-iterations 2` for now; the 150 s warm-up budget
 sits inside the lane's 300 s per-test execution allowance
-(`-default-test-execution-time-allowance 300`).
+(`-default-test-execution-time-allowance 300`). See §5 follow-up 4 for the evidence count now arguing
+for dropping the flags from the core steps.
 
 ## 5. Follow-ups (outside this change's file list)
 
@@ -183,18 +213,45 @@ sits inside the lane's 300 s per-test execution allowance
    `${SMUSH_TLS_DIR:-$RUNNER_TEMP/livetls}` (the dir *Start live TLS test server* creates and
    exports), and `cat`s `server.log` plus the server pid's liveness inside an `::group::`. Both
    dumps add no permissions and leave the pinned actions untouched; `bash scripts/actionlint.sh`
-   is clean.
+   is clean. **Expect a warm-up line in that dump**: every case now issues its own
+   `GET /api/v1/info` through `warmedPinnedClient`, so a cold-start sequence shows one handshake per
+   warm-up attempt (plus one more per case body) before the request the failing case actually asserts.
+   The per-path journals the cases count (`/evil/…`, `/evil-host/…`, `/downgraded/…`) stay clean because
+   the warm-up does not touch them; a `TLS handshake error … (handshake budget 1m0s)` line preceding a
+   case's own request is the warm-up absorbing the cold start, not the assertion failing.
 3. `docs/research/ci-flakes.md` residual risk 3: superseded by this change; its
    "server-side keep-alive" suggestion is not needed — the client-side warm-up subsumes it.
+   Note the warm-up costs one extra `GET /api/v1/info` per case: across those three runs every case still
+   lands between 0.002 s and 0.331 s (the socket-free `testPlainHTTPToNonLoopbackHostRefused` at the low
+   end), so the helper is not what makes a lane slow.
 4. Re-check the Apple Simulator CI warnings report (`Report retried (flaky) UI tests`) after a few
    main runs; if `LiveTLSTests/testCrossOriginHostRedirectRefused` stops appearing, consider whether
    the watch core step still needs its retry flags, so the next flake is not masked again.
+   **Evidence so far: 3 consecutive green `Apple Simulator CI` runs on heads carrying both the warm-up
+   and the 60 s server handshake budget — `47475453748` (`6573895`), `47476751616` (`61bfad6`),
+   `47478627558` (`abb0792`)** — and in every one of them all 8 `LiveTLSTests` cases passed on their first
+   attempt in both lanes (`started (Iteration 1 of 2)` → `passed` on the watch core step, plain `started` →
+   `passed` on the iOS core step, which carries no retry flags), i.e. **zero
+   `Iteration 2 of 2` lines and zero `Flaky UI test` annotations anywhere in the run** (`gh run view <id> --log` for each; the report step
+   prints `SmushCoreWatchTests: 0 test(s) failed for good` and `SmushWatchUITests: 0 test(s) failed for good`,
+   and on iOS `SmushPhoneUITests: 0 test(s) failed for good`). The retried-case list is therefore empty:
+   the flags mask nothing today, and the watch core step (`.github/workflows/apple-simulator.yml:748`)
+   can drop `-retry-tests-on-failure -test-iterations 2` whenever the owner accepts three runs as enough —
+   this worker deliberately did not edit the workflow. The two UI-test steps (`:387`, `:882`) are separate:
+   their flake history (`SmushPhoneUITests` launch timeouts) is not covered by this note.
 
 ## 6. Verification status
 
 * Verified here: the server-side 5 s severing and its "no close_notify" signature (local
   `scripts/livetls` binary + a stalled-ClientHello socket test), the CI log facts in §1, and Go's
   handshake-budget rule in the local Go 1.27 sources.
+* **Executed on CI since**: `LiveTLSTests` ran on the watchOS and iOS lanes of the green Apple Simulator CI
+  runs and on the macOS host lane of the matching green *Apple core (macOS swift test)* runs
+  (`47475453719`, `47476751556`, `47478627661` for the same three commits — 8/8 cases passed there too, in
+  0.002–0.110 s). See §5 follow-up 4 for exactly what the Apple Simulator logs show: every case passed its
+  first attempt, no retry was consumed. That proves the warm-up does not break the cases; it does not prove
+  the RR36-005 message path was ever taken — exercising it needs a deliberately broken pin, which the lane
+  does not do.
 * **Not verified: the Swift change itself.** There is no Swift toolchain, no macOS SDK and no
   simulator on this machine, so `LiveTLSTests.swift` has not been compiled or run — the next Apple
   Simulator lane is the first execution. It was written conservatively: no `try`/`await` inside

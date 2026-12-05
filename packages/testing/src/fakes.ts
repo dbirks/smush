@@ -451,17 +451,93 @@ export interface LogState {
 
 /** `log.*` budget window; same 60 s window the preview provider uses. */
 const RATE_WINDOW_MS = 60_000;
-/** Mock log ring size — the hosts keep a bounded ring, so the fake bounds theirs too. */
-const DEFAULT_LOG_RING = 1000;
+/**
+ * Mock log ring size. RR36-009: it used to be 1000, i.e. larger than every host it stands in for, so a
+ * test could assert history a real host had already dropped. It now equals the preview host's bound
+ * (`packages/preview/src/host.ts` `MAX_LOG_RING = 500`), the host these fakes follow elsewhere; the
+ * Apple host trims harder (`CapabilityBroker.swift` keeps 200), so a test that models the watch passes
+ * `maxLines: 200`.
+ */
+const DEFAULT_LOG_RING = 500;
+
+/** Registry `log.json` `$defs/jsonValue` bounds — the same numbers the preview provider enforces. */
+const MAX_JSON_STRING_LEN = 262_144;
+const MAX_JSON_ARRAY_ITEMS = 1024;
+const MAX_JSON_OBJECT_PROPS = 1024;
+const MAX_JSON_KEY_LEN = 256;
+
+function isPlainJsonValueHost(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * RR36-009: mirror of `packages/preview/src/providers/log.ts` `validateJsonValue` — same rules, same
+ * message texts, same root path (`data`). A cyclic `data` used to escape `JSON.stringify` as a bare
+ * `TypeError`, which the mock host reported as `INTERNAL`: a caller bug answered with a non-retryable
+ * server-fault code, where the preview answers `INVALID_ARGUMENT` (a code the registry does declare for
+ * `log.*`). Keeping the texts identical is what makes a harness failure read like a preview failure.
+ */
+function validateLogData(value: unknown, path = "data", seen = new Set<object>()): string | null {
+  if (value === null || typeof value === "boolean") return null;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? null : `${path} must be a finite number`;
+  }
+  if (typeof value === "string") {
+    return value.length <= MAX_JSON_STRING_LEN ? null : `${path} exceeds max string length of ${MAX_JSON_STRING_LEN}`;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return `${path} contains a circular reference`;
+    if (value.length > MAX_JSON_ARRAY_ITEMS) {
+      return `${path} exceeds max array items of ${MAX_JSON_ARRAY_ITEMS}`;
+    }
+    seen.add(value);
+    for (let i = 0; i < value.length; i++) {
+      const err = validateLogData(value[i], `${path}[${i}]`, seen);
+      if (err) {
+        seen.delete(value);
+        return err;
+      }
+    }
+    seen.delete(value);
+    return null;
+  }
+  if (isPlainJsonValueHost(value)) {
+    if (seen.has(value)) return `${path} contains a circular reference`;
+    const keys = Object.keys(value);
+    if (keys.length > MAX_JSON_OBJECT_PROPS) {
+      return `${path} exceeds max object properties of ${MAX_JSON_OBJECT_PROPS}`;
+    }
+    seen.add(value);
+    for (const key of keys) {
+      if (key.length > MAX_JSON_KEY_LEN) {
+        seen.delete(value);
+        return `${path} property name '${key.slice(0, 32)}...' exceeds ${MAX_JSON_KEY_LEN} chars`;
+      }
+      const err = validateLogData(value[key], `${path}.${key}`, seen);
+      if (err) {
+        seen.delete(value);
+        return err;
+      }
+    }
+    seen.delete(value);
+    return null;
+  }
+  return `${path} must be a JSON value`;
+}
 
 /**
  * `log.*` fakes. The registry output schema of every log method is `{accepted: true}`
  * (`protocol/capabilities/log.json`) — a mock that answers anything else makes the host reject its own
  * reply, which is why this shape is asserted by test/registry-results.test.ts. Argument rules and
  * budgets follow the preview provider (`packages/preview/src/providers/log.ts`): an empty or over-long
- * message is `INVALID_ARGUMENT`, oversized data and an over-run per-minute budget are `QUOTA`. The
- * accepted line goes to an in-memory ring, so a test can assert what the app logged; `now` is the mock
- * host clock, so `host.advance()` clears the rate window deterministically.
+ * message is `INVALID_ARGUMENT`, a `data` value outside the registry's `jsonValue` grammar (a cycle, a
+ * `BigInt`, a function, a non-finite number) is `INVALID_ARGUMENT` with that provider's wording, and
+ * oversized data or an over-run per-minute budget is `QUOTA`. The accepted line goes to an in-memory
+ * ring, so a test can assert what the app logged; the ring is bounded by `maxLines` (default: the
+ * preview host's 500), `now` is the mock host clock, so `host.advance()` clears the rate window
+ * deterministically.
  */
 export function logFakes(
   now: () => number = () => 0,
@@ -493,7 +569,15 @@ export function logFakes(
       }
       let serialized: string | undefined;
       if (args["data"] !== undefined) {
-        serialized = JSON.stringify(args["data"]);
+        const dataError = validateLogData(args["data"]);
+        if (dataError !== null) fail("INVALID_ARGUMENT", `log.${level}: ${dataError}`);
+        try {
+          serialized = JSON.stringify(args["data"]);
+        } catch {
+          // Defensive: a getter that throws, or a `toJSON` that produces a cycle, must not escape as a
+          // bare TypeError either (RR36-009) — the preview answers the same code for the same cause.
+          fail("INVALID_ARGUMENT", `log.${level}: data must be a JSON value`);
+        }
         if (Buffer.byteLength(serialized, "utf8") > maxDataBytes) {
           fail("QUOTA", `log.${level}: data is over the registry limit of ${String(maxDataBytes)} bytes`);
         }
