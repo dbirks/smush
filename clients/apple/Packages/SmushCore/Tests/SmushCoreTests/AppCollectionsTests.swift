@@ -175,7 +175,7 @@ final class AppCollectionsTests: XCTestCase {
 
         let nulUpdate = await broker.handle(
             BridgeRequest(requestId: "nul-update", method: "db.update", args: [
-                "collection": "tasks", "id": "t-1", "patch": ["dueAt": "before\0after"]
+                "collection": "tasks", "id": "t-1", "patch": ["title": "before\0after"]
             ]),
             context: ctx
         )
@@ -186,10 +186,10 @@ final class AppCollectionsTests: XCTestCase {
             ]),
             context: ctx
         )
-        XCTAssertEqual(nulQuery.result?["records"]?.arrayValue?.first?["dueAt"]?.stringValue, "before\0after")
+        XCTAssertEqual(nulQuery.result?["records"]?.arrayValue?.first?["title"]?.stringValue, "before\0after")
         let restoreDate = await broker.handle(
             BridgeRequest(requestId: "restore-date", method: "db.update", args: [
-                "collection": "tasks", "id": "t-1", "patch": ["dueAt": "2026-12-10T10:00:00Z"]
+                "collection": "tasks", "id": "t-1", "patch": ["title": "100% done_check"]
             ]),
             context: ctx
         )

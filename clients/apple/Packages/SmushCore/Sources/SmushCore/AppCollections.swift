@@ -10,7 +10,25 @@ struct AppCollections {
     static let maxOrderByClauses = 8
     static let maxQueryLimit = 500
     static let maxTransactionOps = 200
+
+    /// ADR-0037 rule 3: a string inside a value is bounded in UTF-16 code units, as the registry's
+    /// `jsonValue` `maxLength` counts them. Applied to writes and to every `where` value alike.
     static let maxStringLength = 262_144
+
+    /// ADR-0037 rule 3: object keys inside one value, in UTF-16 code units.
+    static let maxValueKeyLength = 256
+
+    /// ADR-0037 rule 3: items in one array value.
+    static let maxValueArrayItems = 1024
+
+    /// ADR-0037 rule 3: properties in one object value.
+    static let maxValueObjectProperties = 1024
+
+    /// ADR-0037 rule 3: nesting depth, counting a scalar as 0 and `[1]` as 1.
+    static let maxValueDepth = 32
+
+    /// ADR-0037 rule 2: the IEEE-754 safe-integer range an `integer` value must sit inside.
+    static let maxSafeInteger: Int64 = 9_007_199_254_740_991
 
     enum FieldType: String, Codable, Sendable, Equatable {
         case string
@@ -124,6 +142,227 @@ struct AppCollections {
 
     init(storageDB: AppStorageDB) {
         self.storageDB = storageDB
+    }
+
+    // MARK: - ADR-0037 value contract
+    //
+    // The five rules of docs/DECISIONS.md ADR-0037, transcribing `protocol/capabilities/db.json` (the
+    // grammar and the declared-type sentence in `db.createCollection.description`, the bounds in every
+    // `$defs/jsonValue`). Every db path goes through these functions, so `handleDB` in
+    // `CapabilityBroker`, the store below, and the shared `db-value-vectors.json` suite cannot disagree
+    // about a value; the rest of this file only turns an accepted value into a bound SQL parameter.
+    // Android's `DbValues`/`DbArgs`, the preview fake and the `@smush/testing` fakes implement the same
+    // verdicts against the same vector file.
+
+    /// Rule 1: the registry `datetime` grammar with the calendar validity the same sentence demands.
+    /// The scanner is hand-written rather than a regular expression because the grammar is fixed-width
+    /// and the ranges are the point: `2026-13-01T00:00:00Z`, `2026-02-29T00:00:00Z` in a common year,
+    /// `…T10:00:61Z`, `…+24:00`, a lowercase `t`/`z`, ten fraction digits and a missing offset all fail
+    /// here, while `…T23:59:60Z` (a leap second) and `…+02:00` pass.
+    static func isValidDatetime(_ text: String) -> Bool {
+        guard let parts = datetimeParts(text) else {
+            return false
+        }
+        guard (1...12).contains(parts.month) else {
+            return false
+        }
+        guard (1...daysInMonth(parts.year, month: parts.month)).contains(parts.day) else {
+            return false
+        }
+        guard parts.hour <= 23, parts.minute <= 59 else {
+            return false
+        }
+        guard parts.second <= 60 else { // 60 is an accepted leap second
+            return false
+        }
+        return parts.offsetHour <= 23 && parts.offsetMinute <= 59
+    }
+
+    /// The rule 1 grammar split into fields, or nil when `text` does not match it exactly. The offset
+    /// of a `Z` stamp is reported as `0:00`.
+    private static func datetimeParts(
+        _ text: String
+    ) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, offsetHour: Int, offsetMinute: Int)? {
+        // `YYYY-MM-DDTHH:MM:SS` is 19 units, the offset is `Z` or `±HH:MM`, the fraction is `.` plus
+        // 1-9 digits: nothing outside 20..35 code units can match the grammar.
+        guard (20...35).contains(text.utf16.count) else {
+            return nil
+        }
+        let chars = Array(text)
+        func digits(_ start: Int, _ width: Int) -> Int? {
+            guard start >= 0, start + width <= chars.count else {
+                return nil
+            }
+            var value = 0
+            for position in start ..< (start + width) {
+                guard let ascii = chars[position].asciiValue, ascii >= 0x30, ascii <= 0x39 else {
+                    return nil
+                }
+                value = value * 10 + Int(ascii - 0x30)
+            }
+            return value
+        }
+        func literal(_ position: Int, _ expected: Character) -> Bool {
+            position < chars.count && chars[position] == expected
+        }
+        guard let year = digits(0, 4), literal(4, "-"),
+              let month = digits(5, 2), literal(7, "-"),
+              let day = digits(8, 2), literal(10, "T"),
+              let hour = digits(11, 2), literal(13, ":"),
+              let minute = digits(14, 2), literal(16, ":"),
+              let second = digits(17, 2) else {
+            return nil
+        }
+        var offsetStart = 19
+        if literal(19, ".") {
+            var fraction = 0
+            while 20 + fraction < chars.count {
+                guard let ascii = chars[20 + fraction].asciiValue, ascii >= 0x30, ascii <= 0x39 else {
+                    break
+                }
+                fraction += 1
+            }
+            guard fraction >= 1, fraction <= 9 else { // ten digits break the grammar
+                return nil
+            }
+            offsetStart = 20 + fraction
+        }
+        var offsetHour = 0
+        var offsetMinute = 0
+        if literal(offsetStart, "Z") {
+            guard offsetStart + 1 == chars.count else {
+                return nil
+            }
+        } else if literal(offsetStart, "+") || literal(offsetStart, "-") {
+            guard offsetStart + 6 == chars.count,
+                  let offsetHours = digits(offsetStart + 1, 2), literal(offsetStart + 3, ":"),
+                  let offsetMinutes = digits(offsetStart + 4, 2) else {
+                return nil
+            }
+            offsetHour = offsetHours
+            offsetMinute = offsetMinutes
+        } else {
+            return nil
+        }
+        return (year, month, day, hour, minute, second, offsetHour, offsetMinute)
+    }
+
+    private static func daysInMonth(_ year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12:
+            return 31
+        case 4, 6, 9, 11:
+            return 30
+        default:
+            return (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        }
+    }
+
+    /// Rule 2: the whole number behind an `integer` value, or nil when the value must be refused.
+    /// `3` and `3.0` are integers; `3.5`, `1e30`, `9007199254740992`, a string and a boolean are not.
+    static func integerValue(_ value: JSONValue) -> Int64? {
+        guard case .number(let number) = value, number.isFinite else {
+            return nil
+        }
+        guard number >= -Double(maxSafeInteger), number <= Double(maxSafeInteger) else {
+            return nil
+        }
+        return Int64(exactly: number)
+    }
+
+    /// Rule 2 for a non-null value: whether it may be written to, or compared against, a field of
+    /// declared type `type`. Used for writes (a violation is INVALID_ARGUMENT) and for `where` values
+    /// (a violation is not an error, it only never matches). A `json` field takes any `jsonValue`;
+    /// rule 3 bounds it separately, and rule 4 keeps nulls out of this function.
+    static func matchesFieldType(_ type: FieldType, _ value: JSONValue) -> Bool {
+        switch type {
+        case .string:
+            guard case .string = value else {
+                return false
+            }
+            return true
+        case .datetime:
+            guard case .string(let text) = value else {
+                return false
+            }
+            return isValidDatetime(text)
+        case .integer:
+            return integerValue(value) != nil
+        case .number:
+            guard case .number(let number) = value else {
+                return false
+            }
+            return number.isFinite
+        case .boolean:
+            guard case .bool = value else {
+                return false
+            }
+            return true
+        case .json:
+            return true
+        }
+    }
+
+    /// Rule 3: the registry `jsonValue` bounds plus the depth cap, on a write value and a `where`
+    /// value alike. `depth` is the number of containers above `value`: a scalar is 0, `[1]` is 1.
+    static func checkValueBounds(_ value: JSONValue, depth: Int = 0) throws {
+        guard depth <= maxValueDepth else {
+            throw invalidArg("Value nests deeper than \(maxValueDepth) levels")
+        }
+        switch value {
+        case .array(let items):
+            guard items.count <= maxValueArrayItems else {
+                throw invalidArg("Value array exceeds \(maxValueArrayItems) items")
+            }
+            for item in items {
+                try checkValueBounds(item, depth: depth + 1)
+            }
+        case .object(let properties):
+            guard properties.count <= maxValueObjectProperties else {
+                throw invalidArg("Value object exceeds \(maxValueObjectProperties) properties")
+            }
+            for (key, nested) in properties {
+                guard key.utf16.count <= maxValueKeyLength else {
+                    throw invalidArg("Value object key exceeds \(maxValueKeyLength) characters")
+                }
+                try checkValueBounds(nested, depth: depth + 1)
+            }
+        case .string(let text):
+            guard text.utf16.count <= maxStringLength else {
+                throw invalidArg("Value string exceeds \(maxStringLength) characters")
+            }
+        case .null, .bool, .number:
+            break
+        }
+    }
+
+    /// Rule 5 on insert: an absent or `null` primary key returns nil (the caller generates a UUID);
+    /// `""`, a non-string, or a string outside the registry id pattern answers INVALID_ARGUMENT.
+    static func insertPrimaryKey(_ value: JSONValue?, fieldName: String) throws -> String? {
+        guard let value, value != .null else {
+            return nil
+        }
+        guard case .string(let text) = value else {
+            throw invalidArg("Primary key '\(fieldName)' must be a string")
+        }
+        guard !text.isEmpty else {
+            throw invalidArg("Primary key '\(fieldName)' must not be empty")
+        }
+        guard isValidRecordId(text) else {
+            throw invalidArg("Primary key '\(fieldName)' must match ^[A-Za-z0-9_.:-]{1,128}$")
+        }
+        return text
+    }
+
+    /// Rule 5 on update: a patch naming the primary key with a non-string (a `null` included) answers
+    /// INVALID_ARGUMENT, with a different string answers CONFLICT, with its own value is a no-op.
+    static func checkPatchPrimaryKey(_ value: JSONValue, currentId: String, fieldName: String) throws {
+        guard case .string(let text) = value else {
+            throw invalidArg("Primary key '\(fieldName)' must be a string")
+        }
+        guard text == currentId else {
+            throw SmushError(code: .CONFLICT, message: "Cannot modify primary key '\(fieldName)'")
+        }
     }
 
     // MARK: - Public Operations
@@ -267,6 +506,8 @@ struct AppCollections {
             var whereFragments: [String] = []
             whereFragments.reserveCapacity(whereClauses.count)
             for clause in whereClauses {
+                // ADR-0037 rule 3: a where value carries the write bounds, whatever the column type.
+                try Self.checkValueBounds(clause.value)
                 guard AppStorageDB.isValidSQLIdentifier(clause.field),
                       schema.fieldMap[clause.field] != nil || clause.field == schema.primaryKey else {
                     throw Self.invalidArg("Unknown or invalid field in where clause: \(clause.field)")
@@ -384,15 +625,9 @@ struct AppCollections {
             }
         }
 
-        let id: String
-        if let rawPk = record[schema.primaryKey] {
-            guard let pkStr = rawPk.stringValue, Self.isValidRecordId(pkStr) else {
-                throw Self.invalidArg("Primary key '\(schema.primaryKey)' must match ^[A-Za-z0-9_.:-]{1,128}$")
-            }
-            id = pkStr
-        } else {
-            id = UUID().uuidString.lowercased()
-        }
+        // ADR-0037 rule 5: an absent or `null` key generates a UUID; `""` or a non-string is refused.
+        let id = try Self.insertPrimaryKey(record[schema.primaryKey], fieldName: schema.primaryKey)
+            ?? UUID().uuidString.lowercased()
 
         if try recordExists(db: db, collection: schema.name, id: id) {
             throw SmushError(
@@ -475,8 +710,10 @@ struct AppCollections {
                 throw Self.invalidArg("Unknown or invalid field in patch: \(key)")
             }
         }
-        if let pkPatch = patch[schema.primaryKey], pkPatch != .string(id) {
-            throw Self.invalidArg("Cannot modify primary key '\(schema.primaryKey)'")
+        // ADR-0037 rule 5: a non-string (a `null` included) is INVALID_ARGUMENT, a different string is
+        // CONFLICT — the code the registry declares for db.update — and the key's own value is a no-op.
+        if let pkPatch = patch[schema.primaryKey] {
+            try Self.checkPatchPrimaryKey(pkPatch, currentId: id, fieldName: schema.primaryKey)
         }
 
         guard let existing = try loadExistingRecord(db: db, schema: schema, id: id) else {
@@ -802,7 +1039,10 @@ struct AppCollections {
                 return "\(col) IS NOT NULL"
             }
             guard let bound = try Self.boundValueForEquality(clause.value, fieldType: fieldType) else {
-                return "1 = 1"
+                // ADR-0037 rule 2: a value that contradicts the declaration never matches, so the
+                // always-true fragment this returned until now is gone; the Android host answers the
+                // same clause with an empty page.
+                return "0 = 1"
             }
             params.append(bound)
             return "(\(col) IS NULL OR \(col) != ?\(params.count))"
@@ -847,10 +1087,14 @@ struct AppCollections {
             guard case .string(let prefix) = clause.value else {
                 throw Self.invalidArg("'prefix' operator requires a string value")
             }
-            guard prefix.count <= Self.maxStringLength else {
+            guard prefix.utf16.count <= Self.maxStringLength else { // rule 3, counted in UTF-16 units
                 throw Self.invalidArg("prefix exceeds \(Self.maxStringLength) characters")
             }
             guard fieldType == .string || fieldType == .datetime else {
+                return "0 = 1"
+            }
+            if fieldType == .datetime, !Self.isValidDatetime(prefix) {
+                // Rule 1: a malformed stamp is not a prefix of any stored stamp.
                 return "0 = 1"
             }
             if prefix.isEmpty {
@@ -888,34 +1132,37 @@ struct AppCollections {
         }
     }
 
+    /// Rules 2-4 for one record value: the declared type decides the verdict, the rule 3 bounds apply
+    /// to every value including a `json` tree, and this function's job is only to bind what passed.
     private static func validateAndBindField(_ value: JSONValue, field: FieldDefinition) throws -> BoundValue {
+        guard matchesFieldType(field.type, value) else {
+            throw invalidArg("Field '\(field.name)' does not match declared type '\(field.type.rawValue)'")
+        }
+        try checkValueBounds(value)
         switch field.type {
         case .string, .datetime:
-            guard case .string(let s) = value else {
+            guard case .string(let text) = value else {
                 throw invalidArg("Field '\(field.name)' must be a string")
             }
-            guard s.count <= maxStringLength else {
-                throw invalidArg("Field '\(field.name)' exceeds \(maxStringLength) characters")
-            }
-            return .text(s)
+            return .text(text)
 
         case .integer:
-            guard case .number(let d) = value, d.isFinite, let intVal = Int64(exactly: d) else {
+            guard let intVal = integerValue(value) else {
                 throw invalidArg("Field '\(field.name)' must be an integer")
             }
             return .int64(intVal)
 
         case .number:
-            guard case .number(let d) = value, d.isFinite else {
+            guard case .number(let number) = value, number.isFinite else {
                 throw invalidArg("Field '\(field.name)' must be a finite number")
             }
-            return .double(d)
+            return .double(number)
 
         case .boolean:
-            guard case .bool(let b) = value else {
+            guard case .bool(let flag) = value else {
                 throw invalidArg("Field '\(field.name)' must be a boolean")
             }
-            return .int64(b ? 1 : 0)
+            return .int64(flag ? 1 : 0)
 
         case .json:
             let data = try encodeCanonicalJSON(value)
@@ -923,46 +1170,56 @@ struct AppCollections {
         }
     }
 
+    /// Rules 1-2 on the read path: nil means the clause cannot match, which is not an error. The
+    /// bounds of rule 3 are checked by `query` and by the broker before a value gets here.
     private static func boundValueForEquality(_ value: JSONValue, fieldType: FieldType) throws -> BoundValue? {
+        guard matchesFieldType(fieldType, value) else {
+            return nil
+        }
         switch fieldType {
         case .string, .datetime:
-            guard case .string(let s) = value else { return nil }
-            guard s.count <= maxStringLength else {
-                throw invalidArg("Query string value exceeds \(maxStringLength) characters")
-            }
-            return .text(s)
+            guard case .string(let text) = value else { return nil }
+            return .text(text)
         case .integer:
-            guard case .number(let d) = value, d.isFinite, let intVal = Int64(exactly: d) else { return nil }
+            guard let intVal = integerValue(value) else { return nil }
             return .int64(intVal)
         case .number:
-            guard case .number(let d) = value, d.isFinite else { return nil }
-            return .double(d)
+            guard case .number(let number) = value, number.isFinite else { return nil }
+            return .double(number)
         case .boolean:
-            guard case .bool(let b) = value else { return nil }
-            return .int64(b ? 1 : 0)
+            guard case .bool(let flag) = value else { return nil }
+            return .int64(flag ? 1 : 0)
         case .json:
             let data = try encodeCanonicalJSON(value)
             return .text(String(decoding: data, as: UTF8.self))
         }
     }
 
+    /// Rules 1-2 for an ordering clause. Beyond `boundValueForEquality` an array or object on a `json`
+    /// field is incomparable, so it never matches, and an `integer` field takes only a whole number.
     private static func boundValueForComparison(_ value: JSONValue, fieldType: FieldType) throws -> BoundValue? {
+        guard matchesFieldType(fieldType, value) else {
+            return nil
+        }
+        switch value {
+        case .array, .object:
+            return nil
+        default:
+            break
+        }
         switch fieldType {
         case .string, .datetime:
-            guard case .string(let s) = value else { return nil }
-            guard s.count <= maxStringLength else {
-                throw invalidArg("Query string value exceeds \(maxStringLength) characters")
-            }
-            return .text(s)
-        case .integer, .number:
-            guard case .number(let d) = value, d.isFinite else { return nil }
-            if fieldType == .integer, let intVal = Int64(exactly: d) {
-                return .int64(intVal)
-            }
-            return .double(d)
+            guard case .string(let text) = value else { return nil }
+            return .text(text)
+        case .integer:
+            guard let intVal = integerValue(value) else { return nil }
+            return .int64(intVal)
+        case .number:
+            guard case .number(let number) = value, number.isFinite else { return nil }
+            return .double(number)
         case .boolean:
-            guard case .bool(let b) = value else { return nil }
-            return .int64(b ? 1 : 0)
+            guard case .bool(let flag) = value else { return nil }
+            return .int64(flag ? 1 : 0)
         case .json:
             let data = try encodeCanonicalJSON(value)
             return .text(String(decoding: data, as: UTF8.self))
