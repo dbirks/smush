@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon foreground: a stack of bars that narrows downward ("smushed"). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:pathData="M32,36h44v12h-44z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M37,52h34v10h-34z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M42,66h24v8h-24z" />
+</vector>
