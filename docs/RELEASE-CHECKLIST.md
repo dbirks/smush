@@ -24,34 +24,69 @@ single `apple-simulators` job of `apple-simulator.yml` with the `iOS simulator`,
 `.github/actions/apple-setup/action.yml`), and `5d83afb` added the `apple-core-macos.yml` fast lane; every Apple
 `file:line` pointer below was re-resolved against both files and the composite action.
 
+This refresh (observed 2026-12-05T00:5x–01:1xZ, local `HEAD` `555ebc2` / `origin/main` `960b1fc`; the branch moved
+under the writer twice while this was written, so re-read `gh run list` before quoting anything below) re-resolved every
+gate against `scripts/verify.sh` and the files under `.github/workflows/` as they are today, and re-ran the
+`file:line` pointers, which had drifted ~8 lines in `apple-simulator.yml`. Three gates are now listed where they
+actually run: **`actionlint`** (`c8dc196`, today: sha256-pinned actionlint v1.7.12 via `scripts/actionlint.sh`, both a
+`make verify` step and a Linux core step; ADR-0034), the **console page tour** inside `make e2e-preview` (`0788468`,
+today: 10 pages, 84 checks, the same run that must report no Node child), and **`license-selftest`** — not new today
+(`d14bf0e`, before this cycle's range: `node --test scripts/test-license-audit.mjs`, giving the audit's own tests a
+runner) but absent from this file's step list until now. Nothing listed below was removed; `js-deps` is re-described (it now always installs frozen, RR13-006),
+and every run ID in this file was read today, not remembered. The current set comes from
+`gh run list --branch main --limit 20 --json databaseId,headSha,name,conclusion` (at this read it covers
+`960b1fc`, `1fd9eca`, `f4fb3c9`, `b30f6b7` and `492760b` only), with `gh run view <id> --json jobs` for job rows and
+`gh run view <id> --log` for quoted step lines. IDs outside that window — the older Linux/Android/Apple rows
+(`47403968008`, `47402497138`, `47394782013`, `47406583311`, `47394781950`, `47388840755`, `47136995654`,
+`47339597610`, `47342286359`, `47357428389`), the five OCI greens (`47438477450` and before it, from
+`gh run list --workflow=oci-integration.yml --branch main --limit 5` because the `main` window contains no OCI run at
+all), and §8's engine-build dispatches (`47412474178`, `47419801487`, `47422370594`, `47427268762`, `47430179380`,
+`47417624230`, `47437193475`) — were each re-checked with `gh run view <id>` in this pass and all still resolve to the
+workflow and conclusion stated next to them. Three ADRs recorded
+today are referenced below: **ADR-0034** (the sha256-pinned actionlint gate), **ADR-0035** (wazero held at v1.11.0 until
+a release carries upstream `236c2458`) and **ADR-0036** (`propertyNames`/`not` in the TS protocol validator subset — the
+change whose regenerated fixtures the red `sdk-fixture` step is about).
+
 ## Release gates
 
 - [x] **Recorded Linux core verification (historical)** — newest completed green `linux-core.yml` run at this
-  refresh: `47403968008` (`8cfbc7a`) with all **10** jobs green (`verify (linux/amd64)`,
+  refresh: `47452983924` (`b30f6b7`) with all **10** jobs green (`verify (linux/amd64)`,
   `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`,
   `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`,
-  `agent workflow (AC-18)`); also green with that job set: `47402497138` (`85651c3`), `47394782013` (`3bbd619`),
-  `47390575327` (`18f4ce3`). A green run of the current job set is therefore **not** outstanding; it has been
-  delivered repeatedly. Older greens such as `47109444005` (`c7eeb94`) predate the `standalone scaffold`,
-  `e2e preview` and `agent workflow` jobs. None of this is a green run on the release commit or a fresh-clone claim.
+  `agent workflow (AC-18)`), also green at `47450397057` (`492760b`), `47403968008` (`8cfbc7a`) and
+  `47402497138` (`85651c3`). That `verify` job's log is the CI evidence for the two newest local gates: it prints
+  `==> actionlint` / `actionlint: ok` and `==> license-selftest` / `license-selftest: ok`, and the `e2e preview
+  (AC-01)` job of the same run prints `e2e-preview.mjs: 84/84 checks passed` plus
+  `PASS server (pid 8756) has no Node child process (children: none)`. A green run of the current job set is
+  therefore **not** outstanding; it has been delivered repeatedly. **The three heads above it went red one step at a
+  time and each cause was named and fixed**: `47455002469` (`f4fb3c9`) failed `test-go` on
+  `--- FAIL: TestCIPrerqsCoversEveryToolBranch` (a doctor test that assumed a `gitleaks` binary on the runner `PATH`;
+  stubbed in `1fd9eca`), `47456464720` (`1fd9eca`) then failed `verify: FAILED STEP: sdk-fixture` (the pinned
+  `protocol/fixtures/bundles/sdk-counter/bundle.js` differed from a fresh build at byte 86018 because `af37216`
+  changed the validator compiled into guest bundles; fixtures regenerated in `960b1fc`, rereview-33 finding
+  `RR33-001`), and at `960b1fc` the run `47458676756` was still `in_progress` with `verify (linux/amd64)` running and
+  the other nine jobs already `success`. So the head at this refresh has **no concluded** Linux run and
+  `docs/STATUS.md` must record a fresh one for the release SHA. None of this is a green run on the release commit
+  or a fresh-clone claim.
 - [x] **Recorded Android build + emulator tests (historical, emulator only)** — newest completed green
-  `android.yml` run at this refresh: `47406583311` (`aac1e94`), `build` + `emulator` both `success`, artifact
-  `android-instrumentation-reports`; also `47405630127` (`37bb89c`), `47402497172` (`85651c3`),
-  `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`) concluded `failure` (`build` failed, `emulator` green).
-  Emulator evidence only — never hardware.
+  `android.yml` run at this refresh: `47458676687` (`960b1fc`), `build` + `emulator` both `success`, artifact
+  `android-instrumentation-reports`; also green: `47456464705` (`1fd9eca`), `47455002457` (`f4fb3c9`),
+  `47452983983` (`b30f6b7`), `47450397078` (`492760b`) and `47406583311` (`aac1e94`). Emulator evidence only —
+  never hardware.
 - [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — `apple-simulator.yml` runs as three
   parallel lanes plus a follower job (see [CI gates](#ci-gates-three-required-workflows)). Newest completed green
-  run at this refresh: `47427722789` (`412aa84`), all **four** jobs `success` — `iOS simulator`,
+  run at this refresh: `47455002353` (`f4fb3c9`), all **four** jobs `success` — `iOS simulator`,
   `watchOS simulator`, `Release build and static audit`, `Apple conformance report`
-  (`gh run view 47427722789 --json jobs`) — with per-lane artifacts `apple-simulator-results-ios`,
+  (`gh run view 47455002353 --json jobs`; `47452984178` at `b30f6b7` and `47450397052` at `492760b` are green the same
+  way, and the runs at `1fd9eca`/`960b1fc` had not concluded when this list was read) — with per-lane artifacts `apple-simulator-results-ios`,
   `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch` and the follower's
   `conformance-apple`. The workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus
   **eight** classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`,
   `SecurityHardeningTests`, `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`,
-  `RealServerReplayTests`; `.github/workflows/apple-simulator.yml:718-725`). The first seven cannot intercept
+  `RealServerReplayTests`; `.github/workflows/apple-simulator.yml:726-733`). The first seven cannot intercept
   `URLSession` on watchOS; the eighth, `RealServerReplayTests`, is skipped because the watch package-test step
   supplies only the TLS descriptor in its `env` and no real-server descriptor
-  (`apple-simulator.yml:708-709`), not because of `URLProtocol`. All eight run on iOS, and on the macOS host of
+  (`apple-simulator.yml:716-717`), not because of `URLProtocol`. All eight run on iOS, and on the macOS host of
   the fast lane below (URLProtocol works there). The last green of the pre-split single job was `47388840755`
   (`32182f6`). Simulator evidence only.
 - [x] **Recorded Apple core macOS fast signal (historical; NOT simulator, device or release-gate evidence)** —
@@ -59,13 +94,21 @@ single `apple-simulators` job of `apple-simulator.yml` with the `iOS simulator`,
   with `swift test` on the macOS host: no simulator boot, no signing, no host apps, no UI tests, no process-kill
   orchestration. It is triggered by `pull_request` and by pushes to **all** branches, passes
   `xcodegen: false` to `.github/actions/apple-setup` (SwiftPM builds the package directly), and uploads
-  `apple-core-macos-results` (test log + xunit XML, 7-day retention). Green run `47434857011` (`5d83afb`):
+  `apple-core-macos-results` (test log + xunit XML, 7-day retention; job `SmushCore swift test (macOS host)`,
+  `macos-26`, `timeout-minutes: 25`, `apple-core-macos.yml:55-57`). Newest green run `47456464735` (`1fd9eca`); also
+  green at `47455002624`/`f4fb3c9`, `47452984089`/`b30f6b7` and `47450397107`/`492760b`.
+  **The newest run `47458676860` (`960b1fc`) concluded `failure`** — `ConfigCacheTests.swift:144,147,158,161:
+  'async' call in an autoclosure that does not support concurrency`, the Swift half of the validator parity change
+  `cdc939f`, whose own commit message says "Swift unverified until the Apple core lane runs".
+  The green line reads
   `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)`
-  (`gh run view 47434857011 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
+  (`gh run view 47456464735 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
   the simulator lanes' evidence for a release.
 - [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
   exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
-  the same SHA. Note `android.yml` and `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
+  the same SHA (see [CI snapshot](#ci-snapshot-observed-for-this-refresh): OCI integration has **no** run in the
+  newest-20 `main` window at all, so it is always an explicit dispatch). Note `android.yml` and
+  `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
   release SHA (`gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>`).
   See [CI gates](#ci-gates-three-required-workflows).
 - [ ] **Server completion and acceptance** — pairing, devices, backend WASM, jobs, permissions, snapshots and
@@ -75,17 +118,23 @@ single `apple-simulators` job of `apple-simulator.yml` with the `iOS simulator`,
   `docs/THREAT-MODEL.md` findings register (SEC-04: open Highs block release; a fix commit alone is not re-review
   evidence).
 - [x] **License and notice files present** — `LICENSE`, `NOTICE`, `docs/THIRD-PARTY.md` (`5958979`); freshness is
-  enforced by the `third-party` step of `scripts/verify.sh` and by the `license audit + SBOM` job. `M0-004` (the
+  enforced by the `third-party` step of `scripts/verify.sh:141`, by the audit's own `license-selftest` step
+  (`scripts/verify.sh:142`, `node --test scripts/test-license-audit.mjs`, wired in `d14bf0e` — before that the audit's
+  tests had no runner and went stale unnoticed) and by the `license audit + SBOM` job. `M0-004` (the
   Unicode Terms-of-Use notice for the fetched QuickJS-NG source) is **fixed and re-reviewed** — register row
   `M0-004` of `docs/THREAT-MODEL.md` (`7428929`, `f8b77fc`, `e4bec6d`; re-reviewed in `docs/reviews/rereview-8.md`
-  and `rereview-10.md`), with the verbatim Unicode-3.0 notice at `NOTICE:80-87` (+ `scripts/notices/unicode-3.0.txt`)
-  and a row in `docs/THIRD-PARTY.md:371`. What remains open on that register row is the `P-02` owner
+  and `rereview-10.md`), with the verbatim Unicode-3.0 notice at `NOTICE:703-752` (+ `scripts/notices/unicode-3.0.txt`)
+  and a row in `docs/THIRD-PARTY.md:374`. What remains open on that register row is the `P-02` owner
   **redistribution sign-off**, an owner governance record rather than a missing notice.
 - [ ] **License audit, `govulncheck`, and `pnpm audit` pass in the Security workflow** — run the commands in
   [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
-  obtain a green Security run for the release commit and record its run ID.
-- [ ] **`gitleaks` clean on full history** — `make secret-scan` locally, `SCAN_TREE=head make secret-scan` for the
-  committed tree, plus the `secret scan (full history)` job. `M9-001`/`M9-002` are fixed (`3bd92ec`, `379f573`)
+  obtain a green Security run for the release commit and record its run ID. Newest green at this refresh:
+  `47458676762` (`960b1fc`), all four jobs `success`; the Security workflow is green on every head of the observed
+  window (`47456464778`, `47455002553`, `47452984244`, `47450397191`).
+- [ ] **`gitleaks` clean on full history** — `make secret-scan` locally (`scripts/secret-scan.sh`: gitleaks over
+  `origin/main..HEAD` plus the working tree), `SCAN_TREE=head make secret-scan` for the
+  committed tree, plus the `secret scan (full history)` job, which runs the sha256-pinned
+  `v8.30.1` binary over the whole history with `.gitleaks.toml` (`security.yml:31-54`). `M9-001`/`M9-002` are fixed (`3bd92ec`, `379f573`)
   per `docs/THREAT-MODEL.md`; `M9-001` is still marked *pending re-review* there, so record that re-review before
   relying on scan/log evidence.
 - [ ] **SBOM and binary checksums archived** — from the release-commit runs collect artifact `sbom`
@@ -110,8 +159,8 @@ pinned to full commit SHAs with the human-readable tag in a trailing comment, an
 `permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
 signs with an identity and never publishes**: Apple jobs build and test unsigned
 (`CODE_SIGNING_ALLOWED=NO`) on simulators only (the watchOS `SmushCore` package-test step cannot even be ad-hoc
-signed — SwiftPM resource bundles — `apple-simulator.yml:728`), with one exception — the four host-app simulator
-**test** steps (`apple-simulator.yml:253`, `:270`, `:357`, `:828`) are ad-hoc signed
+signed — SwiftPM resource bundles — `apple-simulator.yml:736`), with one exception — the four host-app simulator
+**test** steps (`apple-simulator.yml:261`, `:278`, `:365`, `:836`) are ad-hoc signed
 (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
 cannot run on a device) so the test host gets keychain access (ADR-0011 as amended by ADR-0025), and no workflow
 pushes packages, container images or release assets — the only uploads are
@@ -120,21 +169,31 @@ local installation.
 
 | Workflow | Jobs to be green | Evidence artifact |
 |---|---|---|
-| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)` | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
+| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)`. Steps that produce gate verdicts: `Lint GitHub Actions workflows` = `bash scripts/actionlint.sh` (`linux-core.yml:50-53`; sha256-pinned actionlint v1.7.12, ADR-0034 — this runs **before** the JS install, so a workflow syntax/shell finding is the first thing the job reports), `Refuse frozen-install bypass (AC-29)` (`:64-80`, `:183-199`, `:229-245` in the `verify`, `standalone scaffold` and `e2e preview` jobs), `make verify` (`:82-83`, the whole local step list below), the three `Conformance results (…)` steps plus `Generate Linux conformance report (AC-30)` (`:90-131`, all `if: always()` + `continue-on-error` so a red test still yields the `conformance-linux` artifact — the gate verdict is `make verify` alone), `Standalone scaffold test` = `bash scripts/test-standalone-scaffold.sh` (`:201-203`), `make e2e-preview` (`:253-254`, which since `0788468` also tours all 10 console pages; screenshots upload as `e2e-preview-screenshots-<attempt>`) and `Agent workflow walkthrough (AC-18)` = `bash scripts/test-agent-workflow.sh` (`:386-387`) | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
 | `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:41-63`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1046-1107`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:253`, `:270`, `:357`, `:828`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:258`) and `… on Watch` (`:734` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:994` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:363`, `:831` — reporting only, feeds failure triage) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1053-1113`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:261`, `:278`, `:365`, `:836`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:266`) and `… on Watch` (`:742` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:1002` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:371`, `:839` — reporting only, feeds failure triage) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
 
 Fast signal, **not** a fourth required gate: `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift
 test)`) runs the same `SmushCoreTests` suite with `swift test` on `macos-26` (no simulator, no signing, no host
 apps, no UI tests, no kill orchestration; artifact `apple-core-macos-results`, 7-day retention). It is the only
 pre-merge Swift signal (`apple-simulator.yml` itself is push-to-main + dispatch only, so nothing Apple runs on a
-PR without it — `apple-core-macos.yml:13`), and a green run there explicitly does **not** stand in for simulator
+PR without it — `apple-core-macos.yml:13`, `pull_request` paths `:14-35`, push to every branch `:36-40`,
+`workflow_dispatch` `:41`), and a green run there explicitly does **not** stand in for simulator
 evidence on a release commit.
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
-(`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) and
-`.github/workflows/oci-integration.yml` (`oci`, rootless Podman; the job prints `BLOCKED` and fails if rootless
-Podman is unavailable).
+(`secret scan (full history)` — pinned gitleaks `v8.30.1` by sha256, `security.yml:31-54`, then
+`gitleaks git --config .gitleaks.toml --redact --no-banner .`; `Go vulnerability scan` —
+`go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` (`:69`); `pnpm advisory audit` —
+`pnpm audit --prod --audit-level high` (`:85`, report uploaded as `pnpm-audit-report`); `license audit + SBOM` —
+`node scripts/license-audit.mjs --require-engine-source`, then `--sbom dist/sbom.json` and
+`--json > dist/license-audit.json`, then the `docs/THIRD-PARTY.md` freshness diff (`:114-158`; the job is
+`license-and-sbom`, its notice check `:142-149`) and
+`.github/workflows/oci-integration.yml` (`oci`, rootless Podman; the `Check rootless Podman` step prints `BLOCKED`
+and fails if rootless Podman is unavailable, `oci-integration.yml:30-35`). Two further workflows exist but are **not**
+release gates: `qjs-wasm-build.yml` and `preview-engine-build.yml` are `workflow_dispatch`-only engine builds, with no
+push/PR trigger, and CI never downloads their artifacts — see
+[§8](#8-quickjs-ng-engine-bump-server-wasm-browser-preview-native).
 
 Record the run IDs with:
 
@@ -148,6 +207,9 @@ gh run list --repo dbirks/smush --workflow=apple-core-macos.yml --limit 5    # f
 gh run view <run-id> --repo dbirks/smush --json name,headSha,status,conclusion,jobs
 gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>
 gh api -X POST repos/dbirks/smush/actions/workflows/apple-simulator.yml/dispatches -f ref=<release-sha>
+# OCI integration is path-filtered (`internal/backend/**`, `examples/oci-demo/**`, its own file) and typically has
+# no run at a docs/app release SHA; dispatch it too, then read the artifact-free job conclusion
+gh api -X POST repos/dbirks/smush/actions/workflows/oci-integration.yml/dispatches -f ref=<release-sha>
 # optional, not release evidence: the macOS fast lane also accepts workflow_dispatch
 gh api -X POST repos/dbirks/smush/actions/workflows/apple-core-macos.yml/dispatches -f ref=<release-sha>
 ```
@@ -160,7 +222,8 @@ the `gh api ... /dispatches -f ref=…` form above selects the release SHA.)
 (`android.yml:5`), and `apple-simulator.yml` only on `clients/apple/**`, `engines/**`, `protocol/**`,
 `scripts/testserver/**`, `internal/**`, `go.mod`, `go.sum`, `third_party/fastschema-qjs/**`,
 `third_party/qjs-wasm/**`, `scripts/conformance-report.mjs`, `fixtures/conformance/**`, `.github/actions/**` or
-its own file (`apple-simulator.yml:8-24`; the `go.mod`/`go.sum` entries cover the Go test servers the simulator
+its own file (`apple-simulator.yml:8-32`, which also lists `scripts/livetls/**` and
+`scripts/fetch-quickjs.sh`; the `go.mod`/`go.sum` entries cover the Go test servers the simulator
 tests talk to and the `third_party/**` entries the vendored engine sources, `.github/actions/**` the shared
 composite setup). The fast lane `apple-core-macos.yml` instead triggers on `pull_request` (`:13-35`) and on
 pushes to **every** branch with the same duplicated path list (`:36-40`), plus `workflow_dispatch` (`:41`); its
@@ -172,8 +235,10 @@ release commit needs the explicit dispatch above to produce release evidence. Em
 
 ### CI snapshot observed for this refresh
 
-Observed 2026-12-04T19:2xZ with the commands above; every `file:line` in this file was re-verified against this
-working tree at `c732d4e` (local; `origin/main` was `aac1e94`) while the refresh ran — the shared tree moves under the
+Observed 2026-12-05T00:5x–01:1xZ with the commands above (`gh run list --branch main --limit 20
+--json databaseId,headSha,name,conclusion` plus `gh run view <id> --json jobs`, and `gh run view <id> --log` where a
+step line is quoted); every `file:line` in this file was re-verified against this working tree at `555ebc2` (local;
+`origin/main` was `960b1fc`) while the refresh ran — the shared tree moves under the
 writer, so trust `git rev-parse HEAD` and a fresh `gh run list` over this sentence, and re-verify pointers the same
 way (line numbers drift in a busy tree; grep the quoted text when a pointer misses). Re-run the commands for the
 release commit and
@@ -181,31 +246,56 @@ paste the results into `docs/STATUS.md` rather than trusting this list — these
 moving branch, not release evidence. A release commit needs all of these green on **its own** SHA, so what follows is
 a to-do list.
 
-- `Linux core`: newest completed green is `47403968008` (`8cfbc7a`), all **10** jobs green; also
-  `47402497138` (`85651c3`) and `47394782013` (`3bbd619`). At `37bb89c` the run was `47405630146`
-  `completed/cancelled` (superseded by the next push), and `47406583199` (`aac1e94`) was `in_progress` at read time,
-  so no green run covers the head of this refresh. The older claim that a green run of the current job set is “still
-  outstanding” is withdrawn: it has been delivered repeatedly.
-- `Android`: newest completed green is `47406583311` (`aac1e94`, `build` + `emulator` both `success`); also
-  `47405630127` (`37bb89c`), `47402497172` (`85651c3`), `47390575091` (`18f4ce3`). `47394781950` (`3bbd619`)
-  concluded `failure` (`build` failed, `emulator` green).
-- `Apple Simulator CI`: newest green run is `47427722789` (`412aa84`) — the first observed on the lane-split
-  file set, all four jobs `success` (`iOS simulator`, `watchOS simulator`, `Release build and static audit`,
-  `Apple conformance report`). Before the split, `47388840755` (`32182f6`) was the newest green single-job run;
-  `47403968132` (`8cfbc7a`) and `47405630119` (`37bb89c`) concluded `cancelled` and `47394782238` (`3bbd619`)
-  was `in_progress` at read time. `47136995654` (`d9f6017`) is confirmed
-  `completed/failure` — the AC-24 watch UI test.
-- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47434857011` (`5d83afb`),
-  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log. It has run on PRs
-  and branch pushes since `5d83afb`; re-check with `gh run view <id> --log | grep Executed`.
-- `Security`: newest completed green is `47406583135` (`aac1e94`) — the only workflow already green on the newest
-  pushed head; `47405630124` (`37bb89c`) and `47403968005` (`8cfbc7a`) are green too.
-- `OCI integration`: newest completed green is `47386732745` (`6cb9183`); no run exists for `3bbd619`, `8cfbc7a`,
-  `37bb89c` or `aac1e94`, so dispatch it explicitly for the release SHA.
+- `Linux core`: newest completed green is `47452983924` (`b30f6b7`), all **10** jobs green (`gh run view
+  47452983924 --json jobs`); also green: `47450397057` (`492760b`, 10/10), `47403968008` (`8cfbc7a`),
+  `47402497138` (`85651c3`), `47394782013` (`3bbd619`). The three heads above it went red (or stayed open) for named
+  reasons: `47455002469` (`f4fb3c9`)
+  and `47456464720` (`1fd9eca`) both failed only `verify (linux/amd64)` with the other
+  nine jobs `success` — `FAILED STEP: test-go` on `--- FAIL: TestCIPrerqsCoversEveryToolBranch` (the doctor test
+  assumed a `gitleaks` binary on the runner `PATH`; stubbed in `1fd9eca`) and then `FAILED STEP: sdk-fixture` (the
+  pinned `protocol/fixtures/bundles/sdk-counter/bundle.js` differed from a fresh build at byte 86018 because
+  `af37216` changed the validator compiled into guest bundles; regenerated in `960b1fc`, `RR33-001`). At the pushed
+  head `960b1fc` the run `47458676756` was still `in_progress` at read time with `verify (linux/amd64)` running and
+  the other nine jobs already `success`. So the current head has **no concluded** Linux run — **open work, not gate
+  drift**. The claim that a green
+  run of the current job set is “still outstanding” stays withdrawn: it has been delivered repeatedly.
+- `Android`: newest completed green is `47458676687` (`960b1fc`, `build` + `emulator` both `success`); also
+  `47456464705` (`1fd9eca`),
+  `47455002457` (`f4fb3c9`), `47452983983` (`b30f6b7`), `47450397078` (`492760b`) and `47406583311` (`aac1e94`).
+  `47394781950` (`3bbd619`) concluded `failure` (`build` failed, `emulator` green).
+- `Apple Simulator CI`: newest green run is `47455002353` (`f4fb3c9`) — all four jobs `success` (`iOS simulator`,
+  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); `47452984178` (`b30f6b7`),
+  `47450397052` (`492760b`) and `47427722789` (`412aa84`) are green the same way. At read time `47456464702`
+  (`1fd9eca`) was `in_progress` and `47458676811` (`960b1fc`) `pending`, so the two newest heads have **no concluded**
+  Apple run.
+  Before the lane split, `47388840755` (`32182f6`) was the newest green single-job run; `47136995654` (`d9f6017`)
+  is confirmed `completed/failure` — the AC-24 watch UI test.
+- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47456464735` (`1fd9eca`), green also at
+  `47455002624`/`f4fb3c9`, `47452984089`/`b30f6b7` and `47450397107`/`492760b`, each reading
+  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log
+  (`gh run view 47456464735 --log | grep Executed`). **The newest run `47458676860` (`960b1fc`) concluded `failure`**:
+  `ConfigCacheTests.swift:144,147,158,161: error: 'async' call in an autoclosure that does not support concurrency` —
+  the Swift half of the validator parity change `cdc939f`, whose commit message already says "Swift unverified until
+  the Apple core lane runs". Re-check the same way at the release SHA.
+- `Security`: newest completed green is `47458676762` (`960b1fc`), all four jobs (`secret scan (full history)`,
+  `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) `success`; green on every head of this
+  window (`47456464778`/`1fd9eca`, `47455002553`/`f4fb3c9`, `47452984244`/`b30f6b7`, `47450397191`/`492760b`).
+- `OCI integration`: **absent from the 20-run window entirely** — the newest 20 `main` runs cover only
+  Linux core, Android, Apple Simulator CI, Apple core macOS and Security, because `oci-integration.yml` is
+  path-filtered (`oci-integration.yml:3-8`) and none of these commits touches its paths. The newest green seen via
+  the workflow-filtered form `gh run list --workflow=oci-integration.yml --branch main --limit 5` is
+  `47438477450` (`0442e08`), with `47436406013`, `47434857182`, `47433167750` and `47431162001` green before it.
+  So there is no OCI run for `b30f6b7`, `f4fb3c9`, `1fd9eca` or `960b1fc`: dispatch it explicitly for the release SHA.
 
-So no single head has all five workflows green at once (Security alone is green at `aac1e94`); the release commit
-needs its own runs of all five (the `SEC-04` gate stays unchecked for the separate reason that a fix commit is not
-re-review evidence).
+So `b30f6b7` (`47452983924` + `47452984178` + `47452983983` + `47452984244` + `47452984089`) and `492760b`
+(`47450397057`/`47450397052`/`47450397078`/`47450397191`/`47450397107`) are the newest heads with **five** green
+workflows at once, but no head has all **six**: OCI integration has no run inside the 20-run window at all, and the
+two newest heads are incomplete-or-red (`960b1fc`: Security + Android green, macOS fast lane `failure`, Linux and
+Apple simulator not concluded; `1fd9eca`: Linux core `failure`). The release commit needs its own runs of all six —
+and an Apple-side fix of the `cdc939f` Swift test compile break — before any of this is evidence; `docs/STATUS.md`
+copied numbers must come from the release SHA's own runs. The
+`SEC-04` gate stays unchecked for the separate reason that a fix commit is not
+re-review evidence.
 
 ### M9 non-hardware gates that ride on the blocked milestone rows
 
@@ -230,11 +320,11 @@ closed separately and recorded separately; never fold them into a hardware block
    needs `xcrun xcresulttool get test-results tests --path <bundle>.xcresult` output (both are the CI jobs' own
    inputs — the `Generate Android conformance report` steps at `.github/workflows/android.yml:68-73` (`build`) and
    `.github/workflows/android.yml:123-128` (`emulator`), and the two per-lane `Export xcresult test results to
-   JSON` steps at `.github/workflows/apple-simulator.yml:469-493` (iOS lane; the
-   `xcrun xcresulttool get test-results tests` call is `:486`) and `.github/workflows/apple-simulator.yml:936-960`
-   (watch lane; call `:953`; output dir `clients/apple/build/conformance/` in both). The lane JSONs upload as
+   JSON` steps at `.github/workflows/apple-simulator.yml:477-501` (iOS lane; the
+   `xcrun xcresulttool get test-results tests` call is `:494`) and `.github/workflows/apple-simulator.yml:944-968`
+   (watch lane; call `:961`; output dir `clients/apple/build/conformance/` in both). The lane JSONs upload as
    `conformance-apple-ios` / `conformance-apple-watch` and the `Apple conformance report` follower
-   (`.github/workflows/apple-simulator.yml:1046-1107`) reassembles them into the `conformance-apple` artifact).
+   (`.github/workflows/apple-simulator.yml:1053-1113`) reassembles them into the `conformance-apple` artifact).
    `mock` and `preview` are labelled non-native evidence classes and never stand in for a device column; a runtime
    with no input file is `not-run`, never `pass`. Expect: the command's exit code, `docs/CONFORMANCE.md`, and one
    `not-run`/`pass` cell per case × runtime, copied into the `M9` / `AC-30` rows of `docs/STATUS.md` with the SHA.
@@ -256,30 +346,76 @@ Run every gate below on the release commit and record the results; none of them 
 signing evidence, and none is a CI-green claim until its run ID is recorded in `docs/STATUS.md`.
 
 - `make verify` (`scripts/verify.sh`) — the single Linux entry point; exports `CGO_ENABLED=0`, first failing step
-  aborts. Steps in order (`scripts/verify.sh:131-153`): `fmt`, `test-redaction`, `test-e2e-redaction`,
-  `python-lock`, `js-deps` (installs frozen dependencies only when missing), `workflows`, `engine-versions`,
-  `engine-source` (fetches the pinned source if missing), `quickjs-cache-test`, `third-party`, `test-go`,
-  `test-ts`, `target-matrix`, `conformance-selftest`, `sdk-fixture`, `a2ui-android-fixture`, `test-engine`,
-  `build`, `test-e2e`, then `smoke` (skipped with `SKIP_SMOKE=1`). The fixture steps use their
-  respective `scripts/regen-*-fixture.sh --check` commands; `test-go` runs vet, tests and race tests when a C
-  compiler exists; `test-ts` runs build, typecheck, lint, tests and SDK drift checks. `engine-source` precedes
-  the license freshness check. Skip smoke with `SKIP_SMOKE=1 make verify`; select steps with
-  `ONLY_STEPS=<step,step> make verify`.
+  aborts. Steps in order (`scripts/verify.sh:131-151`, with the conditional `smoke` at `:152-156`):
+  `fmt` (`gofmt -l cmd internal` must print nothing), `test-redaction` (`bash scripts/test-verify-redaction.sh`),
+  `test-e2e-redaction` (`bash scripts/test-e2e-redact.sh`), `python-lock` (`bash scripts/check-python-lock.sh`),
+  `js-deps` (`pnpm install --frozen-lockfile --prefer-offline` — RR13-006: it always installs, so a lockfile/manifest
+  mismatch fails here exactly as in a clean CI install; the CI jobs run the same install in their own
+  `Install JS dependencies (locked)` step), `workflows` (`node --test scripts/check-workflows.test.mjs && node scripts/check-workflows.mjs --quiet`,
+  ADR-0022), **`actionlint`** (`bash scripts/actionlint.sh` — added `c8dc196`; downloads actionlint **v1.7.12** over
+  HTTPS and refuses to run unless the tarball's sha256 equals the pin copied from that release's own
+  `checksums.txt` (`8aca8db9…` linux/amd64, `aba9ced2…` darwin/arm64 at `c8dc196`; the in-flight `RR33-002` hardening
+  adds an install-time hash of the extracted binary and the remaining platform digests — read `scripts/actionlint.sh`
+  rather than this line for the current pin list), then lints `.github/workflows/*.yml` and the
+  composite actions; embedded `run:` bodies are additionally shellcheck-analysed only when that binary is on `PATH`,
+  so local and CI differ just by runner tooling — ADR-0034. The same command is the Linux core step
+  **`Lint GitHub Actions workflows`**, `linux-core.yml:50-53`), `engine-versions`
+  (`node --test scripts/check-engine-versions.test.mjs && node scripts/check-engine-versions.mjs`),
+  `engine-source` (`bash scripts/fetch-quickjs.sh`; sha256-pinned, fetches only when missing),
+  `quickjs-cache-test` (`bash scripts/test-fetch-quickjs.sh`, RR14-002), `third-party`
+  (`node scripts/license-audit.mjs --markdown` diffed against `docs/THIRD-PARTY.md`), **`license-selftest`**
+  (`node --test scripts/test-license-audit.mjs` — the license audit's own unit tests, wired `d14bf0e` so the audit
+  cannot rot unnoticed; it also proves the engine license-text and Unicode-3.0 notice checks behind `M0-004`),
+  `test-go` (`make test-go`: vet, tests and race tests when a C compiler exists), `test-ts` (`make test-ts`: build,
+  typecheck, lint, tests, `pnpm sdk:check`), `target-matrix`
+  (`node --test scripts/check-target-matrix.test.mjs && node scripts/check-target-matrix.mjs`), `conformance-selftest`
+  (`node --test scripts/conformance-report.test.mjs`), `sdk-fixture` (`bash scripts/regen-sdk-fixture.sh --check`),
+  `a2ui-android-fixture` (`bash scripts/regen-a2ui-android-fixture.sh --check`), `test-engine` (`make test-engine`),
+  `build` (`make build`), `test-e2e` (`make test-e2e` = `pnpm test:e2e`), then `smoke` (starts `./bin/smush serve` on
+  two randomly chosen loopback ports in 9000-9999 and requires `/healthz` 200 plus console HTML containing
+  `<div id="root">`).
+  `engine-source` precedes `third-party` because the license check reads the fetched engine source. Skip smoke with
+  `SKIP_SMOKE=1 make verify`; select steps with `ONLY_STEPS=<step,step> make verify`. Where it runs: locally, and as
+  the `make verify` step of the Linux core `verify (linux/amd64)` job (`linux-core.yml:82-83`).
 - `make e2e-preview` (`scripts/e2e-preview.sh` + `scripts/e2e-preview.mjs`, `6242f26`) — out-of-repo evidence for
   AC-01/AC-03/W-02: packs the SDK kit, installs and deploys Hello/Counter/Idea Inbox into a temp dir outside the
   repo, serves them from a `smush serve` whose `PATH` has no `node`/`npm`/`npx`/`pnpm`/`corepack`, and drives the
   console preview in Chromium across the watch, iPhone and Android profiles (taps and simulated dictation capture
-  included). `E2E_INBOX_CAPTURE=0` skips the dictation step, `E2E_OUT=DIR` moves the screenshots (default
-  `.work-e2e-preview/`, uncommitted). Browser evidence only — it emulates device viewports, it is not hardware.
-- `bash scripts/test-standalone-scaffold.sh` (AC-25/PKG-03) and `bash scripts/test-agent-workflow.sh` (AC-18/M8-003;
-  the latter executes every `$ ` command in `docs/AGENT-WORKFLOW.md` against a throwaway instance and writes
+  included). Since `0788468` the same Node-free driver first **tours all 10 console pages** (Overview, Apps, Devices,
+  Backends & jobs, Connections & providers, Secrets, Permissions, Logs & audit, SDK, Settings): per page it clicks the
+  sidebar link from a neutral baseline route and requires the `<h1>` to equal the label, the clicked item to carry
+  `aria-current="page"`, and the navigation to produce no console error and no failed (≥ 400) same-origin `/api`
+  request (the documented pre-login `GET /auth/me` 401 excepted), then writes a full-page `console-<slug>.png`; that
+  takes the run from 34 to **84** checks. A green run prints `e2e-preview.mjs: 84/84 checks passed` and
+  `PASS server (pid …) has no Node child process (children: none)` — both observed in the `e2e preview (AC-01)` job of
+  Linux core run `47452983924` (`b30f6b7`). `E2E_INBOX_CAPTURE=0` skips the dictation step (and 3 of those 84 checks),
+  `E2E_OUT=DIR` moves the screenshots (default `.work-e2e-preview/`, uncommitted). Where it runs: locally, and as the
+  `make e2e-preview` step of the Linux core `e2e preview (AC-01)` job (`linux-core.yml:253-254`). Browser evidence
+  only — it emulates device viewports, it is not hardware.
+- `bash scripts/actionlint.sh` on its own (the same pinned binary `make verify` runs; exit 0 = clean, 1 = findings;
+  cache root `SMUSH_TOOLS_DIR`, default `~/.cache/smush-tools`). Where it runs: as `make verify` step `actionlint` and
+  as the Linux core step `Lint GitHub Actions workflows` (`linux-core.yml:50-53`) — the only gate that checks
+  workflow *syntax and shell*, the ADR-0022 lint checking workflow *policy*.
+- `bash scripts/test-standalone-scaffold.sh` (AC-25/PKG-03; Linux core step `Standalone scaffold test`,
+  `linux-core.yml:201-203`) and `bash scripts/test-agent-workflow.sh` (AC-18/M8-003; Linux core step
+  `Agent workflow walkthrough (AC-18)`, `linux-core.yml:386-387`; the latter executes every `$ ` command in
+  `docs/AGENT-WORKFLOW.md` against a throwaway instance and writes
   evidence to `.work-agent-workflow/`).
 - `make license-audit` / `make secret-scan` — `node scripts/license-audit.mjs` classifies every dependency license
   (Go, pnpm, Android Gradle and Apple dependencies via the POM-verified map in `scripts/license-map-native.json`,
   plus the MIT text inside the fetched QuickJS-NG source); `scripts/secret-scan.sh [range]` runs gitleaks over the
   push range plus the working tree, and `SCAN_TREE=head make secret-scan` scans the committed HEAD tree instead.
-  The Security workflow adds `node scripts/license-audit.mjs --require-engine-source`, `--sbom dist/sbom.json` and
-  `--json > dist/license-audit.json`.
+  Where they run: locally; the Security `license audit + SBOM` job adds `node scripts/license-audit.mjs
+  --require-engine-source`, `--sbom dist/sbom.json` and `--json > dist/license-audit.json`
+  (`security.yml:114-158`), the Security `secret scan (full history)` job runs
+  `gitleaks git --config .gitleaks.toml --redact --no-banner .` with gitleaks `v8.30.1` verified by sha256 before it
+  executes (`security.yml:31-54`), and the `make verify` steps `third-party` + `license-selftest` cover the same
+  ground locally. `make license-audit`'s plain run is also what enforces `NOTICE` freshness
+  (`scripts/license-audit.mjs:532-551`); the Security job only diffs `docs/THIRD-PARTY.md`.
+- Advisory and vulnerability gates that are **not** in `make verify` (both need network): `make vuln` =
+  `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` (`Makefile:122-123`, the same command and pin as the
+  Security `Go vulnerability scan` job, `security.yml:68-69`) and `pnpm audit --prod --audit-level high`
+  (Security `pnpm advisory audit`, `security.yml:85`).
 - Platform gates that cannot run in the Linux `verify` entry point: `make test-oci` (needs rootless Podman; the CI
   job prints `BLOCKED` and fails when it is unavailable), `make test-apple` (macOS only; prints a skip notice
   elsewhere and never downgrades to build-only), and the Android gate. `make test-android` is the short local form;
@@ -325,7 +461,7 @@ No signing team, certificates, or provisioning profiles exist in this environmen
 Per `docs/DECISIONS.md` **ADR-0011** as amended by **ADR-0025**, CI never signs with an identity: hosted macOS runs
 build with `CODE_SIGNING_ALLOWED=NO` on simulators only, and the only signature CI produces anywhere is the ad-hoc
 ("Sign to Run Locally") signature on the four host-app simulator *test* steps
-(`apple-simulator.yml:253`, `:270`, `:357`, `:828`)
+(`apple-simulator.yml:261`, `:278`, `:365`, `:836`)
 (`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`), which exists so the
 test host can reach the keychain (unsigned builds fail `SecItemAdd` with -34018), uses no certificate, no team and no
 secret, and cannot run on a device. Device signing happens on the owner's own Mac, and no certificate, profile or App
@@ -1025,8 +1161,12 @@ vendors the reviewed bytes in an ordinary commit. CI never dispatches them, neve
 never commits anything and gets no secret (`permissions: contents: read`, `persist-credentials: false`, both
 trigger blocks say only `workflow_dispatch` — `qjs-wasm-build.yml:2-3`, `preview-engine-build.yml:10-11`).
 So steps 1–5 are **manual**; CI's half is the R-01 enforcement in steps 6–7: the `engine-versions` and
-`third-party` steps of `scripts/verify.sh:137`/`:140` inside the `linux-core.yml` `verify` job,
+`third-party` steps of `scripts/verify.sh:138`/`:141` (plus the audit's own `license-selftest` at `:142`) inside the
+`linux-core.yml` `verify` job,
 `TestEnginePin*` inside `test-go`, and the `license audit + SBOM` job of `.github/workflows/security.yml:114`.
+The Go runtime under the server engine is a separate pin with its own gate: wazero stays at **v1.11.0** until some
+tagged release contains upstream commit `236c2458` (v1.12.0 breaks instantiation across runtimes with
+`signature mismatch`), per **ADR-0035** — an engine bump does not unblock that bump.
 Bytes that move without their pin, or a pin that moves without its fixture, are CI-red — but a pin that was
 never vendored is invisible to CI, which is why this section exists. It is the operator half of
 `docs/ENGINE-VERSIONS.md:130` ("Bumping an engine") and follows `third_party/qjs-wasm/README.md:3-6`,
@@ -1058,7 +1198,9 @@ here:
 |---|---|---|
 | Server wasm | [`47412474178`](https://github.com/dbirks/smush/actions/runs/47412474178) (`main` @ `403cff2`, `build` success) | The reproducibility proof ADR-0033 records (`docs/DECISIONS.md:807-810`): double build byte-identical, engine sha256 `babead2a6e908781922b23c470d41d4989d73ea35e379bddc0686f04c96194e9` (1,075,514 B); that page is also the source of the **zip digest ≠ engine digest** rule (`62e96857…` for the zip, `babead2a…` for the wasm). Re-downloaded and re-hashed here: it now **fails** `third_party/qjs-wasm/exports-target.txt` (127 entries) because it predates the `Smush_TakeOutOfMemory` export (`06-export-oom-flag.patch` + `engine-patches/01-oom-flag.patch`, `de02347`). Not a vendorable artifact any more. |
 | Server wasm | [`47419801487`](https://github.com/dbirks/smush/actions/runs/47419801487) (`engine-build` @ `db9b322`, `build` success, all 5 steps green incl. `Verify final export ABI`) | First server run whose ABI satisfies the current 127-entry target (`de02347` is an ancestor of `db9b322`); superseded by the dispatch below. |
-| Server wasm | [`47422370594`](https://github.com/dbirks/smush/actions/runs/47422370594) → [`47427268762`](https://github.com/dbirks/smush/actions/runs/47427268762) → [`47430179380`](https://github.com/dbirks/smush/actions/runs/47430179380) (all `engine-build`, all `success`) | Adopted in sequence at `afee43c`, `a4f9e6e`, `e57a503` as the sticky-OOM flag review (QJS-SW-01..03, then 10..12) iterated; `third_party/qjs-wasm/README.md:39` names the current one (patches 02+03). Each adoption moved `internal/backend/wasm/engine.go:36`, the duplicate literal at `internal/backend/wasm/engine_pin_test.go:39`, `third_party/qjs-wasm/dist/` and the notices. 47422370594 and 47427268762 were re-downloaded and re-hashed here and `check-exports.go` re-run against the committed copy each time (`ABI OK: 127 manifest entries`). |
+| Server wasm | [`47422370594`](https://github.com/dbirks/smush/actions/runs/47422370594) → [`47427268762`](https://github.com/dbirks/smush/actions/runs/47427268762) → [`47430179380`](https://github.com/dbirks/smush/actions/runs/47430179380) (all `engine-build`, all `success`) | Adopted in sequence at `afee43c`, `a4f9e6e`, `e57a503` as the sticky-OOM flag review (QJS-SW-01..03, then 10..12) iterated; `third_party/qjs-wasm/README.md:39` names the current one (patches 02+03; **already superseded at this refresh** — `0442e08` adopted run
+[`47437193475`](https://github.com/dbirks/smush/actions/runs/47437193475) (`Build QuickJS wasm`, `completed/success`,
+re-read here by `gh run view`) and README:39 names that run, so re-read the README rather than this row). Each adoption moved `internal/backend/wasm/engine.go:36`, the duplicate literal at `internal/backend/wasm/engine_pin_test.go:39`, `third_party/qjs-wasm/dist/` and the notices. 47422370594 and 47427268762 were re-downloaded and re-hashed here and `check-exports.go` re-run against the committed copy each time (`ABI OK: 127 manifest entries`). |
 | Browser preview | [`47417624230`](https://github.com/dbirks/smush/actions/runs/47417624230) (`main` @ `2acb369f`, 20:20:44Z, **17/17 steps green** — newest successful `preview-engine-build`) | First green run of that workflow, including `Rebuild and compare the packed variant` (`preview-engine-build.yml:172`) and `Verify and attest the packed artifact` (`:187`). Artifact `preview-engine-0.18.0-2acb369f…` (291,723 B zip) re-downloaded and re-hashed here: tarball sha256 `1204b0054005c2bfda76aee511b8c659b49421f34af5d647524ffa1beea2d41a`, inner `dist/emscripten-module.wasm` 572,415 B / `57079d16f3917aea40d5a5cbde54b6972f04691c38bff65fdbe960b121e81ac0`, version literal `0.18.0`, 67-symbol FFI hash `d55c2a49a2d924192d9821b59ecd163a74ec687b440bfc2074a6378aec0cf2be` — all four equal the committed vendor copy at `dd7d5f4`, whose review (`docs/reviews/qjs-preview-switch-review.md`) re-checked the same byte-identity and a rejected tamper. |
 
 Steps are marked **[manual]** or **[CI R-01]**; **[manual → CI R-01]** means you do it and a gate fails if
@@ -1224,14 +1366,14 @@ you forget it.
    go test -count=1 ./internal/backend/wasm/    # engine_pin_test.go:38, :66, :97
    node scripts/license-audit.mjs --require-engine-source   # .github/workflows/security.yml:134
    node scripts/license-audit.mjs --markdown > docs/THIRD-PARTY.md
-   node scripts/license-audit.mjs --notice --write          # scripts/verify.sh:127
+   node scripts/license-audit.mjs --notice --write          # NOTICE freshness is enforced by the audit itself (scripts/license-audit.mjs:532-551), run by `make license-audit`
    make license-audit                                       # Makefile:128-129
    pnpm install --frozen-lockfile && pnpm --filter @smush/preview test
-   make verify                                              # scripts/verify.sh:131-153
+   make verify                                              # scripts/verify.sh:131-151
    ```
 
-   `make verify` must pass including `engine-versions` (`scripts/verify.sh:137`), `engine-source` (`:138`),
-   `quickjs-cache-test` (`:139`) and `third-party` (`:140`) — a stale `docs/THIRD-PARTY.md`/`NOTICE` fails
+   `make verify` must pass including `engine-versions` (`scripts/verify.sh:138`), `engine-source` (`:139`),
+   `quickjs-cache-test` (`:140`) and `third-party` (`:141`) — a stale `docs/THIRD-PARTY.md`/`NOTICE` fails
    there, not in step 8. If the engine changes anything the shared fixture records, re-record the counter
    parity fixture and the Apple copy exactly as `docs/TEST-MATRIX.md:165` prescribes
    (`SMUSH_UPDATE_PARITY=1 go test -count=1 -run TestCounterParity ./internal/releases/`; the gate is

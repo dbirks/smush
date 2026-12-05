@@ -664,12 +664,24 @@
       });
       if (vnode.type === "Text") {
         const resolved = typeof props.text === "string" ? props.text : nestedText ?? "";
-        props.text = resolved.length > 4096 ? resolved.slice(0, 4096) : resolved;
+        props.text = clampText(resolved, 4096);
         return { id, type: "Text", props, children: [] };
       }
       return { id, type: vnode.type, props, children };
     }
   };
+  function clampText(text, budget) {
+    if (text.length <= budget)
+      return text;
+    let units = 0;
+    for (const char of text) {
+      const next = units + char.length;
+      if (next > budget)
+        break;
+      units = next;
+    }
+    return text.slice(0, units);
+  }
   function createRoot() {
     return new SmushRoot();
   }

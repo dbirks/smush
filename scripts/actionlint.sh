@@ -4,10 +4,13 @@
 # (docs/research/toolchain-pins-2026-12-04.md actionlint row,
 #  docs/research/actions-audit-2026-12.md recommendation 2).
 #
-# Trust model mirrors the pinned gitleaks install in .github/workflows/security.yml:
-# the exact release tarball is downloaded over HTTPS and its sha256 must equal the
-# hash pinned below, which was read from the release's own
-# actionlint_1.7.12_checksums.txt asset. Any other hash, OS or architecture is refused.
+# Trust model: the exact release tarball is downloaded over HTTPS and its sha256 must
+# equal the hash pinned below, which was read from the release's own
+# actionlint_1.7.12_checksums.txt asset. That tarball pin is the only trust anchor. Any
+# other hash, OS or architecture is refused. The extracted binary is additionally hashed
+# at install time ($DEST/.bin-sha256) and re-hashed on every run, including a cache hit,
+# so a replaced or truncated cached binary is reinstalled from the pinned tarball instead
+# of being executed (RR33-002).
 #
 # The embedded `run:` scripts are additionally analysed by shellcheck when that binary is on
 # PATH (actionlint invokes it itself); this script never installs it, so CI and local runs
@@ -16,25 +19,50 @@
 #
 # Usage: bash scripts/actionlint.sh
 # Env:   SMUSH_TOOLS_DIR  cache root for the pinned binary (default $HOME/.cache/smush-tools)
-# Exit:  actionlint's exit code (0 = clean, 1 = findings)
+# Exit:  actionlint's exit code (0 = clean, 1 = findings or refused environment)
 set -euo pipefail
 
 VERSION="1.7.12"
 TOOLS_DIR="${SMUSH_TOOLS_DIR:-$HOME/.cache/smush-tools}"
 DEST="$TOOLS_DIR/actionlint-$VERSION"
 BIN="$DEST/actionlint"
+TARBALL_MARKER="$DEST/.sha256"
+BINARY_MARKER="$DEST/.bin-sha256"
 
 # sha256 of the release tarballs, copied from
 # https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_checksums.txt
-# (fetched from the v1.7.12 release assets on 2026-12-04; nothing else is trusted).
+# (fetched from the v1.7.12 release assets; nothing else is trusted). Every platform this
+# script can run on is pinned, so no architecture silently falls back to "verify is broken".
 SHA256_linux_amd64="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+SHA256_linux_arm64="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
+SHA256_darwin_amd64="5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644"
 SHA256_darwin_arm64="aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
 
 # Narrow, behaviour-preserving suppressions. Every entry needs a comment saying exactly
 # which message it hides; never add a catch-all.
 IGNORES=()
 
+die() {
+  printf 'actionlint %s: %s\n' "$VERSION" "$1" >&2
+  exit 1
+}
+
 root="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Prerequisites are checked by name (RR33-011) so a missing tool says so instead of
+# aborting with a bare 127 from the download command.
+for tool in curl tar; do
+  command -v "$tool" >/dev/null 2>&1 \
+    || die "required tool '$tool' not found on PATH; install it, or skip this gate locally with ONLY_STEPS set to the verify steps without actionlint"
+done
+HASH_TOOL=""
+if command -v sha256sum >/dev/null 2>&1; then
+  HASH_TOOL="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  HASH_TOOL="shasum"
+else
+  die "neither sha256sum nor shasum found on PATH; cannot verify the pinned download"
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -44,48 +72,104 @@ Linux/x86_64 | Linux/amd64)
   goarch=amd64
   want="$SHA256_linux_amd64"
   ;;
+Linux/aarch64 | Linux/arm64)
+  goos=linux
+  goarch=arm64
+  want="$SHA256_linux_arm64"
+  ;;
+Darwin/x86_64 | Darwin/amd64)
+  goos=darwin
+  goarch=amd64
+  want="$SHA256_darwin_amd64"
+  ;;
 Darwin/arm64)
   goos=darwin
   goarch=arm64
   want="$SHA256_darwin_arm64"
   ;;
 *)
-  echo "actionlint $VERSION: unsupported platform $os/$arch (pinned: linux/amd64, darwin/arm64)" >&2
+  hint="$(printf '%s_%s' "$os" "$arch" | tr '[:upper:]' '[:lower:]' | tr -d '/')"
+  printf 'actionlint %s: unsupported platform %s/%s\n' "$VERSION" "$os" "$arch" >&2
+  printf '  pinned: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64\n' >&2
+  printf '  remedy: add SHA256_%s (read it from\n' "$hint" >&2
+  printf '    https://github.com/rhysd/actionlint/releases/download/v%s/actionlint_%s_checksums.txt)\n' "$VERSION" "$VERSION" >&2
+  printf '    in the case block of scripts/actionlint.sh, keeping the fail-closed rule for\n' >&2
+  printf '    anything unpinned; to skip this gate locally run\n' >&2
+  printf '    ONLY_STEPS=<comma-separated steps without actionlint> bash scripts/verify.sh\n' >&2
   exit 1
   ;;
 esac
 asset="actionlint_${VERSION}_${goos}_${goarch}.tar.gz"
 
 sha256_of() { # one file -> bare hex digest
-  if command -v sha256sum >/dev/null 2>&1; then
+  if [ "$HASH_TOOL" = "sha256sum" ]; then
     sha256sum "$1" | cut -d' ' -f1
   else
     shasum -a 256 "$1" | cut -d' ' -f1
   fi
 }
 
-if [ ! -x "$BIN" ] || [ "$(cat "$DEST/.sha256" 2>/dev/null || true)" != "$want" ]; then
+tmp=""
+cleanup() {
+  [ -z "$tmp" ] || rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# Download the pinned tarball, verify its hash before anything is executed, extract only
+# the `actionlint` member, and publish the binary with an atomic rename (a concurrent cold
+# run then either sees the old or the new inode, never a half-written file — no ETXTBSY).
+install_pinned() {
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp/$asset" \
-    "https://github.com/rhysd/actionlint/releases/download/v$VERSION/$asset"
+    "https://github.com/rhysd/actionlint/releases/download/v$VERSION/$asset" \
+    || die "download of $asset failed"
   got="$(sha256_of "$tmp/$asset")"
   if [ "$got" != "$want" ]; then
-    echo "actionlint $VERSION: sha256 mismatch for $asset" >&2
-    echo "  got:  $got" >&2
-    echo "  want: $want (pinned from the release checksums.txt)" >&2
+    printf 'actionlint %s: sha256 mismatch for %s\n' "$VERSION" "$asset" >&2
+    printf '  got:  %s\n' "$got" >&2
+    printf '  want: %s (pinned from the release checksums.txt)\n' "$want" >&2
     exit 1
   fi
-  tar -xzf "$tmp/$asset" -C "$tmp" actionlint
+  tar -xzf "$tmp/$asset" -C "$tmp" actionlint || die "could not extract actionlint from $asset"
   mkdir -p "$DEST"
-  install -m 0755 "$tmp/actionlint" "$BIN"
-  printf '%s\n' "$want" >"$DEST/.sha256"
-  trap - EXIT
-  rm -rf "$tmp"
+  # Markers are removed first so a crash mid-install can only leave a cache miss, never a
+  # valid-looking marker next to a different binary; the old binary stays until the rename.
+  rm -f "$BINARY_MARKER" "$TARBALL_MARKER"
+  cp "$tmp/actionlint" "$DEST/.actionlint.part.$$"
+  chmod 0755 "$DEST/.actionlint.part.$$"
+  mv -f "$DEST/.actionlint.part.$$" "$BIN"
+  printf '%s\n' "$(sha256_of "$BIN")" >"$BINARY_MARKER"
+  printf '%s\n' "$want" >"$TARBALL_MARKER"
+}
+
+# A cache hit is valid only when the tarball pin matches, the binary digest marker matches
+# the installed file and that file hashes to it (RR33-002). Anything else reinstalls from
+# the pinned tarball. Residual, documented on purpose: `.bin-sha256` is self-attesting, so
+# an attacker who can already write anywhere under $DEST can also make marker and file
+# agree; that is the same trust domain as the cached binary itself, and every install path
+# re-verifies the tarball against the pinned hash. To close it further, pin the four
+# binary digests here (or drop the cache and re-download+verify like the gitleaks step in
+# .github/workflows/security.yml).
+cache_is_trusted() {
+  local tarball_hash binary_hash
+  [ -f "$BIN" ] && [ -x "$BIN" ] || return 1
+  tarball_hash="$(cat "$TARBALL_MARKER" 2>/dev/null || true)"
+  binary_hash="$(cat "$BINARY_MARKER" 2>/dev/null || true)"
+  [ "$tarball_hash" = "$want" ] || return 1
+  [ "${#binary_hash}" = 64 ] || return 1
+  [ "$binary_hash" = "$(sha256_of "$BIN")" ]
+}
+
+if ! cache_is_trusted; then
+  install_pinned
+  cache_is_trusted || die "cache at $DEST is still untrusted after reinstall"
 fi
 
-if ! "$BIN" --version 2>/dev/null | grep -Fq "$VERSION"; then
-  echo "actionlint at $BIN is not v$VERSION: $("$BIN" --version 2>&1 | head -1)" >&2
+# Exact match on the first version line (a substring test accepted 1.7.120 and forged
+# banners) — actionlint prints the bare version as its first line.
+version_line="$("$BIN" --version 2>/dev/null | head -n 1 || true)"
+if [ "$version_line" != "$VERSION" ]; then
+  printf 'actionlint at %s is not v%s: %s\n' "$BIN" "$VERSION" "$("$BIN" --version 2>&1 | head -n 1 || true)" >&2
   exit 1
 fi
 

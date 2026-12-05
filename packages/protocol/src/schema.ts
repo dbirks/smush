@@ -2,14 +2,43 @@
 // Deliberately small: it runs inside QuickJS with no DOM/node globals, so no ajv.
 // Supports exactly the keywords the Smush protocol schemas use:
 // $ref, type, const, enum, pattern, minLength, maxLength, minimum, maximum,
-// exclusiveMinimum, required, properties, additionalProperties, items,
-// minItems, maxItems, uniqueItems, allOf, anyOf, oneOf, if/then/else.
+// exclusiveMinimum, exclusiveMaximum, required, properties, additionalProperties,
+// propertyNames, items, minItems, maxItems, uniqueItems, minProperties,
+// maxProperties, not, allOf, anyOf, oneOf, if/then/else.
+// Subschema positions (properties values, items, additionalProperties, propertyNames,
+// not, allOf/anyOf/oneOf branches, if/then/else) also accept the boolean schemas of
+// 2020-12 §4.3.2: `true` validates anything, `false` validates nothing. Any other
+// non-object subschema value is treated as absent, matching the lenient style above.
+// Recursion is bounded two ways so a cyclic schema can never raise a RangeError out
+// of a guest: schema-driven hops (an allOf/if/not/$ref edge that does not consume the
+// value) may not re-enter a schema already on the current chain nor exceed
+// MAX_SCHEMA_CHAIN, and total nesting (including descent into the value, which is how
+// ui-tree.v1's own recursive Node definition nests) is capped at MAX_SCHEMA_DEPTH.
+// Either way the caller gets a `schema nesting too deep` ValidationError.
 
-import { asRecord, isRecord, schemaKey, type ValidationError } from "./internal.js";
+import { isRecord, schemaKey, type ValidationError } from "./internal.js";
 
 export type SchemaMap = Record<string, Record<string, unknown>>;
 
 const MAX_POINTER_DEPTH = 16;
+
+/** Cap on schema-driven nesting (cycles); hosts enforce the same bound for values, ReleaseCache.swift. */
+const MAX_SCHEMA_CHAIN = 64;
+
+/** Hard backstop on total recursion, counting descent into the value too (stack safety). */
+const MAX_SCHEMA_DEPTH = 512;
+
+const DEPTH_MESSAGE = "schema nesting too deep";
+const FALSE_SCHEMA_MESSAGE = "nothing is valid against a false schema";
+
+/** Schemas currently being evaluated along schema-driven edges (no value descent). */
+type SchemaChain = readonly Record<string, unknown>[];
+
+const NO_CHAIN: SchemaChain = [];
+
+function depthErrors(errors: ValidationError[]): ValidationError[] {
+  return errors.filter((error) => error.message === DEPTH_MESSAGE);
+}
 
 function pointerWalk(node: Record<string, unknown> | undefined, segments: string[]): Record<string, unknown> | undefined {
   let current = node;
@@ -70,8 +99,35 @@ function matchesType(value: unknown, expected: string): boolean {
   }
 }
 
-function isCompatible(value: unknown, schema: Record<string, unknown>, root: Record<string, unknown>, schemas: SchemaMap): boolean {
-  return validateWithSchema(value, schema, root, schemas, "$").length === 0;
+/**
+ * Validate `value` against a subschema, honouring boolean schemas and the recursion
+ * caps. Every recursive edge in this file goes through here, so neither the cycle
+ * chain nor the depth counter can be bypassed. `viaValue` marks the edges that
+ * descend into the value (properties/items/propertyNames/additionalProperties): they
+ * restart the cycle chain because re-entering a definition from a deeper value level
+ * is legitimate recursion (ui-tree's Node), while a cycle that never consumes the
+ * value (not/$ref back into the same definition) is not.
+ */
+function validateSubschema(
+  value: unknown,
+  subschema: unknown,
+  root: Record<string, unknown>,
+  schemas: SchemaMap,
+  path: string,
+  depth: number,
+  chain: SchemaChain,
+  viaValue: boolean,
+): ValidationError[] {
+  if (subschema === true) return [];
+  if (subschema === false) return [{ path, message: FALSE_SCHEMA_MESSAGE }];
+  if (!isRecord(subschema)) return [];
+  const nextDepth = depth + 1;
+  if (nextDepth > MAX_SCHEMA_DEPTH) return [{ path, message: DEPTH_MESSAGE }];
+  if (viaValue) return validateAt(value, subschema, root, schemas, path, nextDepth, NO_CHAIN);
+  if (chain.length + 1 > MAX_SCHEMA_CHAIN || chain.includes(subschema)) {
+    return [{ path, message: DEPTH_MESSAGE }];
+  }
+  return validateAt(value, subschema, root, schemas, path, nextDepth, [...chain, subschema]);
 }
 
 /**
@@ -85,6 +141,18 @@ export function validateWithSchema(
   schemas: SchemaMap,
   path: string,
 ): ValidationError[] {
+  return validateAt(value, schema, root, schemas, path, 0, [schema]);
+}
+
+function validateAt(
+  value: unknown,
+  schema: Record<string, unknown>,
+  root: Record<string, unknown>,
+  schemas: SchemaMap,
+  path: string,
+  depth: number,
+  chain: SchemaChain,
+): ValidationError[] {
   const errors: ValidationError[] = [];
 
   const ref = schema["$ref"];
@@ -94,7 +162,7 @@ export function validateWithSchema(
       errors.push({ path, message: `unresolvable $ref ${ref}` });
       return errors;
     }
-    return validateWithSchema(value, target, root, schemas, path);
+    return validateSubschema(value, target, root, schemas, path, depth, chain, false);
   }
 
   const type = schema["type"];
@@ -154,20 +222,27 @@ export function validateWithSchema(
         }
       }
     }
+    const nameCount = Object.keys(value).length;
+    if (typeof schema["minProperties"] === "number" && nameCount < schema["minProperties"]) {
+      errors.push({ path, message: `fewer than minProperties ${String(schema["minProperties"])}` });
+    }
+    if (typeof schema["maxProperties"] === "number" && nameCount > schema["maxProperties"]) {
+      errors.push({ path, message: `more than maxProperties ${String(schema["maxProperties"])}` });
+    }
     const properties = schema["properties"];
     const known = new Set<string>();
     if (isRecord(properties)) {
       for (const key of Object.keys(properties)) {
         known.add(key);
         if (Object.prototype.hasOwnProperty.call(value, key)) {
-          errors.push(...validateWithSchema(value[key], asRecord(properties[key]), root, schemas, `${path}.${key}`));
+          errors.push(...validateSubschema(value[key], properties[key], root, schemas, `${path}.${key}`, depth, chain, true));
         }
       }
     }
-    const propertyNames = schema["propertyNames"];
-    if (isRecord(propertyNames)) {
+    // propertyNames applies to every member name, declared or not (2020-12 §6.5.3).
+    if ("propertyNames" in schema) {
       for (const key of Object.keys(value)) {
-        for (const e of validateWithSchema(key, propertyNames, root, schemas, `${path}.${key}`)) {
+        for (const e of validateSubschema(key, schema["propertyNames"], root, schemas, `${path}.${key}`, depth, chain, true)) {
           errors.push({ path: e.path, message: `property name "${key}": ${e.message}` });
         }
       }
@@ -177,18 +252,22 @@ export function validateWithSchema(
       for (const key of Object.keys(value)) {
         if (!known.has(key)) errors.push({ path: `${path}.${key}`, message: `unknown property "${key}"` });
       }
-    } else if (isRecord(additional)) {
+    } else if (additional !== true) {
       for (const key of Object.keys(value)) {
-        if (!known.has(key)) errors.push(...validateWithSchema(value[key], additional, root, schemas, `${path}.${key}`));
+        if (!known.has(key)) errors.push(
+            ...validateSubschema(value[key], additional, root, schemas, `${path}.${key}`, depth, chain, true),
+          );
       }
     }
   }
 
   if (Array.isArray(value)) {
-    const items = schema["items"];
-    if (isRecord(items)) {
+    if ("items" in schema) {
+      const items = schema["items"];
       value.forEach((item, index) => {
-        errors.push(...validateWithSchema(item, items, root, schemas, `${path}[${String(index)}]`));
+        errors.push(
+          ...validateSubschema(item, items, root, schemas, `${path}[${String(index)}]`, depth, chain, true),
+        );
       });
     }
     if (typeof schema["minItems"] === "number" && value.length < schema["minItems"]) {
@@ -210,16 +289,29 @@ export function validateWithSchema(
     }
   }
 
-  if (isRecord(schema["not"]) && validateWithSchema(value, schema["not"], root, schemas, path).length === 0) {
-    errors.push({ path, message: "matches a schema it must not match (not)" });
+  if ("not" in schema) {
+    const inner = validateSubschema(value, schema["not"], root, schemas, path, depth, chain, false);
+    const nested = depthErrors(inner);
+    if (nested.length > 0) {
+      errors.push(...nested);
+    } else if (inner.length === 0) {
+      errors.push({ path, message: "matches a schema it must not match (not)" });
+    }
   }
 
   for (const keyword of ["allOf", "anyOf", "oneOf"] as const) {
     const branches = schema[keyword];
     if (!Array.isArray(branches)) continue;
-    const results = branches.map((branch) => validateWithSchema(value, asRecord(branch), root, schemas, path));
+    const results = branches.map((branch) => validateSubschema(value, branch, root, schemas, path, depth, chain, false));
     if (keyword === "allOf") {
       for (const result of results) errors.push(...result);
+      continue;
+    }
+    // A branch whose verdict the depth cap cut off is unknown, not a mismatch: report the
+    // cap instead of "does not match any/exactly one branch".
+    const cutOff = results.flatMap(depthErrors);
+    if (cutOff.length > 0) {
+      errors.push(...cutOff);
     } else if (keyword === "anyOf") {
       if (!results.some((result) => result.length === 0)) {
         errors.push({ path, message: "does not match any anyOf branch" });
@@ -229,14 +321,18 @@ export function validateWithSchema(
     }
   }
 
-  if (isRecord(schema["if"]) && schema["if"] !== undefined) {
-    const condition = schema["if"];
-    const conditionMet = isCompatible(value, asRecord(condition), root, schemas);
-    if (conditionMet && isRecord(schema["then"])) {
-      errors.push(...validateWithSchema(value, asRecord(schema["then"]), root, schemas, path));
+  if ("if" in schema) {
+    const condition = validateSubschema(value, schema["if"], root, schemas, path, depth, chain, false);
+    const cutOff = depthErrors(condition);
+    if (cutOff.length > 0) {
+      errors.push(...cutOff);
+      return errors;
     }
-    if (!conditionMet && isRecord(schema["else"])) {
-      errors.push(...validateWithSchema(value, asRecord(schema["else"]), root, schemas, path));
+    const conditionMet = condition.length === 0;
+    if (conditionMet) {
+      errors.push(...validateSubschema(value, schema["then"], root, schemas, path, depth, chain, false));
+    } else {
+      errors.push(...validateSubschema(value, schema["else"], root, schemas, path, depth, chain, false));
     }
   }
 

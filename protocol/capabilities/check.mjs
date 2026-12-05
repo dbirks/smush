@@ -52,10 +52,16 @@ const typeOf = (v) =>
 // Minimal JSON Schema subset validator, used only for registry examples.
 // Supports: type, properties, required, additionalProperties, propertyNames,
 // enum, pattern, minLength, maxLength, minimum, maximum, minItems, maxItems,
-// minProperties, maxProperties, $ref (#/$defs/...), oneOf, anyOf, allOf, not.
+// minProperties, maxProperties, $ref (#/$defs/...), oneOf, anyOf, allOf, not,
+// plus the boolean schemas of 2020-12 §4.3.2 (`true` accepts, `false` rejects)
+// in every subschema position. propertyNames applies to every member name,
+// declared or not, as in packages/protocol/src/schema.ts and the native hosts.
 // ---------------------------------------------------------------------------
-function validateValue(schema, value, root, path) {
+function validateValue(rawSchema, value, root, path) {
   const problems = [];
+  if (rawSchema === true) return problems;
+  if (rawSchema === false) return [`${path}: nothing is valid against a false schema`];
+  const schema = rawSchema;
   if (!isPlainObject(schema) || Object.keys(schema).length === 0) return problems;
   if (typeof schema.$ref === "string") {
     const target = resolveRef(schema.$ref, root);
@@ -101,12 +107,14 @@ function validateValue(schema, value, root, path) {
       if (!Object.hasOwn(value, req)) push(`missing required property ${req}`);
     }
     const props = isPlainObject(schema.properties) ? schema.properties : {};
+    // §6.5.3: propertyNames constrains every name, not only the undeclared ones.
+    if (schema.propertyNames !== undefined) {
+      for (const key of keys) problems.push(...validateValue(schema.propertyNames, key, root, `${path}#name`));
+    }
     for (const key of keys) {
       const childPath = `${path}.${key}`;
       if (Object.hasOwn(props, key)) {
         problems.push(...validateValue(props[key], value[key], root, childPath));
-      } else if (schema.propertyNames !== undefined) {
-        problems.push(...validateValue(schema.propertyNames, key, root, `${path}#name`));
       }
       if (schema.additionalProperties === false && !Object.hasOwn(props, key)) {
         push(`unknown property ${key} (additionalProperties: false)`);

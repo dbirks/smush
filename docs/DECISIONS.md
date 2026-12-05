@@ -895,3 +895,147 @@ Alternatives considered:
 Related: ADR-0002, ADR-0004, ADR-0019; `docs/research/{quickjs-ng,qjs-wasm-upgrade,qjs-optionA-feasibility,qjs-server-ci-build,preview-engine-upgrade,qjs-preview-ci-build}.md`;
 `docs/reviews/qjs-wasm-build-review.md` (QJS-01/02/03/05/06 fixed in `a351efb`/`bc72a1a`; QJS-04 and QJS-07 open by design);
 `third_party/qjs-wasm/README.md`, `third_party/preview-engine/README.md`.
+
+## ADR-0034 Workflow lint: sha256-pinned actionlint through scripts/actionlint.sh, not a third-party action
+
+Status: accepted (2026-12-04). Context: reviews had been justifying "actionlint clean" by running the tool by hand
+(`docs/reviews/rereview-31.md:333` cited v1.7.12), and the pin audit found the gap exactly there —
+"actionlint | **Not pinned anywhere in build/CI** … no `uses:`/install step exists", with the recommendation to
+"add a SHA-256-pinned actionlint to the Linux gate so the 'actionlint clean' claim in reviews is CI-enforced"
+(`docs/research/toolchain-pins-2026-12-04.md` actionlint row and item 7; same recommendation as
+`docs/research/actions-audit-2026-12.md` #2). ADR-0022 already establishes the shape of the answer: workflow policy
+is enforced by a script inside `make verify`, not by review, and its rule 1 requires every `uses:` to be pinned to a
+full commit SHA. The obvious form — `- uses: actionlint/...` — would add a *new third-party action* to the pinned set,
+a new supply-chain subject for ADR-0022 to police, and would decide the version by moving target rather than by hash.
+
+Decision: `scripts/actionlint.sh` (c8dc196) is the gate. It downloads the exact release tarball over HTTPS and refuses
+to run unless the sha256 equals the pin copied from that release's own
+`actionlint_1.7.12_checksums.txt` (two digests, linux/amd64 and darwin/arm64, at `c8dc196`); an unsupported OS/arch is refused rather than guessed; the binary's own
+`--version` is re-checked; the cache lives under
+`SMUSH_TOOLS_DIR` (default `$HOME/.cache/smush-tools`) with the digest stored beside it. It is wired twice:
+`make verify` step **`actionlint`** (`scripts/verify.sh:137`, after the ADR-0022 policy lint) and the Linux core step
+**`Lint GitHub Actions workflows`** (`.github/workflows/linux-core.yml:50-53`), which runs **before** the JS install
+so a workflow finding is the job's first failure. It takes no file arguments on purpose: v1.7.12 parses every argument
+as a *workflow*, so passing a composite action produces false "jobs/on section is missing" findings. Suppressions are
+an empty `IGNORES` array with a written rule that each entry must name the single message it hides — no catch-all.
+The trust model is deliberately the one already used for the pinned gitleaks binary in
+`.github/workflows/security.yml:31-54`: verified checksum, no action, no new permission, no secret.
+
+Consequences:
+1. **No new `uses:` entry**, so ADR-0022's pin allowlist and the empty write-permission allowlist are untouched and
+   `permissions: contents: read` stays the whole story. The tool is fetched from GitHub *releases* by URL, exactly like
+   wasi-sdk/binaryen in `third_party/qjs-wasm/build.sh`, so bumps are a small diff in one file (version + the release
+   digests) that a reviewer sees. Hardening that sits **uncommitted in the working tree at this writing** (`RR33-002`)
+   adds a digest for every supported platform and hashes the extracted binary at install time, re-checking that hash on
+   every run including a cache hit, so a replaced or truncated cached binary is reinstalled from the pinned tarball
+   rather than executed; under T-03 that is not yet part of this record, but read `scripts/actionlint.sh` for the
+   current digest list — this ADR decides the mechanism, not the digest count.
+2. **Local and CI differ only by runner tooling.** actionlint analyses embedded `run:` bodies with shellcheck only when
+   shellcheck is on `PATH`, and this script never installs it; the gate is therefore "workflow syntax + (where
+   available) shell", and the script header says so rather than claiming more.
+3. **The step needs network on a cold cache**, which `make verify` otherwise avoids (`js-deps` is the other network
+   step); offline runs use `ONLY_STEPS` or a warm cache.
+4. **It found two real findings on its first run**, both fixed in the same commit: an unused loop variable in
+   `.github/workflows/android.yml:49` (`for _ in $(seq 1 4200)`) and an intentional single-quoted JS template in
+   `.github/workflows/security.yml:93` (now with an explicit `# shellcheck disable=SC2016` so the exemption is
+   visible instead of a suppression flag).
+5. Evidence of the gate running green: the `verify` logs of Linux core `47450397057` (`492760b`) and `47452983924`
+   (`b30f6b7`) print `==> actionlint` / `actionlint: ok`
+   (`gh run view 47452983924 --log | grep actionlint`).
+
+Related: ADR-0022 (policy lint in the same step list), ADR-0011/ADR-0025 (the read-only, never-signs CI model this
+preserves); `scripts/actionlint.sh`, `docs/research/toolchain-pins-2026-12-04.md`,
+`docs/research/actions-audit-2026-12.md`; `docs/RELEASE-CHECKLIST.md` (gate list), `docs/TEST-MATRIX.md`.
+
+## ADR-0035 wazero stays at v1.11.0 until a release contains upstream commit 236c2458
+
+Status: accepted (2026-12-04). Refines the version note inside ADR-0002 and is the gate that ADR-0033 consequence 5
+points at ("a `wazero` ≥1.12 bump remains separately forbidden by ADR-0002's ABI note"). Context: the pin audit lists
+wazero as minor-behind — `go.mod:25` pins **v1.11.0**, latest release **v1.12.0** (2026-05-29) — and recommends the
+bump because 1.12.0 fixes an `fd_prestat_get` integer overflow on 32-bit hosts
+(`docs/research/toolchain-pins-2026-12-04.md` wazero row and item 3). `docs/research/wazero-1-12.md` reproduced the
+consequence locally four ways: bumping `go.mod` to v1.12.0 compiles clean and then fails **23 of 28** tests in
+`internal/backend/wasm` with `signature mismatch` on every guest operation, `TestEnginePinVersion` included. The
+break is not ours: `github.com/fastschema/qjs v0.0.6` compiles `qjs.wasm` in one `wazero.Runtime` and instantiates it
+in per-guest runtimes, and 1.12.0 rewrote import matching. The fix is upstream and merged — PR #2511 "fix: store
+should recompute type IDs at instantiation time", commit **`236c2458`**, merged 2026-07-14 — and the real suite passes
+28/28 (also under `-race`) against `wazero@main` (`v1.12.1-0.20261130155027-f534ce28f525`). But **no tag contains it**:
+`releases/latest` is still v1.12.0 and the tag list ends at v1.12.0, so "bump to 1.12.x" today means "bump to the one
+broken release". We call no wazero API directly (every call is made by the binding), and OSV plus the repo's own
+advisory review show no wazero advisory for either version, so nothing security-forced is being deferred.
+
+Decision: keep `github.com/tetratelabs/wazero v1.11.0` (`go.mod:25`, indirect via `fastschema/qjs`; the same pin is
+recorded in `docs/ARCHITECTURE.md` §1, `docs/THIRD-PARTY.md:49` and `NOTICE:34`). The bump is gated on a **tagged
+release that contains `236c2458`** — not on the version number, and never on a pseudo-version of `main` for a
+shipped artifact. When such a tag appears: `go get github.com/tetratelabs/wazero@<tag>` (promoting it to a direct
+require in the same commit, since it is today only an explicit pin), re-run
+`flock ~/.cache/pi-orch/smush/go.lock go test -p 1 -count=1 ./internal/backend/wasm/` and the same with `-race`, then
+`make verify`; expect the ADR-0002 ABI note and this record to be amended in that commit, and note that the
+`random_get` consequence of ADR-0033 (no `WithRandSource` through the binding) is orthogonal and still open.
+
+Consequences:
+1. The small real fix in 1.12.0 (`fd_prestat_get` overflow) stays unavailable, and stays *recorded* as unavailable —
+   the tripwire is the loud `signature mismatch` failure of `make test-go`, not a green check that would hide a drift.
+2. The pin is soft: nothing in the repo asserts the wazero version, so any `go get -u` in a worker tree moves it and
+   the test suite is what catches it. There is still no `.github/dependabot.yml`, so currency comes from re-running
+   the pin audit each cycle.
+3. `docs/research/toolchain-pins-2026-12-04.md` item 3 ("low effort, small real security fix") is **superseded** for
+   the bump by this record: the effort is low, the effect is nil until the fix is tagged, and the break is total.
+4. No gate changes: the gate *is* `internal/backend/wasm` in `test-go`. The 1.12-era `wasm32` interpreter and
+   `ExportGoModule` surface stay unexercised until this decision is revisited.
+
+Related: ADR-0002, ADR-0004, ADR-0019, ADR-0033 (consequence 5); `docs/research/{wazero-1-12,wazero-2026-12,toolchain-pins-2026-12-04,qjs-wasm-upgrade}.md`.
+
+## ADR-0036 The TypeScript protocol validator subset now enforces propertyNames and not
+
+Status: accepted (2026-12-04). Context: `packages/protocol/src/schema.ts` is the deliberate dependency-free JSON
+Schema **subset** validator (SDK-01, §6): it must run inside QuickJS with no DOM/node globals, so there is no ajv and
+the keyword list is exactly what the protocol schemas need. Until `af37216` that list did **not** include
+`propertyNames` or `not`, while the shipped capability registry used both heavily — `propertyNames` in ten registry
+files (db.json 11× to constrain record key names, navigation.json 6× for push params, plus storage, log, config,
+connections, jobs, backend, outbox, capabilities) and `not` 8× in `protocol/capabilities/files.json` to reject `..`
+path segments. The validator's own header comment still claimed it "supports exactly the keywords the Smush protocol
+schemas use", and the effect of the lie was silent: an SDK call whose args violated only those keywords was accepted
+client-side and sent to the server, so apps produced wire-invalid requests — the commit names field names with spaces
+— and the failure surfaced late, as a broker rejection rather than an argument error.
+
+Decision: extend the subset with both keywords, keeping the subset explicit rather than growing it by accident.
+`propertyNames` validates **every key** of an object against one subschema and reports per-key
+(`property name "<key>": …`); `not` rejects a value that matches its subschema
+(`matches a schema it must not match (not)`); both recurse through the same validator, so a subschema may use any
+keyword already in the subset (`packages/protocol/src/schema.ts:167-174` and `:213-215` at `af37216`; tests in
+`packages/protocol/test/schema-keywords.test.ts`). The registry is the reason, not a general JSON-Schema ambition:
+this closes the gap between the header comment and the shipped schemas rather than widening validation in general.
+
+Consequences:
+1. **Parity obligation.** The subset now has to stay the same subset in four places. `cdc939f` extends the
+   *per-install config* validation of CFG-01 with the same two keywords on the server (`internal/appconfig/schema.go`,
+   keyword allowlist at `:37`, subschema recursion at `:70-79`), Android (`clients/android/core/.../ConfigSchema.kt`)
+   and Apple (`clients/apple/Packages/SmushCore/Sources/SmushCore/ReleaseCache.swift`), all judged against one shared
+   vector file (`clients/android/core/src/test/resources/config-schema-vectors.json`). Any future keyword must land in
+   all four with vectors, or the hosts diverge again.
+2. **A subschema must itself be inside the subset**, which is a real restriction rather than a formality: the registry's
+   `not: {"pattern": ".."}` in `files.json` carries no `type`, so the config-subset checker still rejects it as
+   unsupported (`internal/appconfig/schema.go:67-70`). Capability-registry validation and app config validation
+   therefore agree on the keywords and disagree on which schemas those keywords may wrap — documented, not accidental.
+3. **Earlier, clearer failures** for app authors: bad argument shapes are now an SDK-side validation error with the
+   offending key in the message instead of a server rejection.
+4. **Fixture churn follows protocol churn.** The shipped counter bundle embeds this validator, so the pinned
+   `protocol/fixtures/bundles/sdk-counter/bundle.js` (and its react-counter twin, plus the counter parity fixture) must
+   be regenerated with any protocol change — Linux core `47456464720` (`1fd9eca`) failed
+   `verify: FAILED STEP: sdk-fixture` on exactly that, and `960b1fc` (`RR33-001`, rereview-33) regenerated the fixtures.
+   The failure mode is loud and cheap, which is the point of the check.
+5. **What this does *not* claim.** The server never validated capability arguments against the registry schemas before
+   or after this change (authorization is by grant, device and generation — see the *Capability argument schemas*
+   control row and the `SDK validator gap on propertyNames/not` register row of `docs/THREAT-MODEL.md`), so client-side
+   enforcement stays advisory against a malicious or stale client; the executing host remains the boundary. And the
+   header comment of `packages/protocol/src/schema.ts` (lines 3-7 at `af37216`) still understated the keyword list — a
+   doc-comment fix left to that package's own hands, not part of this record; a validator extension sitting
+   **uncommitted** in the working tree at this writing (`exclusiveMaximum`, `minProperties`/`maxProperties`, boolean
+   subschemas, bounded recursion) updates that comment and widens the subset further, which makes consequence 1
+   binding on it too.
+
+Related: ADR-0009, ADR-0026 (enforcement-of-declared-surface lineage), ADR-0032 (protocol changes before release);
+`docs/THREAT-MODEL.md` (*Capability argument schemas* control row, *SDK validator gap on `propertyNames`/`not`*
+register row and the closing note on capability argument shapes), `docs/TEST-MATRIX.md` (registry-keyword suite),
+`docs/RELEASE-CHECKLIST.md`.
