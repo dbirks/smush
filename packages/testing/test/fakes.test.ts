@@ -266,6 +266,21 @@ describe("db fakes", () => {
         { code: "CONFLICT" },
       );
       expect(await call("db.query", { collection: "entries" })).toMatchObject({ records: [{ id: "1", body: "edited" }] });
+      // A batch `delete` of an id no row carries is the no-op the registry already promises for
+      // `db.delete`, not `NOT_FOUND`: it fails no batch, and the ops around it still commit
+      // (`txn-delete-absent-id-is-noop` in the shared ADR-0037 vector file; preview, Android and Apple
+      // answered this way all along and this fake was the divergence).
+      expect(
+        await call("db.transaction", {
+          ops: [
+            { op: "delete", collection: "entries", id: "absent" },
+            { op: "insert", collection: "entries", record: { id: "4", body: "kept" } },
+          ],
+        }),
+      ).toEqual({ applied: true, count: 2 });
+      expect(await call("db.query", { collection: "entries", orderBy: [{ field: "id" }] })).toMatchObject({
+        records: [{ id: "1", body: "edited" }, { id: "4", body: "kept" }],
+      });
       await expect(call("db.transaction", { ops: [{ op: "explode", collection: "entries" }] })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
       await expect(call("db.transaction", { ops: [] })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     });

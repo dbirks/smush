@@ -107,7 +107,7 @@ anything here) covers `12f1a09..29df88f`, **32 commits**. What moved here:
   `d66873e`, so this lane had never executed that test before this window.
 * **Gates added or rewritten by recent work**, all software gates recorded in detail below: **ADR-0037**'s one db value
   contract with the shared vector fixture (`af618ab` registry + TS hosts, `cbc8f07` Android, `cc9e1c1` Apple,
-  `e973712`/`9bf55d0`/`fa9c8ad` rule-2 parity — `protocol/fixtures/db-value-vectors.json` now **109** vectors, copies
+  `e973712`/`9bf55d0`/`fa9c8ad` rule-2 parity — `protocol/fixtures/db-value-vectors.json` now **127** vectors, copies
   byte-identical and guarded by `TestSharedDbValueVectorsCopiesAreIdentical` in
   `internal/appconfig/db_value_vectors_test.go`); the **OpenAPI body pins** `TestOpenAPIRequestSchemasMatchGoTypes` /
   `TestOpenAPIResponseSchemasMatchGoTypes` (`0523c27`, `9a41d4f`, `79adb53`); **AC-11** conflict **fail-closed + journalled
@@ -290,7 +290,7 @@ The §1–§7 owner steps, Apple signing, the `P-02` redistribution sign-off and
   rules and the rule-2 "wrong-typed never matches" table. Read this together with `RR39-001..003` of
   `docs/reviews/rereview-39.md` (`29df88f`, 3 Medium, open): the vectors are real and shared, but on Android they run against a
   JVM mirror of the SQL rather than `AppCollectionsSqlite`, `prefix` over a `json` field is unmatched on Apple and not on
-  Android, and json ordering is numeric in the TS hosts versus textual in SQLite. `protocol/fixtures/db-value-vectors.json` now carries **109**
+  Android, and json ordering is numeric in the TS hosts versus textual in SQLite. `protocol/fixtures/db-value-vectors.json` now carries **127**
   vectors (`af618ab` registry + preview + `@smush/testing`, `cbc8f07` Android, `cc9e1c1` Apple, `e973712`/`9bf55d0`/`fa9c8ad`
   rule-2 parity). The Android and Apple copies (`clients/android/core/src/test/resources/`,
   `clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/`) must stay **byte-identical** to the protocol copy —

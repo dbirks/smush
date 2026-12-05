@@ -52,7 +52,12 @@ private typealias Call = (String, JsonObject) -> JsonElement
  *     succeed is a failure of this runner, never an expected outcome;
  *  3. `db.<op>` with the expanded `args`, compared to `expect`: `{"code":…}` against the registry error
  *     code, otherwise success plus every key `expect.result` names, with `{"$match":…}` as "any string
- *     matching this pattern" and `records` compared element-wise and in full.
+ *     matching this pattern" and `records` compared element-wise and in full;
+ *  4. every entry of the optional `after` list, in order, as an ordinary follow-up call on the same fresh
+ *     install, judged by its own `expect` exactly as the call under test is. `after` is what pins what a
+ *     call left behind — e.g. that a refused `db.transaction` applied none of its ops — so a leg that
+ *     skips it pins less, and this leg, the leg that runs the real SQL, is the one place its rollback
+ *     claim is worth anything (`RR39-006` added the shape; the JVM model reads it in `DbValueVectorsTest`).
  *
  * The call goes through [CapabilityBroker], the shipping dispatch: the grant check, the `DbArgs` bound
  * layer of rule 3 and the registry output-schema validation are the same code a guest reaches, and below
@@ -141,6 +146,19 @@ class DbValueVectorsPortInstrumentedTest {
                     )
                 }
                 compare(trace, expected, runCatching { call("db.$op", args) })
+                // An `after` entry is an ordinary follow-up call on the same store, judged by its own
+                // `expect`: the shape the file uses to pin state the call under test left behind. The
+                // message keeps the vector's label and adds the step, so one line names both.
+                for ((position, element) in (vector["after"] as? JsonArray).orEmpty().withIndex()) {
+                    val step = element.jsonObject
+                    val stepOp = step.getValue("op").jsonPrimitive.content
+                    val stepArgs = step.getValue("args").jsonObject
+                    compare(
+                        "$trace step=after[$position] db.$stepOp args=${brief(stepArgs.toString())}",
+                        step.getValue("expect").jsonObject,
+                        runCatching { call("db.$stepOp", expandArgs(stepArgs, definition)) },
+                    )
+                }
             }
             null
         } catch (diverged: AssertionError) {

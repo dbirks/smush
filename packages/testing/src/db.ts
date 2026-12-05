@@ -722,7 +722,13 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
     }
     if (kind === "delete") {
       const id = asString(op["id"]);
-      if (!collection.rows.delete(id)) fail("NOT_FOUND", `${collection.name}: record ${id} does not exist`);
+      // ADR-0037 / registry `db.delete`: deleting an absent record succeeds and changes nothing, and a
+      // batch `delete` is the same call one level down. Preview (`deleteFrom` is shared by the single and
+      // the batch path), Android (`AppCollectionsSqlite.deleteIn` returns 0 for an absent row) and Apple
+      // (`AppCollections.deleteInTransaction` reports `deleted: false`) all answer success inside
+      // `db.transaction` too; this fake was the only host that turned the no-op into `NOT_FOUND`, which
+      // rolled the whole batch back (rereview-39 follow-up on `a68346d`).
+      collection.rows.delete(id);
       return;
     }
     fail("INVALID_ARGUMENT", `unsupported transaction op: ${String(kind)}`);

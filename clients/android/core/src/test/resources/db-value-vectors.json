@@ -7093,6 +7093,117 @@
           }
         }
       ]
+    },
+    {
+      "id": "txn-delete-absent-id-is-noop",
+      "rule": 5,
+      "op": "transaction",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "score": 1
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "args": {
+        "ops": [
+          {
+            "op": "delete",
+            "collection": "t",
+            "id": "absent-id"
+          },
+          {
+            "op": "update",
+            "collection": "t",
+            "id": "r1",
+            "patch": {
+              "score": 2
+            }
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "applied": true,
+          "count": 2
+        }
+      },
+      "note": "a batch delete of an id no row carries is the no-op the registry already promises for db.delete, not NOT_FOUND, so the batch is not rolled back and the op after it commits (the follow-up query reads both setup rows still there, r1 with the patch applied)",
+      "after": [
+        {
+          "op": "query",
+          "args": {
+            "collection": "t",
+            "orderBy": [
+              {
+                "field": "id"
+              }
+            ]
+          },
+          "expect": {
+            "ok": true,
+            "result": {
+              "records": [
+                {
+                  "id": "r1",
+                  "title": "row",
+                  "score": 2
+                },
+                {
+                  "id": "r2",
+                  "title": "row"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
