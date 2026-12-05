@@ -10,6 +10,7 @@ import com.smush.core.CapabilityException
 import com.smush.core.DbArgs
 import com.smush.core.DbOrderByKey
 import com.smush.core.DbTransactionOp
+import com.smush.core.DbValues
 import com.smush.core.DbWhereClause
 import java.security.MessageDigest
 import java.util.UUID
@@ -315,35 +316,30 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
         put("truncated", false)
     }
 
-    /** Whether [clause] can match no row at all, per the declared field type and value type. */
+    /** Whether [clause] can match no row at all, per the declared field type and value (ADR-0037 rules 1-2). */
     private fun neverMatches(fieldType: String, clause: DbWhereClause): Boolean {
         val value = clause.value
-        return when {
-            value is JsonNull -> clause.op in setOf("<", "<=", ">", ">=", "in", "prefix")
-            clause.op == "in" -> {
-                val items = value as? JsonArray ?: return true
-                items.none { it is JsonNull || isCompatibleValue(fieldType, it) }
-            }
-            clause.op == "prefix" -> {
-                val isStr = (value as? JsonPrimitive)?.isString == true
-                !isStr || fieldType !in setOf("string", "datetime", "json")
-            }
-            clause.op == "!=" -> false // incompatible scalar type differs from every stored value
-            !isCompatibleValue(fieldType, value) -> true
-            fieldType == "json" && clause.op in setOf("<", "<=", ">", ">=") ->
-                value !is JsonPrimitive // arrays/objects are incomparable under ordering ops
-            else -> false
+        if (value is JsonNull) return clause.op in setOf("<", "<=", ">", ">=", "in", "prefix")
+        if (clause.op == "in") {
+            val items = value as? JsonArray ?: return true
+            return items.none { it is JsonNull || isCompatibleValue(fieldType, it) }
         }
+        if (clause.op == "prefix") {
+            val text = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return true
+            // A prefix on a datetime field that breaks the rule 1 grammar cannot equal any stored text.
+            return fieldType !in setOf("string", "datetime", "json") ||
+                (fieldType == "datetime" && !DbValues.isValidDatetime(text))
+        }
+        // A value of the wrong type for the declared field — including a `datetime` value that violates
+        // the rule 1 grammar — is never an error and never matches, for any operator (rule 2). Objects
+        // and arrays in an ordering comparison on a `json` field are likewise incomparable.
+        return !isCompatibleValue(fieldType, value) ||
+            (fieldType == "json" && clause.op in setOf("<", "<=", ">", ">=") && value !is JsonPrimitive)
     }
 
-    private fun isCompatibleValue(fieldType: String, value: JsonElement): Boolean = when (fieldType) {
-        "string", "datetime" -> value is JsonPrimitive && value.isString
-        "integer", "number" -> value is JsonPrimitive && !value.isString && value.booleanOrNull == null &&
-            (value.longOrNull != null || value.doubleOrNull?.isFinite() == true)
-        "boolean" -> value is JsonPrimitive && value.booleanOrNull != null
-        "json" -> value !is JsonNull
-        else -> false
-    }
+    /** Rule 2 verdict for a non-null `where` value; a violation only means the clause never matches. */
+    private fun isCompatibleValue(fieldType: String, value: JsonElement): Boolean =
+        value !is JsonNull && DbValues.matchesFieldType(fieldType, value)
 
     /**
      * Builds the ANDed WHERE clause plus the bound values and the temp tables it created. `in`
@@ -389,12 +385,9 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
                     parts += "\"${clause.field}\" LIKE ? ESCAPE '\\'"
                     args += if (fieldType == "json") "\"${escapeLike(text)}%" else "${escapeLike(text)}%"
                 }
-                clause.op == "!=" && !isCompatibleValue(fieldType, value) -> {
-                    // An incompatible non-null value differs from every stored value (including NULL);
-                    // omit SQL predicate so SQLite affinity never coerces e.g. "20" to 20.
-                }
                 clause.op == "!=" -> {
-                    // Preview semantics: a null field differs from any non-null value.
+                    // Preview semantics: a null field differs from any non-null value. An incompatible
+                    // value is short-circuited by neverMatches (ADR-0037 rule 2), so it never binds here.
                     parts += "(\"${clause.field}\" IS NULL OR \"${clause.field}\" != ?)"
                     args += bindForQuery(fieldType, value)
                 }
@@ -411,7 +404,8 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
     private fun bindForSql(fieldType: String, element: JsonElement): Any = when (fieldType) {
         "json" -> canonicalJson(element).toString()
         "boolean" -> if ((element as JsonPrimitive).booleanOrNull == true) 1L else 0L
-        "integer", "number" -> {
+        "integer" -> DbValues.integerValue(element) ?: (element as JsonPrimitive).content
+        "number" -> {
             val primitive = element as JsonPrimitive
             primitive.longOrNull ?: primitive.doubleOrNull ?: primitive.content
         }
@@ -422,7 +416,9 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
     private fun bindForQuery(fieldType: String, element: JsonElement): String = when (fieldType) {
         "json" -> canonicalJson(element).toString()
         "boolean" -> if ((element as JsonPrimitive).booleanOrNull == true) "1" else "0"
-        "integer", "number" -> {
+        // `3.0` binds as `3`: an integer field stores whole numbers (ADR-0037 rule 2).
+        "integer" -> (DbValues.integerValue(element) ?: (element as JsonPrimitive).content).toString()
+        "number" -> {
             val primitive = element as JsonPrimitive
             (primitive.longOrNull ?: primitive.doubleOrNull)?.toString() ?: primitive.content
         }
@@ -482,14 +478,9 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
         for ((fieldName, type) in def.columns) {
             val element = record[fieldName]
             if (fieldName == def.primaryKey) {
-                val provided = (element as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotEmpty() }?.content
-                if (element != null && element !is JsonNull && provided == null) {
-                    throw CapabilityException("INVALID_ARGUMENT", "primary key '${def.primaryKey}' must be a string")
-                }
-                if (provided != null && !DbArgs.ID.matches(provided)) {
-                    throw CapabilityException("INVALID_ARGUMENT", "invalid primary key value")
-                }
-                resolvedId = provided ?: UUID.randomUUID().toString()
+                // ADR-0037 rule 5: an absent or `null` key generates a UUID, `""` or a non-string is
+                // INVALID_ARGUMENT; the verdict itself is core code (`DbValues.insertPrimaryKey`).
+                resolvedId = DbValues.insertPrimaryKey(element, def.primaryKey) ?: UUID.randomUUID().toString()
                 values += resolvedId
                 rowBytes += utf8Bytes(resolvedId)
             } else if (element == null || element is JsonNull) {
@@ -520,41 +511,44 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
         return resolvedId to rowBytes
     }
 
-    private fun bindValue(type: String, element: JsonElement, fieldName: String): Bound = when (type) {
-        "string" -> {
-            val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be a string")
-            Bound(text, utf8Bytes(text))
+    /**
+     * Turns one accepted record value into a bound SQL parameter (ADR-0037 rule 2). The verdict lives in
+     * core (`DbValues.matchesFieldType`), so the datetime grammar of rule 1 and the integral-number rule
+     * are the same code the JVM tests and the shared vectors exercise; only the SQL shape is decided here.
+     */
+    private fun bindValue(type: String, element: JsonElement, fieldName: String): Bound {
+        if (!DbValues.matchesFieldType(type, element)) {
+            throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be ${expectedForm(type)}")
         }
-        "datetime" -> {
-            val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be a datetime string")
-            if (!DATETIME_RE.matches(text)) {
-                throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be an RFC 3339 datetime")
+        return when (type) {
+            "string", "datetime" -> {
+                val text = (element as JsonPrimitive).content
+                Bound(text, utf8Bytes(text))
             }
-            Bound(text, utf8Bytes(text))
+            "integer" -> {
+                val number = DbValues.integerValue(element) ?: error("unreachable: type checked above")
+                Bound(number, number.toString().length.toLong())
+            }
+            "number" -> {
+                val number = (element as JsonPrimitive).doubleOrNull ?: error("unreachable: type checked above")
+                Bound(number, number.toString().length.toLong())
+            }
+            "boolean" -> Bound(if ((element as JsonPrimitive).booleanOrNull == true) 1L else 0L, 1L)
+            "json" -> {
+                val text = canonicalJson(element).toString()
+                Bound(text, utf8Bytes(text))
+            }
+            else -> error("unreachable: field type validated before storage")
         }
-        "integer" -> {
-            val number = (element as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
-                ?: throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be an integer")
-            Bound(number, number.toString().length.toLong())
-        }
-        "number" -> {
-            val number = (element as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
-                ?: throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be a number")
-            if (!number.isFinite()) throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be a finite number")
-            Bound(number, number.toString().length.toLong())
-        }
-        "boolean" -> {
-            val flag = (element as? JsonPrimitive)?.booleanOrNull
-                ?: throw CapabilityException("INVALID_ARGUMENT", "field '$fieldName' must be a boolean")
-            Bound(if (flag) 1L else 0L, 1L)
-        }
-        "json" -> {
-            val text = canonicalJson(element).toString()
-            Bound(text, utf8Bytes(text))
-        }
-        else -> error("unreachable: field type validated before storage")
+    }
+
+    private fun expectedForm(type: String): String = when (type) {
+        "string" -> "a string"
+        "datetime" -> "an RFC 3339 datetime"
+        "integer" -> "an integer"
+        "number" -> "a finite number"
+        "boolean" -> "a boolean"
+        else -> "a json value"
     }
 
     private fun canonicalJson(element: JsonElement): JsonElement = when (element) {
@@ -584,9 +578,9 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
             throw CapabilityException("INVALID_ARGUMENT", "unknown field '$unknown' in collection '${def.name}'")
         }
         if (def.primaryKey in patch) {
-            val provided = (patch[def.primaryKey] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: throw CapabilityException("INVALID_ARGUMENT", "primary key '${def.primaryKey}' must be a string")
-            if (provided != id) throw CapabilityException("CONFLICT", "primary key '${def.primaryKey}' cannot be changed")
+            // ADR-0037 rule 5: non-string (null included) is INVALID_ARGUMENT, a different string is
+            // CONFLICT, the same value is a no-op.
+            DbValues.checkPatchPrimaryKey(patch[def.primaryKey], id, def.primaryKey)
         }
         val assignments = ArrayList<String>(def.columns.size)
         val values = ArrayList<Any?>(def.columns.size + 1)
@@ -732,6 +726,5 @@ class AppCollectionsSqlite(private val storage: AppStorage) : AppCollectionStora
 
     private companion object {
         val CURSOR: Regex = Regex("^(?:0|[1-9][0-9]{0,17})$")
-        val DATETIME_RE: Regex = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$")
     }
 }

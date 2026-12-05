@@ -59,6 +59,124 @@ data class DbTransactionOp(
 )
 
 /**
+ * The ADR-0037 value contract, in one place: the `datetime` grammar of rule 1, the declared-field-type
+ * rule of rule 2 and the primary-key rule of rule 5. [DbArgs] and every port share these verdicts, so
+ * the broker, the device port and the JVM tests can never disagree about the same value; the port
+ * stays responsible only for turning an accepted value into a bound statement.
+ *
+ * Bounds (rule 3) are [DbArgs.valueBounds]; the registry text in `protocol/capabilities/db.json` is
+ * the source this object transcribes.
+ */
+object DbValues {
+    /** ADR-0037 rule 2: `integer` values must sit inside the IEEE-754 safe-integer range `±(2^53-1)`. */
+    const val MAX_SAFE_INTEGER = 9007199254740991L
+
+    /**
+     * ADR-0037 rule 1 grammar, copied from the registry description of `db.createCollection`: an
+     * RFC 3339 `date-time` with an explicit offset, 1-9 fraction digits, uppercase `T`/`Z`. Shape
+     * only — [isValidDatetime] adds the calendar validity the registry sentence demands.
+     */
+    val DATETIME_RE: Regex =
+        Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$")
+
+    /** The same grammar with capture groups, for the calendar checks. */
+    private val DATETIME_PARTS: Regex = Regex(
+        """^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?""" +
+            """(Z|([+-])(\d{2}):(\d{2}))$""",
+    )
+
+    /** Whether [text] is a legal `datetime` write (rule 1): grammar, calendar and offset ranges. */
+    fun isValidDatetime(text: String): Boolean {
+        if (!DATETIME_RE.matches(text)) return false
+        val parts = DATETIME_PARTS.matchEntire(text) ?: return false
+        val year = parts.groupValues[1].toInt()
+        val month = parts.groupValues[2].toInt()
+        val day = parts.groupValues[3].toInt()
+        val hour = parts.groupValues[4].toInt()
+        val minute = parts.groupValues[5].toInt()
+        val second = parts.groupValues[6].toInt()
+        val utc = parts.groupValues[8] == "Z"
+        val offsetHour = if (utc) 0 else parts.groupValues[10].toInt()
+        val offsetMinute = if (utc) 0 else parts.groupValues[11].toInt()
+        if (month !in 1..12) return false
+        if (day !in 1..daysInMonth(year, month)) return false
+        if (hour > 23 || minute > 59 || second > 60) return false // second 60 is an accepted leap second
+        return offsetHour <= 23 && offsetMinute <= 59
+    }
+
+    private fun daysInMonth(year: Int, month: Int): Int = when (month) {
+        1, 3, 5, 7, 8, 10, 12 -> 31
+        4, 6, 9, 11 -> 30
+        else -> if (isLeapYear(year)) 29 else 28
+    }
+
+    private fun isLeapYear(year: Int): Boolean = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+
+    /**
+     * Rule 2 for an `integer` field: a JSON number with no fractional part inside the safe-integer
+     * range. `3` and `3.0` (and `3e2`) are integers, `3.5`, `1e30`, `9007199254740992`, a JSON string
+     * and a JSON boolean are not; null when the value must be refused.
+     */
+    fun integerValue(element: JsonElement): Long? {
+        val primitive = element as? JsonPrimitive ?: return null
+        if (primitive.isString) return null
+        primitive.longOrNull?.let { return it.takeIf { value -> value in -MAX_SAFE_INTEGER..MAX_SAFE_INTEGER } }
+        val double = primitive.doubleOrNull ?: return null // "true", "NaN", garbage
+        if (!double.isFinite()) return null
+        if (double < -MAX_SAFE_INTEGER.toDouble() || double > MAX_SAFE_INTEGER.toDouble()) return null
+        val whole = double.toLong()
+        if (whole.toDouble() != double) return null
+        return whole
+    }
+
+    /**
+     * Rule 2: whether [element] may be written to a field of declared type [type]. A `datetime` field
+     * requires the rule 1 grammar, an `integer` field the integral number above, a `number` field any
+     * finite JSON number, a `json` field any `jsonValue` (null included). Used for writes (violation is
+     * INVALID_ARGUMENT) and for `where` values (violation is not an error, it only never matches).
+     */
+    fun matchesFieldType(type: String, element: JsonElement): Boolean = when (type) {
+        "string" -> element is JsonPrimitive && element.isString
+        "datetime" -> element is JsonPrimitive && element.isString && isValidDatetime(element.content)
+        "integer" -> integerValue(element) != null
+        "number" -> element is JsonPrimitive && !element.isString && element.doubleOrNull?.isFinite() == true
+        // `booleanOrNull` reads the primitive's text, so a quoted `"true"` must be excluded by hand.
+        "boolean" -> element is JsonPrimitive && !element.isString && element.booleanOrNull != null
+        "json" -> true
+        else -> false
+    }
+
+    /**
+     * Rule 5 on insert: absent or `null` returns null (the port generates a UUID), `""` or a value
+     * outside the registry id pattern answers INVALID_ARGUMENT, as does a non-string.
+     */
+    fun insertPrimaryKey(element: JsonElement?, fieldName: String): String? {
+        if (element == null || element is JsonNull) return null
+        val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw CapabilityException("INVALID_ARGUMENT", "primary key '$fieldName' must be a string")
+        if (text.isEmpty()) {
+            throw CapabilityException("INVALID_ARGUMENT", "primary key '$fieldName' must not be empty")
+        }
+        if (!DbArgs.ID.matches(text)) {
+            throw CapabilityException("INVALID_ARGUMENT", "invalid primary key value")
+        }
+        return text
+    }
+
+    /**
+     * Rule 5 on update: a patch that names the primary key with a non-string (including `null`) answers
+     * INVALID_ARGUMENT, with a different string answers CONFLICT, with the same value is a no-op.
+     */
+    fun checkPatchPrimaryKey(element: JsonElement?, currentId: String, fieldName: String) {
+        val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw CapabilityException("INVALID_ARGUMENT", "primary key '$fieldName' must be a string")
+        if (text != currentId) {
+            throw CapabilityException("CONFLICT", "primary key '$fieldName' cannot be changed")
+        }
+    }
+}
+
+/**
  * Pure argument validation for `db.*` against the registry limits (protocol/capabilities/db.json).
  * Every host must re-check names before using them as identifiers and bind every value (K-03:
  * "no untrusted SQL identifiers without validation").
@@ -76,6 +194,8 @@ object DbArgs {
     const val MAX_VALUE_ARRAY_ITEMS = 1024
     const val MAX_VALUE_OBJECT_PROPERTIES = 1024
     const val MAX_VALUE_KEY_CHARS = 256
+
+    /** ADR-0037 rule 3: nesting depth cap, counting a scalar as depth 0 and `[1]` as depth 1. */
     const val MAX_VALUE_DEPTH = 32
 
     val NAME: Regex = Regex("^[a-z][A-Za-z0-9_]{0,63}$")
@@ -161,16 +281,19 @@ object DbArgs {
         }
     }
 
-    /** `db.query` `limit`: 1..500, default 500. */
-    fun limit(value: JsonElement?): Int = when (value) {
-        null, JsonNull -> MAX_LIMIT
-        is JsonPrimitive -> {
-            if (value.isString) throw invalid("limit must be an integer")
-            val number = value.intOrNull ?: throw invalid("limit must be an integer")
-            if (number !in 1..MAX_LIMIT) throw invalid("limit must be 1..$MAX_LIMIT")
-            number
+    /**
+     * `db.query` `limit`: an integer 1..500, default 500 when absent. An explicit `null` answers
+     * INVALID_ARGUMENT rather than defaulting (ADR-0037 rule 6), and so does a fractional or
+     * non-numeric value; `2.0` is an integer, as the registry's `"type": "integer"` counts it.
+     */
+    fun limit(value: JsonElement?): Int = when {
+        value == null -> MAX_LIMIT
+        value !is JsonPrimitive || value.isString -> throw invalid("limit must be an integer")
+        else -> {
+            val number = DbValues.integerValue(value) ?: throw invalid("limit must be an integer")
+            if (number !in 1L..MAX_LIMIT.toLong()) throw invalid("limit must be 1..$MAX_LIMIT")
+            number.toInt()
         }
-        else -> throw invalid("limit must be an integer")
     }
 
     /** `db.query` `cursor`: at most 256 characters; the port decides the format. */
@@ -231,10 +354,11 @@ object DbArgs {
     }
 
     /**
-     * Bounds of the registry `jsonValue`: string length, array items, object properties, key
-     * length and nesting depth (depth bounded to keep validation cheap, like [DeviceConfig]).
+     * Bounds of the registry `jsonValue` plus the ADR-0037 rule 3 depth cap: string length, array
+     * items, object properties, key length and nesting depth, counting a scalar as depth 0 and `[1]`
+     * as depth 1. Applied to writes and to every `where` value alike.
      */
-    fun valueBounds(value: JsonElement, depth: Int = 1) {
+    fun valueBounds(value: JsonElement, depth: Int = 0) {
         if (depth > MAX_VALUE_DEPTH) throw invalid("value nesting exceeds $MAX_VALUE_DEPTH levels")
         when (value) {
             is JsonArray -> {
@@ -354,6 +478,8 @@ object DbResults {
             }
             for ((key, value) in body) {
                 if (!DbArgs.NAME.matches(key)) throw internal("db.query record property violates its contract")
+                // ADR-0037 rule 4: a stored `null` is an absent property, so results never carry one.
+                if (value is JsonNull) throw internal("db.query record carries an explicit null")
                 DbArgs.valueBounds(value)
             }
         }
