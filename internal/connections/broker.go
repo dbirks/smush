@@ -82,6 +82,7 @@ var (
 	}
 	strippedCallerHeaders = map[string]bool{
 		"Authorization":       true,
+		"Accept-Encoding":     true,
 		"Cookie":              true,
 		"Set-Cookie":          true,
 		"Host":                true,
@@ -194,6 +195,11 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 		}
 	}
 	hreq.Header.Del("Authorization")
+	// RR47-001: the scrub is a byte scan and the transport never decompresses, so the caller must
+	// not be able to negotiate an encoded response. Pin identity even though the header is dropped
+	// above, so no code path (nor a future allow-list change) can reintroduce Accept-Encoding.
+	hreq.Header.Del("Accept-Encoding")
+	hreq.Header.Set("Accept-Encoding", "identity")
 	hreq.Host = "" // transport derives Host from the registered origin
 
 	var secret []byte
@@ -242,6 +248,15 @@ func (b *Broker) Do(ctx context.Context, appID, alias string, req Request) (*Res
 		b.Log.Info("connection response", "alias", c.Alias, "app", appID, "method", method, "pathLength", len(cleanPath),
 			"status", resp.StatusCode, "ms", dur.Milliseconds(), "redirect", true)
 		return &Response{Status: resp.StatusCode, Headers: scrubHeaders(filterHeaders(resp.Header), secret), Truncated: false}, nil
+	}
+
+	if refusesEncoding(resp.Header, resp.TransferEncoding) {
+		// RR47-001: an encoded body is bytes the scrub cannot see into. Refuse without reading or
+		// echoing any of it; the caller gets the same upstream-failure shape as a dead target.
+		_ = resp.Body.Close()
+		b.Log.Info("connection response refused: content-encoded", "alias", c.Alias, "app", appID, "method", method,
+			"pathLength", len(cleanPath), "status", resp.StatusCode, "ms", dur.Milliseconds())
+		return nil, httpx.Errorf(httpx.CodeUnavailable, contentEncodedMessage)
 	}
 
 	data, truncated, err := readLimited(resp.Body, c.MaxBytes)
@@ -399,6 +414,42 @@ func urlEncode(s string) string {
 		b.WriteByte(hex[c&0xf])
 	}
 	return b.String()
+}
+
+// contentEncodedMessage is the fixed error text for a refused encoded upstream response: it never
+// carries upstream bytes, header values or the secret.
+const contentEncodedMessage = "upstream response is content-encoded; refused"
+
+// encodingTokens splits comma-separated header values into trimmed, non-empty tokens.
+func encodingTokens(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// refusesEncoding reports whether the broker must not look at the response body: the broker always
+// asked for identity and SafeTransport disables transparent decompression, so any content encoding
+// other than identity (a list such as "gzip, identity" counts as encoded) would put unscrubbed,
+// possibly secret-bearing bytes in front of app JavaScript. Transfer encodings other than the
+// chunked framing Go itself reports, or identity, are refused for the same reason.
+func refusesEncoding(h http.Header, transferEncoding []string) bool {
+	for _, tok := range encodingTokens(h.Values("Content-Encoding")) {
+		if !strings.EqualFold(tok, "identity") {
+			return true
+		}
+	}
+	for _, tok := range encodingTokens(transferEncoding) {
+		if !strings.EqualFold(tok, "identity") && !strings.EqualFold(tok, "chunked") {
+			return true
+		}
+	}
+	return false
 }
 
 // filterHeaders keeps only the response headers an app may observe; admin/session cookies and

@@ -247,7 +247,11 @@ func SafeTransport(c *Connection) *http.Transport {
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
-		DisableCompression:    true,
+		// Keep compression off: with it on, Go would transparently gunzip and the response length
+		// seen by the broker's limits would not match the wire. The broker pins Accept-Encoding:
+		// identity and refuses any encoded response (RR47-001) so the scrub never sees compressed
+		// bytes either way.
+		DisableCompression: true,
 	}
 }
 

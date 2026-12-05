@@ -1,10 +1,13 @@
 package connections
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -495,5 +498,245 @@ func TestBrokerScrubsReflectedCredential(t *testing.T) {
 	}
 	if out.Status != 500 || !strings.Contains(out.BodyText, "[redacted]") {
 		t.Fatalf("unexpected response: %+v", out)
+	}
+}
+
+// RR47-001: the scrub is a byte scan and SafeTransport disables decompression, so the broker must
+// never negotiate or accept an encoded upstream body.
+
+// gzipBytes compresses plain at run time (never store compressed fixtures in the repo).
+func gzipBytes(t *testing.T, plain []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// guestVisible is everything an app could observe from a failed brokered call: the rendered problem
+// body, its status line and the in-process error text.
+func guestVisible(t *testing.T, err error) string {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected a broker error, got nil")
+	}
+	rec := httptest.NewRecorder()
+	httpx.WriteError(rec, httptest.NewRequest(http.MethodPost, "/apps/app-1/connections/test-api/call", nil), err)
+	return fmt.Sprintf("%d %s %v", rec.Code, rec.Body.String(), err)
+}
+
+// echoAuthServer returns a server whose body echoes the injected Authorization header, so the scrub
+// (or its absence) is observable, plus whatever header setter the case supplies.
+func echoAuthServer(t *testing.T, transform func([]byte) []byte, headers func(http.Header)) (string, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var encoded []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		encoded = nil
+		mu.Unlock()
+		body := []byte("upstream says: " + r.Header.Get("Authorization"))
+		if transform != nil {
+			body = transform(body)
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		if headers != nil {
+			headers(w.Header())
+		}
+		_, _ = w.Write(body)
+		mu.Lock()
+		encoded = body
+		mu.Unlock()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return string(encoded)
+	}
+}
+
+func brokerForOrigin(t *testing.T, origin string, secret string) *Broker {
+	t.Helper()
+	b, reg := newTestBroker(t, &fakeResolver{value: []byte(secret)})
+	if _, err := reg.Upsert(context.Background(), grantConn(Connection{
+		Origin:       origin,
+		AllowPrivate: true,
+		AllowedCIDRs: []string{"127.0.0.0/8"},
+		SecretName:   "svc.token",
+		Inject:       Inject{Header: "Authorization", Format: "Bearer {secret}"},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestBrokerRefusesGzippedUpstreamBody(t *testing.T) {
+	const secret = "gzip-scrub-canary"
+	// Long, repetitive filler so flate actually Huffman-codes the body instead of emitting a stored
+	// block (a stored block would leave the plaintext secret visible in the fixture itself).
+	upstream := strings.Repeat("alpha bravo charlie delta ", 80) + " | upstream says: Bearer " + secret
+	gz := gzipBytes(t, []byte(upstream))
+	if strings.Contains(string(gz), secret) {
+		t.Fatal("fixture is not compressed")
+	}
+	origin, _ := echoAuthServer(t, func([]byte) []byte { return gz }, func(h http.Header) {
+		h.Set("Content-Encoding", "gzip")
+	})
+	b := brokerForOrigin(t, origin, secret)
+
+	out, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/x"})
+	if out != nil {
+		t.Fatalf("encoded body must not be returned: %+v", out)
+	}
+	if code := errCode(err); code != httpx.CodeUnavailable {
+		t.Fatalf("err = %v (%s), want UNAVAILABLE", err, code)
+	}
+	p := &httpx.Problem{}
+	if !errors.As(err, &p) || p.Message != contentEncodedMessage {
+		t.Fatalf("message = %v, want %q", err, contentEncodedMessage)
+	}
+	vis := guestVisible(t, err)
+	gzB64 := base64.StdEncoding.EncodeToString(gz)
+	for _, v := range []string{secret, gzB64, string(gz), "gzip-scrub"} {
+		if strings.Contains(vis, v) {
+			t.Fatalf("refusal echoed upstream bytes or the secret (%q): %s", v, vis)
+		}
+	}
+}
+
+func TestBrokerRefusesUppercaseAndListedContentEncoding(t *testing.T) {
+	const secret = "gzip-case-canary"
+	for _, ce := range []string{"GZIP", "gzip, identity", "identity, gzip", "br", "deflate", "zstd", "gzip;q=1.0", "unknown-encoding"} {
+		origin, _ := echoAuthServer(t, func(b []byte) []byte { return b }, func(h http.Header) {
+			h.Set("Content-Encoding", ce)
+		})
+		b := brokerForOrigin(t, origin, secret)
+		_, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/x"})
+		vis := guestVisible(t, err)
+		if errCode(err) != httpx.CodeUnavailable {
+			t.Fatalf("Content-Encoding %q: err = %v (%s), want UNAVAILABLE", ce, err, errCode(err))
+		}
+		if strings.Contains(vis, secret) {
+			t.Fatalf("Content-Encoding %q: refusal leaked the secret: %s", ce, vis)
+		}
+	}
+}
+
+func TestBrokerAcceptsIdentityContentEncodingAndScrubs(t *testing.T) {
+	const secret = "identity-scrub-canary"
+	// Absent, empty, and identity (any case/spacing) are all "not encoded": the body must still be
+	// returned and still scrubbed.
+	for _, ce := range []string{"", "identity", "IDENTITY", " identity "} {
+		origin, got := echoAuthServer(t, nil, func(h http.Header) {
+			if ce == "" {
+				return
+			}
+			h.Set("Content-Encoding", ce)
+		})
+		b := brokerForOrigin(t, origin, secret)
+		out, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/x"})
+		if err != nil {
+			t.Fatalf("Content-Encoding %q: Do: %v", ce, err)
+		}
+		if !strings.Contains(got(), secret) {
+			t.Fatalf("Content-Encoding %q: upstream never echoed the secret: %q", ce, got())
+		}
+		encoded, _ := json.Marshal(out)
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("Content-Encoding %q: secret not scrubbed: %s", ce, encoded)
+		}
+		if !strings.Contains(out.BodyText, "[redacted]") {
+			t.Fatalf("Content-Encoding %q: body not scrubbed: %+v", ce, out)
+		}
+		if _, ok := out.Headers["Content-Encoding"]; ok {
+			t.Fatalf("Content-Encoding %q: encoding header reached the caller", ce)
+		}
+	}
+}
+
+func TestBrokerForcesIdentityAcceptEncoding(t *testing.T) {
+	const secret = "accept-encoding-canary"
+	var gotAE []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAE = r.Header.Values("Accept-Encoding")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	b := brokerForOrigin(t, srv.URL, secret)
+
+	// A guest trying to negotiate compression (a plain header, or one smuggled with odd casing) must
+	// never influence the wire request.
+	for _, headers := range []map[string]string{
+		nil,
+		{"Accept-Encoding": "gzip, br, zstd"},
+		{"accept-ENCODING": "gzip"},
+	} {
+		gotAE = nil
+		if _, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/x", Headers: headers}); err != nil {
+			t.Fatalf("headers %v: Do: %v", headers, err)
+		}
+		if len(gotAE) != 1 || gotAE[0] != "identity" {
+			t.Fatalf("headers %v: upstream saw Accept-Encoding %v, want [identity]", headers, gotAE)
+		}
+	}
+}
+
+func TestBrokerAllowsChunkedTransferEncoding(t *testing.T) {
+	const secret = "chunked-canary"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		// No Content-Length, so the framing is chunked; this must stay usable.
+		_, _ = fmt.Fprint(w, "upstream says: Bearer ", secret)
+	}))
+	defer srv.Close()
+	b := brokerForOrigin(t, srv.URL, secret)
+	out, err := b.Do(context.Background(), "app-1", "test-api", Request{Path: "/api/x"})
+	if err != nil {
+		t.Fatalf("chunked response: %v", err)
+	}
+	if !strings.Contains(out.BodyText, "[redacted]") || strings.Contains(out.BodyText, secret) {
+		t.Fatalf("chunked body not scrubbed: %+v", out)
+	}
+}
+
+func TestRefusesEncodingUnit(t *testing.T) {
+	h := func(vals ...string) http.Header {
+		hd := http.Header{}
+		for _, v := range vals {
+			hd.Add("Content-Encoding", v)
+		}
+		return hd
+	}
+	ok := [][]any{
+		{h(), []string(nil)},
+		{h(""), []string{}},
+		{h("identity"), []string{"chunked"}},
+		{h("Identity"), []string{"Identity"}},
+		{h("identity", "identity"), []string(nil)},
+	}
+	for _, tc := range ok {
+		if refusesEncoding(tc[0].(http.Header), tc[1].([]string)) {
+			t.Errorf("Content-Encoding %v / TransferEncoding %v: refused, want accepted", tc[0], tc[1])
+		}
+	}
+	bad := [][]any{
+		{h("gzip"), []string(nil)},
+		{h("gzip, identity"), []string(nil)},
+		{h("identity"), []string{"gzip"}},
+		{h("identity"), []string{"chunked", "compress"}},
+		{h("br"), []string{"chunked"}},
+		{h("identity", "gzip"), []string(nil)},
+	}
+	for _, tc := range bad {
+		if !refusesEncoding(tc[0].(http.Header), tc[1].([]string)) {
+			t.Errorf("Content-Encoding %v / TransferEncoding %v: accepted, want refused", tc[0], tc[1])
+		}
 	}
 }
