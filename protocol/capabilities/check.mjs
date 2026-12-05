@@ -56,17 +56,64 @@ const typeOf = (v) =>
 // plus the boolean schemas of 2020-12 §4.3.2 (`true` accepts, `false` rejects)
 // in every subschema position. propertyNames applies to every member name,
 // declared or not, as in packages/protocol/src/schema.ts and the native hosts.
+//
+// Recursion is bounded exactly as in packages/protocol/src/schema.ts (RR33-008, RR34-008): a
+// schema-driven edge ($ref / combinator / not) may not re-enter a schema already on the current
+// chain nor pass MAX_SCHEMA_CHAIN edges, and total nesting — counting descent into the value, which
+// is how a legitimately recursive definition nests — is capped at MAX_SCHEMA_DEPTH. A cyclic `$ref`
+// in a registry file therefore costs one `schema nesting too deep` problem line instead of a
+// RangeError that aborts the run and hides every other file's findings.
 // ---------------------------------------------------------------------------
-function validateValue(rawSchema, value, root, path) {
+
+/** Cap on schema-driven nesting (cycles); the same bound as packages/protocol/src/schema.ts. */
+const MAX_SCHEMA_CHAIN = 64;
+
+/** Hard backstop on total recursion, counting descent into the value too (stack safety). */
+const MAX_SCHEMA_DEPTH = 512;
+
+const DEPTH_MESSAGE = "schema nesting too deep";
+const FALSE_SCHEMA_MESSAGE = "nothing is valid against a false schema";
+
+/** Schemas currently being evaluated along schema-driven edges (no value descent). */
+const NO_CHAIN = [];
+
+const depthProblem = (path) => `${path}: ${DEPTH_MESSAGE}`;
+
+function depthOnly(problems) {
+  return problems.filter((p) => p.endsWith(`: ${DEPTH_MESSAGE}`));
+}
+
+/**
+ * One edge into a subschema. `viaValue` marks edges that descend into the value
+ * (properties/items/propertyNames/additionalProperties): they restart the cycle chain, because
+ * re-entering a definition from a deeper value level is legitimate recursion, while a cycle that
+ * never consumes the value is not. Every recursive edge in this file goes through here.
+ */
+function enterSubschema(subschema, value, root, path, depth, chain, viaValue) {
+  if (subschema === true) return [];
+  if (subschema === false) return [`${path}: ${FALSE_SCHEMA_MESSAGE}`];
+  if (!isPlainObject(subschema)) return [];
+  const nextDepth = depth + 1;
+  if (nextDepth > MAX_SCHEMA_DEPTH) return [depthProblem(path)];
+  if (viaValue) return validateValue(subschema, value, root, path, nextDepth, NO_CHAIN);
+  if (chain.length + 1 > MAX_SCHEMA_CHAIN || chain.includes(subschema)) {
+    return [depthProblem(path)];
+  }
+  return validateValue(subschema, value, root, path, nextDepth, [...chain, subschema]);
+}
+
+function validateValue(rawSchema, value, root, path, depth = 0, chain = null) {
   const problems = [];
   if (rawSchema === true) return problems;
-  if (rawSchema === false) return [`${path}: nothing is valid against a false schema`];
+  if (rawSchema === false) return [`${path}: ${FALSE_SCHEMA_MESSAGE}`];
   const schema = rawSchema;
   if (!isPlainObject(schema) || Object.keys(schema).length === 0) return problems;
+  const currentChain = chain ?? [schema];
+  if (depth + 1 > MAX_SCHEMA_DEPTH) return [depthProblem(path)];
   if (typeof schema.$ref === "string") {
     const target = resolveRef(schema.$ref, root);
     if (target === undefined) return [`${path} unresolved $ref ${schema.$ref}`];
-    return validateValue(target, value, root, path);
+    return enterSubschema(target, value, root, path, depth, currentChain, false);
   }
   const push = (m) => problems.push(`${path}: ${m}`);
 
@@ -96,7 +143,8 @@ function validateValue(rawSchema, value, root, path) {
     if (typeof schema.minItems === "number" && value.length < schema.minItems) push(`fewer than minItems ${schema.minItems}`);
     if (typeof schema.maxItems === "number" && value.length > schema.maxItems) push(`more than maxItems ${schema.maxItems}`);
     if (schema.items !== undefined) {
-      value.forEach((item, i) => problems.push(...validateValue(schema.items, item, root, `${path}[${i}]`)));
+      value.forEach((item, i) =>
+        problems.push(...enterSubschema(schema.items, item, root, `${path}[${i}]`, depth, currentChain, true)));
     }
   }
   if (isPlainObject(value)) {
@@ -109,33 +157,42 @@ function validateValue(rawSchema, value, root, path) {
     const props = isPlainObject(schema.properties) ? schema.properties : {};
     // §6.5.3: propertyNames constrains every name, not only the undeclared ones.
     if (schema.propertyNames !== undefined) {
-      for (const key of keys) problems.push(...validateValue(schema.propertyNames, key, root, `${path}#name`));
+      for (const key of keys) {
+        problems.push(...enterSubschema(schema.propertyNames, key, root, `${path}#name`, depth, currentChain, true));
+      }
     }
     for (const key of keys) {
       const childPath = `${path}.${key}`;
       if (Object.hasOwn(props, key)) {
-        problems.push(...validateValue(props[key], value[key], root, childPath));
+        problems.push(...enterSubschema(props[key], value[key], root, childPath, depth, currentChain, true));
       }
       if (schema.additionalProperties === false && !Object.hasOwn(props, key)) {
         push(`unknown property ${key} (additionalProperties: false)`);
       } else if (isPlainObject(schema.additionalProperties) && !Object.hasOwn(props, key)) {
-        problems.push(...validateValue(schema.additionalProperties, value[key], root, childPath));
+        problems.push(...enterSubschema(schema.additionalProperties, value[key], root, childPath, depth, currentChain, true));
       }
     }
   }
   for (const key of ["oneOf", "anyOf"]) {
     if (Array.isArray(schema[key])) {
-      const matches = schema[key].filter((sub) => validateValue(sub, value, root, path).length === 0);
-      if (key === "oneOf" ? matches.length !== 1 : matches.length === 0) {
+      const results = schema[key].map((sub) => enterSubschema(sub, value, root, path, depth, currentChain, false));
+      // A branch whose verdict the cap cut off is unknown, not a mismatch: name the cap instead.
+      const cutOff = results.flatMap(depthOnly);
+      const matches = results.filter((r) => r.length === 0);
+      if (cutOff.length > 0) problems.push(...cutOff);
+      else if (key === "oneOf" ? matches.length !== 1 : matches.length === 0) {
         push(`value does not satisfy exactly the expected ${key} branches`);
       }
     }
   }
   if (Array.isArray(schema.allOf)) {
-    for (const sub of schema.allOf) problems.push(...validateValue(sub, value, root, path));
+    for (const sub of schema.allOf) problems.push(...enterSubschema(sub, value, root, path, depth, currentChain, false));
   }
-  if (schema.not !== undefined && validateValue(schema.not, value, root, path).length === 0) {
-    push(`value matches the prohibited "not" schema`);
+  if (schema.not !== undefined) {
+    const inner = enterSubschema(schema.not, value, root, path, depth, currentChain, false);
+    const cutOff = depthOnly(inner);
+    if (cutOff.length > 0) problems.push(...cutOff);
+    else if (inner.length === 0) push(`value matches the prohibited "not" schema`);
   }
   return problems;
 }

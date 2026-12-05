@@ -13223,6 +13223,9 @@
     return validateAt(value, subschema, root, schemas2, path, nextDepth, [...chain, subschema]);
   }
   function validateWithSchema(value, schema, root, schemas2, path) {
+    if (typeof schema === "boolean") {
+      return schema ? [] : [{ path, message: FALSE_SCHEMA_MESSAGE }];
+    }
     return validateAt(value, schema, root, schemas2, path, 0, [schema]);
   }
   function validateAt(value, schema, root, schemas2, path, depth, chain) {

@@ -1,7 +1,108 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { validateWithSchema } from "../src/schema.js";
+import { ERROR_CODES } from "../src/constants.js";
 
 const check = (value: unknown, schema: Record<string, unknown>) => validateWithSchema(value, schema, schema, {}, "$");
+
+/**
+ * Run `protocol/capabilities/check.mjs` over a throwaway registry directory. The checker reads the
+ * directory it lives in, so it is copied next to the probe files; returns its exit status and combined
+ * output. Used to pin that the checker bounds recursion exactly like schema.ts does (RR34-008).
+ */
+function runChecker(files: Record<string, unknown>): { status: number; output: string } {
+  const dir = mkdtempSync(join(tmpdir(), "smush-check-"));
+  try {
+    const script = join(dir, "check.mjs");
+    copyFileSync(fileURLToPath(new URL("../../../protocol/capabilities/check.mjs", import.meta.url)), script);
+    for (const [name, doc] of Object.entries(files)) writeFileSync(join(dir, name), `${JSON.stringify(doc)}\n`);
+    try {
+      return { status: 0, output: execFileSync(process.execPath, [script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) };
+    } catch (err) {
+      const failure = err as { status?: number; stdout?: string; stderr?: string };
+      return { status: failure.status ?? -1, output: `${failure.stdout ?? ""}${failure.stderr ?? ""}` };
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A registry file with one method whose input schema is `input`, validated against `exampleArgs`. */
+function probeNamespace(ns: string, input: Record<string, unknown>, exampleArgs: Record<string, unknown>): Record<string, unknown> {
+  return {
+    namespace: ns,
+    description: `${ns} probe namespace.`,
+    methods: [
+      {
+        id: `${ns}.probe`,
+        version: 1,
+        grant: null,
+        targets: ["watchos", "ios", "android", "preview"],
+        location: "device",
+        interaction: "query",
+        offline: "works",
+        timeoutMs: 5000,
+        input,
+        output: { type: "object", additionalProperties: false },
+        errors: ["INVALID_ARGUMENT", "INTERNAL"],
+        sensitive: false,
+        idempotent: true,
+        description: `${ns} probe method.`,
+        examples: [{ args: exampleArgs }],
+      },
+    ],
+  };
+}
+
+describe("registry checker mirrors the schema.ts recursion caps (RR34-008)", () => {
+  it("reports a cyclic $defs schema as a problem line instead of dying with a RangeError", () => {
+    // rereview-34 probe: `input.properties.v` → `#/$defs/A`, `$defs.A` = allOf back into itself.
+    const cyclic: Record<string, unknown> = {
+      type: "object",
+      additionalProperties: false,
+      required: ["v"],
+      properties: { v: { $ref: "#/$defs/A" } },
+      $defs: { A: { allOf: [{ $ref: "#/$defs/A" }] } },
+    };
+    const result = runChecker({
+      "alpha.json": probeNamespace("alpha", cyclic, { v: {} }),
+      "beta.json": { namespace: "beta" }, // a second file with its own findings: they must survive
+    });
+    expect(result.status).toBe(1);
+    expect(result.output).toMatch(/alpha\.json alpha\.probe examples\[0\]: args\.v: schema nesting too deep/u);
+    expect(result.output).not.toMatch(/RangeError|Maximum call stack/u);
+    // The run did not abort, so the other file's findings are still reported one line at a time.
+    expect(result.output).toMatch(/beta\.json: missing required field description/u);
+    expect(result.output).toMatch(/FAIL: \d+ problem\(s\)/u);
+  });
+
+  it("still validates a legitimately recursive schema that consumes the value", () => {
+    // The same shape as db.json's `jsonValue`: recursion through items/$ref driven by the value.
+    // The same shape as db.json's `jsonValue`: recursion through a $ref driven by the value, which
+    // the chain cap must not bite because each hop consumes one level of the example.
+    const recursive: Record<string, unknown> = {
+      type: "object",
+      additionalProperties: false,
+      required: ["v"],
+      properties: { v: { $ref: "#/$defs/node" } },
+      $defs: {
+        node: {
+          type: "object",
+          additionalProperties: false,
+          properties: { child: { $ref: "#/$defs/node" } },
+        },
+      },
+    };
+    const result = runChecker({ "gamma.json": probeNamespace("gamma", recursive, { v: { child: { child: {} } } }) });
+    expect(result.output, result.output).toMatch(/^checked 1 capability file/u);
+    expect(result.status, result.output).toBe(0);
+  });
+});
 
 describe("validateWithSchema keywords used by the capability registry", () => {
   it("propertyNames constrains every key of an object", () => {
@@ -85,6 +186,15 @@ describe("validateWithSchema keywords used by the capability registry", () => {
     expect(check({ free: 1 }, { propertyNames: { not: { const: "free" } } })).toHaveLength(1);
   });
 
+  it("the closed code set the client filters on is the schema's enum", () => {
+    // RR34-007 moved @smush/client from a shape filter to this list, so the list itself has to stay
+    // pinned to protocol/schemas/error.v1.json (which is what the server's httpx.Code* mirror satisfies).
+    const schema = JSON.parse(readFileSync(new URL("../../../protocol/schemas/error.v1.json", import.meta.url), "utf8")) as {
+      properties: { code: { enum: string[] } };
+    };
+    expect([...schema.properties.code.enum].sort()).toEqual([...ERROR_CODES].sort());
+  });
+
   it("cyclic schemas report a nesting error instead of throwing (RR33-008)", () => {
     // rereview-33 probe 7: `not` pointing back at the definition that contains it.
     const schema = {
@@ -113,6 +223,21 @@ describe("validateWithSchema keywords used by the capability registry", () => {
     };
     expect(check([], mutual)).toEqual([]);
     expect(check([[]], mutual)).toEqual([]);
+  });
+
+  it("accepts a boolean schema at the entry point, not only in a subschema position (RR34-009)", () => {
+    // The header names the boolean convention of 2020-12 §4.3.2; validateWithSchema is the entry point
+    // callers reach, so `false` must be a verdict rather than a TypeError from `validateAt`.
+    expect(validateWithSchema(5, true, {}, {}, "$")).toEqual([]);
+    expect(validateWithSchema(undefined, true, {}, {}, "$.x")).toEqual([]);
+    expect(validateWithSchema(5, false, {}, {}, "$")).toEqual([
+      { path: "$", message: "nothing is valid against a false schema" },
+    ]);
+    expect(validateWithSchema({ a: 1 }, false, {}, {}, "$.args")).toEqual([
+      { path: "$.args", message: "nothing is valid against a false schema" },
+    ]);
+    // A boolean `root` is never dereferenced: `$ref` cannot be reached with a boolean in hand.
+    expect(validateWithSchema(5, true, {} as Record<string, unknown>, {}, "$.a[0]")).toEqual([]);
   });
 
   it("nested schemas within the cap still validate", () => {

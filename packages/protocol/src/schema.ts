@@ -7,7 +7,8 @@
 // maxProperties, not, allOf, anyOf, oneOf, if/then/else.
 // Subschema positions (properties values, items, additionalProperties, propertyNames,
 // not, allOf/anyOf/oneOf branches, if/then/else) also accept the boolean schemas of
-// 2020-12 §4.3.2: `true` validates anything, `false` validates nothing. Any other
+// 2020-12 §4.3.2: `true` validates anything, `false` validates nothing. The entry point
+// `validateWithSchema` follows the same convention (RR34-009). Any other
 // non-object subschema value is treated as absent, matching the lenient style above.
 // Recursion is bounded two ways so a cyclic schema can never raise a RangeError out
 // of a guest: schema-driven hops (an allOf/if/not/$ref edge that does not consume the
@@ -133,14 +134,19 @@ function validateSubschema(
 /**
  * Validate `value` against `schema`. `root` is the document the schema's local
  * pointers resolve against; `schemas` maps schema ids (no extension) to documents.
+ * A boolean `schema` is honoured here too (`true` accepts everything, `false` yields one
+ * error, RR34-009), so no caller can reach the `in`-operator of `validateAt` with a boolean.
  */
 export function validateWithSchema(
   value: unknown,
-  schema: Record<string, unknown>,
+  schema: Record<string, unknown> | boolean,
   root: Record<string, unknown>,
   schemas: SchemaMap,
   path: string,
 ): ValidationError[] {
+  if (typeof schema === "boolean") {
+    return schema ? [] : [{ path, message: FALSE_SCHEMA_MESSAGE }];
+  }
   return validateAt(value, schema, root, schemas, path, 0, [schema]);
 }
 

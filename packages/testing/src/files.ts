@@ -13,6 +13,7 @@
  */
 
 import { capabilityLimit, capabilityRow, fail } from "./registry.js";
+import { checkLimit } from "./fakes.js";
 import type { Fake } from "./host.js";
 
 const PATH_RE = /^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}$/u;
@@ -179,10 +180,9 @@ export function filesFakes(options: FilesFakesOptions = {}): { fakes: Record<str
     "files.list": ({ dir, limit }) => {
       requireGrant("files.list");
       const root = checkedDir("files.list", dir ?? "");
-      const max = limit === undefined ? MAX_LIST_ITEMS : Number(limit);
-      if (!Number.isInteger(max) || max < 1 || max > MAX_LIST_ITEMS) {
-        fail("INVALID_ARGUMENT", `files.list: limit must be an integer 1..${String(MAX_LIST_ITEMS)}`, { method: "files.list" });
-      }
+      // Same rule as storage.keys/jobs.list (RR34-006): a registry `limit` is a JSON integer, never a
+      // value to coerce — `Number(true) === 1` would make the mock accept what a real host refuses.
+      const max = checkLimit(limit, "files.list", MAX_LIST_ITEMS, MAX_LIST_ITEMS);
       if (root !== "" && !isDirectory(root)) {
         fail("NOT_FOUND", `files.list: directory '${root}' not found`, { method: "files.list", dir: root });
       }

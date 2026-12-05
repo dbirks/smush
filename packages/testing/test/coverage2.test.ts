@@ -622,6 +622,23 @@ describe("known bugs found while adding coverage", () => {
     const s = storageFakes();
     run(s.fakes, "storage.set", { key: "k", value: 1 });
     expect(() => run(s.fakes, "storage.keys", { prefix: "k", limit: true })).toThrow(FakeError);
+    // RR34-006: `files.list` had the same coercion (`Number(limit)` in front of its integer test),
+    // so the whole class now shares `checkLimit` from fakes.ts. The registry types `limit` as an
+    // integer 1..2000 and packages/preview/src/providers/files.ts:356 refuses any non-number, so the
+    // mock must refuse it too rather than accept what a real host rejects (AC-30).
+    const f = filesFakes({ grants: ["storage.files"] });
+    for (const limit of [true, false, "5", "", [3], {}, 0, -1, 1.5, 2001, null]) {
+      expect(codeOfFake(f.fakes, "files.list", { limit }), JSON.stringify(limit)).toBe("INVALID_ARGUMENT");
+    }
+    // A number in range still works, and an omitted limit still means the registry maximum.
+    run(f.fakes, "files.write", { path: "a.txt", data: "x" });
+    expect(run(f.fakes, "files.list", { limit: 1 })).toHaveLength(1);
+    expect(run(f.fakes, "files.list", { limit: 2000 })).toHaveLength(1);
+    expect(run(f.fakes, "files.list", {})).toHaveLength(1);
+    // The refusal names the method and the same bound the registry declares.
+    expect(() => run(f.fakes, "files.list", { limit: "5" })).toThrow(/files\.list: limit must be an integer 1\.\.2000/);
+    // An out-of-range but integral limit is refused before the directory lookup.
+    expect(codeOfFake(f.fakes, "files.list", { dir: "missing", limit: 0 })).toBe("INVALID_ARGUMENT");
   });
 });
 

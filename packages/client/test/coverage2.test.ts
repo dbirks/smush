@@ -4,6 +4,7 @@
  * bodies that do not follow the httpx error contract, and the token-redaction edges (§4).
  */
 
+import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ERROR_CODES } from "@smush/protocol";
 import { SmushApiError, clientMethods, createClient, pageQuery } from "../src/index.js";
@@ -168,15 +169,27 @@ describe("problem() fallbacks for bodies outside the error contract", () => {
       [{ status: 500, body: { error: { code: "CANCELLED", message: "x" } } }, "CANCELLED"],
       [{ status: 502, text: "" }, "INTERNAL"],
       [{ status: 500, text: "<html>boom</html>" }, "INTERNAL"],
-      [{ status: 418, body: { error: { code: "TEAPOT_NOT_IN_PROTOCOL", message: "x" } } }, "TEAPOT_NOT_IN_PROTOCOL"], // forwarded verbatim, see NOTES
+      // error.v1.json declares `code` as a closed `enum`, so a code outside the 14 is not protocol
+      // vocabulary: RR34-007 replaced the shape filter with the enum, and this now answers INTERNAL.
+      [{ status: 418, body: { error: { code: "TEAPOT_NOT_IN_PROTOCOL", message: "x" } } }, "INTERNAL"],
+      // Credential shapes that survive an UPPER_SNAKE regex are refused too (RR34-007). The AWS-shaped
+      // literal is assembled at run time so the push-time secret scan never sees a whole access key id.
+      [{ status: 401, body: { error: { code: `AKIA${"IOSFODNN7EXAMP0"}`, message: "x" } } }, "INTERNAL"],
+      [{ status: 401, body: { error: { code: "A".repeat(64), message: "x" } } }, "INTERNAL"],
+      [{ status: 401, body: { error: { code: "INTERNAL ", message: "x" } } }, "INTERNAL"],
     ];
     for (const [vector, code] of vectors) {
       const err = await errorFrom(responder(vector).fetchImpl);
       expect(err.code, JSON.stringify(vector)).toBe(code);
-      if (code !== "TEAPOT_NOT_IN_PROTOCOL") expect(ERROR_CODES).toContain(err.code);
+      expect(ERROR_CODES).toContain(err.code);
     }
     const offline = await errorFrom(responder(() => new Error("reset by peer")).fetchImpl);
     expect(offline.code).toBe("OFFLINE");
+    // Every code the protocol allows must survive verbatim, so the closed set is the enum and nothing else.
+    for (const code of ERROR_CODES) {
+      const err = await errorFrom(responder({ status: 500, body: { error: { code, message: "x" } } }).fetchImpl);
+      expect(err.code, code).toBe(code);
+    }
     let local: unknown;
     try {
       pageQuery({ limit: 0 });
@@ -184,6 +197,21 @@ describe("problem() fallbacks for bodies outside the error contract", () => {
       local = err;
     }
     expect(ERROR_CODES).toContain((local as SmushApiError).code); // client-side validation uses the same vocabulary
+  });
+
+  it("sources its code vocabulary from the protocol schema, not from a shape (RR34-007)", async () => {
+    // protocol/schemas/error.v1.json is the contract: `code` is a closed `enum`, so the client may keep
+    // exactly these and nothing else. Reading the schema here means the closed set cannot drift from it.
+    const schema = JSON.parse(
+      await readFile(new URL("../../../protocol/schemas/error.v1.json", import.meta.url), "utf8"),
+    ) as { properties: { code: { enum: string[] } } };
+    expect([...schema.properties.code.enum].sort()).toEqual([...ERROR_CODES].sort());
+    expect(ERROR_CODES).toHaveLength(14);
+    // Credential-shaped upper-snake strings are code-shaped but not codes: all refused.
+    for (const lookalike of [`AKIA${"IOSFODNN7EXAMP0"}`, "A".repeat(64), "SECRET_TOKEN_VALUE", "internal"]) {
+      const err = await errorFrom(responder({ status: 401, body: { error: { code: lookalike, message: "x" } } }).fetchImpl);
+      expect(err.code, lookalike).toBe("INTERNAL");
+    }
   });
 
   it("uses the server message when it is a non-empty string", async () => {

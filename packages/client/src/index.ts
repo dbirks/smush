@@ -5,6 +5,8 @@
  * token never appears in a thrown error, in `JSON.stringify(err)` or in anything this package prints.
  */
 
+import { ERROR_CODES } from "@smush/protocol";
+
 export class SmushApiError extends Error {
   constructor(
     public readonly status: number,
@@ -33,14 +35,21 @@ export class SmushApiError extends Error {
 }
 
 /**
- * Shape a server-supplied `error.code` must keep to survive (error.v1.json, `httpx.Code*`). Codes are
- * UPPER_SNAKE identifiers; anything else (free text, a redacted credential) is replaced by `INTERNAL`.
+ * The closed error-code vocabulary: `protocol/schemas/error.v1.json` pins `error.code` to an `enum` of
+ * exactly these 14 codes, `internal/httpx/httpx.go:23-36` (`Code*`) is the server-side mirror, and
+ * `@smush/protocol` exports the same list as `ERROR_CODES`. A server-supplied code is echoed only when it
+ * is one of them; everything else becomes `INTERNAL` (RR34-007).
+ *
+ * A shape filter is not enough here: codes *are* UPPER_SNAKE, but so are credential literals
+ * (an AWS access-key id, a 64-char all-caps blob), so `/^[A-Z][A-Z0-9_]{0,63}$/` would let an echoed
+ * secret survive into `err.code`, `JSON.stringify(err)` and `err.toJSON()` — breaking the "never printable"
+ * promise of the module header. The enum is the safe set precisely because it is closed.
  */
-const CODE_SHAPE = /^[A-Z][A-Z0-9_]{0,63}$/u;
+const CODES: readonly string[] = ERROR_CODES;
 
-/** Echo a redacted code only when it is still code-shaped; a token turned into `[redacted]` never is. */
+/** Echo a redacted code only when the protocol names it; a token turned into `[redacted]` never is. */
 function safeCode(redactedCode: string): string {
-  return CODE_SHAPE.test(redactedCode) ? redactedCode : "INTERNAL";
+  return CODES.includes(redactedCode) ? redactedCode : "INTERNAL";
 }
 
 export interface ClientOptions {

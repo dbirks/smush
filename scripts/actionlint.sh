@@ -47,14 +47,41 @@ die() {
   exit 1
 }
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+# Lower-case an ASCII string without `tr`: the unsupported-platform refusal must speak in one named
+# message even on a minimal PATH, where a missing external tool would die with a bare 127 (RR34-011).
+lower() {
+  local text="$1" i=0 u l
+  local upper='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  local lower='abcdefghijklmnopqrstuvwxyz'
+  while [ "$i" -lt 26 ]; do
+    u="${upper:i:1}"
+    l="${lower:i:1}"
+    text="${text//$u/$l}"
+    i=$((i + 1))
+  done
+  printf '%s' "$text"
+}
 
-# Prerequisites are checked by name (RR33-011) so a missing tool says so instead of
-# aborting with a bare 127 from the download command.
-for tool in curl tar; do
+# Drop the cached install so the next run reinstalls from the pinned tarball (RR34-010). Guarded: only
+# the exact pinned install directory under $TOOLS_DIR is ever removed.
+invalidate_cache() {
+  case "$DEST" in
+    "$TOOLS_DIR"/actionlint-*) rm -rf -- "$DEST" ;;
+    *) printf 'actionlint %s: refusing to remove unexpected cache directory %s\n' "$VERSION" "$DEST" >&2 ;;
+  esac
+}
+
+# Prerequisites are checked by name (RR33-011, RR34-011) so a missing tool says so instead of
+# aborting with a bare 127 — and the list covers every tool this script reaches for before it lints,
+# not just the download commands. `dirname` and `tr` are gone: parameter expansion instead.
+for tool in curl tar uname mktemp mkdir cp chmod mv rm; do
   command -v "$tool" >/dev/null 2>&1 \
     || die "required tool '$tool' not found on PATH; install it, or skip this gate locally with ONLY_STEPS set to the verify steps without actionlint"
 done
+[ -n "$TOOLS_DIR" ] || die "SMUSH_TOOLS_DIR must not be empty"
+case "$TOOLS_DIR" in
+  /) die "SMUSH_TOOLS_DIR must not be / (it would put the pinned install at the filesystem root)" ;;
+esac
 HASH_TOOL=""
 if command -v sha256sum >/dev/null 2>&1; then
   HASH_TOOL="sha256sum"
@@ -88,7 +115,8 @@ Darwin/arm64)
   want="$SHA256_darwin_arm64"
   ;;
 *)
-  hint="$(printf '%s_%s' "$os" "$arch" | tr '[:upper:]' '[:lower:]' | tr -d '/')"
+  hint="$(lower "$os")_$(lower "$arch")"
+  hint="${hint//\//}"
   printf 'actionlint %s: unsupported platform %s/%s\n' "$VERSION" "$os" "$arch" >&2
   printf '  pinned: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64\n' >&2
   printf '  remedy: add SHA256_%s (read it from\n' "$hint" >&2
@@ -101,12 +129,22 @@ Darwin/arm64)
 esac
 asset="actionlint_${VERSION}_${goos}_${goarch}.tar.gz"
 
+# The repository root, resolved without `dirname` (RR34-011); this script lives in scripts/.
+script_path="${BASH_SOURCE[0]:-$0}"
+case "$script_path" in
+  */*) root_dir="${script_path%/*}" ;;
+  *) root_dir="." ;;
+esac
+root="$(cd "$root_dir/.." && pwd)"
+
 sha256_of() { # one file -> bare hex digest
+  local line
   if [ "$HASH_TOOL" = "sha256sum" ]; then
-    sha256sum "$1" | cut -d' ' -f1
+    line="$(sha256sum "$1")"
   else
-    shasum -a 256 "$1" | cut -d' ' -f1
+    line="$(shasum -a 256 "$1")"
   fi
+  printf '%s\n' "${line%% *}"
 }
 
 tmp=""
@@ -153,8 +191,10 @@ install_pinned() {
 cache_is_trusted() {
   local tarball_hash binary_hash
   [ -f "$BIN" ] && [ -x "$BIN" ] || return 1
-  tarball_hash="$(cat "$TARBALL_MARKER" 2>/dev/null || true)"
-  binary_hash="$(cat "$BINARY_MARKER" 2>/dev/null || true)"
+  tarball_hash=""
+  binary_hash=""
+  if [ -f "$TARBALL_MARKER" ]; then tarball_hash="$(<"$TARBALL_MARKER")"; fi
+  if [ -f "$BINARY_MARKER" ]; then binary_hash="$(<"$BINARY_MARKER")"; fi
   [ "$tarball_hash" = "$want" ] || return 1
   [ "${#binary_hash}" = 64 ] || return 1
   [ "$binary_hash" = "$(sha256_of "$BIN")" ]
@@ -166,10 +206,21 @@ if ! cache_is_trusted; then
 fi
 
 # Exact match on the first version line (a substring test accepted 1.7.120 and forged
-# banners) — actionlint prints the bare version as its first line.
-version_line="$("$BIN" --version 2>/dev/null | head -n 1 || true)"
+# banners) — actionlint prints the bare version as its first line. No `head`/`cut`/`cat` on this path
+# either (RR34-011): the first line comes from parameter expansion.
+version_out="$("$BIN" --version 2>/dev/null || true)"
+version_line="${version_out%%$'\n'*}"
 if [ "$version_line" != "$VERSION" ]; then
-  printf 'actionlint at %s is not v%s: %s\n' "$BIN" "$VERSION" "$("$BIN" --version 2>&1 | head -n 1 || true)" >&2
+  # The comparison is on stdout only (a stub that answers solely on stderr must not pass the gate); the
+  # refusal prints whatever the binary did say.
+  stderr_line="$("$BIN" --version 2>&1 1>/dev/null || true)"
+  stderr_line="${stderr_line%%$'\n'*}"
+  printf 'actionlint at %s is not v%s: %s\n' "$BIN" "$VERSION" "${version_line:-$stderr_line}" >&2
+  # The hash gate self-heals by reinstalling; a wrong version banner means the cached install cannot be
+  # trusted, and leaving it in place made every later `make verify` fail identically until a human
+  # deleted it (RR34-010). Invalidate it now, then fail.
+  invalidate_cache
+  printf 'actionlint %s: invalidated the cached install at %s; the next run reinstalls from the pinned tarball\n' "$VERSION" "$DEST" >&2
   exit 1
 fi
 

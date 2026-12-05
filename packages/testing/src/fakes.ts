@@ -8,7 +8,7 @@ const PREFIX_PATTERN = /^[A-Za-z0-9_.:-]{0,256}$/u;
 
 /** Registry `limit` arguments are JSON-schema integers: a non-integer number, a string, a boolean or null is
  * rejected, never coerced (`Number(true) === 1` would otherwise let a mock accept what a real host refuses). */
-function checkLimit(limit: unknown, method: string, max: number, fallback: number): number {
+export function checkLimit(limit: unknown, method: string, max: number, fallback: number): number {
   if (limit === undefined) return fallback;
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > max) {
     fail("INVALID_ARGUMENT", `${method}: limit must be an integer 1..${String(max)}`);
