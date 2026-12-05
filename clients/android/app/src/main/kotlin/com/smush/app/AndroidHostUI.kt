@@ -322,7 +322,9 @@ internal class AndroidHostUI(
      * Scheduled delivery is no earlier than the requested time and normally within ten minutes.
      *
      * Limitation: [AlarmManager] alarms do not survive device reboot; re-arming on `BOOT_COMPLETED`
-     * is intentionally not implemented.
+     * is intentionally not implemented. The manifest declares neither SCHEDULE_EXACT_ALARM nor
+     * USE_EXACT_ALARM, so on API 31+ `canScheduleExactAlarms()` is false and scheduled notifications
+     * use an inexact `setWindow` (delivery may be deferred by minutes); exact delivery is API < 31 only.
      */
     // The exact-alarm branch is reached only when alarmPlan() allows exact alarms, i.e. on API < 31
     // (no permission required) or after canScheduleExactAlarms() returned true. Lint cannot see
