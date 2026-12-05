@@ -138,7 +138,10 @@ export function parseGradleBuild(src, catalog, file = 'build.gradle.kts') {
     }
     const coord = splitCoord(rec.module);
     if (!coord) continue;
-    push({ ...coord, version: coord.version || rec.version || '', scope: GRADLE_SCOPES[config] ?? 'runtime', key: `${coord.group}:${coord.artifact}`, file, declared: `${config}(libs.${accessor})` });
+    // platform(...) is a BOM import whatever the coordinate syntax is (literal or catalog
+    // accessor): it contributes version metadata only, matching scope "bom" in the map.
+    const scope = config === 'platform' ? 'bom' : GRADLE_SCOPES[config] ?? 'runtime';
+    push({ ...coord, version: coord.version || rec.version || '', scope, key: `${coord.group}:${coord.artifact}`, file, declared: `${config}(libs.${accessor})` });
   }
   for (const m of src.matchAll(/(?:^|[^\w.])([\w]+)\(\s*project\(\s*"([^"]+)"/g)) {
     const artifact = m[2].replace(/^:+/, '');

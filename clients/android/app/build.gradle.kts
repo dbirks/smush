@@ -8,17 +8,13 @@ android {
 }
 dependencies {
     implementation(project(":core")); implementation(project(":quickjs"))
-    // The two Compose BOM imports below stay inline coordinates: the license audit
-    // (scripts/license-audit-native.mjs) maps a version-catalog BOM accessor to the runtime
-    // scope, while scripts/license-map-native.json records androidx.compose:compose-bom as
-    // version metadata (scope bom, no code), so moving them fails the audit gate.
-    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation(platform(libs.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
-    androidTestImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.test.ext)
     debugImplementation(libs.compose.ui.test.manifest)

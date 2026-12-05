@@ -94,9 +94,11 @@ test('gradle version catalog + build script parsing', () => {
 okhttp = "5.5.1"
 androidx-test-ext = "1.3.0"
 agp = "9.5.3"
+compose-bom = "2026.12.00"
 
 [libraries]
 androidx-test-ext = { module = "androidx.test.ext:junit", version.ref = "androidx-test-ext" }
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }
 
 [plugins]
 android-library = { id = "com.android.library", version.ref = "agp" }
@@ -113,6 +115,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation(project(":core"))
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.androidx.test.ext)
 }
 `;
@@ -126,6 +129,17 @@ dependencies {
   assert.equal(byCoord['smush:core'].group, 'smush');
   assert.equal(byCoord['androidx.test.ext:junit'].version, '1.3.0');
   assert.equal(byCoord['plugin:com.android.library'].scope, 'plugin');
+
+  // A platform() BOM import keeps scope "bom" when the coordinate comes from the catalog,
+  // so it merges with the literal form instead of being mislabelled as the config's scope.
+  const boms = deps.filter((d) => d.key === 'androidx.compose:compose-bom');
+  assert.equal(boms.length, 1);
+  assert.equal(boms[0].scope, 'bom');
+  assert.equal(boms[0].version, '2026.12.00');
+  assert.deepEqual(boms[0].occurrences.sort(), [
+    'platform("androidx.compose:compose-bom:2026.12.00")',
+    'platform(libs.compose.bom)',
+  ]);
 });
 
 test('build toolchain versions are read out of the build configuration', () => {
