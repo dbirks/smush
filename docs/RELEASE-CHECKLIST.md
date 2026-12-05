@@ -47,9 +47,9 @@ today are referenced below: **ADR-0034** (the sha256-pinned actionlint gate), **
 a release carries upstream `236c2458`) and **ADR-0036** (`propertyNames`/`not` in the TS protocol validator subset — the
 change whose regenerated fixtures the red `sdk-fixture` step is about).
 
-This refresh (observed 2026-12-05T05:40–05:55Z, local `HEAD` `b81c195`, `origin/main` `b2b5114`; the four newest local
-commits `38de1d7` (ADR-0037), `7638049`, `c942465` and `b81c195` had **no workflow run** at read time) covers
-`31d2d9b..HEAD` — the range this file had not yet absorbed. What moved: every recorded CI run ID (newest green Linux core
+The previous refresh (observed 2026-12-05T05:40–05:55Z, local `HEAD` `b81c195`, `origin/main` `b2b5114`; the four newest
+local commits `38de1d7` (ADR-0037), `7638049`, `c942465` and `b81c195` had **no workflow run** at read time) covers
+`31d2d9b..HEAD` — the range that file had not yet absorbed. What moved: every recorded CI run ID (newest green Linux core
 `47484975627`, Android `47484975635`, Apple Simulator CI `47483920594`, Apple core macOS `47484975548`, Security
 `47484975546` — all at `b2b5114`, whose Simulator run `47484975559` was still `in_progress` at read time); the
 `apple-simulator.yml` pointers (the two `Dump live TLS server log on failure` steps added by `8887a4c` pushed the
@@ -64,38 +64,137 @@ M9 section) is quoted from that file **as of `c942465`** — still local at this
 install step are 4 higher there than at `origin/main`. The §1–§7 owner/hardware steps are unchanged in state: no
 hardware or signing step is done or closable from CI.
 
+This refresh (observed 2026-12-05T09:20–11:00Z; local `HEAD` **`29df88f`**, two commits **ahead of** `origin/main`
+= `90c6639` — the shared branch moved under the writer (`327b01c` → `ebce7c6` → `231ba25` → `90c6639`, then the
+local `292aa96`/`29df88f`), so re-read `git rev-parse HEAD`, `git ls-remote origin main` and `gh run list` before quoting
+anything here) covers `12f1a09..29df88f`, **32 commits**. What moved here:
+
+* **`make verify` gained one step**: `android-sdk-cache-test` (`79adb53`, RR38-002 — `bash scripts/test-install-android-sdk.sh`,
+  `scripts/verify.sh:141`), so the run list is **22 unconditional steps + the conditional `smoke`** (23 `==> ` lines in a
+  default run, 22 with `SKIP_SMOKE=1`) and `third-party`/`license-selftest` shifted to `scripts/verify.sh:142`/`:143`.
+  Only one workflow file changed in the range: `android.yml` at `231ba25` split its post-test upload into
+  `Upload instrumentation reports` (`android.yml:145-153`, `if-no-files-found: warn`) and a new
+  `Upload emulator screenshots` (`:154-160`, artifact `android-screenshots`, `if-no-files-found: **error**`), so a lane
+  that promises a screenshot and produces none now fails instead of uploading nothing. **Job names and every `file:line`
+  pointer in the CI tables below are otherwise unchanged** (that edit lands after them, at `:138`+), and the other four
+  workflows are byte-identical to the last refresh — only the run IDs and the `verify.sh` pointers moved.
+* **Newest concluded green per lane** (`gh run list -L 40 --json headSha,workflowName,conclusion,databaseId`): Linux core
+  `47505797547` (`ebce7c6`, 10/10 jobs, verify log prints `==> android-sdk-cache-test` / `android-sdk-cache-test: ok` and
+  ends `verify: all steps passed`), Apple Simulator CI `47502862731` (`0550959`, 4/4), Apple core macOS `47502862717`
+  (`0550959`, `Executed 273 tests, with 2 tests skipped and 0 failures`), Security `47508585723` (`90c6639`, 4/4), Android
+  `47505797480` (`ebce7c6`, `build` + `emulator`). The **newest concluded Android run is red**: `47508585813` (`90c6639`),
+  `build` success / `emulator` failure, JUnit `52 tests / 1 failure / 3 skipped` — the one failure is the *new*
+  `com.smush.app.ImageAssetMainThreadInstrumentedTest` from `231ba25` (`assetReadsNeverRunOnTheMainThread`: “placeholder
+  never displayed while the read was blocked”), not the ack test, which is `tests=4 failures=0` in that same run. Linux core
+  `47508585760` (`90c6639`) had not concluded and `47507685046` (`231ba25`) was `cancelled`; no Apple run exists for any of
+  these heads (path filters); and the two unpushed local heads `292aa96` (release-watch research) and `29df88f`
+  (rereview-39) have **no run of any kind**. OCI integration is path-filtered and still has no run in the newest 40: newest green remains
+  `47438477450` (`0442e08`), so it is still always an explicit dispatch for the release SHA.
+* **The Android emulator lane, stated exactly**: `47504921212` (`327b01c`) was **red** — `build` success, `emulator`
+  failure — and its `android-instrumentation-reports` JUnit (`TEST-test(AVD) - 15.xml`: 48 tests / 4 failures / 3 skipped)
+  attributes all four failures to `com.smush.app.AckConflictBackoffInstrumentedTest`, every one of them
+  `android.security.keystore.StrongBoxUnavailableException: Failed to generated key pair` →
+  `HARDWARE_TYPE_UNAVAILABLE` (no StrongBox security level on that API-35 system image), so
+  `requests answered: []` — the new diagnostics from `327b01c` are what named it, and `ebce7c6` fixed the **production**
+  half: `DeviceKey.kt` caught only `GeneralSecurityException`, but `StrongBoxUnavailableException` is a
+  `ProviderException`/`RuntimeException`, so the TEE fallback never ran and *pairing/sync on any non-StrongBox device*
+  threw. `47505797480` (`ebce7c6`) is **green** — `build` + `emulator`, `BUILD SUCCESSFUL in 1m 59s`, and the same JUnit
+  now reports `com.smush.app.AckConflictBackoffInstrumentedTest` **4/4** inside app `48 tests / 0 failures / 3 skipped`
+  (still `tests=4 failures=0` in the two newer red runs, whose single failure is the `231ba25` image test). The four
+  earlier reds (`47492808397`/`9bf55d0`, `47493780283`/`e72db62`, `47494633158`/`846a9cb`,
+  `47502488735`/`9a41d4f`) were the same class failing as `expected:<1> but was:<0>` (the ack request never left the
+  instrumentation process); `327b01c` repaired the harness. The prior green `47490939442` (`0cee251`) **predates**
+  `d66873e`, so this lane had never executed that test before this window.
+* **Gates added or rewritten by recent work**, all software gates recorded in detail below: **ADR-0037**'s one db value
+  contract with the shared vector fixture (`af618ab` registry + TS hosts, `cbc8f07` Android, `cc9e1c1` Apple,
+  `e973712`/`9bf55d0`/`fa9c8ad` rule-2 parity — `protocol/fixtures/db-value-vectors.json` now **109** vectors, copies
+  byte-identical and guarded by `TestSharedDbValueVectorsCopiesAreIdentical` in
+  `internal/appconfig/db_value_vectors_test.go`); the **OpenAPI body pins** `TestOpenAPIRequestSchemasMatchGoTypes` /
+  `TestOpenAPIResponseSchemasMatchGoTypes` (`0523c27`, `9a41d4f`, `79adb53`); **AC-11** conflict **fail-closed + journalled
+  backoff** on both native hosts (`32d3f92` Apple fail-closed, `d66873e`/`327b01c` Android device test, `f24f37f` Apple
+  journal, `ebce7c6` Keystore fallback); the **rereview-38** fixes (`5c4d650` filed RR38-001..007, 0 Critical/High/Medium;
+  `1f153fc` RR38-001/003, `79adb53` RR38-002/004/005, `ce8eb38` RR38-007); and the **mediums re-review**
+  (`e0e7a28`, `docs/reviews/mediums-rereview-2026-12-05.md`), which independently CLOSED NATIVE-006/007/008/009/012,
+  M0-003, M9-001 and RR19-002 and re-graded NATIVE-014/015 to Low — whose open residuals `231ba25` then closed (Android
+  `Image` loads its asset off the main thread through a new `ReleaseCache.verifiedAsset`, and a missing expected emulator
+  screenshot now fails the emulator job instead of uploading an empty artifact). Its new
+  `ImageAssetMainThreadInstrumentedTest` is then **red on the emulator** in both `47507685059` (`231ba25`, “the component
+  with TestTag = `smush-image-loading` is not displayed”) and `47508585813` (`90c6639`, which added a 5 s wait and still
+  reports “placeholder never displayed while the read was blocked”) — so that half of NATIVE-014 is landed, executed and
+  **failing**, with an open device-lane verdict to fix. `292aa96` adds `docs/research/release-watch-2026-12-05b.md`: every
+  pin is current **except** pnpm `12.26.0` → `12.27.0` (carries `GHSA-7c32-79xj-j3jp`) and `golang.org/x/crypto`
+  `v0.59.0` → `v0.60.0`, with `govulncheck`, `pnpm audit` and OSV clean at the current pins.
+* **A newer independent verdict exists and it does not flatter the new work**: `docs/reviews/rereview-39.md` (`29df88f`,
+  reviewed `5c4d650..ebce7c6`) reports **0 Critical / 0 High / 3 Medium / 4 Low / 3 Info**, and its three Mediums land on
+  the ADR-0037 contract this refresh just celebrated — `RR39-001` (the Android vector suite exercises a JVM mirror of the
+  SQL, not `AppCollectionsSqlite`, so the shipped Android path is unpinned by those vectors), `RR39-002` (a `prefix` on a
+  `json` field is unmatched on Apple but not on Android) and `RR39-003` (json ordering compares numerically in the TS
+  hosts and as text in SQLite). So ADR-0037 is landed, CI-green and **under open re-review**, and `SEC-04` cannot be
+  ticked from this file.
+* **New local evidence recorded in `docs/STATUS.md`** at `9e768a4` (`c214089`, `065b19d`): a **fresh-clone
+  `make verify`** returning **EXIT 0** over all 23 steps, and the **Node-less `smush serve` e2e-preview 84/84 with no Node
+  child process**, plus a manual Playwright CLI pass on that same build (watch counter 0→2, iPhone Hello, Android dictated
+  capture, 0 child processes). Both are orchestrator-local observations, kept out of the tree at
+  `~/.cache/pi-orch/smush/evidence-*`: browser/simulator-shaped, **never** hardware, and no CI run ID.
+
+The §1–§7 owner steps, Apple signing, the `P-02` redistribution sign-off and the `AC-12` opt-in live provider run are
+**unchanged in state and still unchecked**: nothing in this range is a hardware, signing or live-provider observation.
+
 ## Release gates
 
 - [x] **Recorded Linux core verification (historical)** — newest completed green `linux-core.yml` run at this
-  refresh: `47484975627` (`b2b5114`) with all **10** jobs green (`verify (linux/amd64)`,
+  refresh: `47505797547` (`ebce7c6`) with all **10** jobs green (`verify (linux/amd64)`,
   `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`,
   `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`,
-  `agent workflow (AC-18)`), also green at `47483920540` (`052a08d`), `47480145462` (`5f1c011`),
-  `47478627494` (`abb0792` — newest head with **all five** lanes green at its own SHA), `47452983924` (`b30f6b7`) and
-  `47450397057` (`492760b`). That `verify` job's log is the CI evidence for the two newest local gates: it prints
-  `==> actionlint` / `actionlint: ok` and `==> license-selftest` / `license-selftest: ok`, and the `e2e preview
-  (AC-01)` job of the same run prints `e2e-preview.mjs: 84/84 checks passed` plus
-  `PASS server (pid 7989) has no Node child process (children: none)` — the `84/84` line and the no-Node-child line
-  were re-read from `47484975627`'s own `e2e preview (AC-01)` log at this refresh. A green run of the current job set is
-  therefore **not** outstanding; it has been delivered repeatedly (the one core failure since the earlier snapshot —
-  `47472250498` (`07359db`), `--- FAIL: TestTemplatesInSync`/`TestScriptsCheckPasses` after the example tests landed
-  — was repaired by `aacd9c7` and has not reappeared since). The head at this refresh (`b2b5114`) **is** core-green,
-  but the four local commits above it have no run of any kind, and a release commit needs its own: `docs/STATUS.md`
-  must record one for the release SHA. None of this is a green run on the release commit or a fresh-clone claim.
+  `agent workflow (AC-18)`); also green in this window: `47504921227` (`327b01c`), `47502862785` (`0550959`),
+  `47500705496` (`f24f37f`), `47498324719` (`cc1a754`) and `47495503181` (`9e768a4`). At read
+  time the newest head's Linux core run `47507685046` (`231ba25`) had **not concluded**. That `verify` job's log is the
+  CI evidence for the newest local gate: it prints `==> android-sdk-cache-test` /
+  `android-sdk-cache-test: ok` (the RR38-002 step, `79adb53`) and ends `verify: all steps passed` over **23** steps, and
+  the `e2e preview (AC-01)` job of the same run prints `e2e-preview.mjs: 84/84 checks passed` plus
+  `PASS server (pid 8027) has no Node child process (children: none)` — both lines re-read from `47505797547`'s own log
+  at this refresh. Three core reds inside the window, all explained and all repaired: `47492808528` (`9bf55d0`,
+  `third-party`: the `d66873e` androidTest `okhttp` line made `docs/THIRD-PARTY.md` stale, dropped as a duplicate by
+  `e72db62`), `47493780284` (`e72db62`, the new `android-sdk-cache-test` itself — hosted runners export
+  `ANDROID_SDK_ROOT`, which the installer falls back to, so the "relative `ANDROID_HOME` refused" case had passed a real
+  SDK; `846a9cb` unsets it and uses a genuinely relative path) and `47490211214` (`cbc8f07`, the
+  `TestSealAndOpenEnvelopePinsIdentity` flake, fixed by `0cee251`). A green run of the current job set is therefore
+  **not** outstanding; it has been delivered repeatedly. None of this is a green run on the release commit: `docs/STATUS.md`
+  must record one for the release SHA, and the newest head (`231ba25`) was not core-green **at read time**.
+  Independently of CI, `docs/STATUS.md` records an orchestrator **fresh-clone `make verify` → EXIT 0** over all 23 steps at
+  `9e768a4` (log at `~/.cache/pi-orch/smush/evidence-freshclone-9e768a4-verify.log`, not committed) — local evidence, not CI
+  evidence, and not a release-SHA claim.
 - [x] **Recorded Android build + emulator tests (historical, emulator only)** — newest completed green
-  `android.yml` run at this refresh: `47484975635` (`b2b5114`), `build` + `emulator` both `success`, artifact
-  `android-instrumentation-reports`; also green: `47483920572` (`052a08d`), `47481005661` (`ea0980f`) and
-  `47478627534` (`abb0792`). One failure inside the window: `47480145438` (`5f1c011`) — the emulator lane, the
-  `cee2e4d` Android host-UI main-looper fix's own subject (`docs/research/android-hostui-alert-flake.md`);
-  `47483920572` (`052a08d`) is that fix's first **emulator-verified green** (`:app:connectedDebugAndroidTest` re-read
-  in the job log) — one run proves little for a sparse flake. Emulator evidence only — never hardware.
+  `android.yml` run at this refresh: `47505797480` (`ebce7c6`), `build` + `emulator` both `success`, artifact
+  `android-instrumentation-reports`. The run before it, `47504921212` (`327b01c`), was **red**: `build` success,
+  `emulator` failure, and its JUnit (`TEST-test(AVD) - 15.xml`, app suite 48 tests / **4 failures** / 3 skipped) puts all
+  four in `com.smush.app.AckConflictBackoffInstrumentedTest` — `StrongBoxUnavailableException: Failed to generated key
+  pair` / `HARDWARE_TYPE_UNAVAILABLE`, `requests answered: []`. `ebce7c6` fixed the production half (`DeviceKey.kt`
+  caught only `GeneralSecurityException`; `StrongBoxUnavailableException` is a `RuntimeException`, so the TEE fallback was
+  unreachable on every non-StrongBox device) and `47505797480`'s JUnit then reports that class **4/4** inside
+  `48 tests / 0 failures / 3 skipped`. The four earlier reds (`47492808397`/`9bf55d0`, `47493780283`/`e72db62`,
+  `47494633158`/`846a9cb`, `47502488735`/`9a41d4f`) were the same class with `expected:<1> but was:<0>` — the ack request
+  never left the instrumentation process — repaired by the test-side fix `327b01c`. Since that green the lane has gone red
+  twice more on a **different** new test: `47507685059` (`231ba25`) and `47508585813` (`90c6639`), each
+  `52 tests / 1 failure / 3 skipped` with the only failure in
+  `com.smush.app.ImageAssetMainThreadInstrumentedTest.assetReadsNeverRunOnTheMainThread` (NATIVE-014's off-main-thread
+  asset load; `90c6639` added a 5 s wait for the loading `TestTag` and it still reports “placeholder never displayed while
+  the read was blocked”) — so `231ba25`'s NATIVE-014 half is landed-but-device-red and owed a fix. The previous newest green, `47490939442`
+  (`0cee251`), and `47490210983` (`cbc8f07`) both **predate** `d66873e`, so neither executed that test. So: the AC-11(a)
+  instrumented conflict/backoff gate now has one green device-lane verdict at `ebce7c6`, and `AC-11`'s
+  power-loss half stays an owner step (§6/§7). Emulator evidence only — never hardware.
 - [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — `apple-simulator.yml` runs as three
   parallel lanes plus a follower job (see [CI gates](#ci-gates-three-required-workflows)). Newest completed green
-  run at this refresh: `47483920594` (`052a08d`), all **four** jobs `success` — `iOS simulator`,
-  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`
-  (`gh run view 47483920594 --json jobs`; `47478627558` at `abb0792`, `47476751616` at `61bfad6` and
-  `47472902477` at `aacd9c7` are green the same way; at `b2b5114` the run `47484975559` was `in_progress` at read
-  time with only `Release build and static audit` concluded, and `47477664631` (`12703c6`) was `cancelled`) — with per-lane artifacts `apple-simulator-results-ios`,
+  run at this refresh: `47502862731` (`0550959`), all **four** jobs `success`
+  (`iOS simulator`, `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); before it `47495503149` (`9e768a4`),
+  `47490211018` (`cbc8f07`) and `47485883783` (`eb8b8ae`). The red pair `47502488663` (`9a41d4f`) and `47500705333`
+  (`f24f37f`) was one Swift **test-compile** break — `AckConflictBackoffJournalTests` called `plantJournal` without its
+  root argument (`error: missing argument for parameter #1 in call`), fixed by `0550959`, whose run is the green above.
+  The streak before that was test-side too: `47492808415`/`47493780265`/`47494633177` failed
+  `SmushCoreTests.AckDetailBoundsTests` (`AckConflictUnsupportedServerError`) until `9e768a4` made the fake server model
+  ADR-0032, and `47491859188` failed to compile the `cc9e1c1` DbValue tests until `a205d4c`. `47490939495` (`0cee251`) was
+  `cancelled`. **No Apple run exists at `327b01c`, `ebce7c6` or `231ba25`** — `android.yml` and
+  `apple-simulator.yml` are path-filtered and those heads touch only Android. Artifacts: `apple-simulator-results-ios`,
   `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch` and the follower's
   `conformance-apple`. The workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus
   **eight** classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`,
@@ -113,19 +212,34 @@ hardware or signing step is done or closable from CI.
   `xcodegen: false` to `.github/actions/apple-setup` (SwiftPM builds the package directly), uploads
   `apple-core-macos-results` (test log + xunit XML, 7-day retention; job `SmushCore swift test (macOS host)`,
   `macos-26`, `timeout-minutes: 25`, `apple-core-macos.yml:55-57`) and since `05c4c45` dumps the live TLS server log
-  on failure (`apple-core-macos.yml:218`). Newest green run `47484975548` (`b2b5114`); also green at
-  `47483920595`/`052a08d`, `47478627661`/`abb0792` and `47477664615`/`12703c6`.
-  **The `47458676860` (`960b1fc`) failure recorded by the previous refresh — `ConfigCacheTests.swift:144,147,158,161:
-  'async' call in an autoclosure that does not support concurrency`, the Swift half of the validator parity change
-  `cdc939f` — is closed**: the lane has been green on every push since `e90a2a3` repaired the test side.
-  The green line now reads
-  `Executed 233 tests, with 2 tests skipped and 0 failures (0 unexpected)`
-  (`gh run view 47484975548 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
+  on failure (`apple-core-macos.yml:218`). Newest green run `47502862717` (`0550959`); also green in this window at
+  `47495503163`/`9e768a4`, `47490939460`/`0cee251` and `47490210988`/`cbc8f07`; red at `9a41d4f` (`47502488670`) and
+  `f24f37f` (`47500705263`) on the same `AckConflictBackoffJournalTests` compile break (`0550959` fixed it) and at
+  `846a9cb`/`e72db62`/`9bf55d0`/`32d3f92` on the AC-11(b) test failures `9e768a4` repaired. The **233**-test line the
+  previous refresh quoted has grown with the ADR-0037 and AC-11 suites: the lane now reads
+  `Executed 273 tests, with 2 tests skipped and 0 failures (0 unexpected)`
+  (`gh run view 47502862717 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
   the simulator lanes' evidence for a release.
+- [x] **Recorded AC-11 ack-conflict fail-closed + journalled backoff on both native hosts (CI lanes; NOT the
+  power-loss half)** — ADR-0032's rule is that an ack `409 CONFLICT` whose `error.details.currentStatus` is missing or
+  unrecognised **fails closed**: the ack is retained, the sequence is neither installed nor closed, and the retry waits
+  behind a journalled ladder (1 s doubling to 1 h). Apple: `32d3f92` (fail-closed) + `f24f37f` (the ladder is now
+  journalled per app in `ack-backoff.json` beside the pending-ack store, with the `ReleaseCache` size cap + quarantine, so
+  a relaunch keeps waiting like Android's `AckProgress` journal); tests `AckDetailBoundsTests`,
+  `SyncServicePendingAckReadErrorTests` and `AckConflictBackoffJournalTests`, green in Apple Simulator CI `47502862731`
+  (`0550959`; `Test Suite 'AckConflictBackoffJournalTests' passed` and `Test Suite 'DbValueVectorsTests' passed` in its
+  lane logs, suite total `Executed 273 tests … 0 failures` in `47502862717`). Android: the production side already journalled via `AckProgress`;
+  `d66873e` added `AckConflictBackoffInstrumentedTest` (four cases driving `HostRepository.sync`/`AckProgress`/`ApiClient`
+  against an in-process TLS `MockWebServer`), `327b01c` fixed its harness (numeric loopback URL, worker-thread sync, full
+  diagnostics) and `ebce7c6` fixed a **production** bug it surfaced (the StrongBox→TEE Keystore fallback). It is green on
+  the emulator in `47505797480` (`ebce7c6`, `com.smush.app.AckConflictBackoffInstrumentedTest` tests=4 failures=0) —
+  **one** executed device-lane run after five reds, and emulator-only. What this gate does **not** cover: the NATIVE-013
+  power-loss half (§6/§7, owner hardware) and ADR-0032's accepted older-server residual (a server that sends no
+  `currentStatus` needs a re-deploy to unblock the sequence).
 - [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
   exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
   the same SHA (see [CI snapshot](#ci-snapshot-observed-for-this-refresh): OCI integration has **no** run in the
-  newest-30 `main` window at all, so it is always an explicit dispatch). Note `android.yml` and
+  newest-40 `main` window at all, so it is always an explicit dispatch). Note `android.yml` and
   `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
   release SHA (`gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>`).
   See [CI gates](#ci-gates-three-required-workflows).
@@ -134,11 +248,24 @@ hardware or signing step is done or closable from CI.
   release is the open `docs/THREAT-MODEL.md` findings and the `open:` gaps recorded per row in `docs/STATUS.md`.
 - [ ] **Threat model: zero open Critical/High findings and independent re-review** — see the
   `docs/THREAT-MODEL.md` findings register (SEC-04: open Highs block release; a fix commit alone is not re-review
-  evidence).
+  evidence). Two independent verdicts landed in this range and both have to be read as part of this gate, not as a tick:
+  **`docs/reviews/rereview-38.md` (rereview-38)** (`5c4d650`, over `5f1c011..ba7fb4c`) — **0 Critical / 0 High / 0 Medium**,
+  RR36/RR37 fixes verified closed, findings **RR38-001..007** (2 Low, 5 Info) with RR38-001/003 fixed by `1f153fc`,
+  RR38-002/004/005 by `79adb53` and RR38-007 documented/closed by `ce8eb38`; and **`docs/reviews/mediums-rereview-2026-12-05.md` (mediums re-review)** (`e0e7a28`, at `9bf55d0`), which independently **CLOSED**
+  NATIVE-006/007/008/009/012, M0-003, M9-001 and RR19-002 and re-graded NATIVE-014/015 Medium → Low after partial
+  closure. **Newest of the three**: `docs/reviews/rereview-39.md` (`29df88f`, over `5c4d650..ebce7c6`) — 0 Critical/High,
+  **3 Medium** (`RR39-001..003`, all on the ADR-0037 db value contract) + 4 Low + 3 Info, none dispositioned yet.
+  `docs/STATUS.md`'s `AC-20` row accordingly reads "no unresolved Critical/High"; it stays **unchecked here**
+  because the gate is a release-commit observation, the RR38 fixes are still fixing-worker self-verdicts with no
+  independent re-review of their own, and the RR38-002 cache gate only became CI-enforced in the newest head's
+  `android-sdk-cache-test` step.
 - [x] **License and notice files present** — `LICENSE`, `NOTICE`, `docs/THIRD-PARTY.md` (`5958979`); freshness is
-  enforced by the `third-party` step of `scripts/verify.sh:141`, by the audit's own `license-selftest` step
-  (`scripts/verify.sh:142`, `node --test scripts/test-license-audit.mjs`, wired in `d14bf0e` — before that the audit's
-  tests had no runner and went stale unnoticed) and by the `license audit + SBOM` job. `M0-004` (the
+  enforced by the `third-party` step of `scripts/verify.sh:142`, by the audit's own `license-selftest` step
+  (`scripts/verify.sh:143`, `node --test scripts/test-license-audit.mjs`, wired in `d14bf0e` — before that the audit's
+  tests had no runner and went stale unnoticed) and by the `license audit + SBOM` job. This range re-proved the gate bites:
+  `d66873e`'s explicit androidTest `okhttp` line made `docs/THIRD-PARTY.md` stale and turned Security `47492808373` and
+  Linux core `47492808528` red until `e72db62` dropped the duplicate (okhttp arrives transitively).
+  `M0-004` (the
   Unicode Terms-of-Use notice for the fetched QuickJS-NG source) is **fixed and re-reviewed** — register row
   `M0-004` of `docs/THREAT-MODEL.md` (`7428929`, `f8b77fc`, `e4bec6d`; re-reviewed in `docs/reviews/rereview-8.md`
   and `rereview-10.md`), with the verbatim Unicode-3.0 notice at `NOTICE:703-752` (+ `scripts/notices/unicode-3.0.txt`)
@@ -147,18 +274,56 @@ hardware or signing step is done or closable from CI.
 - [ ] **License audit, `govulncheck`, and `pnpm audit` pass in the Security workflow** — run the commands in
   [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
   obtain a green Security run for the release commit and record its run ID. Newest green at this refresh:
-  `47484975546` (`b2b5114`), all four jobs `success`; the Security workflow is green on every concluded head of the
-  observed window (`47483920500`/`052a08d`, `47481005631`/`ea0980f`, `47480145454`/`5f1c011`, `47478627609`/`abb0792`).
+  `47508585723` (`90c6639`), all four jobs (`secret scan (full history)`, `Go vulnerability scan`, `pnpm advisory audit`,
+  `license audit + SBOM`) `success`; also green at `47507685041`/`231ba25`, `47505797540`/`ebce7c6`,
+  `47504921230`/`327b01c`, `47502862733`/`0550959`, `47502488710`/`9a41d4f` and `47500705358`/`f24f37f`. One red inside the
+  window — `47492808373` (`9bf55d0`),
+  `license audit + SBOM` on the stale `docs/THIRD-PARTY.md` described above, green again from `e72db62` on.
 - [ ] **`gitleaks` clean on full history** — `make secret-scan` locally (`scripts/secret-scan.sh`: gitleaks over
   `origin/main..HEAD` plus the working tree), `SCAN_TREE=head make secret-scan` for the
   committed tree, plus the `secret scan (full history)` job, which runs the sha256-pinned
   `v8.30.1` binary over the whole history with `.gitleaks.toml` (`security.yml:31-54`). `M9-001`/`M9-002` are fixed (`3bd92ec`, `379f573`)
-  per `docs/THREAT-MODEL.md`; `M9-001` is still marked *pending re-review* there, so record that re-review before
-  relying on scan/log evidence.
+  per `docs/THREAT-MODEL.md`; the *pending re-review* caveat on `M9-001` is now **CLOSED** — `docs/reviews/mediums-rereview-2026-12-05.md` (mediums re-review) (`e0e7a28`) probed the allowlist with planted secrets and the
+  register row reads CLOSED at `9bf55d0`. The gate itself still needs the release commit's own scan and run ID.
+- [x] **One db value contract on every host (ADR-0037), pinned by a shared vector file** — `docs/DECISIONS.md:1043`
+  (ADR-0037) states the datetime grammar, typed verdicts, bounds (depth 32, every `where` value), null/primary-key/limit
+  rules and the rule-2 "wrong-typed never matches" table. Read this together with `RR39-001..003` of
+  `docs/reviews/rereview-39.md` (`29df88f`, 3 Medium, open): the vectors are real and shared, but on Android they run against a
+  JVM mirror of the SQL rather than `AppCollectionsSqlite`, `prefix` over a `json` field is unmatched on Apple and not on
+  Android, and json ordering is numeric in the TS hosts versus textual in SQLite. `protocol/fixtures/db-value-vectors.json` now carries **109**
+  vectors (`af618ab` registry + preview + `@smush/testing`, `cbc8f07` Android, `cc9e1c1` Apple, `e973712`/`9bf55d0`/`fa9c8ad`
+  rule-2 parity). The Android and Apple copies (`clients/android/core/src/test/resources/`,
+  `clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/`) must stay **byte-identical** to the protocol copy —
+  that is asserted by `TestSharedDbValueVectorsCopiesAreIdentical` in `internal/appconfig/db_value_vectors_test.go`, so a
+  per-host edit cannot silently fork the contract. The four executors of the same file are `packages/preview/test/
+  db-value-vectors.test.ts`, `packages/testing/test/db-value-vectors.test.ts`, the Android core's `DbValueVectorsTest` and
+  the Apple `DbValueVectorsTests`. Lane verdicts re-read at this refresh: Apple ran `DbValueVectorsTests`
+  + `DbValueContractTests` green in `47495503163`/`47495503149` (`9e768a4`) and again in `47502862717`/`47502862731`
+  (`0550959`, 273 tests / 0 failures); Android unit `DbValueVectorsTest` is inside green `build` jobs and, at `ebce7c6`,
+  inside the green emulator run `47505797480`; the TS hosts run every vector inside `make verify` (`e2e-preview 84/84` in
+  `47504921227`). Simulator/unit evidence only — the hardware half of ADR-0037 stays §1–§3/§6/§7 owner steps.
+- [x] **OpenAPI request and response bodies pinned to the Go types** — `internal/api/openapi_request_bodies_test.go`
+  (`TestOpenAPIRequestSchemasMatchGoTypes`, `TestOpenAPIDeploymentCreateContract`, `TestOpenAPIEnrollmentCreateContract`;
+  `0523c27` + `79adb53`) and `internal/api/openapi_response_bodies_test.go` (`TestOpenAPIResponseSchemasMatchGoTypes`,
+  `TestOpenAPISchemaRefsResolve`; `9a41d4f`, 30 response schemas pinned field-for-field, required ⇔ non-`omitempty`, with
+  negative probes). Both run in the `verify (linux/amd64)` job's `test-go` step (green in `47504921227`), so an
+  `api/openapi.json`/handler drift fails the required gate rather than shipping. This closes the RR38-005 finding shape.
+- [ ] **`AC-12` opt-in live provider run (owner-only, owner's protected key)** — the mock-adapter half is CI-covered
+  (`docs/STATUS.md` `AC-12` row), but the real STT/LLM leg is **never** run by CI: the owner follows
+  `docs/PROVIDERS-LIVE-TEST.md` (`SMUSH_LIVE_PROVIDER=1` with `SMUSH_LIVE_STT_URL` / `SMUSH_LIVE_LLM_URL` /
+  `SMUSH_LIVE_LLM_MODEL` / `SMUSH_LIVE_API_KEY`, §4 step 4 above) with their own key and records the model, the alias and
+  the transcript/capture result here. No CI run ID substitutes for this; nobody observed it, so it stays unchecked.
 - [ ] **SBOM and binary checksums archived** — from the release-commit runs collect artifact `sbom`
   (`dist/sbom.json`, `dist/license-audit.json`) from the `license audit + SBOM` job and artifact
   `smush-<goos>-<goarch>` (which contains `out/SHA256SUMS.txt`) from each `binary <os>/<arch>` job; record run IDs.
   Archive only — do not publish.
+- [ ] **`P-02` redistribution sign-off (owner governance record)** — `P-02` is spec line 27 (“Apache-2.0 open source.
+  Retain third-party notices and license compatibility”). The notices themselves are in place (see **License and notice
+  files present** above: `NOTICE` incl. the verbatim Unicode-3.0 text, `docs/THIRD-PARTY.md:374`, and the `M0-004`
+  re-reviews in `rereview-8`/`rereview-10`), but the `docs/THREAT-MODEL.md` `M0-004` row ends “**Owner redistribution
+  sign-off (P-02) remains an owner governance record, not a code gap**” — i.e. the owner's own decision that this
+  distribution is approved is still unrecorded. Only the owner can supply it; no CI job, review file or notice text stands
+  in for it, so this box stays empty until they do.
 - [ ] **QR pairing (`AC-22`) on a TLS server with a physical iPhone** — owner follows step 3 of
   [§2](#2-physical-apple-watch--iphone-lan-verification-ac-04-ac-05-ac-10-ac-21-ac-22-adr-0012) and records the
   pin-match and pairing result; watch pairing stays phrase-only.
@@ -168,7 +333,9 @@ hardware or signing step is done or closable from CI.
   capture and §5 for debug sessions) and records commit SHA, device model/OS and the evidence fields listed there.
 - [ ] **Android signed APK and physical Android verification** — owner follows
   [§3](#3-android-signed-release-apk-local-keystore--never-commit-keys) (plus §4/§5) and records commit SHA,
-  device model/OS and the evidence fields listed there.
+  device model/OS and the evidence fields listed there. Note `ebce7c6` is a **production** Android fix discovered only on
+  the emulator (Keystore StrongBox fallback), so the physical-device run should confirm pairing/sync on a device whose
+  keystore has no StrongBox — which emulator CI cannot prove.
 
 ## CI gates (three required workflows)
 
@@ -184,8 +351,9 @@ cannot run on a device) so the test host gets keychain access (ADR-0011 as amend
 pushes packages, container images or release assets — the only uploads are
 `actions/upload-artifact` of test results and screenshots, SBOM/audit JSON and cross-compiled binaries for
 local installation. That pin sentence was itself audited on 2026-12-05 (`f196cb4`,
-`docs/research/actions-pins-2026-12-05.md`): all **79** external `uses:` lines (83 `uses:` matches less the 4
-in-repo `./.github/actions/apple-setup` composites) equal their upstream latest release
+`docs/research/actions-pins-2026-12-05.md`): all **80** external `uses:` lines (84 `uses:` matches less the 4
+in-repo `./.github/actions/apple-setup` composites — the count grew by one because `231ba25` added a fourth
+`actions/upload-artifact` line with the *same* pinned SHA) equal their upstream latest release
 commits (9 distinct actions; annotated-tag pins peeled to commits before comparing), `actions/checkout` runs with
 `persist-credentials: false` at **20/20** occurrences, top-level permissions are `contents: read` only, and there is
 no `secrets:` reference or `pull_request_target` trigger anywhere — re-run that audit's method when a pin is next
@@ -193,8 +361,8 @@ touched.
 
 | Workflow | Jobs to be green | Evidence artifact |
 |---|---|---|
-| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)`. Steps that produce gate verdicts: `Lint GitHub Actions workflows` = `bash scripts/actionlint.sh` (`linux-core.yml:50-53`; sha256-pinned actionlint v1.7.12, ADR-0034 — this runs **before** the JS install, so a workflow syntax/shell finding is the first thing the job reports), `Refuse frozen-install bypass (AC-29)` (`:64-80`, `:183-199`, `:229-245` in the `verify`, `standalone scaffold` and `e2e preview` jobs), `make verify` (`:82-83`, the whole local step list below), the three `Conformance results (…)` steps plus `Generate Linux conformance report (AC-30)` (`:90-131`, all `if: always()` + `continue-on-error` so a red test still yields the `conformance-linux` artifact — the gate verdict is `make verify` alone), `Standalone scaffold test` = `bash scripts/test-standalone-scaffold.sh` (`:201-203`), `make e2e-preview` (`:253-254`, which since `0788468` also tours all 10 console pages; screenshots upload as `e2e-preview-screenshots-<attempt>`) and `Agent workflow walkthrough (AC-18)` = `bash scripts/test-agent-workflow.sh` (`:386-387`) | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
-| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; since `c942465` both jobs first install the SDK packages through `scripts/install-android-sdk.sh` (`android.yml:38` build, `:111` emulator) — a **pinned** cmdline-tools 24.0 verified by size/sha1/sha256, not the image's floating `cmdline-tools/latest` alias — and the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:45-66`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
+| `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)`. Steps that produce gate verdicts: `Lint GitHub Actions workflows` = `bash scripts/actionlint.sh` (`linux-core.yml:50-53`; sha256-pinned actionlint v1.7.12, ADR-0034 — this runs **before** the JS install, so a workflow syntax/shell finding is the first thing the job reports), `Refuse frozen-install bypass (AC-29)` (`:64-80`, `:183-199`, `:229-245` in the `verify`, `standalone scaffold` and `e2e preview` jobs), `make verify` (`:82-83`, the whole local step list below — **23** steps at this refresh, including `android-sdk-cache-test` added by `79adb53`), the three `Conformance results (…)` steps plus `Generate Linux conformance report (AC-30)` (`:90-131`, all `if: always()` + `continue-on-error` so a red test still yields the `conformance-linux` artifact — the gate verdict is `make verify` alone), `Standalone scaffold test` = `bash scripts/test-standalone-scaffold.sh` (`:201-203`), `make e2e-preview` (`:253-254`, which since `0788468` also tours all 10 console pages; screenshots upload as `e2e-preview-screenshots-<attempt>`) and `Agent workflow walkthrough (AC-18)` = `bash scripts/test-agent-workflow.sh` (`:386-387`) | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
+| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; since `c942465` both jobs first install the SDK packages through `scripts/install-android-sdk.sh` (`android.yml:38` build, `:111` emulator) — a **pinned** cmdline-tools 24.0 verified by size/sha1/sha256, not the image's floating `cmdline-tools/latest` alias — and the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:45-66`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `android-screenshots` (new in `231ba25`; the upload fails the job when an expected screenshot is missing), `conformance-android-build`, `conformance-android-emulator` |
 | `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1102-1163`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:261`, `:303`, `:390`, `:885`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:291`) and `… on Watch` (`:791` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:1051` — the RR7-001/RR8-003 fixture-strip gate), `Report retried (flaky) UI tests` (`:396`, `:888` — reporting only, feeds failure triage) and, since `8887a4c`, `Dump live TLS server log on failure` (`:267`, `:766`; also on the macOS fast lane at `apple-core-macos.yml:218` since `05c4c45`) — the server half of the watchOS LiveTLS flake evidence: the live TLS test server now enforces its own bounded TLS handshake budget (`scripts/livetls/main.go:64`: default 60 s per connection, `-tls-handshake-timeout`, cap 5 min) instead of net/http's derived 5 s, which had been severing cold watchOS `ClientHello`s (`8887a4c`; `docs/research/watchos-livetls-flake.md`) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
 
 Fast signal, **not** a fourth required gate: `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift
@@ -260,70 +428,98 @@ release commit needs the explicit dispatch above to produce release evidence. Em
 
 ### CI snapshot observed for this refresh
 
-Observed 2026-12-05T05:40–05:55Z with the commands above (`gh run list --branch main --limit 30
---json databaseId,headSha,name,conclusion` plus `gh run view <id> --json jobs`, and `gh run view --log --job <id>` where a
-step line is quoted); every `file:line` in this file was re-verified against this working tree at `b81c195` (local;
-`origin/main` was `b2b5114`) while the refresh ran — the shared tree moves under the
-writer, so trust `git rev-parse HEAD` and a fresh `gh run list` over this sentence, and re-verify pointers the same
-way (line numbers drift in a busy tree; grep the quoted text when a pointer misses). Re-run the commands for the
-release commit and
-paste the results into `docs/STATUS.md` rather than trusting this list — these run IDs are a dated observation of a
-moving branch, not release evidence. A release commit needs all of these green on **its own** SHA, so what follows is
-a to-do list.
+Observed 2026-12-05T09:20–10:40Z with `gh run list -L 40 --json headSha,workflowName,conclusion,databaseId`
+plus `gh run view <id> --json jobs`, `gh run view --log --job <id>` where a step line is quoted, and
+`gh run download <id> -n android-instrumentation-reports` for the two JUnit claims below; every `file:line` in this
+file was re-verified against this working tree at `292aa96` (`origin/main` = `292aa96`; the branch moved five times while
+the refresh ran, so `HEAD` may already be ahead — trust `git rev-parse HEAD` and a fresh `gh run list` over this sentence,
+and grep the quoted text when a pointer misses). Re-run the commands for the
+release commit and paste the results into `docs/STATUS.md` rather than trusting this list — these run IDs are a dated
+observation of a moving branch, not release evidence. A release commit needs all of these green on **its own** SHA, so
+what follows is a to-do list.
 
-- `Linux core`: newest completed green is `47484975627` (`b2b5114`), all **10** jobs green (`gh run view
-  47484975627 --json jobs`); also green: `47483920540` (`052a08d`), `47481005599` (`ea0980f`), `47480145462`
-  (`5f1c011`), `47478627494` (`abb0792`) and the previously-quoted `47452983924` (`b30f6b7`) / `47450397057`
-  (`492760b`). The only failure since the previous snapshot was `47472250498` (`07359db`) — `test-go` on
-  `--- FAIL: TestTemplatesInSync` + `TestScriptsCheckPasses` (the committed example tests had not been mirrored into
-  `internal/scaffold/templates/**`), repaired by `aacd9c7`; nothing in the window since has gone red. The head
-  `b2b5114` is core-green, but the four local commits above it (`38de1d7`, `7638049`, `c942465`, `b81c195`) have
-  **no workflow run at all** — **open work for those heads, not gate drift**. The claim that a green
-  run of the current job set is “still outstanding” stays withdrawn: it has been delivered repeatedly.
-- `Android`: newest completed green is `47484975635` (`b2b5114`, `build` + `emulator` both `success`); also
-  `47483920572` (`052a08d`), `47481005661` (`ea0980f`) and `47478627534` (`abb0792`).
-  `47480145438` (`5f1c011`) concluded `failure` — the emulator lane, the `cee2e4d` host-UI alert-flake fix's subject
-  (`docs/research/android-hostui-alert-flake.md`); `47483920572` is the first emulator green containing that fix
-  (`:app:connectedDebugAndroidTest` re-read in its log — one green proves little for a sparse flake). No Android run
-  exists yet for the pinned cmdline-tools bootstrap `c942465` (it is a local commit above `origin/main`), so the
-  `android.yml` install change is so far verified only by that commit's worker evidence, not by CI.
-- `Apple Simulator CI`: newest green run is `47483920594` (`052a08d`) — all four jobs `success` (`iOS simulator`,
-  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); `47478627558` (`abb0792`),
-  `47476751616` (`61bfad6`) and `47472902477` (`aacd9c7`) are green the same way; `47472250541` (`07359db`) likewise
-  concluded `success`. At read time `47477664631` (`12703c6`) was `cancelled` and the `b2b5114` run `47484975559` was
-  `in_progress` (`Release build and static audit` concluded `success`; both simulator lanes still running), so the
-  newest head has **no concluded** Apple run.
+- `Linux core`: newest **concluded** green is `47505797547` (`ebce7c6`), all **10** jobs (`gh run view 47505797547
+  --json jobs`); green also at `47504921227` (`327b01c`), `47502862785` (`0550959`), `47500705496` (`f24f37f`) and
+  `47498324719` (`cc1a754`). Since then `47507685046` (`231ba25`) was `cancelled` and the newest run `47508585760`
+  (`90c6639`) had **not concluded** at read time, and the two local heads above it (`292aa96`, `29df88f`) are unpushed
+  with no run of any kind. Three concluded failures in the
+  window, each with a named cause and a repair: `47493780284` (`e72db62`) — the new `android-sdk-cache-test` step itself,
+  whose "relative `ANDROID_HOME` refused" case passed a real SDK because hosted runners export `ANDROID_SDK_ROOT`
+  (fixed by `846a9cb`); `47492808528` (`9bf55d0`) — `third-party`, `docs/THIRD-PARTY.md` stale after `d66873e`'s explicit
+  androidTest `okhttp` line (fixed by `e72db62`); and `47490211214` (`cbc8f07`) — the
+  `TestSealAndOpenEnvelopePinsIdentity` AEAD-tag flake (fixed by `0cee251`, 50/50 local runs). Three more were
+  `cancelled` under `cancel-in-progress` before finishing (`47502488727`/`9a41d4f`, `47497544270`/`065b19d`,
+  `47497257172`/`c214089`). The claim that a green run of the current job set is "still outstanding" stays withdrawn.
+- `Android`: the newest **concluded** run is `47508585813` (`90c6639`) and it is **red** — `build` success, `emulator`
+  failure, JUnit `52 tests / 1 failure / 3 skipped`, the single failure
+  `com.smush.app.ImageAssetMainThreadInstrumentedTest.assetReadsNeverRunOnTheMainThread` (“placeholder never displayed
+  while the read was blocked”, the `231ba25` NATIVE-014 asset test; `90c6639` added a 5 s wait for the loading `TestTag`
+  after `47507685059` saw the node not yet displayed, and it is still red). `AckConflictBackoffInstrumentedTest` is
+  `tests=4 failures=0` in that run. Newest **concluded green** is therefore still `47505797480` (`ebce7c6`), `build` +
+  `emulator` both `success`, log prints
+  `> Task :app:connectedDebugAndroidTest` … `BUILD SUCCESSFUL in 1m 59s`, and its `android-instrumentation-reports` JUnit
+  (`TEST-test(AVD) - 15.xml`) reports **48 tests / 0 failures / 3 skipped** with
+  `com.smush.app.AckConflictBackoffInstrumentedTest` **tests=4 failures=0** — the AC-11(a) conflict/backoff device test
+  has now actually executed on a device (an emulator, never hardware). Before that green, the lane was red on **five**
+  consecutive
+  runs: `47504921212` (`327b01c`) — same class, 4 failures, each `StrongBoxUnavailableException: Failed to generated key
+  pair` → `KeystoreException … HARDWARE_TYPE_UNAVAILABLE` (internal code -68) with `requests answered: []`, i.e. no
+  StrongBox on that API-35 x86_64 image and (per `ebce7c6`) a production catch that could not see it; and
+  `47502488735` (`9a41d4f`), `47494633158` (`846a9cb`), `47493780283` (`e72db62`), `47492808397` (`9bf55d0`) — the same
+  four cases failing `expected:<1> but was:<0>` because the ack request never left the instrumentation process, the
+  harness bug `327b01c` fixed. In every one of those runs `build` was `success`, so the unit/lint/APK half stayed green
+  and only `Run reactivecircus/android-emulator-runner@…` (`:app:connectedDebugAndroidTest`) went red; the Gradle log
+  names no failing class (`> There were failing tests` only), which is why the JUnit artifact is quoted here.
+  `231ba25` (red on the same image test, `47507685059`) and `90c6639` (red) produced no green; `292aa96` has no run at
+  read time. Previous greens: `47490939442` (`0cee251`),
+  `47490210983` (`cbc8f07`) and `47485883861` (`eb8b8ae`) — all **predate**
+  `d66873e`, so none of them ran that test.
+- `Apple Simulator CI`: newest **concluded** green is `47502862731` (`0550959`) — all four jobs `success` (`iOS simulator`,
+  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); before it `47495503149` (`9e768a4`),
+  `47490211018` (`cbc8f07`) and `47485883783` (`eb8b8ae`). The red pair `47502488663` (`9a41d4f`) and `47500705333`
+  (`f24f37f`) was one Swift **test-compile** break — `AckConflictBackoffJournalTests` called `plantJournal` without its
+  root argument — fixed by `0550959`, whose run is the green above (`Test Suite 'AckConflictBackoffJournalTests' passed`
+  in that job's log; the lane's own error line was `error: missing argument for parameter #1 in call`). The earlier red
+  streak is two distinct test-side causes: `47494633177` (`846a9cb`), `47493780265` (`e72db62`) and `47492808415`
+  (`9bf55d0`) failed `SmushCoreTests.AckDetailBoundsTests` (`error: "AckConflictUnsupportedServerError(appId:
+  dev.smush.ackbounds, sequence: 1)"` — the AC-11(b) `32d3f92` fail-closed rule against a fake server that did not model
+  ADR-0032, repaired by `9e768a4`), and `47491859188` (`32d3f92`) failed both simulator lanes on the `cc9e1c1` DbValue
+  compile errors (`type '[String : JSONValue]' has no member 'object'`, `'?' pattern cannot match values of type
+  'JSONValue'`), repaired by `a205d4c`. `47490939495` (`0cee251`) was `cancelled`. **No Apple run exists at `327b01c`
+  or `ebce7c6`** — `apple-simulator.yml` is path-filtered and those heads touch only Android.
   Before the lane split, `47388840755` (`32182f6`) was the newest green single-job run; `47136995654` (`d9f6017`)
   is confirmed `completed/failure` — the AC-24 watch UI test.
-- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47484975548` (`b2b5114`), green also at
-  `47483920595`/`052a08d`, `47478627661`/`abb0792` and `47477664615`/`12703c6`, each reading
-  `Executed 233 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log
-  (`gh run view 47484975548 --log | grep Executed`). **The run the previous snapshot left red — `47458676860`
-  (`960b1fc`), `ConfigCacheTests.swift:144,147,158,161: error: 'async' call in an autoclosure that does not support
-  concurrency`, the Swift half of the validator parity change `cdc939f` — is closed**: the lane has been green on
-  every push since `e90a2a3` fixed the test side, so the "Swift unverified" caveat in that commit's message is no
-  longer current. Re-check the same way at the release SHA.
-- `Security`: newest completed green is `47484975546` (`b2b5114`), all four jobs (`secret scan (full history)`,
-  `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) `success`; green on every concluded head of
-  this window (`47483920500`/`052a08d`, `47481005631`/`ea0980f`, `47480145454`/`5f1c011`, `47478627609`/`abb0792`).
-- `OCI integration`: **absent from the 30-run window entirely** — the newest 30 `main` runs cover only
-  Linux core, Android, Apple Simulator CI, Apple core macOS and Security, because `oci-integration.yml` is
-  path-filtered (`oci-integration.yml:3-8`) and none of these commits touches its paths. The newest green seen via
-  the workflow-filtered form `gh run list --workflow=oci-integration.yml --branch main --limit 3` is still
-  `47438477450` (`0442e08`), with `47436406013` and `47434857182` green before it.
-  So there is no OCI run for `b2b5114` or any head of this window: dispatch it explicitly for the release SHA.
+- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47502862717` (`0550959`) —
+  `Executed 273 tests, with 2 tests skipped and 0 failures (0 unexpected)` (`gh run view 47502862717 --log | grep
+  Executed`), up from the 233 the previous snapshot quoted, because ADR-0037 (`cc9e1c1`) and the AC-11 Apple work
+  (`32d3f92`, `f24f37f`) added suites. Green also at `47495503163` (`9e768a4`, 257 tests), `47490939460` (`0cee251`) and
+  `47490210988` (`cbc8f07`); red at `47502488670` (`9a41d4f`) and `47500705263` (`f24f37f`) on the `plantJournal` compile
+  break and at `47494633208`/`47493780275`/`47492808336`/`47491859197` on the AC-11(b) test failures — same two causes as
+  the simulator lane, same two repairs. Re-check the same way at the release SHA.
+- `Security`: newest **concluded** green is `47508585723` (`90c6639`), all four jobs (`secret scan (full history)`,
+  `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) `success`; green at every concluded head of the
+  window (`47505797540`/`ebce7c6`, `47504921230`/`327b01c`, `47502862733`/`0550959`, `47502488710`/`9a41d4f`,
+  `47500705358`/`f24f37f`) except the one red below.
+  `47492808373` (`9bf55d0`), failed the `license audit + SBOM` job with `[freshness] docs/THIRD-PARTY.md is stale` — the
+  same `d66873e` transitive-okhttp shape as the Linux core failure above, green again from `e72db62`.
+- `OCI integration`: **absent from the 40-run window entirely** — the newest 40 `main` runs cover only Linux core,
+  Android, Apple Simulator CI, Apple core macOS and Security, because `oci-integration.yml` is path-filtered
+  (`oci-integration.yml:3-8`) and none of these commits touches its paths. The newest green seen via the
+  workflow-filtered form `gh run list --workflow=oci-integration.yml --branch main --limit 3` is still
+  `47438477450` (`0442e08`), with `47436406013` and `47434857182` green before it. So there is no OCI run for `ebce7c6` or
+  any head of this window: dispatch it explicitly for the release SHA.
 
-So `b2b5114` (`47484975627` + `47484975635` + `47484975548` + `47484975546`, Simulator `47484975559` still running at
-read time) and `052a08d`
-(`47483920540`/`47483920594`/`47483920572`/`47483920595`/`47483920500`) are the newest heads with **five** green
-workflows at once — `abb0792` and `61bfad6` too — but no head has all **six**: OCI integration has no run inside the
-30-run window at all, and the four local commits on top of `b2b5114` (including this checklist's fixes `c942465`)
-have no run at all. The release commit needs its own runs of all six —
-and re-confirmation that the `cdc939f` Swift test compile break (fixed by `e90a2a3`, green in the lane since) is still
-fixed on that SHA — before any of this is evidence; `docs/STATUS.md`
-copied numbers must come from the release SHA's own runs. The
-`SEC-04` gate stays unchecked for the separate reason that a fix commit is not
-re-review evidence.
+So **no head in this window has all five lanes concluded green on its own SHA**. The closest is `ebce7c6`
+(`47505797547` Linux core + `47505797480` Android + `47505797540` Security: three of five — an Android-only head gets no
+Apple run through those path filters, and its own `47505797547`/`47505797480` are the first green pair since `0cee251`
+that contains the AC-11 device test); the two four-green heads are `0550959`
+(`47502862785`/`47502862731`/`47502862717`/`47502862733`, no Android run) and `9e768a4`
+(`47495503181`/`47495503149`/`47495503163`/`47495503168`, again no Android run). `cbc8f07`
+(`47490210983`/`47490211018`/`47490210988`/`47490211143`) is four-green too, red on the flake that `0cee251` fixed. The
+release commit needs its own runs of all **six** workflows (Android and Apple dispatched explicitly), the OCI dispatch
+included, before any of this is evidence, and `docs/STATUS.md` copied numbers must come from the release SHA's own runs.
+The `SEC-04` gate stays unchecked for the separate reason that a fix commit is not re-review evidence, and every
+§1–§7 owner/hardware step stays open: none of the runs above is a device, signing or live-provider observation.
 
 ### M9 non-hardware gates that ride on the blocked milestone rows
 
@@ -364,7 +560,13 @@ closed separately and recorded separately; never fold them into a hardware block
    item done for this cycle”) — so this item is the standing per-release-commit duty, not an outstanding gap.
 3. **`SEC-04` threat-model refresh** — `docs/THREAT-MODEL.md` findings register: zero open Critical/High and a
    recorded independent re-review per fix (a fix commit is not re-review evidence). Record the register revision
-   and the `docs/reviews/rereview-NN.md` file used.
+   and the `docs/reviews/rereview-NN.md` file used. Newest independent verdicts to cite: `docs/reviews/rereview-38.md`
+   (rereview-38, `5c4d650`, **0 Critical/High/Medium**, RR38-001..007), `docs/reviews/mediums-rereview-2026-12-05.md`
+   (mediums re-review, `e0e7a28`, which CLOSED NATIVE-006/007/008/009/012, M0-003, M9-001 and RR19-002 and re-graded
+   NATIVE-014/015 to Low), and newest of them `docs/reviews/rereview-39.md` (`29df88f`, over `5c4d650..ebce7c6`:
+   0 Critical/High, **3 Medium** `RR39-001..003` on the ADR-0037 db value contract, 4 Low, 3 Info). The RR38 fixes
+   (`1f153fc`, `79adb53`, `ce8eb38`) are still fixing-worker self-verdicts under T-03 and the RR39 Mediums are
+   undispositioned, so this item is **not** closed.
 4. **`RR5-002` and the other pending re-reviews** — named in the `open:` list of the `M9` row in `docs/STATUS.md`;
    each needs a `docs/reviews/` artifact for the exact fix commit, then the `M9` row's `open:` text updated.
 
@@ -374,7 +576,9 @@ Run every gate below on the release commit and record the results; none of them 
 signing evidence, and none is a CI-green claim until its run ID is recorded in `docs/STATUS.md`.
 
 - `make verify` (`scripts/verify.sh`) — the single Linux entry point; exports `CGO_ENABLED=0`, first failing step
-  aborts. Steps in order (`scripts/verify.sh:131-151`, with the conditional `smoke` at `:152-156`):
+  aborts. **23 steps** on the default path — **22 unconditional** `step` calls (`scripts/verify.sh:131-152`) plus the
+  conditional `smoke` (`:153-157`, skipped by `SKIP_SMOKE=1`) — so a `SKIP_SMOKE=1` run prints 22 `==> ` lines and a
+  default run 23, which is what the fresh-clone evidence in `docs/STATUS.md` counts. Steps in order:
   `fmt` (`gofmt -l cmd internal` must print nothing), `test-redaction` (`bash scripts/test-verify-redaction.sh`),
   `test-e2e-redaction` (`bash scripts/test-e2e-redact.sh`), `python-lock` (`bash scripts/check-python-lock.sh`),
   `js-deps` (`pnpm install --frozen-lockfile --prefer-offline` — RR13-006: it always installs, so a lockfile/manifest
@@ -390,7 +594,11 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
   **`Lint GitHub Actions workflows`**, `linux-core.yml:50-53`), `engine-versions`
   (`node --test scripts/check-engine-versions.test.mjs && node scripts/check-engine-versions.mjs`),
   `engine-source` (`bash scripts/fetch-quickjs.sh`; sha256-pinned, fetches only when missing),
-  `quickjs-cache-test` (`bash scripts/test-fetch-quickjs.sh`, RR14-002), `third-party`
+  `quickjs-cache-test` (`bash scripts/test-fetch-quickjs.sh`, RR14-002), **`android-sdk-cache-test`** (`bash
+  scripts/test-install-android-sdk.sh` — added `79adb53` for RR38-002: it plants a fake `cmdline-tools` install and
+  requires the installer to refuse to execute it and republish a pinned one; note `846a9cb` had to unset
+  `ANDROID_SDK_ROOT` in that test, because hosted runners export it and the installer falls back to it, which had made
+  the "relative `ANDROID_HOME` refused" case pass a real SDK), `third-party`
   (`node scripts/license-audit.mjs --markdown` diffed against `docs/THIRD-PARTY.md`), **`license-selftest`**
   (`node --test scripts/test-license-audit.mjs` — the license audit's own unit tests, wired `d14bf0e` so the audit
   cannot rot unnoticed; it also proves the engine license-text and Unicode-3.0 notice checks behind `M0-004`),
@@ -415,8 +623,14 @@ signing evidence, and none is a CI-green claim until its run ID is recorded in `
   `aria-current="page"`, and the navigation to produce no console error and no failed (≥ 400) same-origin `/api`
   request (the documented pre-login `GET /auth/me` 401 excepted), then writes a full-page `console-<slug>.png`; that
   takes the run from 34 to **84** checks. A green run prints `e2e-preview.mjs: 84/84 checks passed` and
-  `PASS server (pid …) has no Node child process (children: none)` — both observed in the `e2e preview (AC-01)` job of
-  Linux core run `47452983924` (`b30f6b7`). `E2E_INBOX_CAPTURE=0` skips the dictation step (and 3 of those 84 checks),
+  `PASS server (pid …) has no Node child process (children: none)` — both re-read in the `e2e preview (AC-01)` job of
+  Linux core run `47505797547` (`ebce7c6`, pid 8027). Out of band, `docs/STATUS.md` records the same script run by the
+  orchestrator against a fresh clone at `9e768a4` (**84/84, no Node child process, rc=0**, 19 screenshots read, evidence
+  at `~/.cache/pi-orch/smush/evidence-9e768a4/`) plus a **manual `pnpx @playwright/cli` session against that same
+  Node-less `smush serve`** (watch counter 0→2, iPhone Hello, Android dictated Idea Inbox capture, **0 child processes**;
+  7 screenshots at `…/manual-playwright-cli/`), and notes the gap it surfaced: the console Overview "Recent activity"
+  stayed empty after logins/deploys, i.e. the audit log does not yet record admin login, app create or release publish
+  (spec "audit administrative changes") — reported, not closed here. `E2E_INBOX_CAPTURE=0` skips the dictation step (and 3 of those 84 checks),
   `E2E_OUT=DIR` moves the screenshots (default `.work-e2e-preview/`, uncommitted). Where it runs: locally, and as the
   `make e2e-preview` step of the Linux core `e2e preview (AC-01)` job (`linux-core.yml:253-254`). Browser evidence
   only — it emulates device viewports, it is not hardware.
@@ -1223,7 +1437,7 @@ vendors the reviewed bytes in an ordinary commit. CI never dispatches them, neve
 never commits anything and gets no secret (`permissions: contents: read`, `persist-credentials: false`, both
 trigger blocks say only `workflow_dispatch` — `qjs-wasm-build.yml:2-3`, `preview-engine-build.yml:10-11`).
 So steps 1–5 are **manual**; CI's half is the R-01 enforcement in steps 6–7: the `engine-versions` and
-`third-party` steps of `scripts/verify.sh:138`/`:141` (plus the audit's own `license-selftest` at `:142`) inside the
+`third-party` steps of `scripts/verify.sh:138`/`:142` (plus the audit's own `license-selftest` at `:143`) inside the
 `linux-core.yml` `verify` job,
 `TestEnginePin*` inside `test-go`, and the `license audit + SBOM` job of `.github/workflows/security.yml:114`.
 The Go runtime under the server engine is a separate pin with its own gate: wazero stays at **v1.11.0** until some
@@ -1431,11 +1645,12 @@ you forget it.
    node scripts/license-audit.mjs --notice --write          # NOTICE freshness is enforced by the audit itself (scripts/license-audit.mjs:532-551), run by `make license-audit`
    make license-audit                                       # Makefile:128-129
    pnpm install --frozen-lockfile && pnpm --filter @smush/preview test
-   make verify                                              # scripts/verify.sh:131-151
+   make verify                                              # scripts/verify.sh:131-152 (+ smoke :153-157)
    ```
 
    `make verify` must pass including `engine-versions` (`scripts/verify.sh:138`), `engine-source` (`:139`),
-   `quickjs-cache-test` (`:140`) and `third-party` (`:141`) — a stale `docs/THIRD-PARTY.md`/`NOTICE` fails
+   `quickjs-cache-test` (`:140`), `android-sdk-cache-test` (`:141`) and `third-party` (`:142`) — a stale
+   `docs/THIRD-PARTY.md`/`NOTICE` fails
    there, not in step 8. If the engine changes anything the shared fixture records, re-record the counter
    parity fixture and the Apple copy exactly as `docs/TEST-MATRIX.md:165` prescribes
    (`SMUSH_UPDATE_PARITY=1 go test -count=1 -run TestCounterParity ./internal/releases/`; the gate is
