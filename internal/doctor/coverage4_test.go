@@ -261,6 +261,18 @@ func TestCIPrerqsCoversEveryToolBranch(t *testing.T) {
 	// No package.json at all; a packageManager that is not a pnpm pin; malformed JSON.
 	o2, m2, home2 := baseOptions()
 	o2.RepoRoot = home2
+	// Stub every tool so the host PATH (CI has no gitleaks) cannot change the verdict.
+	o2.LookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	o2.RunCommand = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		switch name {
+		case "go":
+			return []byte("go version go1.27.4 linux/amd64"), nil
+		case "node":
+			return []byte("v26.13.1"), nil
+		default:
+			return []byte("12.26.0"), nil
+		}
+	}
 	m2.addFile(home2+"/go.mod", "module github.com/dbirks/smush\n\ngo 1.27.4\n", 0o644)
 	c = wantCheck(t, []Check{newEnv(o2).ciCheck(context.Background())}, "ci-prereqs", StatusWarn)
 	if !strings.Contains(c.Detail, "no package.json") {
