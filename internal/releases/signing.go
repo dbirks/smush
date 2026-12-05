@@ -257,6 +257,11 @@ func (s *Signer) RotationStatements(ctx context.Context) ([]RotationStatement, e
 	// Emit statements for the newest w-1 keys: each links a retained key to
 	// its predecessor, which is itself retained, so a pinned device can walk
 	// the chain to the active key.
+	if w < 2 {
+		// No key yet, or only the first key: there is nothing to link, and make() with a
+		// negative capacity would panic (device sync before the first key exists).
+		return []RotationStatement{}, nil
+	}
 	chain := make([]RotationStatement, 0, w-1)
 	for i := 0; i+1 < w; i++ {
 		data, err := os.ReadFile(filepath.Join(s.keysDir, "rotations", ids[i]+".json"))
