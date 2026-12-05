@@ -313,7 +313,7 @@ describe("request plumbing edges", () => {
 });
 
 describe("known bugs found while adding coverage", () => {
-  it.skip("BUG: packages/client/src/index.ts:112 the echoed error code is not redacted like message/details/requestId", async () => {
+  it("BUG: packages/client/src/index.ts:112 the echoed error code is not redacted like message/details/requestId", async () => {
     // A server that answers with the credential in `error.code` leaks it through `err.code`,
     // `JSON.stringify(err)` and `err.toJSON()`, breaking the "never printable" promise in the
     // module header. Expected: `redact(parsed.code)` at the throw site.

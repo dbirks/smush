@@ -603,7 +603,7 @@ describe("memoryFakes wiring", () => {
 });
 
 describe("known bugs found while adding coverage", () => {
-  it.skip("BUG: packages/testing/src/fakes.ts:86 storage.keys with an omitted/empty prefix always fails INVALID_ARGUMENT", () => {
+  it("BUG: packages/testing/src/fakes.ts:86 storage.keys with an omitted/empty prefix always fails INVALID_ARGUMENT", () => {
     // The registry types `prefix` as an optional string matching ^[A-Za-z0-9_.:-]{0,256}$ (empty is
     // legal), and the preview provider (packages/preview/src/providers/storage.ts:219) and both native
     // hosts treat an absent prefix as "". The fake re-uses KEY_PATTERN, which requires 1..256 characters,
@@ -615,7 +615,7 @@ describe("known bugs found while adding coverage", () => {
     expect(run(s.fakes, "storage.keys", { prefix: "" })).toEqual({ keys: ["a", "b"], truncated: false });
   });
 
-  it.skip("BUG: packages/testing/src/fakes.ts:87 storage.keys/jobs.list coerce a non-number limit instead of rejecting it", () => {
+  it("BUG: packages/testing/src/fakes.ts:87 storage.keys/jobs.list coerce a non-number limit instead of rejecting it", () => {
     // `Number(limit)` before the integer check accepts `true` (→ 1), `"5"` and `[3]`, while the preview
     // provider (storage.ts:224) and db.query (db.ts:375) reject any non-number. A mock therefore passes
     // argument shapes the real hosts reject, which hides bugs from app tests (AC-30).

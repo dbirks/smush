@@ -32,6 +32,17 @@ export class SmushApiError extends Error {
   }
 }
 
+/**
+ * Shape a server-supplied `error.code` must keep to survive (error.v1.json, `httpx.Code*`). Codes are
+ * UPPER_SNAKE identifiers; anything else (free text, a redacted credential) is replaced by `INTERNAL`.
+ */
+const CODE_SHAPE = /^[A-Z][A-Z0-9_]{0,63}$/u;
+
+/** Echo a redacted code only when it is still code-shaped; a token turned into `[redacted]` never is. */
+function safeCode(redactedCode: string): string {
+  return CODE_SHAPE.test(redactedCode) ? redactedCode : "INTERNAL";
+}
+
 export interface ClientOptions {
   server: string;
   token: string;
@@ -110,7 +121,7 @@ export function createClient({ server, token, fetchImpl }: ClientOptions) {
       const parsed = problem(value);
       throw new SmushApiError(
         response.status,
-        parsed.code,
+        safeCode(redact(parsed.code)), // redacted like every other server-supplied string
         redact(parsed.message),
         redact(typeof (value as { requestId?: unknown })?.requestId === "string" ? String((value as { requestId?: string }).requestId) : response.headers.get("x-request-id") ?? ""),
         parsed.retryable,

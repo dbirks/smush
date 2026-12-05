@@ -163,11 +163,28 @@ class SmushRoot implements Root {
     if (vnode.type === "Text") {
       // ui-tree.v1 requires Text.text and forbids Text children.
       const resolved = typeof props.text === "string" ? props.text : (nestedText ?? "");
-      props.text = resolved.length > 4096 ? resolved.slice(0, 4096) : resolved;
+      props.text = clampText(resolved, 4096);
       return { id, type: "Text", props, children: [] };
     }
     return { id, type: vnode.type, props, children };
   }
+}
+
+/**
+ * Clamp committed text to the `ui-tree.v1.json` `$defs.Text` budget (maxLength 4096). The budget is counted the
+ * way every downstream validator counts it — UTF-16 code units (`String.length`, as `packages/preview`
+ * `validateTree.ts` does) — but the cut is moved back to a code-point boundary, so a surrogate pair is never
+ * split and a native host never receives a string it cannot decode as UTF-8.
+ */
+function clampText(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  let units = 0;
+  for (const char of text) {
+    const next = units + char.length; // char is one code point: 1 or 2 UTF-16 code units
+    if (next > budget) break;
+    units = next;
+  }
+  return text.slice(0, units);
 }
 
 export function createRoot(): Root {

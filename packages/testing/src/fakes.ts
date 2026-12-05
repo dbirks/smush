@@ -3,6 +3,18 @@ import type { Fake } from "./host.js";
 import { jsonBytes } from "./db.js";
 
 const KEY_PATTERN = /^[A-Za-z0-9_.:-]{1,256}$/u;
+/** `storage.keys` prefix: optional, and the empty string ("every key") is legal (protocol/capabilities/storage.json). */
+const PREFIX_PATTERN = /^[A-Za-z0-9_.:-]{0,256}$/u;
+
+/** Registry `limit` arguments are JSON-schema integers: a non-integer number, a string, a boolean or null is
+ * rejected, never coerced (`Number(true) === 1` would otherwise let a mock accept what a real host refuses). */
+function checkLimit(limit: unknown, method: string, max: number, fallback: number): number {
+  if (limit === undefined) return fallback;
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > max) {
+    fail("INVALID_ARGUMENT", `${method}: limit must be an integer 1..${String(max)}`);
+  }
+  return limit;
+}
 const UUID_TAIL = (kind: string, n: number) => `${kind}${n.toString(16).padStart(11, "0")}`;
 /** Deterministic, schema-shaped UUID for jobs/outbox ids. */
 export function fakeUuid(kind: string, n: number): string {
@@ -82,10 +94,9 @@ export function storageFakes(options: { quotaBytes?: number } = {}): {
       return { applied: true, sizeBytes: bytes };
     },
     "storage.delete": ({ key }) => ({ deleted: values.delete(String(key)) }),
-    "storage.keys": ({ prefix = "", limit = 1000, cursor }) => {
-      if (typeof prefix !== "string" || !KEY_PATTERN.test(prefix)) fail("INVALID_ARGUMENT", `storage.keys: invalid prefix ${String(prefix)}`);
-      const max = Number(limit);
-      if (!Number.isInteger(max) || max < 1 || max > 1000) fail("INVALID_ARGUMENT", "storage.keys: limit must be 1..1000");
+    "storage.keys": ({ prefix = "", limit, cursor }) => {
+      if (typeof prefix !== "string" || !PREFIX_PATTERN.test(prefix)) fail("INVALID_ARGUMENT", `storage.keys: invalid prefix ${String(prefix)}`);
+      const max = checkLimit(limit, "storage.keys", 1000, 1000);
       const offset = cursorOffset(cursor, "storage.keys");
       const all = [...values.keys()].filter((key) => key.startsWith(prefix)).sort();
       const slice = all.slice(offset, offset + max);
@@ -203,9 +214,8 @@ export function jobsFakes(now: () => number, options: { maxPerHour?: number } = 
       return { id: job.id, state: job.state, duplicate: false };
     },
     "jobs.get": ({ id }) => projection(need(id)),
-    "jobs.list": ({ state, limit = 50, cursor }) => {
-      const max = Number(limit);
-      if (!Number.isInteger(max) || max < 1 || max > 200) fail("INVALID_ARGUMENT", "jobs.list: limit must be 1..200");
+    "jobs.list": ({ state, limit, cursor }) => {
+      const max = checkLimit(limit, "jobs.list", 200, 50);
       const offset = cursorOffset(cursor, "jobs.list");
       const filter = state === undefined ? undefined : String(state);
       if (filter !== undefined && !["queued", "queued_local", "running", "succeeded", "failed", "cancelled", "blocked"].includes(filter)) {

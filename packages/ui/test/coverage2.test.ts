@@ -454,19 +454,28 @@ describe("root lifecycle (SDK-02)", () => {
 });
 
 describe("known bugs found while adding coverage", () => {
-  it.skip("BUG: packages/ui/src/root.ts:166 Text clamping slices by UTF-16 code units and can split an astral character", () => {
-    // A surrogate pair straddling the 4096 boundary leaves an unpaired high surrogate in the
-    // committed text, i.e. the "clamp to a safe size" rule can emit a string no strict UTF-8
-    // decoder on a native host can represent. Expected: clamp on a code-point boundary.
+  it("BUG: packages/ui/src/root.ts:166 Text clamping slices by UTF-16 code units and can split an astral character", () => {
+    // A surrogate pair straddling the 4096 boundary left an unpaired high surrogate in the
+    // committed text, i.e. the "clamp to a safe size" rule could emit a string no strict UTF-8
+    // decoder on a native host can represent. Fixed: the cut is moved back to a code-point boundary.
+    // The budget keeps its unit: UTF-16 code units (`String.length`), the same count the preview
+    // tree validator applies (`packages/preview/src/protocol/validateTree.ts:209`), so a clamped
+    // commit is never rejected downstream for being "too long".
     host = boot({ instanceId: "surrogate" });
     root = ui.createRoot();
     root.render(node("Text", { text: `${"x".repeat(4095)}🎉rest` }));
     const text = String(host.lastCommit().root.props.text);
-    expect(text).toHaveLength(4096);
-    const codes = [...text].map((c) => c.charCodeAt(0));
-    const high = (c: number): boolean => c >= 0xd800 && c <= 0xdbff;
-    const low = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
-    const loneSurrogate = codes.some((c, i) => (high(c) && !low(codes[i + 1] ?? 0)) || (low(c) && !high(codes[i - 1] ?? 0)));
-    expect(loneSurrogate).toBe(false);
+    expect(text.length).toBeLessThanOrEqual(4096); // the pair does not fit, so the clamp stops one code point earlier
+    expect(text).toBe("x".repeat(4095));
+    root.render(node("Text", { text: `${"x".repeat(4094)}🎉rest` }));
+    expect(String(host.lastCommit().root.props.text)).toBe(`${"x".repeat(4094)}🎉`); // fills the budget exactly
+    for (const committed of [text, String(host.lastCommit().root.props.text)]) {
+      // Walk UTF-16 code units (`split("")`), not code points, so a complete pair is seen as a pair.
+      const codes = committed.split("").map((c) => c.charCodeAt(0));
+      const high = (c: number): boolean => c >= 0xd800 && c <= 0xdbff;
+      const low = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
+      const loneSurrogate = codes.some((c, i) => (high(c) && !low(codes[i + 1] ?? 0)) || (low(c) && !high(codes[i - 1] ?? 0)));
+      expect(loneSurrogate).toBe(false);
+    }
   });
 });
