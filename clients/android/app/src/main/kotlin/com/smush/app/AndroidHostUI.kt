@@ -1,26 +1,17 @@
 package com.smush.app
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlarmManager
-import android.app.Notification
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.MediaRecorder
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
-import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -37,9 +28,7 @@ import java.nio.file.Path
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
@@ -51,40 +40,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.put
-
-internal enum class AlarmPlan { EXACT, WINDOW }
-
-internal fun alarmPlan(apiLevel: Int, canExact: Boolean): AlarmPlan =
-    if (apiLevel < 31 || canExact) AlarmPlan.EXACT else AlarmPlan.WINDOW
-
-internal data class HostToastState(
-    val id: Long,
-    val appId: String,
-    val message: String,
-    val kind: String? = null,
-)
-
-internal data class HostAlertState(
-    val id: Long,
-    val appId: String,
-    val title: String,
-    val message: String?,
-    val buttons: List<String>,
-)
-
-internal data class HostRecordingState(
-    val id: Long,
-    val appId: String,
-    val maxSeconds: Int,
-)
-
-internal data class NavigationHostCallbacks(
-    val isSafeMode: () -> Boolean,
-    val openApp: (targetAppId: String, screen: String?, params: JsonObject?) -> Unit,
-)
 
 /**
  * Android implementation of [CapabilityHostUI] for runtime permissions (`POST_NOTIFICATIONS`,
@@ -94,13 +50,19 @@ internal data class NavigationHostCallbacks(
  * Holds only `applicationContext` strongly plus [WeakReference]s to the active [ComponentActivity]
  * and its [ActivityResultLauncher], cleared on `onDestroy`, so an in-flight bridge call can never
  * leak an Activity.
+ *
+ * The implementation is split across sibling files in this package for size: `AndroidHostUiNavigation.kt`
+ * (per-app navigation stacks), `AndroidHostUiSpeech.kt` (dictation), `AndroidHostUiRecording.kt`
+ * (`voice.record`), `AndroidHostUiNotifications.kt` (notification delivery and the prompt-vs-denied
+ * probe) and `HostUiModels.kt` (the state snapshots and callbacks below). All state stays on this
+ * class, so the members those extension functions touch are `internal` rather than `private`.
  */
 internal class AndroidHostUI(
     context: Context,
     activity: ComponentActivity? = null,
     permissionLauncher: ActivityResultLauncher<String>? = null,
     speechLauncher: ActivityResultLauncher<Intent>? = null,
-    private val appDisplayName: (String) -> String = { appId ->
+    internal val appDisplayName: (String) -> String = { appId ->
         defaultDisplayName(context.applicationContext, appId)
     },
     private val installedAppsProvider: () -> List<InstalledAppSummary> = {
@@ -113,38 +75,38 @@ internal class AndroidHostUI(
         val deferred: CompletableDeferred<Int?>,
     )
 
-    private data class PendingRecording(
+    internal data class PendingRecording(
         val id: Long,
         val deferred: CompletableDeferred<Boolean>,
     )
 
-    private class FallbackToIntentException : Exception()
+    internal class FallbackToIntentException : Exception()
 
-    private val appContext: Context = context.applicationContext
-    private val activityRef = AtomicReference<WeakReference<ComponentActivity>?>(activity?.let(::WeakReference))
+    internal val appContext: Context = context.applicationContext
+    internal val activityRef = AtomicReference<WeakReference<ComponentActivity>?>(activity?.let(::WeakReference))
     private val launcherRef = AtomicReference<WeakReference<ActivityResultLauncher<String>>?>(permissionLauncher?.let(::WeakReference))
-    private val speechLauncherRef = AtomicReference<WeakReference<ActivityResultLauncher<Intent>>?>(speechLauncher?.let(::WeakReference))
+    internal val speechLauncherRef = AtomicReference<WeakReference<ActivityResultLauncher<Intent>>?>(speechLauncher?.let(::WeakReference))
     private val pendingPermission = AtomicReference<CompletableDeferred<Boolean?>?>(null)
-    private val pendingSpeechActivity = AtomicReference<CompletableDeferred<String?>?>(null)
-    private val activeSpeechCancel = AtomicReference<(() -> Unit)?>(null)
+    internal val pendingSpeechActivity = AtomicReference<CompletableDeferred<String?>?>(null)
+    internal val activeSpeechCancel = AtomicReference<(() -> Unit)?>(null)
     private val pendingAlert = AtomicReference<PendingAlert?>(null)
-    private val pendingRecording = AtomicReference<PendingRecording?>(null)
+    internal val pendingRecording = AtomicReference<PendingRecording?>(null)
     private val navigationCallbacksRef = AtomicReference<NavigationHostCallbacks?>(null)
-    private val activeAppIdRef = AtomicReference<String?>(null)
+    internal val activeAppIdRef = AtomicReference<String?>(null)
     private val promptMutex = Mutex()
     private val alertMutex = Mutex()
-    private val voiceMutex = Mutex()
-    private val navLock = Any()
-    private val navigationStacks = mutableMapOf<String, MutableList<NavigationRoute>>()
+    internal val voiceMutex = Mutex()
+    internal val navLock = Any()
+    internal val navigationStacks = mutableMapOf<String, MutableList<NavigationRoute>>()
     private val nextToastId = AtomicLong(0)
     private val nextAlertId = AtomicLong(0)
-    private val nextRecordingId = AtomicLong(0)
+    internal val nextRecordingId = AtomicLong(0)
     private val _toastState = MutableStateFlow<HostToastState?>(null)
     private val _alertState = MutableStateFlow<HostAlertState?>(null)
-    private val _recordingState = MutableStateFlow<HostRecordingState?>(null)
-    private val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+    internal val _recordingState = MutableStateFlow<HostRecordingState?>(null)
+    internal val _activeNavigationRoute = MutableStateFlow<NavigationRoute?>(null)
+    internal val mainHandler = Handler(Looper.getMainLooper())
+    internal val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "smush-notifications").apply { isDaemon = true }
     }
 
@@ -162,7 +124,7 @@ internal class AndroidHostUI(
      * `AlertDialog` off the main looper and dies in `Dialog`'s `Handler` constructor. See
      * `docs/research/android-hostui-alert-flake.md`.
      */
-    private fun publishMain(write: () -> Unit): Unit = publishHostUiState(
+    internal fun publishMain(write: () -> Unit): Unit = publishHostUiState(
         write = write,
         onMainThread = { Looper.myLooper() == Looper.getMainLooper() },
         post = { runnable -> mainHandler.post(runnable) },
@@ -269,7 +231,7 @@ internal class AndroidHostUI(
         }
     }
 
-    private fun activeActivity(): ComponentActivity? =
+    internal fun activeActivity(): ComponentActivity? =
         activityRef.get()?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
     /** Deliver the result from [ActivityResultContracts.RequestPermission] registered on [MainActivity]. */
@@ -338,86 +300,9 @@ internal class AndroidHostUI(
         "granted"
     }
 
-    /**
-     * Post an immediate notification or schedule a future one via [AlarmManager] and
-     * [ScheduledNotificationReceiver] so it survives process death (RR12-003).
-     * Scheduled delivery is no earlier than the requested time and normally within ten minutes.
-     *
-     * Limitation: [AlarmManager] alarms do not survive device reboot; re-arming on `BOOT_COMPLETED`
-     * is intentionally not implemented. The manifest declares neither SCHEDULE_EXACT_ALARM nor
-     * USE_EXACT_ALARM, so on API 31+ `canScheduleExactAlarms()` is false and scheduled notifications
-     * use an inexact `setWindow` (delivery may be deferred by minutes); exact delivery is API < 31 only.
-     */
-    // The exact-alarm branch is reached only when alarmPlan() allows exact alarms, i.e. on API < 31
-    // (no permission required) or after canScheduleExactAlarms() returned true. Lint cannot see
-    // through alarmPlan(), hence the targeted suppression.
-    @SuppressLint("MissingPermission")
-    override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) {
-        val status = permissionStatus("notifications")
-        if (status == "denied") throw CapabilityException("DENIED", "Notification permission denied")
-        if (status != "granted") throw CapabilityException("UNAVAILABLE", "Notifications are unavailable")
-
-        val displayName = appDisplayName(appId).takeIf { it.isNotBlank() } ?: appId.ifBlank { "Smush" }
-        val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: throw CapabilityException("UNAVAILABLE", "Notification service unavailable")
-        val store = ScheduledNotificationStore(appContext)
-        val notificationId = try {
-            store.allocateId()
-        } catch (_: Exception) {
-            throw CapabilityException("INTERNAL", "Unable to allocate notification id")
-        }
-
-        if (atMillis == null || atMillis <= System.currentTimeMillis()) {
-            val notification = buildAppNotification(appContext, manager, appId, displayName, title, body)
-            notifyNow(notificationId, notification)
-            return
-        }
-
-        val record = ScheduledNotificationRecord(
-            requestId = notificationId,
-            appId = appId,
-            displayName = displayName,
-            title = title,
-            body = body,
-            atMillis = atMillis,
-        )
-        try {
-            store.save(record)
-        } catch (_: Exception) {
-            throw CapabilityException("INTERNAL", "Unable to persist scheduled notification")
-        }
-
-        val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        if (alarmManager == null) {
-            runCatching { store.remove(notificationId) }
-            throw CapabilityException("UNAVAILABLE", "Alarm service unavailable")
-        }
-        val intent = Intent(appContext, ScheduledNotificationReceiver::class.java).apply {
-            putExtra(ScheduledNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-        }
-        val pendingIntent = try {
-            PendingIntent.getBroadcast(
-                appContext,
-                notificationId,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        } catch (_: Exception) {
-            runCatching { store.remove(notificationId) }
-            throw CapabilityException("INTERNAL", "Unable to schedule notification")
-        }
-        try {
-            val canExact = Build.VERSION.SDK_INT < 31 || alarmManager.canScheduleExactAlarms()
-            when (alarmPlan(Build.VERSION.SDK_INT, canExact)) {
-                AlarmPlan.EXACT -> alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pendingIntent)
-                AlarmPlan.WINDOW -> alarmManager.setWindow(AlarmManager.RTC_WAKEUP, atMillis, 10 * 60_000L, pendingIntent)
-            }
-        } catch (_: Exception) {
-            runCatching { pendingIntent.cancel() }
-            runCatching { store.remove(notificationId) }
-            throw CapabilityException("INTERNAL", "Unable to schedule notification")
-        }
-    }
+    // Docs and behaviour live in AndroidHostUiNotifications.kt with the implementation.
+    override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) =
+        postNotificationAt(appId, title, body, atMillis)
 
     override suspend fun showToast(appId: String, message: String, kind: String?) {
         activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.toast")
@@ -464,59 +349,8 @@ internal class AndroidHostUI(
             }
         }
 
-    override suspend fun navigate(appId: String, action: NavigationAction): JsonObject {
-        if (!supportsNavigation) {
-            throw CapabilityException("UNAVAILABLE", "Navigation host is unavailable")
-        }
-        return synchronized(navLock) {
-            val stack = navigationStacks.getOrPut(appId) { mutableListOf(NavigationRoute("root")) }
-            if (stack.isEmpty()) stack.add(NavigationRoute("root"))
-            when (action) {
-                is NavigationAction.Push -> {
-                    if (stack.size >= CapabilityBroker.MAX_NAVIGATION_DEPTH) {
-                        throw CapabilityException(
-                            "INVALID_ARGUMENT",
-                            "Navigation stack depth cannot exceed ${CapabilityBroker.MAX_NAVIGATION_DEPTH}",
-                        )
-                    }
-                    val route = NavigationRoute(action.screen, action.params)
-                    stack.add(route)
-                    if (activeAppIdRef.get() == appId) {
-                        publishMain { _activeNavigationRoute.value = route }
-                    }
-                    buildJsonObject {
-                        put("screen", action.screen)
-                        put("depth", stack.size)
-                    }
-                }
-                is NavigationAction.Replace -> {
-                    val route = NavigationRoute(action.screen, action.params)
-                    stack[stack.lastIndex] = route
-                    if (activeAppIdRef.get() == appId) {
-                        publishMain { _activeNavigationRoute.value = route }
-                    }
-                    buildJsonObject {
-                        put("screen", action.screen)
-                        put("depth", stack.size)
-                    }
-                }
-                NavigationAction.Pop -> {
-                    val canPop = stack.size > 1
-                    if (canPop) {
-                        stack.removeAt(stack.lastIndex)
-                    }
-                    val top = stack.last()
-                    if (activeAppIdRef.get() == appId) {
-                        publishMain { _activeNavigationRoute.value = top }
-                    }
-                    buildJsonObject {
-                        put("canPop", canPop)
-                        put("screen", top.screen)
-                    }
-                }
-            }
-        }
-    }
+    override suspend fun navigate(appId: String, action: NavigationAction): JsonObject =
+        navigateOnStack(appId, action)
 
     override suspend fun openApp(appId: String, targetAppId: String, screen: String?, params: JsonObject?) {
         val callbacks = navigationCallbacksRef.get()
@@ -559,95 +393,10 @@ internal class AndroidHostUI(
         }
     }
 
-    override suspend fun record(appId: String, destination: Path, maxSeconds: Int, maxBytes: Long): RecordResult {
-        activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
-        ensureMicrophonePermission()
-        return voiceMutex.withLock {
-            activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.record")
-            val boundedSeconds = maxSeconds.coerceIn(1, CapabilityBroker.MAX_VOICE_SECONDS)
-            val boundedBytes = maxBytes.coerceIn(1L, CapabilityBroker.MAX_VOICE_BYTES)
-            destination.parent?.let { Files.createDirectories(it) }
-            val recorder = createMediaRecorder()
-            val id = nextRecordingId.incrementAndGet()
-            val deferred = CompletableDeferred<Boolean>()
-            val pending = PendingRecording(id, deferred)
-            var timeoutFuture: ScheduledFuture<*>? = null
-            var startedAtMs = System.currentTimeMillis()
-            var started = false
-            try {
-                recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                recorder.setAudioSamplingRate(RECORD_SAMPLE_RATE_HZ)
-                recorder.setAudioChannels(1)
-                recorder.setAudioEncodingBitRate(RECORD_BIT_RATE)
-                recorder.setMaxDuration(boundedSeconds * 1000)
-                recorder.setMaxFileSize(boundedBytes)
-                recorder.setOutputFile(destination.toAbsolutePath().toString())
-                recorder.setOnInfoListener { _, what, _ ->
-                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
-                        what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
-                    ) {
-                        resolvePendingRecording(cancelled = false)
-                    }
-                }
-                recorder.setOnErrorListener { _, what, _ ->
-                    pendingRecording.getAndSet(null)?.let {
-                        publishMain { _recordingState.value = null }
-                        it.deferred.completeExceptionally(CapabilityException("INTERNAL", "Audio recording failed ($what)"))
-                    }
-                }
-                recorder.prepare()
-                recorder.start()
-                started = true
-                startedAtMs = System.currentTimeMillis()
-                pendingRecording.getAndSet(pending)?.deferred?.cancel(CancellationException("Superseded by another recording"))
-                publishMain { _recordingState.value = HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds) }
-                timeoutFuture = scheduler.schedule(
-                    { resolvePendingRecording(cancelled = false) },
-                    boundedSeconds * 1000L + 500L,
-                    TimeUnit.MILLISECONDS,
-                )
-                val cancelled = deferred.await()
-                val durationMs = (System.currentTimeMillis() - startedAtMs)
-                    .coerceIn(0L, CapabilityBroker.MAX_VOICE_DURATION_MS.toLong())
-                    .toInt()
-                runCatching { recorder.stop() }
-                if (cancelled) {
-                    runCatching { Files.deleteIfExists(destination) }
-                    return@withLock RecordResult(cancelled = true)
-                }
-                val bytes = if (Files.isRegularFile(destination)) Files.size(destination) else 0L
-                RecordResult(cancelled = false, durationMs = durationMs, bytes = bytes)
-            } catch (e: CapabilityException) {
-                runCatching { Files.deleteIfExists(destination) }
-                throw e
-            } catch (e: CancellationException) {
-                runCatching { Files.deleteIfExists(destination) }
-                throw e
-            } catch (_: SecurityException) {
-                runCatching { Files.deleteIfExists(destination) }
-                throw CapabilityException("DENIED", "Microphone permission denied")
-            } catch (_: Exception) {
-                runCatching { Files.deleteIfExists(destination) }
-                throw CapabilityException(
-                    if (started) "INTERNAL" else "UNAVAILABLE",
-                    "Audio recording failed",
-                )
-            } finally {
-                timeoutFuture?.cancel(false)
-                val current = pendingRecording.get()
-                if (current?.id == id) {
-                    pendingRecording.compareAndSet(current, null)
-                    publishMain { _recordingState.value = null }
-                }
-                if (started) runCatching { recorder.stop() }
-                runCatching { recorder.release() }
-            }
-        }
-    }
+    override suspend fun record(appId: String, destination: Path, maxSeconds: Int, maxBytes: Long): RecordResult =
+        recordToDestination(appId, destination, maxSeconds, maxBytes)
 
-    private suspend fun ensureMicrophonePermission() {
+    internal suspend fun ensureMicrophonePermission() {
         val current = permissionStatus("microphone")
         val resolved = if (current == "prompt") requestPermission("microphone") else current
         when (resolved) {
@@ -657,176 +406,12 @@ internal class AndroidHostUI(
         }
     }
 
-    private fun buildSpeechIntent(prompt: String?): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        if (!prompt.isNullOrBlank()) putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
-    }
-
-    private fun canFallbackToRecognizerIntent(): Boolean =
-        speechLauncherRef.get()?.get() != null &&
-            buildSpeechIntent(null).resolveActivity(appContext.packageManager) != null
-
-    private suspend fun dictateWithSpeechRecognizer(prompt: String?, maxSeconds: Int): String? {
-        val deferred = CompletableDeferred<String?>()
-        val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
-        val speechStarted = AtomicBoolean(false)
-        val latestPartial = AtomicReference<String?>(null)
-        var stopFuture: ScheduledFuture<*>? = null
-        var graceFuture: ScheduledFuture<*>? = null
-
-        val cancelAction: () -> Unit = {
-            mainHandler.post {
-                runCatching { recognizerRef.get()?.cancel() }
-                deferred.cancel(CancellationException("Host activity destroyed"))
-            }
-        }
-        activeSpeechCancel.getAndSet(cancelAction)?.invoke()
-
-        mainHandler.post {
-            try {
-                val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
-                recognizerRef.set(recognizer)
-                recognizer.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) = Unit
-                    override fun onBeginningOfSpeech() {
-                        speechStarted.set(true)
-                    }
-                    override fun onRmsChanged(rmsdB: Float) = Unit
-                    override fun onBufferReceived(buffer: ByteArray?) = Unit
-                    override fun onEndOfSpeech() = Unit
-                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            ?.takeIf { it.isNotEmpty() }
-                            ?.let { latestPartial.set(it) }
-                    }
-                    override fun onResults(results: Bundle?) {
-                        val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: latestPartial.get()
-                        deferred.complete(text)
-                    }
-                    override fun onError(error: Int) {
-                        when (error) {
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                                deferred.completeExceptionally(CapabilityException("DENIED", "Microphone permission denied"))
-                            SpeechRecognizer.ERROR_NO_MATCH,
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                                deferred.complete(latestPartial.get())
-                            else -> if (!speechStarted.get() && canFallbackToRecognizerIntent()) {
-                                deferred.completeExceptionally(FallbackToIntentException())
-                            } else {
-                                deferred.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition failed ($error)"))
-                            }
-                        }
-                    }
-                })
-                recognizer.startListening(buildSpeechIntent(prompt))
-            } catch (_: SecurityException) {
-                deferred.completeExceptionally(CapabilityException("DENIED", "Microphone permission denied"))
-            } catch (_: Exception) {
-                if (canFallbackToRecognizerIntent()) {
-                    deferred.completeExceptionally(FallbackToIntentException())
-                } else {
-                    deferred.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
-                }
-            }
-        }
-
-        stopFuture = scheduler.schedule(
-            { mainHandler.post { runCatching { recognizerRef.get()?.stopListening() } } },
-            maxSeconds * 1000L,
-            TimeUnit.MILLISECONDS,
-        )
-        graceFuture = scheduler.schedule(
-            {
-                mainHandler.post {
-                    runCatching { recognizerRef.get()?.cancel() }
-                    deferred.complete(latestPartial.get())
-                }
-            },
-            maxSeconds * 1000L + 1500L,
-            TimeUnit.MILLISECONDS,
-        )
-
-        return try {
-            deferred.await()
-        } finally {
-            stopFuture.cancel(false)
-            graceFuture.cancel(false)
-            activeSpeechCancel.compareAndSet(cancelAction, null)
-            mainHandler.post {
-                runCatching { recognizerRef.getAndSet(null)?.destroy() }
-            }
-        }
-    }
-
-    private suspend fun dictateWithRecognizerIntent(prompt: String?, maxSeconds: Int): String? {
-        val activity = activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for voice.dictate")
-        val launcher = speechLauncherRef.get()?.get()
-            ?: throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
-        val intent = buildSpeechIntent(prompt)
-        if (intent.resolveActivity(appContext.packageManager) == null) {
-            throw CapabilityException("UNAVAILABLE", "Speech recognition is unavailable")
-        }
-        val deferred = CompletableDeferred<String?>()
-        return awaitSpeechActivityResult(
-            pending = pendingSpeechActivity,
-            deferred = deferred,
-            scheduler = scheduler,
-            timeoutMs = maxSeconds * 1000L,
-        ) {
-            activity.runOnUiThread {
-                runCatching { launcher.launch(intent) }
-                    .onFailure {
-                        pendingSpeechActivity.getAndSet(null)
-                            ?.completeExceptionally(CapabilityException("UNAVAILABLE", "Speech recognition is unavailable"))
-                    }
-            }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun createMediaRecorder(): MediaRecorder =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(appContext) else MediaRecorder()
-
-    @SuppressLint("MissingPermission")
-    private fun notifyNow(notificationId: Int, notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            throw CapabilityException("DENIED", "Notification permission denied")
-        }
-        try {
-            NotificationManagerCompat.from(appContext).notify(notificationId, notification)
-        } catch (_: SecurityException) {
-            throw CapabilityException("DENIED", "Notification permission denied")
-        } catch (_: Exception) {
-            throw CapabilityException("INTERNAL", "Unable to post notification")
-        }
-    }
-
-    private fun checkPromptOrDenied(permission: String): String {
-        val asked = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(askedKey(permission), false)
-        if (!asked) return "prompt"
-        val activity = activityRef.get()?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
-        if (activity != null && ActivityCompat.shouldShowRequestPermissionRationale(activity, permission)) {
-            return "prompt"
-        }
-        return "denied"
-    }
-
     companion object {
-        private const val PREFS_NAME = "smush-os-permissions"
+        internal const val PREFS_NAME = "smush-os-permissions"
         private const val TOAST_DURATION_MS = 2500L
-        private const val RECORD_SAMPLE_RATE_HZ = 22_050
-        private const val RECORD_BIT_RATE = 64_000
-        private fun askedKey(permission: String): String = "asked:$permission"
+        internal const val RECORD_SAMPLE_RATE_HZ = 22_050
+        internal const val RECORD_BIT_RATE = 64_000
+        internal fun askedKey(permission: String): String = "asked:$permission"
 
         /**
          * Publish one Compose-bound host-UI state write: run [write] inline when [onMainThread]
