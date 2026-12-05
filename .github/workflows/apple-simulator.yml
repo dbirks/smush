@@ -260,6 +260,31 @@ jobs:
             -resultBundlePath build/SmushCoreTests.xcresult \
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""
 
+      # LiveTLS flake evidence (docs/research/watchos-livetls-flake.md §5.2): the server-side
+      # "http: TLS handshake error from ..." line is what settled the -1200/-9816 diagnosis, and
+      # it was only ever dumped when the server died during startup. Dump it whenever the lane
+      # failed, before the teardown step below removes $tls_dir.
+      - name: Dump live TLS server log on failure
+        if: failure()
+        run: |
+          set +e
+          tls_dir="${SMUSH_TLS_DIR:-$RUNNER_TEMP/livetls}"
+          if [ ! -f "$tls_dir/server.log" ]; then
+            echo "no live TLS server log at $tls_dir/server.log"
+            exit 0
+          fi
+          echo "::group::live TLS server log ($tls_dir/server.log)"
+          cat "$tls_dir/server.log"
+          if [ -f "$tls_dir/server.pid" ]; then
+            pid="$(cat "$tls_dir/server.pid")"
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "-- server process $pid still alive"
+            else
+              echo "-- server process $pid gone"
+            fi
+          fi
+          echo "::endgroup::"
+
       # The real-server phase avoids URLProtocol mocks. OutboxProcessKillTests needs the real
       # replay server (its KillEnv XCTSkips without SMUSH_TESTSERVER_DESCRIPTOR); the phone
       # half of the old combined kill step runs here, the watch half in the watch lane.
@@ -734,6 +759,30 @@ jobs:
             -destination "platform=watchOS Simulator,id=${WATCH_SIM_UDID}" \
             -resultBundlePath "$GITHUB_WORKSPACE/clients/apple/build/SmushCoreWatchTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO  # package tests have no host app; SwiftPM resource bundles cannot be ad-hoc signed (CI 47269650407)
+
+      # LiveTLS flake evidence (docs/research/watchos-livetls-flake.md §5.2): this is the lane that
+      # carried the first-attempt -1200 / errSSLClosedNoNotify failure. Dump the server-side
+      # handshake log whenever the lane failed, before the teardown step below removes $tls_dir.
+      - name: Dump live TLS server log on failure
+        if: failure()
+        run: |
+          set +e
+          tls_dir="${SMUSH_TLS_DIR:-$RUNNER_TEMP/livetls}"
+          if [ ! -f "$tls_dir/server.log" ]; then
+            echo "no live TLS server log at $tls_dir/server.log"
+            exit 0
+          fi
+          echo "::group::live TLS server log ($tls_dir/server.log)"
+          cat "$tls_dir/server.log"
+          if [ -f "$tls_dir/server.pid" ]; then
+            pid="$(cat "$tls_dir/server.pid")"
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "-- server process $pid still alive"
+            else
+              echo "-- server process $pid gone"
+            fi
+          fi
+          echo "::endgroup::"
 
       # The real-server phase avoids URLProtocol mocks. The regular watch suite
       # skips RealServerReplayTests; OutboxLostResponseTests uses mocks that watchOS does not

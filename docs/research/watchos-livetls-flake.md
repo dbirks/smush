@@ -153,13 +153,33 @@ sits inside the lane's 300 s per-test execution allowance
 
 ## 5. Follow-ups (outside this change's file list)
 
-1. `scripts/livetls`: give the servers a handshake budget that matches a cold simulator, e.g.
-   `tls.Config{HandshakeTimeout: 30 * time.Second}` (and/or raise `ReadHeaderTimeout`). Today a
-   5 s budget is a denial-of-service-shaped surprise for the first connection of a test host.
-2. `.github/workflows/apple-simulator.yml` / `apple-core-macos.yml`: `cat "$tls_dir/server.log"` (or
-   upload it as an artifact) after the test steps. The server-side line that would have settled this
-   diagnosis in one grep — `http: TLS handshake error from …: i/o timeout` — is written today but
-   never surfaces in CI; the log is only dumped when the server dies during startup.
+1. **Done (worker `livetls-server-budget`).** `scripts/livetls` now gives the TLS handshake its own
+   explicit 60 s budget instead of inheriting the 5 s one that `http.Server` derives from
+   `ReadHeaderTimeout`. New `scripts/livetls/handshake.go` wraps each TLS listener in a
+   `handshakeListener` that performs the handshake under a dedicated absolute deadline and then
+   restores the net/http deadline state, so `ReadHeaderTimeout` (5 s), the unset `ReadTimeout` /
+   `WriteTimeout` and the keep-alive idle bound are unchanged. The budget is
+   `-tls-handshake-timeout` (default 60 s, validated to `(0, 5m]`), and a handshake that exceeds it
+   is still severed — with a `http: TLS handshake error from …: … (handshake budget 1m0s)` line on
+   the server's stderr. Verified locally (Linux, Go 1.27.4, workflow-style self-signed leaf):
+   ClientHello stalls of 0 s / 3 s / 6.5 s / 30 s all complete the handshake, a 65 s stall gets
+   `EOF` plus that log line, and a *post*-handshake 7 s header stall is still severed by the
+   unchanged 5 s `ReadHeaderTimeout`. Regression tests: `TestHandshakeStallWithinBudgetSucceeds`,
+   `TestHandshakeStallBeyondBudgetSevered`, `TestReadHeaderTimeoutStillSeversStalledRequest`,
+   `TestFlagSeversStalledHandshake`, `TestFlagRejectsOutOfRangeHandshakeTimeout`.
+   Note for future readers: `tls.Config.HandshakeTimeout` (the shape proposed above) does **not**
+   exist in Go 1.27's `crypto/tls`, and `net/http` only runs its own handshake when the accepted
+   conn exposes `HandshakeContext` — so `handshakeConn` withholds that method (and `ConnectionState`)
+   to stay in control of the deadline. A side effect is that `r.TLS` is nil in this test server's
+   handler (nothing reads it) and the `http: TLS handshake error from` line is logged by
+   `handshake.go` rather than by `net/http`. The servers advertise no ALPN protocols, so both before
+   and after this change the lanes speak HTTP/1.1 over TLS.
+2. **Partly done (same worker).** `.github/workflows/apple-simulator.yml` now has a
+   `if: failure()` step named *Dump live TLS server log on failure* in both the `ios` and the `watch`
+   lane, placed after the core-test step and before the teardown step that deletes `$tls_dir`. It
+   `cat`s `$SMUSH_TLS_DIR/server.log` (with the server pid's liveness) inside an `::group::`, adds
+   no permissions and leaves the pinned actions untouched; `bash scripts/actionlint.sh` is clean.
+   Still open: `apple-core-macos.yml` launches the same server and has no equivalent dump.
 3. `docs/research/ci-flakes.md` residual risk 3: superseded by this change; its
    "server-side keep-alive" suggestion is not needed — the client-side warm-up subsumes it.
 4. Re-check the Apple Simulator CI warnings report (`Report retried (flaky) UI tests`) after a few

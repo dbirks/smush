@@ -108,7 +108,7 @@ func TestLiveTLSServerListenersRedirectsAndJournal(t *testing.T) {
 		t.Fatalf("pin mismatch: got (%s, %s), want (%s, %s)", pinA, pinB, wantPinA, wantPinB)
 	}
 
-	desc, srvA, srvB, lnA, lnB, err := startListeners("127.0.0.1:0", "127.0.0.1:0", certA, certB, pinA, pinB)
+	desc, srvA, srvB, lnA, lnB, err := startListeners("127.0.0.1:0", "127.0.0.1:0", certA, certB, pinA, pinB, timeoutsFor(defaultHandshakeTimeout))
 	if err != nil {
 		t.Fatalf("startListeners: %v", err)
 	}

@@ -55,10 +55,37 @@ func (j *requestJournal) count(path string) int {
 	return j.counts[path]
 }
 
+const (
+	// defaultHandshakeTimeout is the explicit TLS handshake budget for both
+	// listeners. A cold Apple simulator process can take 18–27 s to emit its
+	// first ClientHello (docs/research/watchos-livetls-flake.md §1/§3); 60 s
+	// covers that with headroom while staying bounded so stalled connections
+	// are eventually severed.
+	defaultHandshakeTimeout = 60 * time.Second
+	// handshakeTimeoutMax bounds the -tls-handshake-timeout flag; values are
+	// only meant to be lowered for tests, never raised without bound.
+	handshakeTimeoutMax = 5 * time.Minute
+	// readHeaderTimeout bounds the plaintext HTTP header read after the TLS
+	// handshake; it is deliberately separate from the handshake budget (see
+	// handshake.go).
+	readHeaderTimeout = 5 * time.Second
+)
+
 type serverConfig struct {
 	portA   int
 	portB   int
 	journal *requestJournal
+}
+
+// timeouts are the bounded deadlines the servers enforce: an explicit TLS
+// handshake budget (handshake.go) and the unchanged plaintext HTTP bounds.
+type timeouts struct {
+	handshakeTimeout  time.Duration
+	readHeaderTimeout time.Duration
+}
+
+func timeoutsFor(handshakeTimeout time.Duration) timeouts {
+	return timeouts{handshakeTimeout: handshakeTimeout, readHeaderTimeout: readHeaderTimeout}
 }
 
 func loadCertAndPin(certPath, keyPath string) (tls.Certificate, string, error) {
@@ -229,7 +256,11 @@ func startListeners(
 	listenA, listenB string,
 	certA, certB tls.Certificate,
 	pinA, pinB string,
+	to timeouts,
 ) (Descriptor, *http.Server, *http.Server, net.Listener, net.Listener, error) {
+	if to.handshakeTimeout <= 0 || to.handshakeTimeout > handshakeTimeoutMax {
+		return Descriptor{}, nil, nil, nil, nil, fmt.Errorf("handshake timeout %v out of range (0, %v]", to.handshakeTimeout, handshakeTimeoutMax)
+	}
 	lnA, err := net.Listen("tcp4", listenA)
 	if err != nil {
 		return Descriptor{}, nil, nil, nil, nil, fmt.Errorf("listen A (%s): %w", listenA, err)
@@ -249,9 +280,17 @@ func startListeners(
 		journal: newRequestJournal(),
 	})
 
+	// ReadHeaderTimeout is kept at its pre-change 5 s. Do NOT let net/http
+	// own the handshake deadline: with Serve(tlsListener) it derives the TLS
+	// handshake budget from tlsHandshakeTimeout(), the minimum of any positive
+	// ReadHeaderTimeout/ReadTimeout/WriteTimeout, which severed cold-simulator
+	// first handshakes at 5 s (docs/research/watchos-livetls-flake.md §3).
+	// handshakeListener suppresses that path and enforces the explicit
+	// handshakeTimeout instead, so the security-relevant header/read/write
+	// bounds stay unchanged.
 	srvA := &http.Server{
 		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: to.readHeaderTimeout,
 		TLSConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			Certificates: []tls.Certificate{certA},
@@ -259,7 +298,7 @@ func startListeners(
 	}
 	srvB := &http.Server{
 		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: to.readHeaderTimeout,
 		TLSConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			Certificates: []tls.Certificate{certB},
@@ -274,7 +313,10 @@ func startListeners(
 		PinA:         pinA,
 		PinB:         pinB,
 	}
-	return desc, srvA, srvB, tls.NewListener(lnA, srvA.TLSConfig), tls.NewListener(lnB, srvB.TLSConfig), nil
+	return desc, srvA, srvB,
+		newHandshakeListener(tls.NewListener(lnA, srvA.TLSConfig), to),
+		newHandshakeListener(tls.NewListener(lnB, srvB.TLSConfig), to),
+		nil
 }
 
 func main() {
@@ -285,7 +327,13 @@ func main() {
 	listenA := flag.String("listen-a", "127.0.0.1:0", "listen address for listener A")
 	listenB := flag.String("listen-b", "127.0.0.1:0", "listen address for listener B")
 	descriptorPath := flag.String("descriptor", "", "optional path to write JSON descriptor")
+	handshakeTimeout := flag.Duration("tls-handshake-timeout", defaultHandshakeTimeout,
+		fmt.Sprintf("explicit TLS handshake budget per connection, >0 and <= %s; deliberately separate from ReadHeaderTimeout (see docs/research/watchos-livetls-flake.md §5.1)", handshakeTimeoutMax))
 	flag.Parse()
+
+	if *handshakeTimeout <= 0 || *handshakeTimeout > handshakeTimeoutMax {
+		log.Fatalf("-tls-handshake-timeout %v out of range (0, %v]", *handshakeTimeout, handshakeTimeoutMax)
+	}
 
 	if *certAPath == "" || *keyAPath == "" || *certBPath == "" || *keyBPath == "" {
 		log.Fatal("-cert-a, -key-a, -cert-b, and -key-b are required")
@@ -300,7 +348,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	desc, srvA, srvB, tlsLnA, tlsLnB, err := startListeners(*listenA, *listenB, certA, certB, pinA, pinB)
+	desc, srvA, srvB, tlsLnA, tlsLnB, err := startListeners(*listenA, *listenB, certA, certB, pinA, pinB, timeoutsFor(*handshakeTimeout))
 	if err != nil {
 		log.Fatal(err)
 	}
