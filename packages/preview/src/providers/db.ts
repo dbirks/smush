@@ -31,6 +31,12 @@ const OP_KINDS = new Set<string>(["insert", "update", "delete"]);
 const QUERY_ARGS = new Set<string>(["collection", "where", "orderBy", "limit", "cursor"]);
 const OP_KEYS = new Set<string>(["op", "collection", "id", "record", "patch"]);
 
+// Registry db.query input `$defs/jsonValue` bounds, applied to `where` values where both device
+// hosts refuse them (see `parseWhere`).
+const MAX_JSON_STRING_CHARS = 262_144;
+const MAX_JSON_ARRAY_ITEMS = 1024;
+const TEXT_TYPES = new Set<FieldTypeName>(["string", "datetime"]);
+
 const MAX_WHERE_CLAUSES = 32; // registry db.query input where.maxItems
 const MAX_ORDER_CLAUSES = 8; // registry db.query input orderBy.maxItems
 const MAX_RECORD_PROPS = 64; // registry db.insert/db.update record|patch.maxProperties
@@ -351,7 +357,24 @@ function compareRows(
   return idA === idB ? 0 : idA < idB ? -1 : 1;
 }
 
-/** Malformed clauses are argument errors, never silently-empty result sets. */
+/**
+ * Malformed clauses are argument errors, never silently-empty result sets. Structural rules (list
+ * bounds, clause shape, field name and declaration, op vocabulary, `in` array, `prefix` string) are
+ * refused by every host. The registry `jsonValue` size bounds are refused only on the cases both
+ * device hosts refuse — Android bounds every where value (`AppCollections.kt:143` → `:237-259`)
+ * while Apple bounds only what it binds as text (`AppCollections.swift:824,850,930,953`), so:
+ *  - an `in` list longer than `jsonValue` `maxItems` (both: Android `value array exceeds 1024
+ *    items`, Apple `'in' array exceeds 1024 items`);
+ *  - a `prefix` value longer than `jsonValue` `maxLength` on *any* declared type (Apple checks the
+ *    length before the column type at `:850`; Android at `:254`);
+ *  - a string value longer than `jsonValue` `maxLength` on a `string`/`datetime` field, including
+ *    the items of an `in` list (Apple `:930,953`; Android `:254`).
+ * Anything else the two devices disagree on stays accepted here, and so does a value whose type
+ * merely contradicts the declaration: Android answers with an empty page
+ * (`AppCollectionsSqlite.kt:319-341`) and Apple with a never-true / always-true SQL fragment
+ * (`AppCollections.swift:795,805,812-815,854`) instead of an error, and the filter below reproduces
+ * that outcome (`=`/ordering match nothing, `!=` matches everything, including NULL fields).
+ */
 function parseWhere(col: CollectionData, raw: unknown): WhereClause[] | Invalid {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_WHERE_CLAUSES) {
@@ -376,6 +399,26 @@ function parseWhere(col: CollectionData, raw: unknown): WhereClause[] | Invalid 
     if (op === "in" && !Array.isArray(value)) return invalid(`where op 'in' on '${field}' needs an array value`);
     if (op === "prefix" && typeof value !== "string") {
       return invalid(`where op 'prefix' on '${field}' needs a string value`);
+    }
+    // An implicit primary key (declared by `primaryKey`, absent from `fields`) is a text column on
+    // both devices: Android adds it as `"string"` (`AppCollectionsSqlite.kt:75-82`), Apple defaults
+    // the lookup to `.string` (`AppCollections.swift:786`).
+    const declared = declaredField(col, field);
+    const fieldType: FieldTypeName = declared === undefined ? "string" : declared.type;
+    if (op === "in" && (value as unknown[]).length > MAX_JSON_ARRAY_ITEMS) {
+      return invalid(`where op 'in' on '${field}' array exceeds ${MAX_JSON_ARRAY_ITEMS} items`);
+    }
+    if (op === "prefix" || TEXT_TYPES.has(fieldType)) {
+      const candidates: unknown[] = op === "in" ? (value as unknown[]) : [value];
+      for (const candidate of candidates) {
+        if (typeof candidate === "string" && candidate.length > MAX_JSON_STRING_CHARS) {
+          return invalid(
+            op === "prefix"
+              ? `where op 'prefix' on '${field}' string exceeds ${MAX_JSON_STRING_CHARS} characters`
+              : `where value for '${field}' string exceeds ${MAX_JSON_STRING_CHARS} characters`,
+          );
+        }
+      }
     }
     clauses.push({ field, op, value });
   }

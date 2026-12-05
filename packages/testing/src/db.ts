@@ -147,7 +147,7 @@ export function jsonBytes(value: unknown): number {
  * the device generates a UUIDv4-shaped key (Android
  * `clients/android/app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt:484-492`, Apple
  * `clients/apple/Packages/SmushCore/Sources/SmushCore/AppCollections.swift:394`) and the preview fake
- * mints a deterministic one (`packages/preview/src/providers/db.ts:181-184`). The fake here is
+ * mints a deterministic one (`packages/preview/src/providers/db.ts:187-190`). The fake here is
  * deterministic too, and the shape satisfies the registry `db.insert` output pattern
  * `^[A-Za-z0-9_.:-]{1,128}$`, so a test can pin the id it was handed.
  */
@@ -167,37 +167,65 @@ function maxWhereClauses(): number {
   return input?.properties?.where?.maxItems ?? 32;
 }
 
+/** Registry `db.query` input `$defs/jsonValue` string maxLength / array maxItems, with the shipped
+ *  constants as the fallback (the same reading style as `maxWhereClauses`). */
+function jsonValueBound(key: "maxLength" | "maxItems", fallback: number): number {
+  const input = capabilityRow("db.query")?.input as { $defs?: { jsonValue?: { oneOf?: unknown[] } } } | undefined;
+  for (const branch of input?.$defs?.jsonValue?.oneOf ?? []) {
+    const rule = branch as { type?: unknown } & Record<string, unknown>;
+    const wanted = key === "maxLength" ? "string" : "array";
+    if (rule.type === wanted && typeof rule[key] === "number") return rule[key] as number;
+  }
+  return fallback;
+}
+
+function maxWhereStringChars(): number {
+  return jsonValueBound("maxLength", 262_144);
+}
+
+function maxWhereArrayItems(): number {
+  return jsonValueBound("maxItems", 1024);
+}
+
 /**
  * Validate a `where` clause list the way the three hosts do, so a test written against this fake
  * refuses exactly the filters a device refuses (INVALID_ARGUMENT, never a silently-empty result
  * set). Rules and the sources checked for them; the messages are the preview's wording:
  *
- *  - an omitted `where` means no filter — preview `packages/preview/src/providers/db.ts:356`,
+ *  - an omitted `where` means no filter — preview `packages/preview/src/providers/db.ts:379`,
  *    Android `clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt:168`, Apple
  *    `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1259`;
  *  - the list is an array of 1..maxItems clauses (so `where: []` is a refusal, as on every host:
- *    preview `:357`, Android `AppCollections.kt:126`, Apple `CapabilityBroker.swift:1260-1265`,
+ *    preview `:381`, Android `AppCollections.kt:126`, Apple `CapabilityBroker.swift:1260-1265`,
  *    registry `where.minItems` 1) —
  *    `where must be an array of 1..N clauses`;
- *  - each clause is an object carrying only `field`, `op` and `value` — preview `:361-364`,
+ *  - each clause is an object carrying only `field`, `op` and `value` — preview `:385-388`,
  *    Android `AppCollections.kt:128-131`, Apple `CapabilityBroker.swift:1267-1276`, registry
  *    `additionalProperties: false` — `where clause must be an object with field, op and value`;
- *  - `field` is a lowercase identifier — preview `:366`, Android `AppCollections.kt:134`, Apple
+ *  - `field` is a lowercase identifier — preview `:390`, Android `AppCollections.kt:134`, Apple
  *    `AppCollections.swift:270` (`isValidSQLIdentifier`), registry field pattern;
- *  - `field` is declared by the collection (the primary key counts) — preview `:370`, Android
+ *  - `field` is declared by the collection (the primary key counts) — preview `:393`, Android
  *    `AppCollectionsSqlite.kt:271-275`, Apple `AppCollections.swift:269-273`;
- *  - `op` is one of the eight registry operators — preview `:371`, Android `AppCollections.kt:137`,
+ *  - `op` is one of the eight registry operators — preview `:394`, Android `AppCollections.kt:137`,
  *    Apple `AppCollections.swift:874`;
  *  - `value` is present (`null` is a legal value: `=`/`!=` compare against SQL NULL on all three) —
- *    preview `:372-374`, Android `AppCollections.kt:138`, Apple `CapabilityBroker.swift:1275`;
- *  - `in` needs an array value and `prefix` a string value — preview `:376-378`, Android
- *    `AppCollections.kt:139-142`, Apple `AppCollections.swift:822,848`.
+ *    preview `:395-397`, Android `AppCollections.kt:138`, Apple `CapabilityBroker.swift:1275`;
+ *  - `in` needs an array value and `prefix` a string value — preview `:399-401`, Android
+ *    `AppCollections.kt:139-142`, Apple `AppCollections.swift:822,848`;
+ *  - an `in` list of at most 1024 values, and no where value (item included) longer than 262144
+ *    characters when the clause compares text: `prefix` on any field, or any op on a field declared
+ *    `string`/`datetime` — preview `:405-421`, Android `AppCollections.kt:143` (`valueBounds`:
+ *    `value array exceeds 1024 items` / `value string exceeds 262144 characters`), Apple
+ *    `AppCollections.swift:824,850,930,953` (`'in' array exceeds 1024 items` / `prefix exceeds
+ *    262144 characters` / `Query string value exceeds 262144 characters`).
  *
- * Two things the hosts do *not* refuse, and so neither does this fake: a value whose type does not
- * match the declared field type (Android `AppCollectionsSqlite.kt:319-341` and Apple
- * `AppCollections.swift:795,805,812-815,854` answer with an empty page, the preview with a non-matching
- * filter), and the registry `jsonValue` size bounds (Android `AppCollections.kt:237-259` and Apple
- * `AppCollections.swift:824,850` check them, the preview provider does not).
+ * Three things the hosts do *not* jointly refuse, and so neither does this fake: a value whose type
+ * does not match the declared field type (Android `AppCollectionsSqlite.kt:319-341` and Apple
+ * `AppCollections.swift:795,805,812-815,854` answer with an empty page, the preview with a
+ * non-matching filter); the nesting depth, object property count and object key length of the
+ * registry `jsonValue` (Android `AppCollections.kt:237-259` bounds them, Apple's `db.query` path
+ * never looks); and an over-long string compared against a `json` or numeric field (Android refuses
+ * it through the same `valueBounds` call, Apple binds or drops it without a bound).
  */
 function checkWhere(collection: MockCollection, where: unknown): readonly WhereClause[] {
   if (where === undefined) return [];
@@ -232,6 +260,28 @@ function checkWhere(collection: MockCollection, where: unknown): readonly WhereC
     if (op === "prefix" && typeof value !== "string") {
       fail("INVALID_ARGUMENT", `where op 'prefix' on '${field}' needs a string value`);
     }
+    // The registry jsonValue bounds both device hosts enforce on a where value: the `in` list
+    // length whatever the column type, and the string length wherever the value is compared as
+    // text (`prefix` anywhere, `string`/`datetime` columns for the other ops). Android bounds every
+    // where value (`AppCollections.kt:143`), Apple only what it binds (`AppCollections.swift:824+`);
+    // the intersection is what is refused here, and it is the same intersection the preview refuses.
+    if (op === "in" && (value as unknown[]).length > maxWhereArrayItems()) {
+      fail("INVALID_ARGUMENT", `where op 'in' on '${field}' array exceeds ${String(maxWhereArrayItems())} items`);
+    }
+    const declaredType = collection.fields.find((decl) => decl.name === field)?.type ?? "string";
+    if (op === "prefix" || declaredType === "string" || declaredType === "datetime") {
+      const maxChars = maxWhereStringChars();
+      for (const candidate of op === "in" ? (value as unknown[]) : [value]) {
+        if (typeof candidate === "string" && candidate.length > maxChars) {
+          fail(
+            "INVALID_ARGUMENT",
+            op === "prefix"
+              ? `where op 'prefix' on '${field}' string exceeds ${String(maxChars)} characters`
+              : `where value for '${field}' string exceeds ${String(maxChars)} characters`,
+          );
+        }
+      }
+    }
     clauses.push({ field, op: op as WhereClause["op"], value });
   }
   return clauses;
@@ -252,18 +302,18 @@ function maxOrderClauses(): number {
  * unsorted or empty result set):
  *
  *  - the list is an array of 1..maxItems clauses — preview
- *    `packages/preview/src/providers/db.ts:388`, Android
+ *    `packages/preview/src/providers/db.ts:431`, Android
  *    `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:151`, Apple
  *    `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1286`;
  *  - each clause is an object carrying only `field` and optional `dir` — preview `:393`, Android
  *    `AppCollections.kt:154`, Apple `CapabilityBroker.swift:1297`;
- *  - `field` is a lowercase identifier — preview `:398`, Android `AppCollections.kt:157`, Apple
+ *  - `field` is a lowercase identifier — preview `:440`, Android `AppCollections.kt:157`, Apple
  *    `AppCollections.swift:281` (`isValidSQLIdentifier`);
- *  - `field` is declared by the collection (the primary key counts) — preview `:400`
+ *  - `field` is declared by the collection (the primary key counts) — preview `:443`
  *    `${col.name}: orderBy field '<f>' is not declared`, Android
  *    `AppCollectionsSqlite.kt:276-279` `unknown field '<f>' in collection '<name>'`, Apple
  *    `AppCollections.swift:282` `Unknown or invalid field in orderBy: <f>`;
- *  - `dir` is `asc` or `desc` — preview `:401` and Apple `CapabilityBroker.swift:1304` both say
+ *  - `dir` is `asc` or `desc` — preview `:444` and Apple `CapabilityBroker.swift:1304` both say
  *    `orderBy dir must be 'asc' or 'desc'`, Android `AppCollections.kt:159` says the same in words.
  *
  * No host requires the ordering field to be `indexed` (Android and Apple test the column list, the

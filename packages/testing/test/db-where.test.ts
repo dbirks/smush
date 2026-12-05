@@ -2,7 +2,7 @@
  * `db.query` filter fidelity: the `@smush/testing` fake refuses the same `where` clauses the preview
  * host and both native hosts refuse, with the same registry code and the preview's wording, and keeps
  * accepting everything the hosts accept. Hosts checked (not assumed):
- *  - preview `packages/preview/src/providers/db.ts:355-382` (`parseWhere`)
+ *  - preview `packages/preview/src/providers/db.ts:378-426` (`parseWhere`)
  *  - Android `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:122-146`
  *    (`DbArgs.where`, called from `clients/android/core/src/main/kotlin/com/smush/core/CapabilityBroker.kt:168`)
  *    plus the column check in `clients/android/app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt:271-275`
@@ -16,9 +16,13 @@
  * contradicts the declared field type (all three hosts answer with an empty page instead of an
  * error — Android `AppCollectionsSqlite.kt:319-341`, Apple
  * `AppCollections.swift:795,812-815,854`,
- * preview `providers/db.ts:313-335`), and the registry `jsonValue` size bounds (Android
- * `AppCollections.kt:237-259` and Apple `AppCollections.swift:824,850` check them, the preview
- * provider does not). Both are pinned by the last two tests so the difference stays visible.
+ * preview `providers/db.ts:319-341`), and the part of the registry `jsonValue` bounds only one
+ * device checks (Android `AppCollections.kt:237-259` also bounds nesting depth, object properties,
+ * key length and every string value; Apple's `db.query` path bounds only what it binds as text,
+ * `AppCollections.swift:824,850,930,953`). Both are pinned by the last two tests so the difference
+ * stays visible. What both devices DO refuse — an `in` list over 1024 items, an over-long `prefix`
+ * value, and an over-long string against a text column — is enforced here and in the preview
+ * (`providers/db.ts:405-421`).
  */
 
 import { describe, expect, it } from "vitest";
@@ -109,7 +113,7 @@ describe("db.query where matches the hosts (clause list shape)", () => {
   it("refuses an empty clause list, which every host refuses", async () => {
     await withDb(async (fakes) => {
       // The exact laxness this file removes: `[]` used to mean "no filter" here, while the preview
-      // (`providers/db.ts:357`), Android (`AppCollections.kt:126`), Apple
+      // (`providers/db.ts:381`), Android (`AppCollections.kt:126`), Apple
       // (`CapabilityBroker.swift:1260-1265`) and the registry (`where.minItems: 1`) all refuse it.
       const direct = failure(fakes, "db.query", { collection: "entries", where: [] });
       expect(direct.code).toBe("INVALID_ARGUMENT");
@@ -172,7 +176,7 @@ describe("db.query where matches the hosts (clause contents)", () => {
     await withDb(async (fakes) => {
       const direct = failure(fakes, "db.query", { collection: "entries", where: [{ field: "createdAt", op: "=", value: 1 }] });
       expect(direct.code).toBe("INVALID_ARGUMENT");
-      // The preview's wording (`providers/db.ts:370`); Android says `unknown field 'createdAt' in
+      // The preview's wording (`providers/db.ts:393`); Android says `unknown field 'createdAt' in
       // collection 'entries'` (AppCollectionsSqlite.kt:273), Apple
       // `Unknown or invalid field in where clause: createdAt` (AppCollections.swift:272).
       expect(direct.message).toBe("entries: where field 'createdAt' is not declared");
@@ -222,7 +226,7 @@ describe("db.query where matches the hosts (clause contents)", () => {
         const op = (where as Array<Record<string, unknown>>)[0]?.["op"];
         const direct = failure(fakes, "db.query", { collection: "entries", where });
         expect(direct.code, label).toBe("INVALID_ARGUMENT");
-        // The preview's wording (`providers/db.ts:371`); Android uses the same sentence
+        // The preview's wording (`providers/db.ts:394`); Android uses the same sentence
         // (`AppCollections.kt:137`), Apple `Unsupported query operator: ~` (AppCollections.swift:874).
         expect(direct.message, label).toBe(`unsupported where op '${String(op)}'`);
         await reject(where);
@@ -238,7 +242,7 @@ describe("db.query where matches the hosts (clause contents)", () => {
       ] as Array<[string, unknown]>) {
         const direct = failure(fakes, "db.query", { collection: "entries", where });
         expect(direct.code, label).toBe("INVALID_ARGUMENT");
-        // Preview `providers/db.ts:373`; Android `where clause requires 'value'`
+        // Preview `providers/db.ts:396`; Android `where clause requires 'value'`
         // (AppCollections.kt:138); Apple `Invalid where clause` (CapabilityBroker.swift:1276).
         expect(direct.message, label).toBe("where clause for 'body' is missing a value");
         await reject(where);
@@ -265,7 +269,7 @@ describe("db.query where matches the hosts (clause contents)", () => {
       for (const [label, where, message] of vectors) {
         const direct = failure(fakes, "db.query", { collection: "entries", where });
         expect(direct.code, label).toBe("INVALID_ARGUMENT");
-        expect(direct.message, label).toBe(message); // preview `:376`/`:378`
+        expect(direct.message, label).toBe(message); // preview `:399`/`:401`
         await reject(where);
       }
       // An empty `in` array is well-formed and matches nothing (Android returns an empty page at
@@ -292,7 +296,7 @@ describe("db.query where still accepts what the hosts accept", () => {
     await withDb(async (fakes) => {
       // Android answers with `emptyPage()` from `neverMatches` (AppCollectionsSqlite.kt:281-282,
       // 319-341), Apple with a `0 = 1` fragment (AppCollections.swift:795,812-815), the preview with a
-      // filter that simply never matches (providers/db.ts:313-335). None of them throws.
+      // filter that simply never matches (providers/db.ts:319-341). None of them throws.
       const mismatched: unknown[] = [
         [{ field: "score", op: "=", value: "3" }],
         [{ field: "score", op: ">", value: "text" }],
@@ -310,18 +314,57 @@ describe("db.query where still accepts what the hosts accept", () => {
     });
   });
 
-  it("does not enforce the registry jsonValue bounds, because the preview provider does not", async () => {
+  it("enforces the jsonValue bounds both device hosts enforce, and only those", async () => {
     await withDb(async (fakes) => {
-      // Android (AppCollections.kt:237-259) and Apple (AppCollections.swift:824,850) bound the
-      // where value; the preview provider does not, so the fake must not refuse it either. The
-      // mock host's registry gate still reports INVALID_ARGUMENT for an over-long `in` list.
+      // Refused on both devices, so refused here: Android `value array exceeds 1024 items` /
+      // `value string exceeds 262144 characters` (AppCollections.kt:143 -> :241,:255); Apple
+      // `'in' array exceeds 1024 items` (AppCollections.swift:825), `prefix exceeds 262144
+      // characters` (:851) and `Query string value exceeds 262144 characters` for a text column
+      // (:931). The preview refuses the same three cases, so the fake must not be looser.
       const bigArray = new Array(1025).fill("nothing matches this");
-      expect(failure(fakes, "db.query", { collection: "entries", where: [{ field: "body", op: "in", value: bigArray }] }).code).toBe(
-        "(no error)",
-      );
-      expect(failure(fakes, "db.query", { collection: "entries", where: [{ field: "body", op: "=", value: "x".repeat(300_000) }] }).code).toBe(
-        "(no error)",
-      );
+      for (const [where, message] of [
+        [[{ field: "body", op: "in", value: bigArray }], "where op 'in' on 'body' array exceeds 1024 items"],
+        [
+          [{ field: "body", op: "=", value: "x".repeat(300_000) }],
+          "where value for 'body' string exceeds 262144 characters",
+        ],
+        [
+          [{ field: "body", op: "prefix", value: "x".repeat(300_000) }],
+          "where op 'prefix' on 'body' string exceeds 262144 characters",
+        ],
+      ] as Array<[unknown, string]>) {
+        const direct = failure(fakes, "db.query", { collection: "entries", where });
+        expect(direct.code, JSON.stringify(where).slice(0, 40)).toBe("INVALID_ARGUMENT");
+        expect(direct.message, JSON.stringify(where).slice(0, 40)).toBe(message);
+        await reject(where);
+      }
+      // Android-only bounds stay open: Apple never looks at them, so neither the preview nor this
+      // fake may refuse them. Depth, width, key length and an oversized string on a non-text column
+      // are accepted, and they match nothing.
+      const deep: Record<string, unknown> = {};
+      let node = deep;
+      for (let level = 0; level < 40; level += 1) {
+        const next: Record<string, unknown> = {};
+        node.n = next;
+        node = next;
+      }
+      const wide: Record<string, unknown> = {};
+      for (let i = 0; i < 1032; i += 1) wide[`k${String(i)}`] = 1;
+      for (const where of [
+        [{ field: "meta", op: "=", value: deep }],
+        [{ field: "meta", op: "=", value: wide }],
+        [{ field: "meta", op: "=", value: { ["k".repeat(300)]: 1 } }],
+        [{ field: "meta", op: "in", value: ["x".repeat(300_000)] }],
+        [{ field: "score", op: "=", value: "x".repeat(300_000) }],
+      ]) {
+        // Direct fake call only: the mock host's own registry gate (src/host.ts validateInput)
+        // checks the whole `jsonValue` schema, so it refuses width/depth/key length on every path
+        // even though Apple's host does not; that gate is not the fakes' behaviour.
+        expect(failure(fakes, "db.query", { collection: "entries", where }).code, JSON.stringify(where).slice(0, 40)).toBe("(no error)");
+      }
+      // The bounds themselves stay legal.
+      expect(await ids([{ field: "body", op: "in", value: new Array(1024).fill("nothing matches this") }])).toEqual([]);
+      expect(await ids([{ field: "body", op: "=", value: "x".repeat(262_144) }])).toEqual([]);
     });
   });
 
