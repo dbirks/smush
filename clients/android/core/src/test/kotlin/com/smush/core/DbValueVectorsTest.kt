@@ -213,6 +213,11 @@ class DbValueVectorsTest {
         private fun compatible(type: String, value: JsonElement) =
             value !is JsonNull && DbValues.matchesFieldType(type, value)
 
+        /**
+         * SQL three-valued matching over a stored row, mirroring the fragments
+         * `AppCollectionsSqlite.buildWhere` emits: absent property = SQL NULL, so `in` with a null item
+         * and `!=` against a non-null value both match it, everything else except `= null` does not.
+         */
         private fun matches(row: JsonObject, clause: DbWhereClause): Boolean {
             val stored = row[clause.field]
             val value = clause.value
@@ -220,11 +225,20 @@ class DbValueVectorsTest {
                 return if (clause.op == "=") stored == null else stored != null
             }
             if (clause.op == "in") {
+                // SQLite port (`AppCollectionsSqlite.buildWhere`): a null item contributes
+                // `col IS NULL` beside the value list, so the fragment is
+                // `(col IS NULL OR col IN (…))`, or plain `col IS NULL` when nothing else in the list is
+                // usable — `in [null]` matches the row that has no value for the field.
                 val items = value.jsonArray.filter { compatible(typeOf(clause.field), it) }
-                if (stored == null) return false
-                return items.any { sameValue(typeOf(clause.field), stored, it) }
+                val hasNull = value.jsonArray.any { it is JsonNull }
+                return if (stored == null) hasNull else items.any { sameValue(typeOf(clause.field), stored, it) }
             }
-            if (stored == null) return false // rule 4: an absent property matches nothing but null
+            if (stored == null) {
+                // Rule 4 under SQL NULL semantics: an absent property matches nothing but `= null`, plus
+                // `!= <non-null>`, which the port builds as `(col IS NULL OR col != ?)` (and which
+                // `neverMatches` has already limited to a declaration-compatible value).
+                return clause.op == "!="
+            }
             if (clause.op == "prefix") {
                 val text = value.jsonPrimitive.content
                 val candidate = if (typeOf(clause.field) == "json") stored.toString() else stored.jsonPrimitive.content
@@ -343,6 +357,76 @@ class DbValueVectorsTest {
             assertTrue("duplicate vector '$id'", ids.add(id))
             run(vector, id)
         }
+    }
+
+    /**
+     * The two SQL NULL shapes this oracle used to read as a flat "an absent property matches nothing":
+     * `in [null]`, which the SQLite port emits as `col IS NULL`, and `!= <non-null>`, which it emits as
+     * `(col IS NULL OR col != ?)`. Both shapes select the row that has no value for the field on every
+     * port — the device SQLite port, the Apple store (`AppCollections.buildWhereFragment`), the preview
+     * fake and the `@smush/testing` fake — so the oracle answers the same way. These vectors are what the
+     * shared file needs next; `protocol/fixtures/db-value-vectors.json` is another worker's this round.
+     */
+    @Test fun absentFieldMatchesInNullAndNotNullComparison() {
+        for (vector in sqlNullShapeVectors) run(vector, vector.getValue("id").jsonPrimitive.content)
+    }
+
+    /** The collection every vector in the shared file uses. */
+    private val sharedCollection: JsonObject
+        get() = Json.parseToJsonElement(
+            """
+            {"name": "t", "primaryKey": "id", "fields": {
+              "id": {"type": "string", "required": true},
+              "title": {"type": "string", "required": true},
+              "score": {"type": "integer"},
+              "amount": {"type": "number"},
+              "done": {"type": "boolean"},
+              "at": {"type": "datetime"},
+              "payload": {"type": "json"}}}
+            """.trimIndent(),
+        ).jsonObject
+
+    /** A query vector over [sharedCollection]: row `a` has no `score`, row `b` has `score` 5. */
+    private fun sqlNullShapeVector(id: String, clause: String, records: String, note: String): JsonObject =
+        Json.parseToJsonElement(
+            """
+            {
+              "id": "$id",
+              "rule": 2,
+              "op": "query",
+              "collection": @@COLLECTION@@,
+              "setup": [
+                {"op": "insert", "args": {"collection": "t", "record": {"id": "a", "title": "row-a"}}},
+                {"op": "insert", "args": {"collection": "t", "record": {"id": "b", "title": "row-b", "score": 5}}}
+              ],
+              "args": {"collection": "t", "where": [$clause]},
+              "expect": {"ok": true, "result": {"records": $records}},
+              "note": "$note"
+            }
+            """.trimIndent().replace("@@COLLECTION@@", sharedCollection.toString()),
+        ).jsonObject
+
+    private val sqlNullShapeVectors: List<JsonObject> by lazy {
+        listOf(
+            sqlNullShapeVector(
+                "in-null-matches-absent-field",
+                """{"field": "score", "op": "in", "value": [null]}""",
+                """[{"id": "a", "title": "row-a"}]""",
+                "rule 2 + rule 4: an in-list whose only usable item is null is IS NULL, so the row without the property matches",
+            ),
+            sqlNullShapeVector(
+                "neq-non-null-matches-absent-field",
+                """{"field": "score", "op": "!=", "value": 5}""",
+                """[{"id": "a", "title": "row-a"}]""",
+                "rule 4: != a declaration-compatible value is (col IS NULL OR col != ?), so the row without the property matches",
+            ),
+            sqlNullShapeVector(
+                "in-null-plus-value-matches-both-rows",
+                """{"field": "score", "op": "in", "value": [null, 5]}""",
+                """[{"id": "a", "title": "row-a"}, {"id": "b", "title": "row-b", "score": 5}]""",
+                "rule 2 + rule 4: a null item joins the value list as (col IS NULL OR col IN (...)), so both rows match",
+            ),
+        )
     }
 
     private fun run(vector: JsonObject, label: String) {
