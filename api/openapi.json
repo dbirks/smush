@@ -9177,43 +9177,87 @@
       },
       "EnrollmentCreateRequest": {
         "type": "object",
+        "description": "POST /enrollments body (A-02): the device's signing key plus metadata, shown to the admin before approval. All five properties are required — the handler rejects an empty or oversized label / runtimeVersion, a platform outside the enum, a missing nonce, and a publicJwk that is not a public EC P-256 key — and the body decodes strictly, so any other property answers INVALID_ARGUMENT.",
         "required": [
+          "publicJwk",
+          "label",
           "platform",
-          "jwk"
+          "runtimeVersion",
+          "nonce"
         ],
-        "description": "CreateEnrollmentRequest: the device's key and metadata.",
         "properties": {
+          "publicJwk": {
+            "type": "object",
+            "description": "Public EC P-256 signing key as a JWK (kty/crv/x/y). Normalized server-side to kty, crv, x, y; a private part or any other parameter is rejected.",
+            "required": [
+              "kty",
+              "crv",
+              "x",
+              "y"
+            ],
+            "properties": {
+              "kty": {
+                "type": "string",
+                "enum": [
+                  "EC"
+                ]
+              },
+              "crv": {
+                "type": "string",
+                "enum": [
+                  "P-256"
+                ]
+              },
+              "x": {
+                "type": "string",
+                "description": "Base64url of the 32-byte X coordinate."
+              },
+              "y": {
+                "type": "string",
+                "description": "Base64url of the 32-byte Y coordinate."
+              }
+            }
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Device label shown in the admin UI."
+          },
           "platform": {
             "type": "string",
             "enum": [
               "watchos",
               "ios",
-              "android"
-            ]
-          },
-          "label": {
-            "type": "string"
+              "android",
+              "preview",
+              "test"
+            ],
+            "description": "preview and test are the browser preview and automated-test hosts."
           },
           "runtimeVersion": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
           },
-          "features": {
-            "description": "Device feature flags as JSON."
-          },
-          "jwk": {
-            "type": "object",
-            "description": "Device signing key (EC P-256)."
+          "nonce": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Per-attempt client nonce, echoed into the DPoP key-binding check."
           }
         }
       },
       "EnrollmentPollRequest": {
         "type": "object",
+        "description": "POST /enrollments/poll body: the device code POST /enrollments returned. The body decodes strictly, so `enrollmentId` is rejected — the code, not the id, is what the pending device holds.",
         "required": [
-          "enrollmentId"
+          "deviceCode"
         ],
         "properties": {
-          "enrollmentId": {
-            "type": "string"
+          "deviceCode": {
+            "type": "string",
+            "description": "Opaque code from the enrollment response; never the enrollment id."
           }
         }
       },
@@ -10182,7 +10226,11 @@
           },
           "encrypt": {
             "type": "boolean",
-            "description": "Encrypt a data backup with the active backup key."
+            "description": "Data backups are encrypted by default (G-03), so this flag is not the opt-in it once looked like: it is only validated, and must not be true when kind is config (configuration exports contain no secret material and are never encrypted)."
+          },
+          "plaintext": {
+            "type": "boolean",
+            "description": "Skip encryption for a data backup (G-03, M4-003): the explicit admin opt-out, recorded in the audit log. Wins over encrypt; never the default."
           }
         }
       },

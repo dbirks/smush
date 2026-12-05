@@ -11,9 +11,14 @@ package api
 // The table can only hold request bodies whose handler decodes into a *named, exported* Go type, since
 // that is what `reflect` can reach from this package.
 //
-// Covered (5): DeploymentCreateRequest (internal/releases — a named type it gained for this test),
+// Covered (6): DeploymentCreateRequest (internal/releases — a named type it gained for this test),
 // ChatRequest and Provider (internal/providers), Connection and ConnectionRequest
-// (internal/connections).
+// (internal/connections), and EnrollmentCreateRequest (`pairing.CreateEnrollmentRequest`, already
+// exported). The enrollment row was the last to land: api/openapi.json used to document `jwk` plus a
+// `features` field the handler has never read, while the Go handler and both shipped clients (Android
+// `ApiClient.enroll`, Apple `EnrollmentStartRequest`) send `publicJwk` and `nonce` — the RR36-001
+// symptom in the other direction. The spec now describes the wire, and
+// `TestOpenAPIEnrollmentCreateContract` pins its required set and platform enum.
 //
 // Not covered, and why. Anonymous struct literals at the handler: LoginRequest, RefreshRequest,
 // BootstrapRequest, DeviceRevokeRequest, GrantRequest, AppCreateRequest, ConfigSetRequest,
@@ -25,10 +30,7 @@ package api
 // cases:
 // DeviceAck is `releases.Ack`, which is exported but decoded field-by-field by `decodeAckBody` against
 // protocol/schemas/device-ack.v1.json, where the wire name `appUuid` deliberately lands on the `appId`
-// tag — tag equality is the wrong assertion there; and EnrollmentCreateRequest is `pairing`'s
-// `CreateEnrollmentRequest`, which the spec currently contradicts (spec says `jwk`/`features`, the
-// handler and both shipped clients use `publicJwk`/`nonce`): live drift, reported with this fix, and it
-// belongs in the table as soon as api/openapi.json describes what the wire carries.
+// tag — tag equality is the wrong assertion there.
 
 import (
 	"encoding/json"
@@ -37,6 +39,7 @@ import (
 	"testing"
 
 	"github.com/dbirks/smush/internal/connections"
+	"github.com/dbirks/smush/internal/pairing"
 	"github.com/dbirks/smush/internal/providers"
 	"github.com/dbirks/smush/internal/releases"
 )
@@ -55,6 +58,7 @@ var requestBodyPins = []requestBodyPin{
 	{"Provider", "POST /admin/providers", reflect.TypeOf(providers.Provider{})},
 	{"Connection", "POST /admin/connections", reflect.TypeOf(connections.Connection{})},
 	{"ConnectionRequest", "POST /apps/{id}/connections/{alias}/request", reflect.TypeOf(connections.Request{})},
+	{"EnrollmentCreateRequest", "POST /enrollments", reflect.TypeOf(pairing.CreateEnrollmentRequest{})},
 }
 
 // TestOpenAPIRequestSchemasMatchGoTypes is the property-name equality gate described above.
@@ -116,6 +120,47 @@ func TestOpenAPIDeploymentCreateContract(t *testing.T) {
 	if asMap(doc.Components["responses"])["MigrationApprovalConflict"] == nil {
 		t.Error("components.responses.MigrationApprovalConflict missing")
 	}
+}
+
+// TestOpenAPIEnrollmentCreateContract pins the two enrollment facts that property-name equality alone
+// would not catch (the original drift was partly a required-set lie): every property is required by
+// `CreateEnrollment`'s validation, and `platform` accepts the enum the handler's `validPlatforms` set
+// carries — which includes the non-shipping `preview` and `test` hosts.
+func TestOpenAPIEnrollmentCreateContract(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+	op := asMap(asMap(doc.Paths["/enrollments"])["post"])
+	if len(op) == 0 {
+		t.Fatal("POST /enrollments missing from the spec")
+	}
+	schema := asMap(asMap(doc.Components["schemas"])["EnrollmentCreateRequest"])
+	if len(schema) == 0 {
+		t.Fatal("components.schemas.EnrollmentCreateRequest missing")
+	}
+	want := []string{"label", "nonce", "platform", "publicJwk", "runtimeVersion"}
+	if got := sortedStrings(schemaRequired(schema)); !equalNames(got, want) {
+		t.Errorf("EnrollmentCreateRequest required = %v, want %v (the handler rejects each one when absent)", got, want)
+	}
+	enum, _ := asSliceStrings(asMap(asMap(schema["properties"])["platform"]))
+	if want := []string{"watchos", "ios", "android", "preview", "test"}; !equalNames(enum, want) {
+		t.Errorf("EnrollmentCreateRequest platform enum = %v, want %v (pairing.validPlatforms)", enum, want)
+	}
+}
+
+// asSliceStrings returns a schema property's `enum` entries as strings.
+func asSliceStrings(schema map[string]any) ([]string, bool) {
+	list, ok := schema["enum"].([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }
 
 // jsonFieldNames returns the wire names of a struct type's JSON-visible fields: the tag name before
