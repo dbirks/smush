@@ -153,6 +153,21 @@ internal class AndroidHostUI(
     val recordingState: StateFlow<HostRecordingState?> = _recordingState.asStateFlow()
     val activeNavigationRoute: StateFlow<NavigationRoute?> = _activeNavigationRoute.asStateFlow()
 
+    /**
+     * Run [write] where the Compose shell observes these overlay/navigation flows: inline when the
+     * caller already is the main thread, otherwise posted to the main looper (never blocking, so a
+     * bridge worker stays free and the writes keep FIFO order). Capability calls are served on
+     * `BridgeDispatcher`'s pool threads, and a `MutableStateFlow` write there can resume the
+     * collecting composition synchronously on that worker — which recomposes [MainActivity]'s
+     * `AlertDialog` off the main looper and dies in `Dialog`'s `Handler` constructor. See
+     * `docs/research/android-hostui-alert-flake.md`.
+     */
+    private fun publishMain(write: () -> Unit): Unit = publishHostUiState(
+        write = write,
+        onMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        post = { runnable -> mainHandler.post(runnable) },
+    )
+
     override val supportsNavigation: Boolean
         get() = navigationCallbacksRef.get() != null && activeActivity() != null
 
@@ -165,19 +180,20 @@ internal class AndroidHostUI(
     fun clearNavigationHost() {
         navigationCallbacksRef.set(null)
         activeAppIdRef.set(null)
-        _activeNavigationRoute.value = null
+        publishMain { _activeNavigationRoute.value = null }
     }
 
     /** Track which app is currently displayed so [activeNavigationRoute] reflects its stack top. */
     fun setActiveApp(appId: String?) {
         activeAppIdRef.set(appId)
-        _activeNavigationRoute.value = if (appId == null) {
+        val top = if (appId == null) {
             null
         } else {
             synchronized(navLock) {
                 navigationStacks.getOrPut(appId) { mutableListOf(NavigationRoute("root")) }.lastOrNull()
             }
         }
+        publishMain { _activeNavigationRoute.value = top }
     }
 
     /** Initialize or reset [appId]'s navigation stack to a single route. */
@@ -186,7 +202,7 @@ internal class AndroidHostUI(
         synchronized(navLock) {
             navigationStacks[appId] = mutableListOf(route)
             if (activeAppIdRef.get() == appId) {
-                _activeNavigationRoute.value = route
+                publishMain { _activeNavigationRoute.value = route }
             }
         }
     }
@@ -197,14 +213,18 @@ internal class AndroidHostUI(
 
     /** Dismiss any transient toast or pending alert overlay (e.g. on app hand-off). */
     fun clearOverlays() {
-        _toastState.value = null
+        publishMain { _toastState.value = null }
         resolvePendingAlert(null)
     }
 
-    /** Resolve the currently shown [AlertDialog] from the UI thread with [index] or `null` if dismissed. */
+    /**
+     * Resolve the currently shown [AlertDialog] with [index] or `null` if dismissed. Safe from any
+     * thread (the compose `onClick` wires it on the UI thread, the bridge tests from theirs); the
+     * visible state is cleared on the main thread and the waiting call resolves immediately.
+     */
     fun resolvePendingAlert(index: Int?) {
         val current = pendingAlert.getAndSet(null) ?: return
-        _alertState.value = null
+        publishMain { _alertState.value = null }
         val validIndex = index?.takeIf { it in 0 until current.buttonCount }
         current.deferred.complete(validIndex)
     }
@@ -221,10 +241,10 @@ internal class AndroidHostUI(
         pendingSpeechActivity.getAndSet(null)?.complete(text)
     }
 
-    /** Complete or cancel the active audio recording from the host recording overlay. */
+    /** Complete or cancel the active audio recording from the host recording overlay; any thread. */
     fun resolvePendingRecording(cancelled: Boolean) {
         val current = pendingRecording.getAndSet(null) ?: return
-        _recordingState.value = null
+        publishMain { _recordingState.value = null }
         current.deferred.complete(cancelled)
     }
 
@@ -238,9 +258,11 @@ internal class AndroidHostUI(
             pendingPermission.getAndSet(null)?.complete(null)
             pendingSpeechActivity.getAndSet(null)?.cancel(CancellationException("Host activity destroyed"))
             activeSpeechCancel.getAndSet(null)?.invoke()
-            _toastState.value = null
-            _alertState.value = null
-            _recordingState.value = null
+            publishMain {
+                _toastState.value = null
+                _alertState.value = null
+                _recordingState.value = null
+            }
             pendingAlert.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
             pendingRecording.getAndSet(null)?.deferred?.cancel(CancellationException("Host activity destroyed"))
             clearNavigationHost()
@@ -401,11 +423,13 @@ internal class AndroidHostUI(
         activeActivity() ?: throw CapabilityException("UNAVAILABLE", "Host UI is unavailable for ui.toast")
         val id = nextToastId.incrementAndGet()
         val toast = HostToastState(id = id, appId = appId, message = message, kind = kind)
-        _toastState.value = toast
+        publishMain { _toastState.value = toast }
         scheduler.schedule(
             {
-                if (_toastState.value?.id == id) {
-                    _toastState.compareAndSet(toast, null)
+                publishMain {
+                    if (_toastState.value?.id == id) {
+                        _toastState.compareAndSet(toast, null)
+                    }
                 }
             },
             TOAST_DURATION_MS,
@@ -420,20 +444,22 @@ internal class AndroidHostUI(
             val id = nextAlertId.incrementAndGet()
             val deferred = CompletableDeferred<Int?>()
             pendingAlert.getAndSet(PendingAlert(id, effectiveButtons.size, deferred))?.deferred?.complete(null)
-            _alertState.value = HostAlertState(
-                id = id,
-                appId = appId,
-                title = title,
-                message = message,
-                buttons = effectiveButtons,
-            )
+            publishMain {
+                _alertState.value = HostAlertState(
+                    id = id,
+                    appId = appId,
+                    title = title,
+                    message = message,
+                    buttons = effectiveButtons,
+                )
+            }
             try {
                 deferred.await()
             } finally {
                 val current = pendingAlert.get()
                 if (current?.id == id) {
                     pendingAlert.compareAndSet(current, null)
-                    _alertState.value = null
+                    publishMain { _alertState.value = null }
                 }
             }
         }
@@ -456,7 +482,7 @@ internal class AndroidHostUI(
                     val route = NavigationRoute(action.screen, action.params)
                     stack.add(route)
                     if (activeAppIdRef.get() == appId) {
-                        _activeNavigationRoute.value = route
+                        publishMain { _activeNavigationRoute.value = route }
                     }
                     buildJsonObject {
                         put("screen", action.screen)
@@ -467,7 +493,7 @@ internal class AndroidHostUI(
                     val route = NavigationRoute(action.screen, action.params)
                     stack[stack.lastIndex] = route
                     if (activeAppIdRef.get() == appId) {
-                        _activeNavigationRoute.value = route
+                        publishMain { _activeNavigationRoute.value = route }
                     }
                     buildJsonObject {
                         put("screen", action.screen)
@@ -481,7 +507,7 @@ internal class AndroidHostUI(
                     }
                     val top = stack.last()
                     if (activeAppIdRef.get() == appId) {
-                        _activeNavigationRoute.value = top
+                        publishMain { _activeNavigationRoute.value = top }
                     }
                     buildJsonObject {
                         put("canPop", canPop)
@@ -567,7 +593,7 @@ internal class AndroidHostUI(
                 }
                 recorder.setOnErrorListener { _, what, _ ->
                     pendingRecording.getAndSet(null)?.let {
-                        _recordingState.value = null
+                        publishMain { _recordingState.value = null }
                         it.deferred.completeExceptionally(CapabilityException("INTERNAL", "Audio recording failed ($what)"))
                     }
                 }
@@ -576,7 +602,7 @@ internal class AndroidHostUI(
                 started = true
                 startedAtMs = System.currentTimeMillis()
                 pendingRecording.getAndSet(pending)?.deferred?.cancel(CancellationException("Superseded by another recording"))
-                _recordingState.value = HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds)
+                publishMain { _recordingState.value = HostRecordingState(id = id, appId = appId, maxSeconds = boundedSeconds) }
                 timeoutFuture = scheduler.schedule(
                     { resolvePendingRecording(cancelled = false) },
                     boundedSeconds * 1000L + 500L,
@@ -613,7 +639,7 @@ internal class AndroidHostUI(
                 val current = pendingRecording.get()
                 if (current?.id == id) {
                     pendingRecording.compareAndSet(current, null)
-                    _recordingState.value = null
+                    publishMain { _recordingState.value = null }
                 }
                 if (started) runCatching { recorder.stop() }
                 runCatching { recorder.release() }
@@ -801,6 +827,20 @@ internal class AndroidHostUI(
         private const val RECORD_SAMPLE_RATE_HZ = 22_050
         private const val RECORD_BIT_RATE = 64_000
         private fun askedKey(permission: String): String = "asked:$permission"
+
+        /**
+         * Publish one Compose-bound host-UI state write: run [write] inline when [onMainThread]
+         * reports the caller already is the UI thread, otherwise enqueue it on [post] so only the UI
+         * thread ever mutates state a composition observes. Exposed for the JVM unit test, which has no
+         * looper to inject into [AndroidHostUI]'s constructor.
+         */
+        internal fun publishHostUiState(
+            write: () -> Unit,
+            onMainThread: () -> Boolean,
+            post: (() -> Unit) -> Unit,
+        ) {
+            if (onMainThread()) write() else post(write)
+        }
 
         /**
          * Await a launched `RecognizerIntent` result bounded by [timeoutMs]; expiry completes the

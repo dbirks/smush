@@ -268,12 +268,18 @@ class HostUiInstrumentedTest {
     /**
      * [compose.waitUntil] with the timeout blamed on [what] instead of a bare WaitException, and one
      * last unbounded probe so a response that landed during the failure path is still counted.
+     *
+     * Whatever `waitUntil` surfaced is chained as the cause: it rethrows anything the condition (or the
+     * composition it inspects) throws that is not a wait timeout, and run 47480145438 proved a bare
+     * `": $it"` line is not enough — a production `RuntimeException: Can't create handler … that has not
+     * called Looper.prepare()` came back as a misleading "did not happen within 5000 ms" for a wait that
+     * aborted in 0.351 s. The report now carries the stack (`docs/research/android-hostui-alert-flake.md`).
      */
     private fun waitUntil(what: String, condition: () -> Boolean) {
-        val timeout = runCatching { compose.waitUntil(TIMEOUT_MS, condition) }.exceptionOrNull()
-        if (!condition()) {
-            fail("$what did not happen within $TIMEOUT_MS ms${timeout?.let { ": $it" } ?: ""}")
-        }
+        val surfaced = runCatching { compose.waitUntil(TIMEOUT_MS, condition) }.exceptionOrNull()
+        if (condition()) return
+        val message = "$what did not happen within $TIMEOUT_MS ms${surfaced?.let { ": $it" } ?: ""}"
+        if (surfaced == null) fail(message) else throw AssertionError(message, surfaced)
     }
 
     /** Give [appId] a cached release journal, so its display name differs from its app id. */
