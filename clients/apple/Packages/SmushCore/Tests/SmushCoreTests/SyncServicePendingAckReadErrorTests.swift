@@ -34,20 +34,37 @@ private final class PendingAckFaultIO: ReleaseCacheIO, @unchecked Sendable {
     }
 }
 
+/// The host clock the conflict retry ladder is measured against.
+private final class PendingAckClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date(timeIntervalSince1970: 1_700_000_000)
+    var now: Date {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func advance(_ seconds: TimeInterval) {
+        lock.lock(); value.addTimeInterval(seconds); lock.unlock()
+    }
+}
+
 private final class PendingAckRecorder: @unchecked Sendable {
     static let shared = PendingAckRecorder()
     private let lock = NSLock()
     private var values: [DeviceAckRequest] = []
+    private var baseline = 0
     private var state: DeviceAckStatus = .queued
     private var failStatus: DeviceAckStatus?
     private var stale = false
     private var enforceTransitions = false
+    private var includeConflictStatus = true
+    private var conflictStatusOverride: String?
     private var gate: DispatchSemaphore?
     private var entered = false
     private var gateStatus: DeviceAckStatus?
-    func reset() { lock.lock(); values = []; state = .queued; failStatus = nil; stale = false; enforceTransitions = false; gate = nil; gateStatus = nil; entered = false; lock.unlock() }
-    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil, initialState: DeviceAckStatus? = nil, stale: Bool = false, gateStatus: DeviceAckStatus? = nil) {
+    func reset() { lock.lock(); values = []; baseline = 0; state = .queued; failStatus = nil; stale = false; enforceTransitions = false; includeConflictStatus = true; conflictStatusOverride = nil; gate = nil; gateStatus = nil; entered = false; lock.unlock() }
+    func configure(fail: DeviceAckStatus? = nil, enforce: Bool = false, gate: DispatchSemaphore? = nil, initialState: DeviceAckStatus? = nil, stale: Bool = false, gateStatus: DeviceAckStatus? = nil, includeConflictStatus: Bool = true, conflictStatus: String? = nil) {
         lock.lock(); failStatus = fail; enforceTransitions = enforce; self.gate = gate; self.stale = stale; self.gateStatus = gateStatus
+        self.includeConflictStatus = includeConflictStatus; self.conflictStatusOverride = conflictStatus
         if let initialState { state = initialState }
         lock.unlock()
     }
@@ -74,6 +91,20 @@ private final class PendingAckRecorder: @unchecked Sendable {
     }
     func currentState() -> DeviceAckStatus { lock.lock(); defer { lock.unlock() }; return state }
     func problemCode() -> String { lock.lock(); defer { lock.unlock() }; return stale ? "STALE_REVISION" : "CONFLICT" }
+    /// The `, "details": { … }` fragment of the CONFLICT problem. A supported server reports the
+    /// live row status in `error.details.currentStatus` (rereview-28); an older one reports nothing
+    /// (ADR-0032 unsupported); a broken one reports a string that is no deployment status.
+    func conflictDetailsJSON() -> String {
+        lock.lock(); defer { lock.unlock() }
+        guard includeConflictStatus else { return "" }
+        return ",\"details\":{\"currentStatus\":\"\(conflictStatusOverride ?? state.rawValue)\"}"
+    }
+    /// Marks the current attempt count so a later leg can assert nothing was sent.
+    func markBaseline() { lock.lock(); baseline = values.count; lock.unlock() }
+    func attemptsSinceBaseline() -> [DeviceAckRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(values.dropFirst(baseline))
+    }
     func hasEntered() -> Bool { lock.lock(); defer { lock.unlock() }; return entered }
     func snapshot() -> [DeviceAckRequest] { lock.lock(); defer { lock.unlock() }; return values }
 }
@@ -99,10 +130,12 @@ private final class PendingAckURLProtocol: URLProtocol {
             let status = PendingAckRecorder.shared.respond(try JSONDecoder().decode(DeviceAckRequest.self, from: data))
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            let body = status == 409
-                ? "{\"error\":{\"code\":\"\(PendingAckRecorder.shared.problemCode())\",\"message\":\"rejected\",\"retryable\":false}}"
-                : "{}"
-            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            var problemBody = "{}"
+            if status == 409 {
+                let details = PendingAckRecorder.shared.conflictDetailsJSON()
+                problemBody = "{\"error\":{\"code\":\"\(PendingAckRecorder.shared.problemCode())\",\"message\":\"rejected\",\"retryable\":false\(details)}}"
+            }
+            client?.urlProtocol(self, didLoad: Data(problemBody.utf8))
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -113,13 +146,24 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
     private let appId = "dev.smush.pending"
     private let appUuid = "11111111-2222-4333-8444-555555555555"
 
-    private func makeService(root: URL, io: PendingAckFaultIO) async throws -> (SyncService, DeviceKey) {
+    private func makeService(root: URL, io: PendingAckFaultIO, clock: PendingAckClock = PendingAckClock()) async throws -> (SyncService, DeviceKey) {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PendingAckURLProtocol.self]
         let store = ServerStore(inMemoryOnly: true)
         try await store.save(ServerSession(serverURL: "https://mock.smush.invalid:8443", serverId: "fake-server", deviceId: "fake-device", accessToken: "fake-access", refreshToken: "fake-refresh", trustKeys: []))
         let key = DeviceKey.ephemeralForTesting()
-        return (SyncService(apiClient: APIClient(configuration: config), serverStore: store, releaseCache: ReleaseCache(baseDirectory: root, io: io), deviceKey: key, profile: .watch), key)
+        return (SyncService(apiClient: APIClient(configuration: config), serverStore: store, releaseCache: ReleaseCache(baseDirectory: root, io: io), deviceKey: key, profile: .watch, nowProvider: { clock.now }), key)
+    }
+
+    /// Drains the owed queue expecting the ADR-0032 fail-closed surface instead of a report.
+    private func flushExpectingUnsupportedServer(_ service: SyncService, sequence: Int, deviceKey: DeviceKey) async throws {
+        do {
+            try await service.flushPendingAcks(forAppId: appId, currentSequence: sequence, deviceKey: deviceKey)
+            XCTFail("Expected the unsupported-server acknowledgement error")
+        } catch is SyncService.AckConflictUnsupportedServerError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 
     private func ack(_ status: DeviceAckStatus, generation: Int? = nil) -> DeviceAckRequest {
@@ -354,6 +398,147 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         XCTAssertEqual(PendingAckRecorder.shared.snapshot(), [older, newer])
         let remaining = try await clean.pendingAcks(for: appId)
         XCTAssertEqual(remaining, [])
+    }
+
+    /// RR29 residual / ADR-0032, mirroring Android `AckRobustnessTest.noStatusConflictAgainstFailed
+    /// ServerDoesNotInstall`: a CONFLICT from a server that reports no `error.details.currentStatus`
+    /// is neither terminal nor superseded, so the owed ack is kept, the sync is told the server is
+    /// unsupported, and the conflict ladder (1 s, then doubled) suppresses the next attempt.
+    func testConflictWithoutCurrentStatusAgainstFailedRowFailsClosed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = PendingAckClock()
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io, clock: clock)
+        let batch = [ack(.downloading), ack(.activating), ack(.healthy, generation: 1)]
+        try await ReleaseCache(baseDirectory: root).setPendingAcks(batch, for: appId)
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, initialState: .failed, includeConflictStatus: false)
+
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        // Only the conflicting transition was attempted; the server's live row did not move.
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading])
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .failed)
+        // The whole owed queue survives in memory and on disk, and is not journalled as delivered.
+        let retained = await service.pendingAcks(forAppId: appId)
+        XCTAssertEqual(retained.map(\.status), [.downloading, .activating, .healthy])
+        let durable = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(durable.map(\.status), [.downloading, .activating, .healthy])
+
+        // Inside the armed window nothing is sent and the sequence is still owed.
+        PendingAckRecorder.shared.markBaseline()
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertTrue(PendingAckRecorder.shared.attemptsSinceBaseline().isEmpty)
+        let held = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(held.map(\.status), [.downloading, .activating, .healthy])
+
+        // Past the 1 s window the same transition is attempted again and conflicts again.
+        clock.advance(1)
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.attemptsSinceBaseline().map(\.status), [.downloading])
+
+        // The ladder doubled to 2 s: one second on it is still suppressed, two seconds on it runs.
+        clock.advance(1)
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertTrue(PendingAckRecorder.shared.attemptsSinceBaseline().isEmpty)
+        clock.advance(1)
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.attemptsSinceBaseline().map(\.status), [.downloading])
+    }
+
+    /// The same fail-closed shape against a live `activating` row, mirroring Android
+    /// `AckRobustnessTest.noStatusConflictAgainstActivatingServerStopsWithoutTerminal`: the batch
+    /// stays blocked behind the ambiguous conflict instead of draining as superseded.
+    func testConflictWithoutCurrentStatusAgainstActivatingRowKeepsWholeBatch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = PendingAckClock()
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io, clock: clock)
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, initialState: .activating, includeConflictStatus: false)
+
+        do {
+            try await service.deliverOrQueueAcks([ack(.downloading), ack(.activating), ack(.healthy, generation: 1)], forAppId: appId, deviceKey: key)
+            XCTFail("Expected the unsupported-server acknowledgement error")
+        } catch is SyncService.AckConflictUnsupportedServerError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        // Nothing behind the ambiguous conflict is sent and the live row never moved.
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading])
+        XCTAssertEqual(PendingAckRecorder.shared.currentState(), .activating)
+        let retained = await service.pendingAcks(forAppId: appId)
+        XCTAssertEqual(retained.map(\.status), [.downloading, .activating, .healthy])
+        let durable = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(durable.map(\.status), [.downloading, .activating, .healthy])
+
+        // The next sync stays inside the window: nothing is sent and the error repeats.
+        PendingAckRecorder.shared.markBaseline()
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertTrue(PendingAckRecorder.shared.attemptsSinceBaseline().isEmpty)
+        let held = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(held.map(\.status), [.downloading, .activating, .healthy])
+    }
+
+    /// The direct-delivery call site the installer uses must not swallow the ambiguous conflict: the
+    /// ack survives for a later retry and the caller learns the server is unsupported (ADR-0032).
+    func testConflictWithUnrecognizedCurrentStatusOnDirectDeliveryRetainsAck() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = PendingAckClock()
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io, clock: clock)
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, initialState: .activating, conflictStatus: "shutting_down")
+
+        do {
+            try await service.deliverOrQueueAcks([ack(.downloading)], forAppId: appId, deviceKey: key)
+            XCTFail("Expected the unsupported-server acknowledgement error")
+        } catch is SyncService.AckConflictUnsupportedServerError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(PendingAckRecorder.shared.snapshot().map(\.status), [.downloading])
+        let retained = await service.pendingAcks(forAppId: appId)
+        XCTAssertEqual(retained.map(\.status), [.downloading])
+        let durable = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertEqual(durable.map(\.status), [.downloading])
+
+        // The armed window suppresses the retry …
+        PendingAckRecorder.shared.markBaseline()
+        do {
+            try await service.deliverOrQueueAcks([ack(.downloading)], forAppId: appId, deviceKey: key)
+            XCTFail("Expected the unsupported-server acknowledgement error")
+        } catch is SyncService.AckConflictUnsupportedServerError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertTrue(PendingAckRecorder.shared.attemptsSinceBaseline().isEmpty)
+
+        // … and the next sync's flush sends it again once the window has passed.
+        clock.advance(1)
+        try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
+        XCTAssertEqual(PendingAckRecorder.shared.attemptsSinceBaseline().map(\.status), [.downloading])
+    }
+
+    /// Known statuses keep their existing paths untouched: a CONFLICT reporting the live terminal
+    /// `failed` row still closes the sequence without an error (rereview-28 as closed by rereview-32).
+    func testConflictWithKnownTerminalCurrentStatusStillClosesWithoutError() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("smush-pending-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let io = PendingAckFaultIO(); io.recover()
+        let (service, key) = try await makeService(root: root, io: io)
+        try await ReleaseCache(baseDirectory: root).setPendingAcks([ack(.downloading)], for: appId)
+        PendingAckRecorder.shared.reset()
+        PendingAckRecorder.shared.configure(enforce: true, initialState: .failed, conflictStatus: "failed")
+
+        let closed = try await service.flushPendingAcks(forAppId: appId, currentSequence: 1, deviceKey: key)
+        XCTAssertEqual(closed.map(\.status), [.downloading])
+        let retained = await service.pendingAcks(forAppId: appId)
+        XCTAssertTrue(retained.isEmpty)
+        let durable = try await ReleaseCache(baseDirectory: root).pendingAcks(for: appId)
+        XCTAssertTrue(durable.isEmpty)
     }
 }
 #endif
