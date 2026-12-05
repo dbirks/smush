@@ -6,31 +6,40 @@ import (
 	"testing"
 )
 
-// dbValueVectorsPath and its two host copies are the ADR-0037 "one value contract, every host"
+// dbValueVectorsPath and its host copies are the ADR-0037 "one value contract, every host"
 // fixture: the preview fake and the @smush/testing fakes read the protocol copy, the Android core
-// suite reads the one under clients/android/core/src/test/resources and the Apple suite the one
-// under clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources. The four suites only agree
-// while the three files are the same bytes, which is what this test asserts; it mirrors
+// suite reads the one under clients/android/core/src/test/resources, the Apple suite the one under
+// clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources, and the Android instrumented port
+// suite the one it ships to the device as an androidTest asset. The five suites only agree while all
+// four files are the same bytes, which is what this test asserts; it mirrors
 // TestSharedConfigSchemaVectorsCopiesAreIdentical above (and reuses its repoFile helper, which
 // Fatals when a tracked copy is missing).
 const (
 	protoDbVectorsPath   = "protocol/fixtures/db-value-vectors.json"
 	androidDbVectorsPath = "clients/android/core/src/test/resources/db-value-vectors.json"
 	appleDbVectorsPath   = "clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/db-value-vectors.json"
+	// The ADR-0037 device leg (rereview-39 RR39-001): DbValueVectorsPortInstrumentedTest runs this copy
+	// through AppCollectionsSqlite on the emulator, so it has to be the same contract bytes too.
+	androidPortDbVectorsPath = "clients/android/app/src/androidTest/assets/db-value-vectors.json"
 )
 
 // TestSharedDbValueVectorsCopiesAreIdentical keeps ADR-0037's cross-host claim honest: a regex edit
 // in one host has to fail CI in the others, and that only holds while every host runs the same
-// vector file. All three copies must exist (repoFile Fatals on a missing one) and be byte-identical.
+// vector file. All four copies must exist (repoFile Fatals on a missing one) and be byte-identical.
 func TestSharedDbValueVectorsCopiesAreIdentical(t *testing.T) {
 	proto := repoFile(t, protoDbVectorsPath)
 	android := repoFile(t, androidDbVectorsPath)
 	apple := repoFile(t, appleDbVectorsPath)
+	androidPort := repoFile(t, androidPortDbVectorsPath)
 	if !bytes.Equal(proto, android) {
 		t.Fatalf("%s and %s differ; re-copy the protocol file over the Android one", protoDbVectorsPath, androidDbVectorsPath)
 	}
 	if !bytes.Equal(proto, apple) {
 		t.Fatalf("%s and %s differ; re-copy the protocol file over the Apple one", protoDbVectorsPath, appleDbVectorsPath)
+	}
+	if !bytes.Equal(proto, androidPort) {
+		t.Fatalf("%s and %s differ; re-copy the protocol file over the Android instrumented port copy",
+			protoDbVectorsPath, androidPortDbVectorsPath)
 	}
 
 	// The copies being identical is worth little if the file itself went vacuous: pin that it still

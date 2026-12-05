@@ -1,0 +1,6374 @@
+{
+  "note": "Shared db value vectors (ADR-0037, docs/DECISIONS.md): one value contract, every host. Read by packages/preview/test/db-value-vectors.test.ts (the preview fake) and packages/testing/test/db-value-vectors.test.ts (the @smush/testing dbFakes) on this copy; the Android core suite and the Apple suite read their byte-identical copies at clients/android/core/src/test/resources/db-value-vectors.json and clients/apple/Packages/SmushCore/Tests/SmushCoreTests/Resources/db-value-vectors.json, so the file is one contract and four executors; TestSharedDbValueVectorsCopiesAreIdentical in internal/appconfig/db_value_vectors_test.go fails the build when the three copies drift, which is the whole point: a regex edited in one host then fails CI in the other two. `rule` names the ADR-0037 rule the vector pins and `op` the db method under test. A host runs each vector against a fresh store: it declares `collection` with an ordinary db.createCollection (except when `op` is createCollection, where the call under test *is* that declaration against an empty store), applies every `setup` entry in order as its own call - a setup call that does not succeed is a failure of the host running the file, never an expected outcome - and then makes the call with `args`. `expect` is the verdict: {ok:true} with an optional `result`, of which only the keys named here are compared (a host may return more), where `records` is compared element-wise and in full so an absent property is observable; or {code} for the registry error code the call must answer. EXPANSION - three markers keep this file small enough to review and each reader expands them before the call: {\"$repeat\":[\"a\",262145]} is the string \"a\" repeated 262145 times, or, when the first element is not a string, an array holding that value 262145 times; {\"$props\":1025} is an object with 1025 properties named k0..k1024, each the integer 1; {\"$depth\":33} is an object nested 33 levels deep, {\"k\":{\"k\":…1}}, whose leaf sits at depth 33 counting a scalar as 0. In `expect.result` a {\"$match\":\"regex\"} value means \"any string matching this pattern\", used for host-generated primary keys, which are deliberately not pinned to a literal. A handful of numbers are written as raw JSON tokens (3.0, 1e30, 9007199254740992) rather than folded into JS literals, so a host that parses to a double and checks integrality agrees with one that reads the token.",
+  "vectors": [
+    {
+      "id": "dt-z-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00Z"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-offset-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00+02:00"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-negative-offset-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T23:59:59-07:30"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-fraction-1-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00.1Z"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-fraction-9-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00.123456789Z"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-leap-second-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-06-30T23:59:60Z"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-leap-day-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2024-02-29T00:00:00Z"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-offset-zero-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00+00:00"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-offset-max-accepted",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00-23:59"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the grammar takes 1-9 fraction digits and an explicit Z or ±HH:MM offset (ADR-0037 rule 1)"
+    },
+    {
+      "id": "dt-fraction-10-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00.1234567890Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-second-61-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:61Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-minute-60-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:60:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-hour-24-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T24:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-month-13-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-13-01T00:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-day-00-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-00T10:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-feb-30-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-02-30T00:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-feb-29-non-leap-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-02-29T00:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-lowercase-t-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05t10:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-lowercase-z-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-missing-offset-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-date-only-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-word-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "today"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-offset-hour-24-refused",
+      "rule": 1,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": "2026-12-05T10:00:00+24:00"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-update-refused",
+      "rule": 1,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "u",
+              "title": "row",
+              "at": "2026-12-05T10:00:00Z"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "u",
+        "patch": {
+          "at": "2026-02-30T00:00:00Z"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "dt-where-malformed-no-match",
+      "rule": 1,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "at": "2026-12-05T10:00:00Z"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "at",
+            "op": "=",
+            "value": "2026-13-45T99:99:99Z"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 1: a malformed datetime on where is not an error and never matches"
+    },
+    {
+      "id": "dt-where-no-normalisation",
+      "rule": 1,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "at": "2026-12-05T10:00:00Z"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "at",
+            "op": "=",
+            "value": "2026-12-05T10:00:00+00:00"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "values are stored as written: the same instant in another offset is not equal"
+    },
+    {
+      "id": "dt-where-offset-round-trip",
+      "rule": 1,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "at": "2026-12-05T10:00:00+02:00"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "at",
+            "op": "=",
+            "value": "2026-12-05T10:00:00+02:00"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "w",
+              "title": "row",
+              "at": "2026-12-05T10:00:00+02:00"
+            }
+          ]
+        }
+      },
+      "note": "an explicit-offset stamp survives insert and query unchanged"
+    },
+    {
+      "id": "dt-create-collection-accepted",
+      "rule": 1,
+      "op": "createCollection",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "created": true,
+          "version": 1
+        }
+      },
+      "note": "the grammar constrains writes, not the declaration of a datetime field"
+    },
+    {
+      "id": "int-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 3
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "int-3-dot-0-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 3.0
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "the JSON token is 3.0: no fractional part means it is an integer"
+    },
+    {
+      "id": "int-3-dot-5-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 3.5
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "int-2pow53-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 9007199254740992
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "outside the IEEE-754 safe-integer range"
+    },
+    {
+      "id": "int-max-safe-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 9007199254740991
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "int-1e30-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": 1e+30
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "num-1e30-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "amount": 1e+30
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "a number field takes any finite JSON number; only integer has a range"
+    },
+    {
+      "id": "num-fraction-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "amount": -2.5
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "string-number-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": 5
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "string-object-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": {
+            "a": 1
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "integer-string-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "score": "5"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "boolean-string-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "done": "yes"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "boolean-number-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "done": 1
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "datetime-number-refused",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "at": 1733392800
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "a datetime is a JSON string, never an epoch number"
+    },
+    {
+      "id": "json-nested-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "a": [
+              1,
+              2
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "where-type-mismatch-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "=",
+            "value": "3"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a where value whose type contradicts the declaration is not an error"
+    },
+    {
+      "id": "where-type-mismatch-ordering-no-match",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": ">",
+            "value": "text"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      }
+    },
+    {
+      "id": "bound-string-262144-accepted",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": {
+            "$repeat": [
+              "a",
+              262144
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "bound-string-262145-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": {
+            "$repeat": [
+              "a",
+              262145
+            ]
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "one UTF-16 code unit past the registry bound"
+    },
+    {
+      "id": "bound-array-1024-accepted",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$repeat": [
+              1,
+              1024
+            ]
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "bound-array-1025-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$repeat": [
+              1,
+              1025
+            ]
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-props-1024-accepted",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$props": 1024
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "bound-props-1025-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$props": 1025
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-key-256-accepted",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": 1
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "bound-key-257-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": 1
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-depth-32-accepted",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$depth": 32
+          }
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "bound-depth-33-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "$depth": 33
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "a scalar is depth 0, [1] is depth 1"
+    },
+    {
+      "id": "bound-depth-in-update-refused",
+      "rule": 3,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "u",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "u",
+        "patch": {
+          "payload": {
+            "$depth": 33
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-string-in-nested-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "a": [
+              {
+                "b": [
+                  {
+                    "$repeat": [
+                      "z",
+                      262145
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "the bounds apply at every level, not only at the top of the value"
+    },
+    {
+      "id": "bound-where-string-on-integer-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "=",
+            "value": {
+              "$repeat": [
+                "a",
+                262145
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 3 bounds every where value, whatever the declared column type"
+    },
+    {
+      "id": "bound-where-string-262144-accepted",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "=",
+            "value": {
+              "$repeat": [
+                "a",
+                262144
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      }
+    },
+    {
+      "id": "bound-where-depth-33-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "=",
+            "value": {
+              "$depth": 33
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-where-depth-32-accepted",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "=",
+            "value": {
+              "$depth": 32
+            }
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      }
+    },
+    {
+      "id": "bound-where-props-1025-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "=",
+            "value": {
+              "$props": 1025
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-where-in-1025-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "in",
+            "value": {
+              "$repeat": [
+                1,
+                1025
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-where-prefix-262145-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "title",
+            "op": "prefix",
+            "value": {
+              "$repeat": [
+                "a",
+                262145
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "bound-where-key-257-refused",
+      "rule": 3,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "=",
+            "value": {
+              "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": 1
+            }
+          }
+        ]
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "null-optional-accepted",
+      "rule": 4,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": null
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "null-optional-absent-in-result",
+      "rule": 4,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": null
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "d"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "d",
+              "title": "row"
+            }
+          ]
+        }
+      },
+      "note": "the stored record carries no payload property at all"
+    },
+    {
+      "id": "null-optional-removes-on-update",
+      "rule": 4,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "score": 7
+            }
+          }
+        },
+        {
+          "op": "update",
+          "args": {
+            "collection": "t",
+            "id": "d",
+            "patch": {
+              "score": null
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "d"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "d",
+              "title": "row"
+            }
+          ]
+        }
+      },
+      "note": "null on update is the same patch as omitting the field: it drops the property"
+    },
+    {
+      "id": "null-required-refused",
+      "rule": 4,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": null
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "title is required, so null is not the same as an absent optional field"
+    },
+    {
+      "id": "null-required-in-update-refused",
+      "rule": 4,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "u",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "u",
+        "patch": {
+          "title": null
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-absent-generated",
+      "rule": 5,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "title": "row"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": {
+            "$match": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "created": true
+        }
+      }
+    },
+    {
+      "id": "pk-null-generated",
+      "rule": 5,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": null,
+          "title": "row"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": {
+            "$match": "^[A-Za-z0-9_.:-]{1,128}$"
+          },
+          "created": true
+        }
+      },
+      "note": "null means the same thing as an absent key: the host mints one"
+    },
+    {
+      "id": "pk-empty-refused",
+      "rule": 5,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "",
+          "title": "row"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-number-refused",
+      "rule": 5,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": 7,
+          "title": "row"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-boolean-refused",
+      "rule": 5,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": true,
+          "title": "row"
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-update-other-string-conflict",
+      "rule": 5,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "p",
+        "patch": {
+          "id": "q"
+        }
+      },
+      "expect": {
+        "code": "CONFLICT"
+      },
+      "note": "a different string key answers with the code db.update declares for a conflict"
+    },
+    {
+      "id": "pk-update-number-refused",
+      "rule": 5,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "p",
+        "patch": {
+          "id": 7
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-update-null-refused",
+      "rule": 5,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "p",
+        "patch": {
+          "id": null
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "pk-update-same-value-accepted",
+      "rule": 5,
+      "op": "update",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "p",
+        "patch": {
+          "id": "p",
+          "title": "renamed"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "p"
+        }
+      },
+      "note": "repeating the primary key is a no-op patch"
+    },
+    {
+      "id": "pk-where-text-column",
+      "rule": 5,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "p"
+          }
+        ],
+        "orderBy": [
+          {
+            "field": "id"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "p",
+              "title": "row"
+            }
+          ]
+        }
+      },
+      "note": "the primary key is a text column on every host: it filters and orders"
+    },
+    {
+      "id": "limit-null-refused",
+      "rule": 6,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "l",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": null
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "null answers INVALID_ARGUMENT rather than defaulting to maxLimit"
+    },
+    {
+      "id": "limit-zero-refused",
+      "rule": 6,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": 0
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "limit-501-refused",
+      "rule": 6,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": 501
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "limit-string-refused",
+      "rule": 6,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": "20"
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "limit-fraction-refused",
+      "rule": 6,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": 1.5
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      }
+    },
+    {
+      "id": "limit-500-accepted",
+      "rule": 6,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "l",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "limit": 500
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "l",
+              "title": "row"
+            }
+          ],
+          "truncated": false
+        }
+      }
+    },
+    {
+      "id": "limit-omitted-defaults",
+      "rule": 6,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "l",
+              "title": "row"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t"
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "l",
+              "title": "row"
+            }
+          ],
+          "truncated": false
+        }
+      },
+      "note": "an omitted limit is the registry maximum"
+    },
+    {
+      "id": "neq-wrong-type-integer-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": "3"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a `!=` whose value contradicts the field type never matches (ADR-0037 rule 2, ADR verdict table)"
+    },
+    {
+      "id": "neq-wrong-type-string-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "title",
+            "op": "!=",
+            "value": 7
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a number on a `string` field cannot differ from any stored text either"
+    },
+    {
+      "id": "neq-wrong-type-boolean-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "done",
+            "op": "!=",
+            "value": "true"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: the quoted text `\"true\"` is not a boolean, so the clause matches nothing"
+    },
+    {
+      "id": "eq-wrong-type-string-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "title",
+            "op": "=",
+            "value": 3
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a number cannot equal any stored text of a `string` field"
+    },
+    {
+      "id": "eq-wrong-type-boolean-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "done",
+            "op": "=",
+            "value": 1
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: `1` is not a JSON boolean, so the clause is not an error and matches nothing"
+    },
+    {
+      "id": "in-all-items-wrong-type-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              "3",
+              "4"
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: an `in` list of nothing but wrong-typed items matches no row on any field type"
+    },
+    {
+      "id": "in-mixed-compatible-item-matches",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              "3",
+              3
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          ]
+        }
+      },
+      "note": "rule 2: one compatible item is enough - the wrong-typed siblings are dropped, not an error"
+    },
+    {
+      "id": "prefix-on-integer-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "score": 3,
+              "done": true
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "prefix",
+            "value": "3"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: `prefix` is defined on string, datetime and json fields only"
+    },
+    {
+      "id": "json-ordering-object-no-match",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "w",
+              "title": "row",
+              "payload": {
+                "a": 2
+              }
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": ">",
+            "value": {
+              "a": 1
+            }
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: an object in an ordering comparison on a `json` field is incomparable, even though `{\"a\":2}` sorts after `{\"a\":1}` as stored text"
+    },
+    {
+      "id": "neq-null-matches-present-rows",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": null
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          ]
+        }
+      },
+      "note": "rule 2 + rule 4: `!=` null is `IS NOT NULL`, so the row without the property stays out"
+    },
+    {
+      "id": "json-string-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": "note"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a string jsonValue, not only an object or an array"
+    },
+    {
+      "id": "json-number-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": 7
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a number jsonValue (rule 3 bounds it; rule 2 does not narrow it)"
+    },
+    {
+      "id": "json-boolean-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": true
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a boolean jsonValue"
+    },
+    {
+      "id": "json-array-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": [
+            1,
+            2
+          ]
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes an array jsonValue"
+    },
+    {
+      "id": "json-string-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": "note"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a string jsonValue"
+    },
+    {
+      "id": "json-number-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": 7
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a number jsonValue"
+    },
+    {
+      "id": "json-boolean-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": true
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a boolean jsonValue"
+    },
+    {
+      "id": "json-array-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": [
+            1,
+            2
+          ]
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a array jsonValue"
+    },
+    {
+      "id": "json-scalars-read-back",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "payload": "note"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": "row",
+              "payload": 7
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r3",
+              "title": "row",
+              "payload": true
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r4",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "orderBy": [
+          {
+            "field": "id"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "r1",
+              "title": "row",
+              "payload": "note"
+            },
+            {
+              "id": "r2",
+              "title": "row",
+              "payload": 7
+            },
+            {
+              "id": "r3",
+              "title": "row",
+              "payload": true
+            },
+            {
+              "id": "r4",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      },
+      "note": "rule 2: a scalar written to a `json` field is stored and read back as the same jsonValue"
+    },
+    {
+      "id": "json-update-read-back",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        },
+        {
+          "op": "update",
+          "args": {
+            "collection": "t",
+            "id": "d",
+            "patch": {
+              "payload": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "d"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "d",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      },
+      "note": "the array a `json` update patch carried is what the stored record holds"
+    },
+    {
+      "id": "in-null-matches-absent-field",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              null
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "a",
+              "title": "row-a"
+            }
+          ]
+        }
+      },
+      "note": "rule 2 + rule 4: an in-list whose only usable item is null is IS NULL, so the row without the property matches"
+    },
+    {
+      "id": "neq-non-null-matches-absent-field",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": 5
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "a",
+              "title": "row-a"
+            }
+          ]
+        }
+      },
+      "note": "rule 4: != a declaration-compatible value is (col IS NULL OR col != ?), so the row without the property matches"
+    },
+    {
+      "id": "prefix-on-json-string-matches",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "p1",
+              "title": "row",
+              "payload": "note"
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": "prefix",
+            "value": "no"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "p1",
+              "title": "row",
+              "payload": "note"
+            }
+          ]
+        }
+      },
+      "note": "rule 2: `prefix` is a text compare over the stored text, so it is legal on a `json` field too and a json string that starts with the prefix matches; integer, number and boolean fields still never match (ADR-0037, rereview-39 RR39-002)"
+    },
+    {
+      "id": "ordering-on-json-number-compares-canonical-text",
+      "rule": 2,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "n5",
+              "title": "row",
+              "payload": 5
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "n10",
+              "title": "row",
+              "payload": 10
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "payload",
+            "op": ">",
+            "value": 6
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": []
+        }
+      },
+      "note": "rule 2: a `json` column stores canonical TEXT, so `10 > 6` is false as text and the clause matches nothing - json numbers sort as text (ADR-0037, rereview-39 RR39-003)"
+    },
+    {
+      "id": "bound-depth-33-empty-container-refused",
+      "rule": 3,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": {
+            "k": {
+              "k": {
+                "k": {
+                  "k": {
+                    "k": {
+                      "k": {
+                        "k": {
+                          "k": {
+                            "k": {
+                              "k": {
+                                "k": {
+                                  "k": {
+                                    "k": {
+                                      "k": {
+                                        "k": {
+                                          "k": {
+                                            "k": {
+                                              "k": {
+                                                "k": {
+                                                  "k": {
+                                                    "k": {
+                                                      "k": {
+                                                        "k": {
+                                                          "k": {
+                                                            "k": {
+                                                              "k": {
+                                                                "k": {
+                                                                  "k": {
+                                                                    "k": {
+                                                                      "k": {
+                                                                        "k": {
+                                                                          "k": {}
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 3: a container is a level, so 32 wrappers plus the empty object is depth 33 and over the cap even though it has no children (ADR-0037, rereview-39 RR39-004)"
+    },
+    {
+      "id": "update-pk-conflict-before-not-found",
+      "rule": 5,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "missing",
+        "patch": {
+          "id": "other"
+        }
+      },
+      "expect": {
+        "code": "CONFLICT"
+      },
+      "note": "rule 5: the patch primary-key verdict is an argument answer and precedes the row lookup, so an absent record does not downgrade it to NOT_FOUND (ADR-0037, rereview-39 RR39-005)"
+    },
+    {
+      "id": "update-unknown-field-before-not-found",
+      "rule": 5,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "id": "missing",
+        "patch": {
+          "nope": 1
+        }
+      },
+      "expect": {
+        "code": "INVALID_ARGUMENT"
+      },
+      "note": "rule 5: the unknown-patch-field verdict is an argument error answered before the record lookup on every host, so a missing record does not mask it as NOT_FOUND (ADR-0037, rereview-39 RR39-005)"
+    },
+    {
+      "id": "probe-json-nested-null-preserved",
+      "rule": 4,
+      "op": "query",
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "u",
+              "title": "row",
+              "payload": {
+                "a": null,
+                "b": [
+                  1,
+                  null
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "u"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "u",
+              "title": "row",
+              "payload": {
+                "a": null,
+                "b": [
+                  1,
+                  null
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "note": "rule 4 is about field nulls: `null` written to an optional field is absent, but a `null` inside a `json` value is data and round-trips on every host (rereview-39 RR39-007)"
+    }
+  ]
+}

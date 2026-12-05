@@ -19,8 +19,10 @@ import java.io.File
  * verdicts (`DbValues`, `DbArgs`) at the same call sites and then matches in memory where the port
  * binds a SQL parameter and lets SQLite compare. A green run here therefore evidences the core
  * contract plus this transcription, not the shipping SQLite port - rereview-39 RR39-001 says so in
- * print, and running the same file through `AppCollectionsSqlite` on the emulator lane is the
- * follow-up. When the port changes, this mirror has to change with it: the two json read paths below
+ * print, and the follow-up it asked for now exists: `app/src/androidTest/kotlin/com/smush/app/
+ * DbValueVectorsPortInstrumentedTest.kt` runs these same bytes (a Go-gated identical copy shipped as an
+ * androidTest asset) through `AppCollectionsSqlite` on the emulator lane, where a green run is a device
+ * verdict and this file's green is not. When the port changes, this mirror has to change with it: the two json read paths below
  * (prefix over canonical text, ordering over canonical text) and the update precedence order exist
  * because the port has them.
  *
