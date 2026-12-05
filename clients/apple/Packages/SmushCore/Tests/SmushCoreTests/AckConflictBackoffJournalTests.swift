@@ -288,7 +288,7 @@ final class AckConflictBackoffJournalTests: XCTestCase {
         let root = newRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let clock = BackoffJournalClock()
-        try plantJournal("not-a-journal")
+        try plantJournal(root, "not-a-journal")
         let service = try await makeService(root: root, clock: clock).0
         let active = await service.ackConflictBackoffActive(appId: appId, for: key(sequence: 7), now: clock.now)
         XCTAssertFalse(active, "an unreadable journal must not suppress the retry")
