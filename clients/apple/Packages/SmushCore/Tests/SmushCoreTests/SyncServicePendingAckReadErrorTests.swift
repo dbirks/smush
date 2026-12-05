@@ -438,6 +438,10 @@ final class SyncServicePendingAckReadErrorTests: XCTestCase {
         XCTAssertEqual(PendingAckRecorder.shared.attemptsSinceBaseline().map(\.status), [.downloading])
 
         // The ladder doubled to 2 s: one second on it is still suppressed, two seconds on it runs.
+        // Re-baseline first: the attempt the expired 1 s window legitimately made above must not be
+        // counted against these two legs (Android's AckBackoffJournalTest measures each window from
+        // the conflict that armed it).
+        PendingAckRecorder.shared.markBaseline()
         clock.advance(1)
         try await flushExpectingUnsupportedServer(service, sequence: 1, deviceKey: key)
         XCTAssertTrue(PendingAckRecorder.shared.attemptsSinceBaseline().isEmpty)

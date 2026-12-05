@@ -1484,12 +1484,16 @@ final class AckDetailBoundsTests: XCTestCase {
                         "error": ["code": errSpec.code, "message": errSpec.message, "retryable": errSpec.retryable]
                     ])
                 }
-                let responseStatus = state.withLock { s -> Int in
+                // ADR-0032: this mock models a supported server, so a transition it refuses is a
+                // CONFLICT that names the row's live status in error.details.currentStatus. A
+                // conflict with no such field is what the ADR-0032 fail-closed path is for, and
+                // SyncServicePendingAckReadErrorTests fakes that older server instead.
+                let (responseStatus, conflictCurrentStatus) = state.withLock { s -> (Int, DeviceAckStatus) in
+                    let from = s.deploymentStatuses[ack.sequence] ?? .queued
                     if s.failTerminalAcks && (ack.status == .failed || ack.status == .rolledBack) {
                         s.rejectedAckAttempts.append(ack)
-                        return 503
+                        return (503, from)
                     }
-                    let from = s.deploymentStatuses[ack.sequence] ?? .queued
                     let allowed: Bool
                     switch from {
                     case .queued: allowed = [.downloading, .blocked, .failed].contains(ack.status)
@@ -1501,16 +1505,22 @@ final class AckDetailBoundsTests: XCTestCase {
                     }
                     guard from == ack.status || allowed else {
                         s.rejectedAckAttempts.append(ack)
-                        return 409
+                        return (409, from)
                     }
                     s.deploymentStatuses[ack.sequence] = ack.status
                     s.acks.append(ack)
-                    return 200
+                    return (200, from)
                 }
                 if responseStatus != 200 {
-                    return try jsonResponse(responseStatus, [
-                        "error": ["code": responseStatus == 409 ? "CONFLICT" : "UNAVAILABLE", "message": "ack rejected", "retryable": responseStatus == 503]
-                    ])
+                    var problem: [String: Any] = [
+                        "code": responseStatus == 409 ? "CONFLICT" : "UNAVAILABLE",
+                        "message": "ack rejected",
+                        "retryable": responseStatus == 503
+                    ]
+                    if responseStatus == 409 {
+                        problem["details"] = ["currentStatus": conflictCurrentStatus.rawValue]
+                    }
+                    return try jsonResponse(responseStatus, ["error": problem])
                 }
                 return try jsonResponse(200, ["status": ack.status.rawValue])
             }
