@@ -24,8 +24,8 @@ single `apple-simulators` job of `apple-simulator.yml` with the `iOS simulator`,
 `.github/actions/apple-setup/action.yml`), and `5d83afb` added the `apple-core-macos.yml` fast lane; every Apple
 `file:line` pointer below was re-resolved against both files and the composite action.
 
-This refresh (observed 2026-12-05T00:5x–01:1xZ, local `HEAD` `555ebc2` / `origin/main` `960b1fc`; the branch moved
-under the writer twice while this was written, so re-read `gh run list` before quoting anything below) re-resolved every
+The refresh before this one (observed 2026-12-05T00:5x–01:1xZ, local `HEAD` `555ebc2` / `origin/main` `960b1fc`; the
+branch moved under the writer twice while it was written, so re-read `gh run list` before quoting anything below) re-resolved every
 gate against `scripts/verify.sh` and the files under `.github/workflows/` as they are today, and re-ran the
 `file:line` pointers, which had drifted ~8 lines in `apple-simulator.yml`. Three gates are now listed where they
 actually run: **`actionlint`** (`c8dc196`, today: sha256-pinned actionlint v1.7.12 via `scripts/actionlint.sh`, both a
@@ -47,67 +47,85 @@ today are referenced below: **ADR-0034** (the sha256-pinned actionlint gate), **
 a release carries upstream `236c2458`) and **ADR-0036** (`propertyNames`/`not` in the TS protocol validator subset — the
 change whose regenerated fixtures the red `sdk-fixture` step is about).
 
+This refresh (observed 2026-12-05T05:40–05:55Z, local `HEAD` `b81c195`, `origin/main` `b2b5114`; the four newest local
+commits `38de1d7` (ADR-0037), `7638049`, `c942465` and `b81c195` had **no workflow run** at read time) covers
+`31d2d9b..HEAD` — the range this file had not yet absorbed. What moved: every recorded CI run ID (newest green Linux core
+`47484975627`, Android `47484975635`, Apple Simulator CI `47483920594`, Apple core macOS `47484975548`, Security
+`47484975546` — all at `b2b5114`, whose Simulator run `47484975559` was still `in_progress` at read time); the
+`apple-simulator.yml` pointers (the two `Dump live TLS server log on failure` steps added by `8887a4c` pushed the
+lane bodies ~24–49 lines: ad-hoc signing is now `:261`, `:303`, `:390`, `:885`, the watch skip list `:751-758`, the
+Release-build gate `:1051`, the follower job `:1102-1163`); the `android.yml` install step replaced by
+`scripts/install-android-sdk.sh` (`c942465`, pushing that file's step pointers +4); §3 step 1's local
+`cmdline-tools/latest` recording pointer; the G-02 storage-schema downgrade approval an owner can now grant
+(`2fb98c2`, `abb0792`, `5f1c011`, `f6c87df`; §2 step 4); the Android launcher icon, which now exists (`50b8e10`); and
+the two pin-currency audits of 2026-12-05 (`docs/research/android-toolchain-2026-12-05.md`, `b2b5114`;
+`docs/research/actions-pins-2026-12-05.md`, `f196cb4`). Every `android.yml` line below (§3 step 1, the CI table, the
+M9 section) is quoted from that file **as of `c942465`** — still local at this read — so line numbers after the
+install step are 4 higher there than at `origin/main`. The §1–§7 owner/hardware steps are unchanged in state: no
+hardware or signing step is done or closable from CI.
+
 ## Release gates
 
 - [x] **Recorded Linux core verification (historical)** — newest completed green `linux-core.yml` run at this
-  refresh: `47452983924` (`b30f6b7`) with all **10** jobs green (`verify (linux/amd64)`,
+  refresh: `47484975627` (`b2b5114`) with all **10** jobs green (`verify (linux/amd64)`,
   `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`,
   `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`,
-  `agent workflow (AC-18)`), also green at `47450397057` (`492760b`), `47403968008` (`8cfbc7a`) and
-  `47402497138` (`85651c3`). That `verify` job's log is the CI evidence for the two newest local gates: it prints
+  `agent workflow (AC-18)`), also green at `47483920540` (`052a08d`), `47480145462` (`5f1c011`),
+  `47478627494` (`abb0792` — newest head with **all five** lanes green at its own SHA), `47452983924` (`b30f6b7`) and
+  `47450397057` (`492760b`). That `verify` job's log is the CI evidence for the two newest local gates: it prints
   `==> actionlint` / `actionlint: ok` and `==> license-selftest` / `license-selftest: ok`, and the `e2e preview
   (AC-01)` job of the same run prints `e2e-preview.mjs: 84/84 checks passed` plus
-  `PASS server (pid 8756) has no Node child process (children: none)`. A green run of the current job set is
-  therefore **not** outstanding; it has been delivered repeatedly. **The three heads above it went red one step at a
-  time and each cause was named and fixed**: `47455002469` (`f4fb3c9`) failed `test-go` on
-  `--- FAIL: TestCIPrerqsCoversEveryToolBranch` (a doctor test that assumed a `gitleaks` binary on the runner `PATH`;
-  stubbed in `1fd9eca`), `47456464720` (`1fd9eca`) then failed `verify: FAILED STEP: sdk-fixture` (the pinned
-  `protocol/fixtures/bundles/sdk-counter/bundle.js` differed from a fresh build at byte 86018 because `af37216`
-  changed the validator compiled into guest bundles; fixtures regenerated in `960b1fc`, rereview-33 finding
-  `RR33-001`), and at `960b1fc` the run `47458676756` was still `in_progress` with `verify (linux/amd64)` running and
-  the other nine jobs already `success`. So the head at this refresh has **no concluded** Linux run and
-  `docs/STATUS.md` must record a fresh one for the release SHA. None of this is a green run on the release commit
-  or a fresh-clone claim.
+  `PASS server (pid 7989) has no Node child process (children: none)` — the `84/84` line and the no-Node-child line
+  were re-read from `47484975627`'s own `e2e preview (AC-01)` log at this refresh. A green run of the current job set is
+  therefore **not** outstanding; it has been delivered repeatedly (the one core failure since the earlier snapshot —
+  `47472250498` (`07359db`), `--- FAIL: TestTemplatesInSync`/`TestScriptsCheckPasses` after the example tests landed
+  — was repaired by `aacd9c7` and has not reappeared since). The head at this refresh (`b2b5114`) **is** core-green,
+  but the four local commits above it have no run of any kind, and a release commit needs its own: `docs/STATUS.md`
+  must record one for the release SHA. None of this is a green run on the release commit or a fresh-clone claim.
 - [x] **Recorded Android build + emulator tests (historical, emulator only)** — newest completed green
-  `android.yml` run at this refresh: `47458676687` (`960b1fc`), `build` + `emulator` both `success`, artifact
-  `android-instrumentation-reports`; also green: `47456464705` (`1fd9eca`), `47455002457` (`f4fb3c9`),
-  `47452983983` (`b30f6b7`), `47450397078` (`492760b`) and `47406583311` (`aac1e94`). Emulator evidence only —
-  never hardware.
+  `android.yml` run at this refresh: `47484975635` (`b2b5114`), `build` + `emulator` both `success`, artifact
+  `android-instrumentation-reports`; also green: `47483920572` (`052a08d`), `47481005661` (`ea0980f`) and
+  `47478627534` (`abb0792`). One failure inside the window: `47480145438` (`5f1c011`) — the emulator lane, the
+  `cee2e4d` Android host-UI main-looper fix's own subject (`docs/research/android-hostui-alert-flake.md`);
+  `47483920572` (`052a08d`) is that fix's first **emulator-verified green** (`:app:connectedDebugAndroidTest` re-read
+  in the job log) — one run proves little for a sparse flake. Emulator evidence only — never hardware.
 - [x] **Recorded hosted Apple simulator tests (historical, simulator only)** — `apple-simulator.yml` runs as three
   parallel lanes plus a follower job (see [CI gates](#ci-gates-three-required-workflows)). Newest completed green
-  run at this refresh: `47455002353` (`f4fb3c9`), all **four** jobs `success` — `iOS simulator`,
+  run at this refresh: `47483920594` (`052a08d`), all **four** jobs `success` — `iOS simulator`,
   `watchOS simulator`, `Release build and static audit`, `Apple conformance report`
-  (`gh run view 47455002353 --json jobs`; `47452984178` at `b30f6b7` and `47450397052` at `492760b` are green the same
-  way, and the runs at `1fd9eca`/`960b1fc` had not concluded when this list was read) — with per-lane artifacts `apple-simulator-results-ios`,
+  (`gh run view 47483920594 --json jobs`; `47478627558` at `abb0792`, `47476751616` at `61bfad6` and
+  `47472902477` at `aacd9c7` are green the same way; at `b2b5114` the run `47484975559` was `in_progress` at read
+  time with only `Release build and static audit` concluded, and `47477664631` (`12703c6`) was `cancelled`) — with per-lane artifacts `apple-simulator-results-ios`,
   `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch` and the follower's
   `conformance-apple`. The workflow runs the whole `SmushCoreTests` suite on iOS, and on watchOS runs it minus
   **eight** classes (`DebugSessionClientTests`, `OutboxTests`, `OutboxReplayContractTests`,
   `SecurityHardeningTests`, `SyncAndMockServerTests`, `DPoPRecoveryTests`, `OutboxLostResponseTests`,
-  `RealServerReplayTests`; `.github/workflows/apple-simulator.yml:726-733`). The first seven cannot intercept
+  `RealServerReplayTests`; `.github/workflows/apple-simulator.yml:751-758`). The first seven cannot intercept
   `URLSession` on watchOS; the eighth, `RealServerReplayTests`, is skipped because the watch package-test step
   supplies only the TLS descriptor in its `env` and no real-server descriptor
-  (`apple-simulator.yml:716-717`), not because of `URLProtocol`. All eight run on iOS, and on the macOS host of
+  (`apple-simulator.yml:741-742`), not because of `URLProtocol`. All eight run on iOS, and on the macOS host of
   the fast lane below (URLProtocol works there). The last green of the pre-split single job was `47388840755`
   (`32182f6`). Simulator evidence only.
 - [x] **Recorded Apple core macOS fast signal (historical; NOT simulator, device or release-gate evidence)** —
   `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift test)`) runs the whole `SmushCoreTests` suite
   with `swift test` on the macOS host: no simulator boot, no signing, no host apps, no UI tests, no process-kill
   orchestration. It is triggered by `pull_request` and by pushes to **all** branches, passes
-  `xcodegen: false` to `.github/actions/apple-setup` (SwiftPM builds the package directly), and uploads
+  `xcodegen: false` to `.github/actions/apple-setup` (SwiftPM builds the package directly), uploads
   `apple-core-macos-results` (test log + xunit XML, 7-day retention; job `SmushCore swift test (macOS host)`,
-  `macos-26`, `timeout-minutes: 25`, `apple-core-macos.yml:55-57`). Newest green run `47456464735` (`1fd9eca`); also
-  green at `47455002624`/`f4fb3c9`, `47452984089`/`b30f6b7` and `47450397107`/`492760b`.
-  **The newest run `47458676860` (`960b1fc`) concluded `failure`** — `ConfigCacheTests.swift:144,147,158,161:
+  `macos-26`, `timeout-minutes: 25`, `apple-core-macos.yml:55-57`) and since `05c4c45` dumps the live TLS server log
+  on failure (`apple-core-macos.yml:218`). Newest green run `47484975548` (`b2b5114`); also green at
+  `47483920595`/`052a08d`, `47478627661`/`abb0792` and `47477664615`/`12703c6`.
+  **The `47458676860` (`960b1fc`) failure recorded by the previous refresh — `ConfigCacheTests.swift:144,147,158,161:
   'async' call in an autoclosure that does not support concurrency`, the Swift half of the validator parity change
-  `cdc939f`, whose own commit message says "Swift unverified until the Apple core lane runs".
-  The green line reads
-  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)`
-  (`gh run view 47456464735 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
+  `cdc939f` — is closed**: the lane has been green on every push since `e90a2a3` repaired the test side.
+  The green line now reads
+  `Executed 233 tests, with 2 tests skipped and 0 failures (0 unexpected)`
+  (`gh run view 47484975548 --log | grep Executed`). This is a cheap pre-merge signal and **never substitutes**
   the simulator lanes' evidence for a release.
 - [ ] **Current revision and full CI gates on the release commit** — rerun Linux core, Android and Apple on the
   exact release SHA and record the run IDs in `docs/STATUS.md`; obtain green Security and OCI integration runs for
   the same SHA (see [CI snapshot](#ci-snapshot-observed-for-this-refresh): OCI integration has **no** run in the
-  newest-20 `main` window at all, so it is always an explicit dispatch). Note `android.yml` and
+  newest-30 `main` window at all, so it is always an explicit dispatch). Note `android.yml` and
   `apple-simulator.yml` are path-filtered, so dispatch them explicitly on the
   release SHA (`gh api -X POST repos/dbirks/smush/actions/workflows/android.yml/dispatches -f ref=<release-sha>`).
   See [CI gates](#ci-gates-three-required-workflows).
@@ -129,8 +147,8 @@ change whose regenerated fixtures the red `sdk-fixture` step is about).
 - [ ] **License audit, `govulncheck`, and `pnpm audit` pass in the Security workflow** — run the commands in
   [Automated pre-release gates](#automated-pre-release-gates-local-linux-tooling),
   obtain a green Security run for the release commit and record its run ID. Newest green at this refresh:
-  `47458676762` (`960b1fc`), all four jobs `success`; the Security workflow is green on every head of the observed
-  window (`47456464778`, `47455002553`, `47452984244`, `47450397191`).
+  `47484975546` (`b2b5114`), all four jobs `success`; the Security workflow is green on every concluded head of the
+  observed window (`47483920500`/`052a08d`, `47481005631`/`ea0980f`, `47480145454`/`5f1c011`, `47478627609`/`abb0792`).
 - [ ] **`gitleaks` clean on full history** — `make secret-scan` locally (`scripts/secret-scan.sh`: gitleaks over
   `origin/main..HEAD` plus the working tree), `SCAN_TREE=head make secret-scan` for the
   committed tree, plus the `secret scan (full history)` job, which runs the sha256-pinned
@@ -159,19 +177,25 @@ pinned to full commit SHAs with the human-readable tag in a trailing comment, an
 `permissions: contents: read` (no `contents: write`, no id-token, no secrets material to any job). **CI never
 signs with an identity and never publishes**: Apple jobs build and test unsigned
 (`CODE_SIGNING_ALLOWED=NO`) on simulators only (the watchOS `SmushCore` package-test step cannot even be ad-hoc
-signed — SwiftPM resource bundles — `apple-simulator.yml:736`), with one exception — the four host-app simulator
-**test** steps (`apple-simulator.yml:261`, `:278`, `:365`, `:836`) are ad-hoc signed
+signed — SwiftPM resource bundles — `apple-simulator.yml:761`), with one exception — the four host-app simulator
+**test** steps (`apple-simulator.yml:261`, `:303`, `:390`, `:885`) are ad-hoc signed
 (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=""`: no certificate, no team, no secret, and the result
 cannot run on a device) so the test host gets keychain access (ADR-0011 as amended by ADR-0025), and no workflow
 pushes packages, container images or release assets — the only uploads are
 `actions/upload-artifact` of test results and screenshots, SBOM/audit JSON and cross-compiled binaries for
-local installation.
+local installation. That pin sentence was itself audited on 2026-12-05 (`f196cb4`,
+`docs/research/actions-pins-2026-12-05.md`): all **79** external `uses:` lines (83 `uses:` matches less the 4
+in-repo `./.github/actions/apple-setup` composites) equal their upstream latest release
+commits (9 distinct actions; annotated-tag pins peeled to commits before comparing), `actions/checkout` runs with
+`persist-credentials: false` at **20/20** occurrences, top-level permissions are `contents: read` only, and there is
+no `secrets:` reference or `pull_request_target` trigger anywhere — re-run that audit's method when a pin is next
+touched.
 
 | Workflow | Jobs to be green | Evidence artifact |
 |---|---|---|
 | `.github/workflows/linux-core.yml` (`Linux core`) | `verify (linux/amd64)`, `standalone scaffold (AC-25)`, `e2e preview (AC-01)`, `console assets`, `binary linux/amd64`, `binary linux/arm64`, `binary darwin/amd64`, `binary darwin/arm64`, `binary windows/amd64`, `agent workflow (AC-18)`. Steps that produce gate verdicts: `Lint GitHub Actions workflows` = `bash scripts/actionlint.sh` (`linux-core.yml:50-53`; sha256-pinned actionlint v1.7.12, ADR-0034 — this runs **before** the JS install, so a workflow syntax/shell finding is the first thing the job reports), `Refuse frozen-install bypass (AC-29)` (`:64-80`, `:183-199`, `:229-245` in the `verify`, `standalone scaffold` and `e2e preview` jobs), `make verify` (`:82-83`, the whole local step list below), the three `Conformance results (…)` steps plus `Generate Linux conformance report (AC-30)` (`:90-131`, all `if: always()` + `continue-on-error` so a red test still yields the `conformance-linux` artifact — the gate verdict is `make verify` alone), `Standalone scaffold test` = `bash scripts/test-standalone-scaffold.sh` (`:201-203`), `make e2e-preview` (`:253-254`, which since `0788468` also tours all 10 console pages; screenshots upload as `e2e-preview-screenshots-<attempt>`) and `Agent workflow walkthrough (AC-18)` = `bash scripts/test-agent-workflow.sh` (`:386-387`) | `conformance-linux`, `linux-core-failure-<attempt>` (only on failure), `e2e-preview-screenshots-<attempt>`, `web-dist`, `smush-<os>-<arch>` + `out/SHA256SUMS.txt`, `agent-workflow-evidence-<attempt>` (only on failure) |
-| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:41-63`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
-| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1053-1113`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:261`, `:278`, `:365`, `:836`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:266`) and `… on Watch` (`:742` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:1002` — the RR7-001/RR8-003 fixture-strip gate) and `Report retried (flaky) UI tests` (`:371`, `:839` — reporting only, feeds failure triage) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
+| `.github/workflows/android.yml` (`Android`, includes the emulator job) | `build` (unit + lint + debug/androidTest APKs + `:quickjs` NDK module; since `c942465` both jobs first install the SDK packages through `scripts/install-android-sdk.sh` (`android.yml:38` build, `:111` emulator) — a **pinned** cmdline-tools 24.0 verified by size/sha1/sha256, not the image's floating `cmdline-tools/latest` alias — and the Gradle run is wrapped in the step `Test Android with real replay server`, `android.yml:45-66`, which builds `scripts/testserver`, waits the bounded 420 s descriptor budget and exports `SMUSH_TESTSERVER_DESCRIPTOR` — that is why RR16-001/NATIVE-010 real-server evidence appears in this job's log) and `emulator` (KVM, API 35 x86_64, `clients/android/scripts/ci-emulator-test.sh`) | `android-build-reports`, `android-instrumentation-reports`, `conformance-android-build`, `conformance-android-emulator` |
+| `.github/workflows/apple-simulator.yml` (`Apple Simulator CI`) | three `macos-26` lanes plus one `ubuntu-24.04` follower; every lane runs the composite `.github/actions/apple-setup/action.yml` (pinned Xcode 26.6, QuickJS-NG fetch + `sync-engine.sh`, and with the default `xcodegen: true` pinned XcodeGen 2.49.0 + `xcodegen generate`). `iOS simulator` (whole `SmushCoreTests`, phone kill half, `SmushPhoneUITests`; 45 min), `watchOS simulator` (`SmushCoreTests` minus the eight classes, watch kill half, `SmushWatchUITests`; 45 min), `Release build and static audit` (Release builds + fixture/flag strip audit; 25 min), `Apple conformance report` (`needs: [ios, watch]`, `if: always()`, merges the per-lane JSONs; `:1102-1163`). The package tests and Release builds are unsigned `CODE_SIGNING_ALLOWED=NO`; the four host-app simulator test steps are ad-hoc signed `CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""` (`:261`, `:303`, `:390`, `:885`, ADR-0025). The evidence-producing steps are `Verify outbox recovery after process kill on Phone` (`:291`) and `… on Watch` (`:791` — the split `OutboxProcessKillTests` gate behind `AC-23`/NATIVE-011, ad-hoc-signed on the Phone half), `Build Release apps and verify test-only fixtures and flags are excluded` (`:1051` — the RR7-001/RR8-003 fixture-strip gate), `Report retried (flaky) UI tests` (`:396`, `:888` — reporting only, feeds failure triage) and, since `8887a4c`, `Dump live TLS server log on failure` (`:267`, `:766`; also on the macOS fast lane at `apple-core-macos.yml:218` since `05c4c45`) — the server half of the watchOS LiveTLS flake evidence: the live TLS test server now enforces its own bounded TLS handshake budget (`scripts/livetls/main.go:64`: default 60 s per connection, `-tls-handshake-timeout`, cap 5 min) instead of net/http's derived 5 s, which had been severing cold watchOS `ClientHello`s (`8887a4c`; `docs/research/watchos-livetls-flake.md`) | `apple-simulator-results-ios`, `apple-simulator-results-watch`, `conformance-apple-ios`, `conformance-apple-watch`, `conformance-apple` |
 
 Fast signal, **not** a fourth required gate: `.github/workflows/apple-core-macos.yml` (`Apple core (macOS swift
 test)`) runs the same `SmushCoreTests` suite with `swift test` on `macos-26` (no simulator, no signing, no host
@@ -179,7 +203,8 @@ apps, no UI tests, no kill orchestration; artifact `apple-core-macos-results`, 7
 pre-merge Swift signal (`apple-simulator.yml` itself is push-to-main + dispatch only, so nothing Apple runs on a
 PR without it — `apple-core-macos.yml:13`, `pull_request` paths `:14-35`, push to every branch `:36-40`,
 `workflow_dispatch` `:41`), and a green run there explicitly does **not** stand in for simulator
-evidence on a release commit.
+evidence on a release commit. Like the simulator lanes it now dumps the live TLS server log on failure
+(`apple-core-macos.yml:218`, `05c4c45`), so a LiveTLS red there is diagnosable from the run log alone.
 
 Supporting gates that must also be green for the release commit: `.github/workflows/security.yml`
 (`secret scan (full history)` — pinned gitleaks `v8.30.1` by sha256, `security.yml:31-54`, then
@@ -235,10 +260,10 @@ release commit needs the explicit dispatch above to produce release evidence. Em
 
 ### CI snapshot observed for this refresh
 
-Observed 2026-12-05T00:5x–01:1xZ with the commands above (`gh run list --branch main --limit 20
---json databaseId,headSha,name,conclusion` plus `gh run view <id> --json jobs`, and `gh run view <id> --log` where a
-step line is quoted); every `file:line` in this file was re-verified against this working tree at `555ebc2` (local;
-`origin/main` was `960b1fc`) while the refresh ran — the shared tree moves under the
+Observed 2026-12-05T05:40–05:55Z with the commands above (`gh run list --branch main --limit 30
+--json databaseId,headSha,name,conclusion` plus `gh run view <id> --json jobs`, and `gh run view --log --job <id>` where a
+step line is quoted); every `file:line` in this file was re-verified against this working tree at `b81c195` (local;
+`origin/main` was `b2b5114`) while the refresh ran — the shared tree moves under the
 writer, so trust `git rev-parse HEAD` and a fresh `gh run list` over this sentence, and re-verify pointers the same
 way (line numbers drift in a busy tree; grep the quoted text when a pointer misses). Re-run the commands for the
 release commit and
@@ -246,53 +271,56 @@ paste the results into `docs/STATUS.md` rather than trusting this list — these
 moving branch, not release evidence. A release commit needs all of these green on **its own** SHA, so what follows is
 a to-do list.
 
-- `Linux core`: newest completed green is `47452983924` (`b30f6b7`), all **10** jobs green (`gh run view
-  47452983924 --json jobs`); also green: `47450397057` (`492760b`, 10/10), `47403968008` (`8cfbc7a`),
-  `47402497138` (`85651c3`), `47394782013` (`3bbd619`). The three heads above it went red (or stayed open) for named
-  reasons: `47455002469` (`f4fb3c9`)
-  and `47456464720` (`1fd9eca`) both failed only `verify (linux/amd64)` with the other
-  nine jobs `success` — `FAILED STEP: test-go` on `--- FAIL: TestCIPrerqsCoversEveryToolBranch` (the doctor test
-  assumed a `gitleaks` binary on the runner `PATH`; stubbed in `1fd9eca`) and then `FAILED STEP: sdk-fixture` (the
-  pinned `protocol/fixtures/bundles/sdk-counter/bundle.js` differed from a fresh build at byte 86018 because
-  `af37216` changed the validator compiled into guest bundles; regenerated in `960b1fc`, `RR33-001`). At the pushed
-  head `960b1fc` the run `47458676756` was still `in_progress` at read time with `verify (linux/amd64)` running and
-  the other nine jobs already `success`. So the current head has **no concluded** Linux run — **open work, not gate
-  drift**. The claim that a green
+- `Linux core`: newest completed green is `47484975627` (`b2b5114`), all **10** jobs green (`gh run view
+  47484975627 --json jobs`); also green: `47483920540` (`052a08d`), `47481005599` (`ea0980f`), `47480145462`
+  (`5f1c011`), `47478627494` (`abb0792`) and the previously-quoted `47452983924` (`b30f6b7`) / `47450397057`
+  (`492760b`). The only failure since the previous snapshot was `47472250498` (`07359db`) — `test-go` on
+  `--- FAIL: TestTemplatesInSync` + `TestScriptsCheckPasses` (the committed example tests had not been mirrored into
+  `internal/scaffold/templates/**`), repaired by `aacd9c7`; nothing in the window since has gone red. The head
+  `b2b5114` is core-green, but the four local commits above it (`38de1d7`, `7638049`, `c942465`, `b81c195`) have
+  **no workflow run at all** — **open work for those heads, not gate drift**. The claim that a green
   run of the current job set is “still outstanding” stays withdrawn: it has been delivered repeatedly.
-- `Android`: newest completed green is `47458676687` (`960b1fc`, `build` + `emulator` both `success`); also
-  `47456464705` (`1fd9eca`),
-  `47455002457` (`f4fb3c9`), `47452983983` (`b30f6b7`), `47450397078` (`492760b`) and `47406583311` (`aac1e94`).
-  `47394781950` (`3bbd619`) concluded `failure` (`build` failed, `emulator` green).
-- `Apple Simulator CI`: newest green run is `47455002353` (`f4fb3c9`) — all four jobs `success` (`iOS simulator`,
-  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); `47452984178` (`b30f6b7`),
-  `47450397052` (`492760b`) and `47427722789` (`412aa84`) are green the same way. At read time `47456464702`
-  (`1fd9eca`) was `in_progress` and `47458676811` (`960b1fc`) `pending`, so the two newest heads have **no concluded**
-  Apple run.
+- `Android`: newest completed green is `47484975635` (`b2b5114`, `build` + `emulator` both `success`); also
+  `47483920572` (`052a08d`), `47481005661` (`ea0980f`) and `47478627534` (`abb0792`).
+  `47480145438` (`5f1c011`) concluded `failure` — the emulator lane, the `cee2e4d` host-UI alert-flake fix's subject
+  (`docs/research/android-hostui-alert-flake.md`); `47483920572` is the first emulator green containing that fix
+  (`:app:connectedDebugAndroidTest` re-read in its log — one green proves little for a sparse flake). No Android run
+  exists yet for the pinned cmdline-tools bootstrap `c942465` (it is a local commit above `origin/main`), so the
+  `android.yml` install change is so far verified only by that commit's worker evidence, not by CI.
+- `Apple Simulator CI`: newest green run is `47483920594` (`052a08d`) — all four jobs `success` (`iOS simulator`,
+  `watchOS simulator`, `Release build and static audit`, `Apple conformance report`); `47478627558` (`abb0792`),
+  `47476751616` (`61bfad6`) and `47472902477` (`aacd9c7`) are green the same way; `47472250541` (`07359db`) likewise
+  concluded `success`. At read time `47477664631` (`12703c6`) was `cancelled` and the `b2b5114` run `47484975559` was
+  `in_progress` (`Release build and static audit` concluded `success`; both simulator lanes still running), so the
+  newest head has **no concluded** Apple run.
   Before the lane split, `47388840755` (`32182f6`) was the newest green single-job run; `47136995654` (`d9f6017`)
   is confirmed `completed/failure` — the AC-24 watch UI test.
-- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47456464735` (`1fd9eca`), green also at
-  `47455002624`/`f4fb3c9`, `47452984089`/`b30f6b7` and `47450397107`/`492760b`, each reading
-  `Executed 230 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log
-  (`gh run view 47456464735 --log | grep Executed`). **The newest run `47458676860` (`960b1fc`) concluded `failure`**:
-  `ConfigCacheTests.swift:144,147,158,161: error: 'async' call in an autoclosure that does not support concurrency` —
-  the Swift half of the validator parity change `cdc939f`, whose commit message already says "Swift unverified until
-  the Apple core lane runs". Re-check the same way at the release SHA.
-- `Security`: newest completed green is `47458676762` (`960b1fc`), all four jobs (`secret scan (full history)`,
-  `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) `success`; green on every head of this
-  window (`47456464778`/`1fd9eca`, `47455002553`/`f4fb3c9`, `47452984244`/`b30f6b7`, `47450397191`/`492760b`).
-- `OCI integration`: **absent from the 20-run window entirely** — the newest 20 `main` runs cover only
+- `Apple core (macOS swift test)` (fast signal, not a gate): newest green is `47484975548` (`b2b5114`), green also at
+  `47483920595`/`052a08d`, `47478627661`/`abb0792` and `47477664615`/`12703c6`, each reading
+  `Executed 233 tests, with 2 tests skipped and 0 failures (0 unexpected)` in the job log
+  (`gh run view 47484975548 --log | grep Executed`). **The run the previous snapshot left red — `47458676860`
+  (`960b1fc`), `ConfigCacheTests.swift:144,147,158,161: error: 'async' call in an autoclosure that does not support
+  concurrency`, the Swift half of the validator parity change `cdc939f` — is closed**: the lane has been green on
+  every push since `e90a2a3` fixed the test side, so the "Swift unverified" caveat in that commit's message is no
+  longer current. Re-check the same way at the release SHA.
+- `Security`: newest completed green is `47484975546` (`b2b5114`), all four jobs (`secret scan (full history)`,
+  `Go vulnerability scan`, `pnpm advisory audit`, `license audit + SBOM`) `success`; green on every concluded head of
+  this window (`47483920500`/`052a08d`, `47481005631`/`ea0980f`, `47480145454`/`5f1c011`, `47478627609`/`abb0792`).
+- `OCI integration`: **absent from the 30-run window entirely** — the newest 30 `main` runs cover only
   Linux core, Android, Apple Simulator CI, Apple core macOS and Security, because `oci-integration.yml` is
   path-filtered (`oci-integration.yml:3-8`) and none of these commits touches its paths. The newest green seen via
-  the workflow-filtered form `gh run list --workflow=oci-integration.yml --branch main --limit 5` is
-  `47438477450` (`0442e08`), with `47436406013`, `47434857182`, `47433167750` and `47431162001` green before it.
-  So there is no OCI run for `b30f6b7`, `f4fb3c9`, `1fd9eca` or `960b1fc`: dispatch it explicitly for the release SHA.
+  the workflow-filtered form `gh run list --workflow=oci-integration.yml --branch main --limit 3` is still
+  `47438477450` (`0442e08`), with `47436406013` and `47434857182` green before it.
+  So there is no OCI run for `b2b5114` or any head of this window: dispatch it explicitly for the release SHA.
 
-So `b30f6b7` (`47452983924` + `47452984178` + `47452983983` + `47452984244` + `47452984089`) and `492760b`
-(`47450397057`/`47450397052`/`47450397078`/`47450397191`/`47450397107`) are the newest heads with **five** green
-workflows at once, but no head has all **six**: OCI integration has no run inside the 20-run window at all, and the
-two newest heads are incomplete-or-red (`960b1fc`: Security + Android green, macOS fast lane `failure`, Linux and
-Apple simulator not concluded; `1fd9eca`: Linux core `failure`). The release commit needs its own runs of all six —
-and an Apple-side fix of the `cdc939f` Swift test compile break — before any of this is evidence; `docs/STATUS.md`
+So `b2b5114` (`47484975627` + `47484975635` + `47484975548` + `47484975546`, Simulator `47484975559` still running at
+read time) and `052a08d`
+(`47483920540`/`47483920594`/`47483920572`/`47483920595`/`47483920500`) are the newest heads with **five** green
+workflows at once — `abb0792` and `61bfad6` too — but no head has all **six**: OCI integration has no run inside the
+30-run window at all, and the four local commits on top of `b2b5114` (including this checklist's fixes `c942465`)
+have no run at all. The release commit needs its own runs of all six —
+and re-confirmation that the `cdc939f` Swift test compile break (fixed by `e90a2a3`, green in the lane since) is still
+fixed on that SHA — before any of this is evidence; `docs/STATUS.md`
 copied numbers must come from the release SHA's own runs. The
 `SEC-04` gate stays unchecked for the separate reason that a fix commit is not
 re-review evidence.
@@ -318,13 +346,13 @@ closed separately and recorded separately; never fold them into a hardware block
    ```
    The Android glob needs the Gradle XML of a real `:app:connectedDebugAndroidTest`/unit run and the `--apple` file
    needs `xcrun xcresulttool get test-results tests --path <bundle>.xcresult` output (both are the CI jobs' own
-   inputs — the `Generate Android conformance report` steps at `.github/workflows/android.yml:68-73` (`build`) and
-   `.github/workflows/android.yml:123-128` (`emulator`), and the two per-lane `Export xcresult test results to
-   JSON` steps at `.github/workflows/apple-simulator.yml:477-501` (iOS lane; the
-   `xcrun xcresulttool get test-results tests` call is `:494`) and `.github/workflows/apple-simulator.yml:944-968`
-   (watch lane; call `:961`; output dir `clients/apple/build/conformance/` in both). The lane JSONs upload as
+   inputs — the `Generate Android conformance report` steps at `.github/workflows/android.yml:72-77` (`build`) and
+   `.github/workflows/android.yml:127-132` (`emulator`), and the two per-lane `Export xcresult test results to
+   JSON` steps at `.github/workflows/apple-simulator.yml:502-527` (iOS lane; the
+   `xcrun xcresulttool get test-results tests` call is `:519`) and `.github/workflows/apple-simulator.yml:993-1018`
+   (watch lane; call `:1010`; output dir `clients/apple/build/conformance/` in both). The lane JSONs upload as
    `conformance-apple-ios` / `conformance-apple-watch` and the `Apple conformance report` follower
-   (`.github/workflows/apple-simulator.yml:1053-1113`) reassembles them into the `conformance-apple` artifact).
+   (`.github/workflows/apple-simulator.yml:1102-1163`) reassembles them into the `conformance-apple` artifact).
    `mock` and `preview` are labelled non-native evidence classes and never stand in for a device column; a runtime
    with no input file is `not-run`, never `pass`. Expect: the command's exit code, `docs/CONFORMANCE.md`, and one
    `not-run`/`pass` cell per case × runtime, copied into the `M9` / `AC-30` rows of `docs/STATUS.md` with the SHA.
@@ -461,7 +489,7 @@ No signing team, certificates, or provisioning profiles exist in this environmen
 Per `docs/DECISIONS.md` **ADR-0011** as amended by **ADR-0025**, CI never signs with an identity: hosted macOS runs
 build with `CODE_SIGNING_ALLOWED=NO` on simulators only, and the only signature CI produces anywhere is the ad-hoc
 ("Sign to Run Locally") signature on the four host-app simulator *test* steps
-(`apple-simulator.yml:261`, `:278`, `:365`, `:836`)
+(`apple-simulator.yml:261`, `:303`, `:390`, `:885`)
 (`CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=""`), which exists so the
 test host can reach the keychain (unsigned builds fail `SecItemAdd` with -34018), uses no certificate, no team and no
 secret, and cannot run on a device. Device signing happens on the owner's own Mac, and no certificate, profile or App
@@ -696,6 +724,26 @@ address/port you will serve on.
    `observedGeneration == desiredGeneration`; the console shows the same pair on the device detail page.
    (`AC-04`: `dev.smush.example.hello`, `dev.smush.example.counter` and `dev.smush.example.idea-inbox` are the app
    ids in `examples/*/smush.toml`; the same signed generation goes to all three hosts.)
+
+   **Storage-schema downgrade: the G-02 operator gate.** If the release you are deploying lowers an app's storage
+   schema version for that (device, app), the server refuses the deployment — CLI **or** console, deploy **or**
+   rollback — with `409 CONFLICT` whose `details.reason` is `migration_approval_required`, naming the device and both
+   schema versions under `details.migrations` (`internal/releases/deploy.go:214-223`; the refusal and the
+   `approveMigration` request field are documented in the shipped openapi since `f6c87df`). The CLI exits **6**
+   (conflict; `--json` stdout unchanged) and prints on stderr
+   `deployment needs your approval: it migrates app storage from schema version X down to Y, which can lose data.`
+   followed by `Take a backup of the server data first, then re-run the same command with --approve-migration.`
+   (`internal/cli/cmd_deploy.go:190-201`, `2fb98c2`; since `5a863f9` the echoed versions are decimal-only, a
+   compromised server cannot steer terminal text). The operator route, in order: **back up the server data first**
+   (this is the whole reason the gate exists — §6/§7 store evidence shows what an interrupted migration can cost),
+   then either re-run the identical command with `--approve-migration` — it needs `--device <id>` or `--all`, because
+   the approval is per deployment and a flag that would approve nothing is refused as a usage error, exit 2
+   (`abb0792`) — or, in the console, approve from the **Storage migration approval required** panel that the app's
+   detail page renders in place of the bare conflict banner (`web/src/components/MigrationApproval.tsx`, `2fb98c2`): it names both
+   versions and offers **Cancel** (sends nothing) or **Approve migration and deploy** (resends the frozen request
+   with `approveMigration: true`, deploy and rollback alike, pinned by `web/e2e/migration-approval.spec.ts`,
+   `5f1c011`). Each approval writes one `deployment.migration_approved` audit row whose context names the device
+   (`5a863f9`). Nothing is deployed while the refusal stands, so this step never half-applies.
 5. Verify on the devices and record each result. Name the controls exactly as the app renders them, so an Apple run
    and an Android run can be compared:
    - **Counter (`dev.smush.example.counter`)** — a `Text` with `testId: 'count'` showing the number and a
@@ -764,9 +812,19 @@ accepts, or on a CA installed in the system trust store (rooted device). Record 
 failure text if the handshake is refused — do not weaken the config to make the step pass. Keep keystores outside
 the repository directory.
 
-1. Record the release SHA you are building (`git rev-parse HEAD`) and the Android SDK/NDK versions
-   (`"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed`); CI uses `platforms;android-37.1`,
-   `build-tools;37.0.0`, `ndk;30.0.16248370`, `cmake;4.1.2` and Java 21.
+1. Record the release SHA you are building (`git rev-parse HEAD`) and the installed Android SDK packages. Take the
+   version list from the **pinned** sdkmanager — `"$ANDROID_HOME/cmdline-tools/24.0/bin/sdkmanager"
+   --list_installed` — because since `c942465` that is what both `android.yml` jobs install and call (the commit is
+   still local — see the CI snapshot, so no CI run has used it yet):
+   `scripts/install-android-sdk.sh` downloads the exact `cmdline-tools;24.0` archive and refuses to execute it unless
+   the size, the metadata sha1 and the script's sha256 pin all match (both Android jobs call it: `android.yml:38`
+   and `:111`), so the image's floating `cmdline-tools/latest` alias (ubuntu-24.04's README records 12.0, the repo
+   currently serves 24.0, ubuntu-26.04 would ship 20.0) is deliberately **not** the install path any more; match that
+   or record the difference. CI installs `platforms;android-37.1`, `build-tools;37.0.0`, `ndk;30.0.16248370`,
+   `cmake;4.1.2` and uses Java 21 (`android.yml:38`, `:31`); the Gradle-side pins to record alongside are AGP 9.5.3,
+   the Gradle 9.9.3 wrapper (with its `distributionSha256Sum`), Kotlin 2.5.0, Compose BOM 2026.12.00 and
+   `compileSdk 37.1`/`targetSdk 37` — all of them verified current-stable, OSV-clean and listed with sources in
+   `docs/research/android-toolchain-2026-12-05.md` (`b2b5114`).
 2. Create or locate your local keystore outside the repo:
    ```bash
    keytool -genkeypair -v -keystore ~/.smush/android-release.jks \
@@ -836,7 +894,11 @@ the repository directory.
    - Launcher and recovery (`AC-08`, `P-12`): with the server stopped, open the app from the icon and confirm the
      trusted menu still opens (**Apps**, **Safe mode**, **Pair server**, **Sync**, **Wipe app data**,
      **Diagnostics**, **Version**), that **Apps** lists the installed apps from cache (or `No installed apps`), and
-     that a cached app still launches offline. Then enter **Safe mode** and confirm opening an app is refused with
+     that a cached app still launches offline. The home-screen tile is now the app's own adaptive Smush icon — an
+     adaptive vector icon was added in `50b8e10` (`android:icon="@mipmap/ic_launcher"`,
+     `clients/android/app/src/main/res/mipmap-anydpi/ic_launcher.xml`), closing lint
+     `MissingApplicationIcon`; record which icon the launcher actually renders (a system-default tile means the
+     install predates that commit). Then enter **Safe mode** and confirm opening an app is refused with
      `Cannot open apps in Safe Mode` (`MainActivity.kt:219`, Apple `HostShellView.swift:1448`) and that the menu
      itself stays reachable — recovery must not depend on the server or on app UI.
    - Run [§4](#4-watch-capture-and-dictation-measurement-ac-10-ac-21-v-01-v-02) (Android dictation/recording
