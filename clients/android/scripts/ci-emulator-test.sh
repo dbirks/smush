@@ -97,7 +97,8 @@ if [ "$test_status" -ne 0 ]; then
   echo '--- failed instrumented tests (RR39-010) ---'
   report_failed_tests \
     app/build/outputs/androidTest-results/connected \
-    core/build/outputs/androidTest-results/connected || true
+    core/build/outputs/androidTest-results/connected \
+    quickjs/build/outputs/androidTest-results/connected || true
 fi
 rm -rf build/screenshots
 if ! adb pull /sdcard/Android/data/com.smush.app/files/screenshots build/screenshots; then
