@@ -374,7 +374,19 @@ func TestSealAndOpenEnvelopePinsIdentity(t *testing.T) {
 	}{
 		{"payload", func(b []byte) { b[len(b)-1] ^= 0xff }},
 		{"salt", func(b []byte) { b[len(magic)+3+7] ^= 0xff }},
-		{"identity", func(b []byte) { b[len(b)-1] = ']' }},
+		{"identity", func(b []byte) {
+			// Flip a byte inside the bound identity JSON in the header. (Setting the last
+			// byte, the random AEAD tag, was a no-op one run in 256.)
+			m, err := ident.identityJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := bytes.Index(b, m)
+			if i < 0 {
+				t.Fatal("identity JSON not found in the envelope header")
+			}
+			b[i+len(m)/2] ^= 0x01
+		}},
 	} {
 		cdup := append([]byte(nil), env...)
 		mut.fn(cdup)
