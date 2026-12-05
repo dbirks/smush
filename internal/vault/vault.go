@@ -166,7 +166,11 @@ func (v *Vault) Revoke(ctx context.Context, name string) error {
 	if err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "vault: revoke failed")
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return httpx.Errorf(httpx.CodeInternal, "vault: revoke failed")
+	}
+	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "no active secret version named %q", name)
 	}
 	return nil

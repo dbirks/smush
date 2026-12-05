@@ -110,16 +110,19 @@ func (o *Options) resolve() (projectDir, home string, err error) {
 			return "", "", httpx.Errorf(httpx.CodeInternal, "resolve working directory: %v", err)
 		}
 	}
+	if o.Scope == ScopeProject {
+		// Only scope=user needs a home directory; resolving it for project scope
+		// would make `skills install --scope project` fail whenever $HOME is unset.
+		if err := validateDirArg(projectDir); err != nil {
+			return "", "", err
+		}
+		return projectDir, "", nil
+	}
 	home = o.Home
 	if home == "" {
 		home, err = os.UserHomeDir()
 		if err != nil {
 			return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "cannot resolve the user home directory; pass --home")
-		}
-	}
-	if o.Scope == ScopeProject {
-		if err := validateDirArg(projectDir); err != nil {
-			return "", "", err
 		}
 	}
 	return projectDir, home, nil

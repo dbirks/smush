@@ -105,7 +105,11 @@ func (s *Service) SetPassword(ctx context.Context, username, pw string) error {
 	if err != nil {
 		return errInternal("set password", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return errInternal("set password", err)
+	}
+	if n == 0 {
 		// The username is deliberately not echoed: this error is a *httpx.Problem and could
 		// surface verbatim in an HTTP response body, where leaking the queried administrator
 		// name would enable user enumeration. The CLI (smush admin set-password) prompts for

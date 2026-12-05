@@ -700,7 +700,11 @@ func (s *Service) decide(ctx context.Context, id, decidedBy, toState string) (*E
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
 			return httpx.Errorf(httpx.CodeConflict, "enrollment is not pending")
 		}
 		if toState == StateApproved {

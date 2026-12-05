@@ -315,7 +315,11 @@ func (r *Registry) Delete(ctx context.Context, alias string) error {
 	if err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "connections: delete failed")
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return httpx.Errorf(httpx.CodeInternal, "connections: delete failed")
+	}
+	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "connection %q not found", alias)
 	}
 	return nil

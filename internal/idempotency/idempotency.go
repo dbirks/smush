@@ -169,7 +169,11 @@ func reserve(ctx context.Context, db *sql.DB, now func() time.Time, w http.Respo
 		if err != nil {
 			return reservationRefused, err
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return reservationRefused, err
+		}
+		if n == 1 {
 			return reservationAcquired, nil
 		}
 		_, err = db.ExecContext(ctx,
@@ -280,7 +284,11 @@ func Execute(db *sql.DB, now func() time.Time, w http.ResponseWriter, r *http.Re
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
 		// The row vanished under us (no such path today): never deliver a
 		// success we cannot prove a replay will return.
 		return unknownOutcome()

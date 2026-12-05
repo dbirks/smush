@@ -614,7 +614,11 @@ func (q *Queue) transition(ctx context.Context, owner, id string, from []State, 
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
 		return nil
 	}
 	return q.leaseLost(ctx, owner, id)

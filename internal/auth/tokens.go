@@ -156,7 +156,11 @@ func (s *Service) RedeemBootstrap(ctx context.Context, token, label string) (str
 			if err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n != 1 {
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
 				return errNotRedeemable
 			}
 			var adminID string
@@ -256,7 +260,11 @@ func (s *Service) RevokeToken(ctx context.Context, id string) error {
 	if err != nil {
 		return errInternal("revoke token", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return errInternal("revoke token", err)
+	}
+	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "token not found or already revoked")
 	}
 	return nil

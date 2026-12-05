@@ -328,7 +328,11 @@ func (s *Service) SetPinned(ctx context.Context, snapshotID string, pinned bool)
 	if err != nil {
 		return fmt.Errorf("snapshots: pin: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("snapshots: pin: %w", err)
+	}
+	if n == 0 {
 		return errNotFound("no backup with id %q", redactID(snapshotID))
 	}
 	return nil

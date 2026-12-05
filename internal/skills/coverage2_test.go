@@ -218,9 +218,9 @@ func TestUserScopeWithoutHomeFailsCleanly(t *testing.T) {
 	if p.Code != httpx.CodeInvalidArgument || !strings.Contains(p.Message, "--home") {
 		t.Fatalf("err = %v, want guidance to pass --home", p)
 	}
-	// Options are resolved the same way for both scopes, so a project install without $HOME is
-	// refused with the same guidance rather than half-resolving the options.
-	if _, err := skills.TargetRoot(skills.Options{Agent: "codex", Scope: "project", Project: t.TempDir()}); problem(t, err).Code != httpx.CodeInvalidArgument {
+	// A project install never uses the home directory, so it works without $HOME
+	// (internal/skills/home_test.go covers it in detail).
+	if _, err := skills.TargetRoot(skills.Options{Agent: "codex", Scope: "project", Project: t.TempDir()}); err != nil {
 		t.Fatalf("project scope without a home: %v", err)
 	}
 }
