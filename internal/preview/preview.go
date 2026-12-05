@@ -508,6 +508,17 @@ func (s *Service) issueDriverToken(w http.ResponseWriter, r *http.Request) error
 	}
 	s.tokens[hash] = driverToken{v.ID, actor.ID, s.now().Add(5 * time.Minute)}
 	s.mu.Unlock()
+	// RR40-011: minting a bearer credential that redeems into an app-scoped console session is an
+	// administrative change even though its value may never be written down, so the trail carries
+	// the event with metadata only — the session id, never the token — exactly like token.create.
+	if e := audit.Admin(r.Context(), s.db, s.now, "preview.driver_token", v.ID, audit.OK, map[string]any{
+		"sessionId": v.ID, "appId": v.AppID, "generation": v.Generation,
+	}); e != nil {
+		s.mu.Lock()
+		delete(s.tokens, hash)
+		s.mu.Unlock()
+		return e
+	}
 	return httpx.WriteJSON(w, http.StatusCreated, map[string]string{"token": token})
 }
 func (s *Service) redeemDriverToken(w http.ResponseWriter, r *http.Request) error {

@@ -9,12 +9,16 @@ package api
 // internal/debugsess and one branch of internal/releases/deploy.go wrote no audit event. The
 // requirement is per administrative change, so the failure mode is a new route nobody thought
 // about. TestAuditGateAdminMutatingRoutesAreCovered enumerates the live route table (which is
-// where such a route appears) and fails any admin mutating route that is neither covered by an
-// audit action below nor explicitly allowlisted with a reason, so skipping the trail has to be a
-// decision written into this file rather than an oversight. RR40-014 renamed it from
+// where such a route appears) and fails any mutating route of any Auth class that is neither
+// covered by an audit action below nor explicitly allowlisted with a reason, so skipping the trail
+// has to be a decision written into this file rather than an oversight. RR40-014 renamed it from
 // TestAdminMutatingRoutesAreCovered: the gate must not look covered by a `-run Audit` selector,
 // which selects only the behavioural half in audit_events_test.go — run
-// `-run 'Audit|TestAuditGate'` to get both.
+// `-run 'Audit|TestAuditGate'` to get both. RR40-008 made the enumeration default-deny over every
+// Auth class: it used to require a row only for AuthAdmin/AuthAny plus two hard-coded AuthNone
+// mints, so a new AuthDevice writer, or a second bootstrap-style AuthNone credential mint, passed
+// silently. The device-facing routes that genuinely are not administration are allowlisted below
+// with the reason.
 //
 // Two checks keep the table honest, in the spirit of internal/httpx/codes_gate_test.go:
 //
@@ -24,7 +28,9 @@ package api
 //     so literals — not call-site matching — are the unit; see auditRouteCoverage for what that
 //     costs (both appconfig actions are named against the one file that contains them).
 //  2. The enumeration and the table must agree in both directions, so an allowlist entry cannot
-//     outlive its route and quietly exempt whatever replaces it.
+//     outlive its route and quietly exempt whatever replaces it. And the enumeration may not
+//     shrink silently (RR40-008): the sanity floor now sits one below the number of table rows,
+//     where it used to sit 18 below the live count.
 //
 // Coverage here means "this route is expected to journal action X". That is a static claim: the
 // behavioural half — that the events really are written and carry no secret payloads — is in
@@ -124,6 +130,18 @@ var auditRouteCoverage = map[string]auditCoverage{
 	"POST /debug/sessions/{id}/close":   {action: "debug.close", pkg: "debugsess"},
 	"POST /preview/sessions":            {action: "preview.start", pkg: "preview"},
 	"POST /preview/sessions/{id}/close": {action: "preview.close", pkg: "preview"},
+	// RR40-011: minting the one-use driver token is journalled with metadata only (session id, app,
+	// generation), never the token value — the same shape as token.create. Redemption, below, stays
+	// exempt: it consumes a credential the trail already recorded and writes no administrative state.
+	"POST /preview/sessions/{id}/driver-token": {action: "preview.driver_token", pkg: "preview"},
+
+	// --- exemptions: device-originated state reports (AuthDevice, RR40-008) ----------------------
+	// These three are mutations, so default-deny now asks for a row for each; what they report is
+	// device behaviour inside state the administrative trail already brackets, which is the honest
+	// reason rather than an action.
+	"POST /device/ack":                  {why: "device reporting the outcome of a deployment it was instructed to install (A-03); the deployments row is that record and the instruction behind it is journalled as deployment.create/deployment.rollback", auth: []httpx.Auth{httpx.AuthDevice}},
+	"POST /debug/sessions/{id}/results": {why: "device-reported result of a command inside an audited debug session; the body is a device payload", auth: []httpx.Auth{httpx.AuthDevice}},
+	"POST /device/logs":                 {why: "app log lines pushed by a paired device; the app_logs store is the record, device telemetry is not an administrative change", auth: []httpx.Auth{httpx.AuthDevice}},
 
 	// --- exemptions: app/runtime data plane inside an audited session -------------------------------
 	// A debug/preview command is one interaction inside a session whose open and close are both
@@ -133,10 +151,9 @@ var auditRouteCoverage = map[string]auditCoverage{
 	"POST /debug/sessions/{id}/commands":   {why: "runtime command inside an audited debug session; args are device payloads"},
 	"POST /preview/sessions/{id}/commands": {why: "runtime command inside an audited preview session; args are device payloads"},
 	"POST /preview/sessions/{id}/results":  {why: "device-reported result of an audited session command; body is a payload"},
-	// Issuing a driver token mints a bearer credential whose value must never be written down; the
-	// session it is bound to is audited at start and close. Redemption is AuthNone and single-use.
-	"POST /preview/sessions/{id}/driver-token": {why: "mints a one-use bearer token; the session is audited at start/close, the token value may never be journalled", auth: []httpx.Auth{httpx.AuthAdmin}},
-	"POST /preview/driver/redeem":              {why: "AuthNone redemption of the token above; writes no administrative state", auth: []httpx.Auth{httpx.AuthNone}},
+	// Redemption of the driver token minted above: AuthNone, single-use, writes no administrative
+	// state (the mint itself is journalled now).
+	"POST /preview/driver/redeem": {why: "AuthNone redemption of the token above; writes no administrative state", auth: []httpx.Auth{httpx.AuthNone}},
 
 	// --- exemptions: app backend and provider invocations (device data plane, not administration) --
 	// These are AuthAny routes whose caller is usually a device running an app. The administrative
@@ -169,14 +186,6 @@ var auditRouteCoverage = map[string]auditCoverage{
 // mutatingMethods are the methods the gate treats as administrative changes.
 var mutatingMethods = []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
 
-// adminMintRoutes are the AuthNone routes that are administrative anyway, because what they
-// produce is an administrator: first-run bootstrap and the console login. They must be covered
-// even though the enumeration by Auth class would otherwise ignore AuthNone.
-var adminMintRoutes = map[string]bool{
-	"POST /auth/login":     true,
-	"POST /auth/bootstrap": true,
-}
-
 func TestAuditGateAdminMutatingRoutesAreCovered(t *testing.T) {
 	s, err := New(t.Context(), Options{Paths: testPaths(t)})
 	if err != nil {
@@ -195,12 +204,13 @@ func TestAuditGateAdminMutatingRoutesAreCovered(t *testing.T) {
 			key := rt.Method + " " + rt.Pattern
 			live[key] = rt
 			owner[key] = g.owner
-			// Admin-facing routes need a row. So do the two AuthNone routes whose whole purpose is
-			// minting the first credential; every other AuthNone route is out of this gate's business
-			// and may still be listed below for the reader's benefit.
-			if rt.Auth == httpx.AuthAdmin || rt.Auth == httpx.AuthAny || adminMintRoutes[key] {
-				required[key] = true
-			}
+			// RR40-008: default-deny. Every mutating route needs a row, whatever Auth class it is
+			// mounted with. The previous filter (AuthAdmin/AuthAny plus two hard-coded AuthNone mints)
+			// let an unseen AuthDevice or AuthNone writer through silently, and an AuthNone route that
+			// mints a credential — a second bootstrap, say — is exactly the case the filter could not
+			// see. A device-facing route still gets away with an allowlist row, but it has to say why
+			// in this file, so the decision is at least visible and reviewable.
+			required[key] = true
 		}
 	}
 
@@ -211,15 +221,24 @@ func TestAuditGateAdminMutatingRoutesAreCovered(t *testing.T) {
 			allowlisted++
 		}
 	}
-	t.Logf("enumerated %d admin mutating routes (%d table rows, %d of them allowlisted)",
+	t.Logf("enumerated %d mutating routes (%d table rows, %d of them allowlisted)",
 		len(required), len(auditRouteCoverage), allowlisted)
 	// A guard against the gate passing because it enumerated nothing (a refactor of routeGroups or
-	// a New() that quietly returns an unwired server): the tree has far more admin mutating routes
-	// than this floor, and the count is reported so a drop is visible in the test log.
-	if len(required) < 30 {
-		t.Fatalf("enumerated only %d admin mutating routes; the route table is not wired as this gate expects", len(required))
+	// a New() that quietly returns an unwired server). RR40-008: the floor used to sit 18 below the
+	// live count, so an enumeration that silently dropped a third of the routes still passed. The
+	// effective floor is now len(auditRouteCoverage)-1 — one below the number of routes the table
+	// carries rows for, 54 of 55 today — which is the highest value that does not fail every
+	// legitimate removal of a single route, and it moves with the table instead of rotting. Deleting
+	// rows without deleting the routes still fails, in the stale/missing checks below. The absolute
+	// floor stays as a backstop for the case where the table itself is gutted.
+	if len(required) < len(auditRouteCoverage)-1 {
+		t.Fatalf("enumerated only %d mutating routes against %d table rows; the route table is not wired as this gate expects",
+			len(required), len(auditRouteCoverage))
 	}
-	t.Logf("%d admin mutating routes: %d audited, %d allowlisted",
+	if len(required) < 50 {
+		t.Fatalf("enumerated only %d mutating routes (the table has 55); the route table is not wired as this gate expects", len(required))
+	}
+	t.Logf("%d mutating routes: %d audited, %d allowlisted",
 		len(required), countAudited(required), len(required)-countAudited(required))
 	for key, rt := range live {
 		cov, ok := auditRouteCoverage[key]
@@ -259,7 +278,7 @@ func TestAuditGateAdminMutatingRoutesAreCovered(t *testing.T) {
 		}
 	}
 	if len(missing) > 0 {
-		t.Errorf("admin mutating routes with no audit coverage row (add an action or an allowlist reason to auditRouteCoverage):\n  %s",
+		t.Errorf("mutating routes with no audit coverage row (add an action or an allowlist reason to auditRouteCoverage):\n  %s",
 			strings.Join(sortedForGate(missing), "\n  "))
 	}
 	if len(stale) > 0 {
@@ -324,6 +343,8 @@ func sortedForGate(in []string) []string {
 }
 
 // countAudited counts required routes whose table row names an action rather than a reason.
+// RR40-011 added preview.driver_token to that set: a credential mint can be journalled with
+// metadata only, which is how the driver token got a trail without its value ever appearing in one.
 func countAudited(required map[string]bool) int {
 	n := 0
 	for key := range required {

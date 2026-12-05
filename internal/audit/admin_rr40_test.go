@@ -54,10 +54,10 @@ func phcVariants(t *testing.T) []string {
 	}
 }
 
-// TestAdminSurvivesCancelledContext is RR40-003: a client disconnect between the change and its
+// TestAuditAdminSurvivesCancelledContext is RR40-003: a client disconnect between the change and its
 // journal write must not lose the event. The context values (actor, request id) still come from
 // the cancelled ctx; only cancellation is detached.
-func TestAdminSurvivesCancelledContext(t *testing.T) {
+func TestAuditAdminSurvivesCancelledContext(t *testing.T) {
 	_, db, clk := newLog(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = httpx.WithActor(ctx, &httpx.Actor{Kind: httpx.ActorAdmin, ID: "adm-cancel"})
@@ -90,9 +90,9 @@ func TestAdminSurvivesCancelledContext(t *testing.T) {
 	}
 }
 
-// TestAdminActorOverridesContextActor is RR40-010: an explicit server-derived actor wins over the
+// TestAuditAdminActorOverridesContextActor is RR40-010: an explicit server-derived actor wins over the
 // anonymous one the middleware attached, and an empty one still falls back to ctx.
-func TestAdminActorOverridesContextActor(t *testing.T) {
+func TestAuditAdminActorOverridesContextActor(t *testing.T) {
 	_, db, clk := newLog(t)
 	anon := context.Background()
 	if err := AdminActor(anon, db, clk.Now, string(httpx.ActorAdmin), "adm-login", "admin.login", "admin", OK, nil); err != nil {
@@ -120,9 +120,9 @@ func TestAdminActorOverridesContextActor(t *testing.T) {
 	}
 }
 
-// TestTargetRedactedByValueRules is RR40-005: the target column is judged by the credential value
+// TestAuditTargetRedactedByValueRules is RR40-005: the target column is judged by the credential value
 // rules, while ordinary server-minted targets survive.
-func TestTargetRedactedByValueRules(t *testing.T) {
+func TestAuditTargetRedactedByValueRules(t *testing.T) {
 	l, db, _ := newLog(t)
 	const bearer = "Bearer" + " " + "dGVzdC10b2tlbi12YWx1ZS1ub3QtYS1zZWNyZXQ"
 	cases := []struct {
@@ -153,9 +153,9 @@ func TestTargetRedactedByValueRules(t *testing.T) {
 	}
 }
 
-// TestRedactsPasswordHashValues is RR40-006: the backstop catches a PHC-formatted hash under a
+// TestAuditRedactsPasswordHashValues is RR40-006: the backstop catches a PHC-formatted hash under a
 // benign key (the probe rereview-40 wrote verbatim) and every key name that means "credential".
-func TestRedactsPasswordHashValues(t *testing.T) {
+func TestAuditRedactsPasswordHashValues(t *testing.T) {
 	for _, v := range phcVariants(t) {
 		if got := redactString(v); got != RedactedValue {
 			t.Errorf("redactString(%q…) = %q, want %q", v[:min(24, len(v))], got, RedactedValue)

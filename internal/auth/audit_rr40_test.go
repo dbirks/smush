@@ -44,10 +44,10 @@ func rr40PostLogins(t *testing.T, h http.Handler, n int, body, remote string) in
 	return status
 }
 
-// TestLoginTrailDoesNotGrowForFreeRequests is RR40-001: 30 empty-credential POSTs and 30 POSTs
+// TestAuditLoginTrailDoesNotGrowForFreeRequests is RR40-001: 30 empty-credential POSTs and 30 POSTs
 // refused by an active lockout add no admin.login row, and the lockout itself adds exactly one
 // admin.lockout row.
-func TestLoginTrailDoesNotGrowForFreeRequests(t *testing.T) {
+func TestAuditLoginTrailDoesNotGrowForFreeRequests(t *testing.T) {
 	s, _, db := newTestService(t)
 	setupAdmin(t, s, db, testPW)
 	h := apiMux(s)
@@ -109,10 +109,10 @@ func TestLoginTrailDoesNotGrowForFreeRequests(t *testing.T) {
 	}
 }
 
-// TestLoginJournalsAuthenticatedActor is RR40-010: the row for a successful login names the
+// TestAuditLoginJournalsAuthenticatedActor is RR40-010: the row for a successful login names the
 // administrator it authenticated (actor_kind admin, actor_id the resolved id), so the trail's actor
 // filter can return the logins that opened an admin's activity.
-func TestLoginJournalsAuthenticatedActor(t *testing.T) {
+func TestAuditLoginJournalsAuthenticatedActor(t *testing.T) {
 	s, _, db := newTestService(t)
 	adminID, _ := setupAdmin(t, s, db, testPW)
 	h := apiMux(s)
@@ -168,10 +168,10 @@ func TestLoginJournalsAuthenticatedActor(t *testing.T) {
 	}
 }
 
-// TestSetPasswordRollsBackWithItsEvent is RR40-004: the UPDATE administrators, the id lookup and
+// TestAuditSetPasswordRollsBackWithItsEvent is RR40-004: the UPDATE administrators, the id lookup and
 // the admin.password row are one transaction, so a journal write that fails leaves the previous
 // hash in place and the command reports the failure.
-func TestSetPasswordRollsBackWithItsEvent(t *testing.T) {
+func TestAuditSetPasswordRollsBackWithItsEvent(t *testing.T) {
 	s, _, db := newTestService(t)
 	ctx := context.Background()
 	setupAdmin(t, s, db, testPW)

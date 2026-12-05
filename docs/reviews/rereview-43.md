@@ -136,7 +136,7 @@ are refused *before* the append, so the transition is true once per lockout. Att
 usernames and fills first) ≤ 5 `admin.login` + 1 `admin.lockout` rows per window, each row requiring
 a real Argon2id verification under the concurrency-2 semaphore — growth is now proportional to the
 server work performed, i.e. the ordinary cost of journalling attempts, not request rate.
-`TestLoginTrailDoesNotGrowForFreeRequests` pins all five phases (30 empty→0 rows; 5 real→5+1 rows;
+`TestAuditLoginTrailDoesNotGrowForFreeRequests` pins all five phases (30 empty→0 rows; 5 real→5+1 rows;
 30 locked-out→still 5+1; clean-IP attempt still journalled; ip present, passphrase absent) — run
 locally, PASS. Minor residual: if the `admin.login` row for the exhausting attempt fails to write,
 the lockout row is skipped and only Warn-logged (routes.go:66-70) — the 401 still reaches the
@@ -155,7 +155,7 @@ error before the 200; the comment records why the stderr excuse is gone (one UPD
 the ctx actor/request-id still resolve (§8's `if e.ActorKind == ""` fallback in audit.go works on
 the detached ctx because WithoutCancel preserves values). The doc comment states the residual
 exactly as this finding asked: only `AdminTx` is atomic; a post-durable journal failure fails the
-*request* with the change already applied; wrap-where-possible. `TestAdminSurvivesCancelledContext`
+*request* with the change already applied; wrap-where-possible. `TestAuditAdminSurvivesCancelledContext`
 (cancelled ctx and expired deadline still record, actor/request-id intact) — run locally, PASS.
 Residual beyond the doc: a disconnected journal write can now occupy a pooled connection past the
 request deadline; SQLite busy handling caps that.
@@ -163,13 +163,13 @@ request deadline; SQLite busy handling caps that.
 ### 11-12. RR40-004/005/006 (CLOSED)
 
 `SetPassword` (password.go:104-132) is one `store.Tx` over UPDATE + id lookup +
-`AdminTx(tx, …)`; `TestSetPasswordRollsBackWithItsEvent` PASS (trigger → error → hash unchanged).
+`AdminTx(tx, …)`; `TestAuditSetPasswordRollsBackWithItsEvent` PASS (trigger → error → hash unchanged).
 `prepare` now inserts `nullStr(redactString(e.Target))` (audit.go:136) with the key-rule exemption
-documented; `TestTargetRedactedByValueRules` PASS (names/UUIDs survive, bearer/PHC/blob redact).
+documented; `TestAuditTargetRedactedByValueRules` PASS (names/UUIDs survive, bearer/PHC/blob redact).
 New `phcRe` (audit.go:374, unanchored `$(argon2…|scrypt|2[abxy])$` — catches the finding's probe
 with leading prose), `phc`/`verifier` in `secretKeyWords`, `hash`/`hashes`/`credential` in a whole-key
 list (so `manifestHash` stays, which the finding's over-catch note implies wanting); residual recorded
-in admin.go. `TestRedactsPasswordHashValues` PASS. Break attempt on RR40-006: a bare secret under a
+in admin.go. `TestAuditRedactsPasswordHashValues` PASS. Break attempt on RR40-006: a bare secret under a
 benign short key is still verbatim — but that residual is explicitly documented as the writer's
 guarantee, matching the finding's own conclusion.
 
@@ -194,7 +194,7 @@ untracked (Info). These remain valid open findings at their original severities,
 
 Success row now `AdminActor(ctx, …, "admin", res.AdminID, …)` (routes.go:60-61) — server-derived id,
 `AdminActor` documented for exactly this and used nowhere else (grep);
-`TestLoginJournalsAuthenticatedActor` PASS and `TestAuditWiredAdminChangesWritesEvents` now asserts
+`TestAuditLoginJournalsAuthenticatedActor` PASS and `TestAuditWiredAdminChangesWritesEvents` now asserts
 `actor_id` = harness admin (both selected by `-run Audit`, PASS locally). RR40-013:
 `audit_events_test.go:199-206` asserts the wrong **passphrase** absent after the 401 (concatenated
 literal; gitleaks-clean). RR40-014: gate renamed `TestAuditGateAdminMutatingRoutesAreCovered`, so
@@ -223,10 +223,10 @@ ok  github.com/dbirks/smush/internal/audit     0.093s
 ok  github.com/dbirks/smush/internal/snapshots 0.246s
 ok  github.com/dbirks/smush/internal/api       2.238s
 
-$ … go test -p 1 -v -run 'TestLoginTrailDoesNotGrowForFreeRequests|TestLoginJournalsAuthenticatedActor|TestSetPasswordRollsBackWithItsEvent' ./internal/auth/
---- PASS: TestLoginTrailDoesNotGrowForFreeRequests (1.61s)  --- PASS (2 more)  ok 2.637s
+$ … go test -p 1 -v -run 'TestAuditLoginTrailDoesNotGrowForFreeRequests|TestAuditLoginJournalsAuthenticatedActor|TestAuditSetPasswordRollsBackWithItsEvent' ./internal/auth/
+--- PASS: TestAuditLoginTrailDoesNotGrowForFreeRequests (1.61s)  --- PASS (2 more)  ok 2.637s
 
-$ … go test -p 1 -v -run 'TestAdminSurvivesCancelledContext|TestAdminActorOverridesContextActor|TestTargetRedactedByValueRules|TestRedactsPasswordHashValues' ./internal/audit/
+$ … go test -p 1 -v -run 'TestAuditAdminSurvivesCancelledContext|TestAuditAdminActorOverridesContextActor|TestAuditTargetRedactedByValueRules|TestAuditRedactsPasswordHashValues' ./internal/audit/
 --- PASS (all four)  ok 0.062s
 
 $ … go test -p 1 -run 'TestPinJournalsAndFailsClosed|TestAuditGateAdminMutatingRoutesAreCovered' -v ./internal/snapshots/ ./internal/api/
