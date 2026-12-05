@@ -8,6 +8,8 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 import com.smush.core.UiNode
 import com.smush.core.UiTree
 import java.io.ByteArrayOutputStream
@@ -74,7 +76,12 @@ class ImageAssetMainThreadInstrumentedTest {
         }
         assertTrue("the renderer never started loading the asset", entered.await(5, TimeUnit.SECONDS))
         // The read is blocked on a background thread, so the UI thread is free to show the placeholder.
-        compose.onNodeWithTag(ImageLoadingTag).assertIsDisplayed()
+        // The callback can enter before the first frame is laid out and attached, so wait for the
+        // placeholder to be displayed instead of asserting once; dump the tree if it never is.
+        val shown = runCatching {
+            compose.waitUntil(5_000) { runCatching { compose.onNodeWithTag(ImageLoadingTag).assertIsDisplayed() }.isSuccess }
+        }.isSuccess
+        assertTrue("placeholder never displayed while the read was blocked:\n" + compose.onRoot(useUnmergedTree = true).printToString(), shown)
         release.countDown()
         compose.waitUntil(5_000) { compose.onAllNodes(hasContentDescription("logo")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag(ImageLoadingTag).assertDoesNotExist()
