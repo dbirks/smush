@@ -40,12 +40,100 @@ final class LiveTLSTests: XCTestCase {
         )
     }
 
+    // MARK: - Cold-start TLS warm-up (docs/research/watchos-livetls-flake.md)
+    //
+    // A freshly launched test-host process pays its first-touch network cost on the very
+    // first TLS handshake. On the watchOS simulator that handshake can sit in the cold
+    // simulator network path for longer than the live test server's 5 s TLS handshake budget
+    // (net/http derives the handshake budget from ReadHeaderTimeout in
+    // scripts/livetls/main.go), so the server drops the connection without a TLS
+    // close_notify and URLSession reports NSURLError -1200 with stream error -9816
+    // (errSSLClosedNoNotify) some 18-27 s later. Only the first TLS-using test in the
+    // process pays it, which is why exactly one case flakes on the watch lane.
+    //
+    // So every test that needs a working pinned connection first proves one round trip on a
+    // throwaway client with a bounded retry budget, then runs its security assertions
+    // unchanged. Nothing is hidden: a wrong pin, a broken pin validator, a refused self-signed
+    // leaf or a dead server all still fail the test - only the cold-start transient codes
+    // below are retried, and only inside this helper, and exhausting the budget is a failure.
+
+    /// Per-attempt request timeout: roomy for a cold first handshake, bounded well inside the
+    /// 300 s per-test execution allowance instead of URLSession's 60 s default.
+    private static let warmUpRequestTimeout: TimeInterval = 45
+
+    /// Overall budget for the warm-up round trip, measured on a monotonic clock.
+    private static let warmUpBudget: Duration = .seconds(150)
+
+    /// URLSession resource timeout, sized to cover the whole warm-up budget.
+    private static let warmUpResourceTimeout: TimeInterval = 180
+
+    private static let warmUpRetryDelay: Duration = .seconds(2)
+
+    private struct TLSWarmUpFailed: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Cold-start transients retried by `warmedPinnedClient(baseURL:pin:)`, and nothing else.
+    private static func isColdStartTransient(_ error: Error) -> Bool {
+        let code: URLError.Code?
+        if let urlError = error as? URLError {
+            code = urlError.code
+        } else {
+            let bridge = error as NSError
+            code = bridge.domain == NSURLErrorDomain ? URLError.Code(rawValue: bridge.code) : nil
+        }
+        guard let code else { return false }
+        switch code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+             .dnsLookupFailed, .notConnectedToInternet, .dataNotAllowed, .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns a client pinned to `pin` for `baseURL`, and returns it only after one
+    /// successful pinned HTTPS round trip has proven the TLS path warm and live.
+    private func warmedPinnedClient(baseURL: URL, pin: String) async throws -> APIClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = Self.warmUpRequestTimeout
+        configuration.timeoutIntervalForResource = Self.warmUpResourceTimeout
+        configuration.waitsForConnectivity = false
+
+        let client = APIClient(configuration: configuration)
+        try client.pinServerSPKI(pin, for: baseURL)
+
+        let clock = ContinuousClock()
+        let startedAt = clock.now
+        var attempts = 0
+        var lastError: Error?
+        while clock.now - startedAt < Self.warmUpBudget {
+            attempts += 1
+            do {
+                let info = try await client.fetchServerInfo(baseURL: baseURL)
+                XCTAssertEqual(info.protocolVersion, 1)
+                XCTAssertEqual(info.serverId, "smush-live-tls")
+                return client
+            } catch {
+                guard Self.isColdStartTransient(error) else { throw error }
+                lastError = error
+                try await Task.sleep(for: Self.warmUpRetryDelay)
+            }
+        }
+        let detail = lastError.map { String(describing: $0) } ?? "none recorded"
+        throw TLSWarmUpFailed(
+            message: "TLS warm-up to \(baseURL.absoluteString) made \(attempts) attempt(s) in "
+                + "\(Self.warmUpBudget.components.seconds)s without a successful pinned request; "
+                + "last error: \(detail)"
+        )
+    }
+
     func testMatchingPinPingAndServerInfoSucceed() async throws {
         let config = try loadConfig()
         let key = DeviceKey.ephemeralForTesting()
 
-        let clientA = APIClient()
-        try clientA.pinServerSPKI(config.pinA, for: config.baseURL)
+        let clientA = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
         try await clientA.sendAuthenticatedDPoPRequest(
             method: "GET",
             path: "/ping",
@@ -72,6 +160,10 @@ final class LiveTLSTests: XCTestCase {
         let config = try loadConfig()
         XCTAssertNotEqual(config.pinA, config.pinB)
         let key = DeviceKey.ephemeralForTesting()
+
+        // Warm the process with a correctly pinned request first, so a mismatch error here is
+        // a policy decision and not a cold-start handshake failure.
+        _ = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
 
         let clientA = APIClient()
         try clientA.pinServerSPKI(config.pinB, for: config.baseURL)
@@ -113,8 +205,7 @@ final class LiveTLSTests: XCTestCase {
         let key = DeviceKey.ephemeralForTesting()
         let nonce = UUID().uuidString.lowercased()
 
-        let client = APIClient()
-        try client.pinServerSPKI(config.pinA, for: config.baseURL)
+        let client = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
 
         try await client.sendAuthenticatedDPoPRequest(
             method: "GET",
@@ -135,8 +226,7 @@ final class LiveTLSTests: XCTestCase {
         let key = DeviceKey.ephemeralForTesting()
         let nonce = UUID().uuidString.lowercased()
 
-        let client = APIClient()
-        try client.pinServerSPKI(config.pinA, for: config.baseURL)
+        let client = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
         try client.pinServerSPKI(config.pinB, for: config.secondaryURL)
 
         do {
@@ -171,8 +261,7 @@ final class LiveTLSTests: XCTestCase {
         let config = try loadConfig()
         let nonce = UUID().uuidString.lowercased()
 
-        let client = APIClient()
-        try client.pinServerSPKI(config.pinA, for: config.baseURL)
+        let client = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
 
         do {
             _ = try await client.fetchServerInfo(
@@ -191,8 +280,7 @@ final class LiveTLSTests: XCTestCase {
         let key = DeviceKey.ephemeralForTesting()
         let nonce = UUID().uuidString.lowercased()
 
-        let client = APIClient()
-        try client.pinServerSPKI(config.pinA, for: config.baseURL)
+        let client = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
 
         do {
             try await client.sendAuthenticatedDPoPRequest(
@@ -260,6 +348,11 @@ final class LiveTLSTests: XCTestCase {
 
     func testPairingBootstrapRejectsPlatformUntrustedSelfSignedCert() async throws {
         let config = try loadConfig()
+
+        // Warm the process first: the expected rejection below is a trust decision taken
+        // inside the challenge callback, which a cold-start handshake abort never reaches.
+        _ = try await warmedPinnedClient(baseURL: config.baseURL, pin: config.pinA)
+
         let client = APIClient()
         try client.beginPairingBootstrap(for: config.baseURL, expectedPin: nil)
 
