@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 )
 
@@ -176,6 +177,13 @@ func (h *deployHandler) handleGenerationPin(w http.ResponseWriter, r *http.Reque
 	}
 	if err := h.gens.SetPinned(r.Context(), g.AppID, g.Generation, *body.Pinned); err != nil {
 		return err
+	}
+	// G-03: pinning keeps a generation alive through garbage collection, which is an
+	// administrative change to the release history.
+	if e := audit.Admin(r.Context(), h.deployer.db, h.deployer.now, "release.pin", g.AppID, audit.OK, map[string]any{
+		"generation": g.Generation, "pinned": *body.Pinned,
+	}); e != nil {
+		return e
 	}
 	updated, err := h.gens.Get(r.Context(), g.AppID, g.Generation)
 	if err != nil {

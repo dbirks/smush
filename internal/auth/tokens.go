@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
 )
@@ -168,10 +169,17 @@ func (s *Service) RedeemBootstrap(ctx context.Context, token, label string) (str
 				`SELECT admin_id FROM admin_tokens WHERE token_hash = ?`, hash).Scan(&adminID); err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, insertTokenSQL,
+			if _, err := tx.ExecContext(ctx, insertTokenSQL,
 				cliID, cliHash, adminID, "cli", label,
-				encodeJSON([]string{"admin"}), "[]", store.FormatTime(now), nil)
-			return err
+				encodeJSON([]string{"admin"}), "[]", store.FormatTime(now), nil); err != nil {
+				return err
+			}
+			// S-03: first-run setup is an administrative change, journalled with the token it mints.
+			// A failed redemption (unknown/used/expired token) records nothing on purpose: the route is
+			// AuthNone, so journalling failures would let any anonymous caller append to the trail.
+			return audit.AdminTx(ctx, s.db, s.now, tx, "admin.bootstrap", adminID, audit.OK, map[string]any{
+				"label": label, "kind": "cli",
+			})
 		})
 	})
 	if errors.Is(err, errNotRedeemable) || errors.Is(err, sql.ErrNoRows) {

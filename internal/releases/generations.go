@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/google/uuid"
 )
@@ -165,6 +166,16 @@ func (st *Store) Create(ctx context.Context, appUUID string, m *Manifest, create
 		id, appUUID, next.Generation, nullInt64(parent), string(canonical), hash, sig, key.id,
 		nullStr(next.SourceObject), next.EntryObject, nullStr(backendObject(next.Backend)), createdBy, next.CreatedAt); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation insert: %v", err)
+	}
+	// G-01 / spec:181: publishing a release is an administrative change and a release action, so it
+	// is journalled inside this transaction — a generation that cannot be audited does not commit.
+	// The context is metadata only: no bundle, asset or manifest payload is stored.
+	if e := audit.AdminTx(ctx, st.db, st.now, tx, "release.publish", appUUID, audit.OK, map[string]any{
+		"generation": next.Generation, "appId": next.AppID, "manifestHash": hash,
+		"entryBytes": next.EntryBytes, "storageSchemaVersion": next.StorageSchemaVersion,
+		"createdBy": createdBy,
+	}); e != nil {
+		return nil, e
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "generation commit: %v", err)

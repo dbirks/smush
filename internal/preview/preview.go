@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/auth"
 	"net/http"
 	"regexp"
@@ -219,6 +220,13 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// V-01: opening a preview session hands a released bundle to a browser, so its lifecycle is
+	// journalled like the debug-session lifecycle internal/debugsess already records.
+	if e := audit.Admin(r.Context(), s.db, s.now, "preview.start", v.ID, audit.OK, map[string]any{
+		"appId": v.AppID, "generation": gen, "profile": v.Profile,
+	}); e != nil {
+		return e
+	}
 	return httpx.WriteJSON(w, http.StatusCreated, v)
 }
 func (s *Service) get(w http.ResponseWriter, r *http.Request) error {
@@ -255,6 +263,11 @@ func (s *Service) close(w http.ResponseWriter, r *http.Request) error {
 		if e = s.auth.RevokePreviewSessions(r.Context(), v.ID); e != nil {
 			return e
 		}
+	}
+	if e := audit.Admin(r.Context(), s.db, s.now, "preview.close", v.ID, audit.OK, map[string]any{
+		"appId": v.AppID, "generation": v.Generation,
+	}); e != nil {
+		return e
 	}
 	return httpx.WriteJSON(w, 200, map[string]bool{"closed": true})
 }

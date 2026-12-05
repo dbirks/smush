@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/google/uuid"
 )
@@ -131,7 +132,17 @@ func (r *Registry) Upsert(ctx context.Context, p Provider) error {
 	}
 	t := r.now().UTC().Format(time.RFC3339Nano)
 	_, e = r.db.ExecContext(ctx, `INSERT INTO providers(id,alias,kind,driver,base_url,model,secret_name,options,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(alias) DO UPDATE SET kind=excluded.kind,driver=excluded.driver,base_url=excluded.base_url,model=excluded.model,secret_name=excluded.secret_name,options=excluded.options,updated_at=excluded.updated_at`, p.ID, p.Alias, p.Kind, p.Driver, p.BaseURL, p.Model, p.SecretName, string(b), t, t)
-	return e
+	if e != nil {
+		return e
+	}
+	// Administrative change (spec: audit administrative changes). Metadata only: no option value
+	// and no secret name reach the trail — an options map can carry anything a caller typed.
+	if e := audit.Admin(ctx, r.db, r.now, "provider.upsert", p.Alias, audit.OK, map[string]any{
+		"alias": p.Alias, "kind": p.Kind, "driver": p.Driver, "model": p.Model,
+	}); e != nil {
+		return e
+	}
+	return nil
 }
 func scan(row interface{ Scan(...any) error }) (Provider, error) {
 	var p Provider
@@ -179,6 +190,11 @@ func (r *Registry) Delete(ctx context.Context, alias string) error {
 	n, e := res.RowsAffected()
 	if e == nil && n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "provider not found")
+	}
+	if e == nil {
+		if e := audit.Admin(ctx, r.db, r.now, "provider.delete", alias, audit.OK, map[string]any{"alias": alias}); e != nil {
+			return e
+		}
 	}
 	return e
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/google/uuid"
 )
@@ -119,6 +120,13 @@ func (s *Service) Create(ctx context.Context, appKey, name, projectPath string, 
 		}
 		return nil, httpx.Errorf(httpx.CodeInternal, "registry: create: %v", err)
 	}
+	// AC-audit: registering an app is an administrative change, so it is journalled with the
+	// change itself (a failed audit write fails the request, like the other control-plane writers).
+	if err := audit.Admin(ctx, s.db, s.now, "app.create", id, audit.OK, map[string]any{
+		"appId": appKey, "slug": slug, "isLauncher": launcher,
+	}); err != nil {
+		return nil, err
+	}
 	return s.Get(ctx, id)
 }
 
@@ -193,6 +201,11 @@ func (s *Service) Archive(ctx context.Context, id string) error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE apps SET status = ?, updated_at = ? WHERE id = ?`,
 		StatusArchived, formatTime(s.now()), app.ID); err != nil {
 		return httpx.Errorf(httpx.CodeInternal, "registry: archive: %v", err)
+	}
+	if err := audit.Admin(ctx, s.db, s.now, "app.archive", app.ID, audit.OK, map[string]any{
+		"appId": app.AppKey, "previousStatus": app.Status,
+	}); err != nil {
+		return err
 	}
 	return nil
 }

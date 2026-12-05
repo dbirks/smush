@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/http"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 )
 
@@ -54,12 +55,23 @@ func (v *Vault) handleSet(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// SEC-01: the trail records that a version of a named secret was created, never its value.
+	// `secretName` is not a secret word for the redactor, so the name survives; a value under any
+	// key naming a secret would be blanked by audit.Redact anyway, and none is sent here.
+	if err := audit.Admin(r.Context(), v.db, v.now, "secret.set", req.Name, audit.OK, map[string]any{
+		"name": req.Name, "version": version, "encoding": req.Encoding,
+	}); err != nil {
+		return err
+	}
 	return httpx.WriteJSON(w, http.StatusCreated, map[string]any{"name": req.Name, "version": version})
 }
 
 func (v *Vault) handleRevoke(w http.ResponseWriter, r *http.Request) error {
 	name := r.PathValue("name")
 	if err := v.Revoke(r.Context(), name); err != nil {
+		return err
+	}
+	if err := audit.Admin(r.Context(), v.db, v.now, "secret.revoke", name, audit.OK, map[string]any{"name": name}); err != nil {
 		return err
 	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"name": name, "revoked": true})

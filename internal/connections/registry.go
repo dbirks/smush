@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 )
 
@@ -244,6 +245,9 @@ func (r *Registry) Upsert(ctx context.Context, c Connection) (*Connection, error
 	if err != nil {
 		created = r.now().UTC()
 	}
+	// `existed` is captured before the create path fills a fresh id, so the audit event can say
+	// whether this upsert created or replaced the entry.
+	existed := existingID != ""
 	if existingID == "" {
 		v7, err := uuid.NewV7()
 		if err != nil {
@@ -276,6 +280,14 @@ func (r *Registry) Upsert(ctx context.Context, c Connection) (*Connection, error
 		c.CreatedAt.Format(dbTimeLayout), c.UpdatedAt.Format(dbTimeLayout))
 	if err != nil {
 		return nil, httpx.Errorf(httpx.CodeConflict, "connections: could not save %q", c.Alias)
+	}
+	// An outbound-connection grant is an administrative change: journal it (metadata only — the
+	// referenced secret NAME is not a value, but no value or injection material is ever stored).
+	if e := audit.Admin(ctx, r.db, r.now, "connection.upsert", c.Alias, audit.OK, map[string]any{
+		"alias": c.Alias, "origin": c.Origin, "methods": c.Methods, "appIds": c.AppIDs,
+		"allowPrivate": c.AllowPrivate, "updated": existed,
+	}); e != nil {
+		return nil, e
 	}
 	return &c, nil
 }
@@ -337,6 +349,9 @@ func (r *Registry) Delete(ctx context.Context, alias string) error {
 	}
 	if n == 0 {
 		return httpx.Errorf(httpx.CodeNotFound, "connection %q not found", alias)
+	}
+	if e := audit.Admin(ctx, r.db, r.now, "connection.delete", alias, audit.OK, map[string]any{"alias": alias}); e != nil {
+		return e
 	}
 	return nil
 }

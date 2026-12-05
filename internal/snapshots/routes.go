@@ -220,6 +220,9 @@ func (s *Service) handlePin(w http.ResponseWriter, r *http.Request) error {
 	if err := s.SetPinned(r.Context(), snap.ID, req.Pinned); err != nil {
 		return err
 	}
+	s.auditEvent(r.Context(), "backup.pin", snap.ID, audit.OK, map[string]any{
+		"appId": snap.AppID, "kind": snap.Kind, "pinned": req.Pinned,
+	})
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": snap.ID, "pinned": req.Pinned})
 }
 

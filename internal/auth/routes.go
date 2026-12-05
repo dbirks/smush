@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 )
 
@@ -37,8 +38,27 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	cookie, csrf, err := s.Login(r.Context(), body.Username, body.Password, ClientIP(r))
+	// S-03 / spec "Audit administrative changes": every console login attempt is journalled,
+	// successful or not. Only a successful attempt names the username: a rejected one may carry a
+	// password typed into the wrong field, and the trail is append-only. Neither the password nor
+	// the session cookie nor the CSRF token ever reaches the trail.
+	loginTarget, loginCtx := "", map[string]any{"ip": ClientIP(r)}
+	if err == nil {
+		loginTarget = body.Username
+		loginCtx["username"] = body.Username
+	}
+	auditErr := audit.Admin(r.Context(), s.db, s.now, "admin.login", loginTarget, loginOutcome(err), loginCtx)
 	if err != nil {
+		if auditErr != nil {
+			httpx.Logger(r.Context()).Warn("audit write failed", "requestId", httpx.RequestID(r.Context()), "detail", auditErr.Error())
+		}
 		return err
+	}
+	if auditErr != nil {
+		// Fail closed, matching internal/releases/deploy.go and internal/appconfig: an
+		// administrative action that cannot be journalled does not succeed. The session row stays
+		// behind but is dead weight — its cookie was never echoed to the caller.
+		return auditErr
 	}
 	expiresAt := s.now().UTC().Add(SessionLifetime)
 	http.SetCookie(w, CookieFor(cookie, r.TLS != nil, SessionLifetime))
@@ -53,6 +73,9 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) error {
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) error {
 	if c, err := r.Cookie(SessionCookie); err == nil && c.Value != "" {
 		if err := s.Logout(r.Context(), c.Value); err != nil {
+			return err
+		}
+		if err := audit.Admin(r.Context(), s.db, s.now, "admin.logout", "", audit.OK, nil); err != nil {
 			return err
 		}
 	}
@@ -134,12 +157,33 @@ func (s *Service) handleCreateToken(w http.ResponseWriter, r *http.Request) erro
 		`SELECT id FROM admin_tokens WHERE token_hash = ?`, hashSecret(token)).Scan(&id); err != nil {
 		return errInternal("lookup created token", err)
 	}
+	// Metadata only: the plaintext token is never written to the trail.
+	if err := audit.Admin(r.Context(), s.db, s.now, "token.create", id, audit.OK, map[string]any{
+		"label": body.Label, "scopes": body.Scopes, "appIds": body.AppIDs, "ttlSeconds": body.TTLSeconds,
+	}); err != nil {
+		return err
+	}
 	return httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id, "token": token})
 }
 
 func (s *Service) handleRevokeToken(w http.ResponseWriter, r *http.Request) error {
-	if err := s.RevokeToken(r.Context(), r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := s.RevokeToken(r.Context(), id); err != nil {
+		return err
+	}
+	if err := audit.Admin(r.Context(), s.db, s.now, "token.revoke", id, audit.OK, nil); err != nil {
 		return err
 	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// loginOutcome maps a Login result to an audit outcome: a rejected attempt records error, a
+// successful one records ok. The caller never records a denied login as 'denied': DENIED is
+// reserved for an authorisation decision (internal/permissions), and an authentication failure
+// is a failed action.
+func loginOutcome(err error) string {
+	if err != nil {
+		return audit.Error
+	}
+	return audit.OK
 }

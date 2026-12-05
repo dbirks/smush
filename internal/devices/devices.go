@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
 )
@@ -224,6 +225,13 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 			`UPDATE device_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL`,
 			store.FormatTime(now), id); err != nil {
 			return fmt.Errorf("devices: revoke tokens: %w", err)
+		}
+		// S-03 / spec "Audit administrative changes": device revocation is journalled in the same
+		// transaction as the revocation itself, so an unaudited revocation cannot commit.
+		if e := audit.AdminTx(ctx, s.db, s.now, tx, "device.revoke", id, audit.OK, map[string]any{
+			"revokedBy": by, "cascade": "grants+tokens",
+		}); e != nil {
+			return e
 		}
 		return nil
 	})

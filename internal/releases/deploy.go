@@ -246,6 +246,19 @@ func (d *Deployer) Deploy(ctx context.Context, deviceID, appID string, generatio
 	if _, err := tx.ExecContext(ctx, `UPDATE apps SET updated_at = ? WHERE id = ?`, stamp, app.uuid); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: touch app: %v", err)
 	}
+	// G-01 / spec:181: a deployment — and especially a rollback, which re-publishes older code —
+	// is journalled with the row that records it, inside this transaction. Context is the pointer
+	// (device, generation, sequence) plus the flags, never a payload.
+	deployAction := "deployment.create"
+	if rollback {
+		deployAction = "deployment.rollback"
+	}
+	if e := audit.AdminTx(ctx, d.db, d.now, tx, deployAction, app.uuid, audit.OK, map[string]any{
+		"deviceId": deviceID, "generation": generation, "sequence": maxSeq + 1,
+		"rollback": rollback, "createdBy": createdBy,
+	}); e != nil {
+		return nil, httpx.Errorf(httpx.CodeInternal, "deployment: audit: %v", e)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, httpx.Errorf(httpx.CodeInternal, "deployment commit: %v", err)
 	}

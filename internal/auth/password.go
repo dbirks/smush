@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
 )
@@ -116,7 +117,15 @@ func (s *Service) SetPassword(ctx context.Context, username, pw string) error {
 		// the username itself, so it loses nothing from the generic message.
 		return httpx.Errorf(httpx.CodeNotFound, "administrator not found")
 	}
-	return nil
+	// S-03 / spec:181: a credential change is an administrative change. The new password (and the
+	// PHC hash of it) never reaches the trail; only the fact and the operator do.
+	var adminID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM administrators WHERE username = ?`, username).Scan(&adminID); err != nil {
+		return errInternal("lookup admin for audit", err)
+	}
+	return audit.AdminTx(ctx, s.db, s.now, nil, "admin.password", adminID, audit.OK, map[string]any{
+		"username": username,
+	})
 }
 
 // passwordHashOf returns the stored PHC hash for username ("" when the admin has none).

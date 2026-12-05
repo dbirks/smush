@@ -265,6 +265,13 @@ func (s *Service) close(w http.ResponseWriter, r *http.Request) error {
 	if _, e = s.db.ExecContext(r.Context(), `UPDATE debug_sessions SET status='revoked' WHERE id=? AND status IN ('active','expired')`, v.ID); e != nil {
 		return e
 	}
+	// D-01: closing a debug session is the other half of the audited lifecycle whose start
+	// internal/debugsess already journals as debug.start.
+	if e := audit.Admin(r.Context(), s.db, s.now, "debug.close", v.ID, audit.OK, map[string]any{
+		"appId": v.AppID, "deviceId": v.DeviceID,
+	}); e != nil {
+		return e
+	}
 	return httpx.WriteJSON(w, 200, map[string]bool{"closed": true})
 }
 func (s *Service) command(w http.ResponseWriter, r *http.Request) error {

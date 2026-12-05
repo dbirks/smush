@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/dbirks/smush/internal/audit"
 	"github.com/dbirks/smush/internal/devices"
 	"github.com/dbirks/smush/internal/httpx"
 	"github.com/dbirks/smush/internal/store"
@@ -719,6 +720,19 @@ func (s *Service) decide(ctx context.Context, id, decidedBy, toState string) (*E
 			if _, err := tx.ExecContext(ctx, `UPDATE enrollments SET device_id = ? WHERE id = ?`, deviceID, id); err != nil {
 				return err
 			}
+			if e := audit.AdminTx(ctx, s.db, s.now, tx, "enrollment.approve", id, audit.OK, map[string]any{
+				"deviceId": deviceID, "platform": decided.Platform, "decidedBy": decidedBy,
+			}); e != nil {
+				return e
+			}
+			return nil
+		}
+		// A denial is exactly the "denied grant" the audit requirement names, so it is journalled too
+		// (SMUSH_IMPLEMENTATION_SPEC.md:181).
+		if e := audit.AdminTx(ctx, s.db, s.now, tx, "enrollment.deny", id, audit.Denied, map[string]any{
+			"platform": decided.Platform, "decidedBy": decidedBy,
+		}); e != nil {
+			return e
 		}
 		return nil
 	})
