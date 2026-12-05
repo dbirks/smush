@@ -23,6 +23,7 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.smush.core.CapabilityBroker
 import com.smush.core.CapabilityException
 import com.smush.core.CapabilityHostUI
@@ -300,9 +301,7 @@ internal class AndroidHostUI(
         val deferred = CompletableDeferred<Boolean?>()
         pendingPermission.getAndSet(deferred)?.complete(null)
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(askedKey(androidPermission), true)
-            .apply()
+            .edit { putBoolean(askedKey(androidPermission), true) }
 
         activity.runOnUiThread {
             runCatching { launcher.launch(androidPermission) }
@@ -325,6 +324,10 @@ internal class AndroidHostUI(
      * Limitation: [AlarmManager] alarms do not survive device reboot; re-arming on `BOOT_COMPLETED`
      * is intentionally not implemented.
      */
+    // The exact-alarm branch is reached only when alarmPlan() allows exact alarms, i.e. on API < 31
+    // (no permission required) or after canScheduleExactAlarms() returned true. Lint cannot see
+    // through alarmPlan(), hence the targeted suppression.
+    @SuppressLint("MissingPermission")
     override suspend fun postNotification(appId: String, title: String, body: String?, atMillis: Long?) {
         val status = permissionStatus("notifications")
         if (status == "denied") throw CapabilityException("DENIED", "Notification permission denied")

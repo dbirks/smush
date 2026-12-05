@@ -117,8 +117,8 @@ fun TextStyle.withUiStyle(style: UiStyle, color: Color? = uiColor(style.colorTok
 
 /** Non-layout style props (background, corner radius, padding, opacity). */
 @Composable
-private fun applyStyleModifier(base: Modifier, style: UiStyle): Modifier {
-    var m = base
+private fun Modifier.applyUiStyle(style: UiStyle): Modifier {
+    var m: Modifier = this
     val shape = if (style.cornerRadiusDp > 0f) RoundedCornerShape(style.cornerRadiusDp.dp) else null
     if (shape != null) m = m.clip(shape)
     uiColor(style.backgroundToken)?.let { background ->
@@ -313,7 +313,7 @@ private fun RenderNode(
     text("testId")?.let { nodeModifier = nodeModifier.testTag(it) }
     text("accessibilityLabel")?.let { label -> nodeModifier = nodeModifier.semantics { contentDescription = label } }
     text("accessibilityHint")?.let { hint -> nodeModifier = nodeModifier.semantics { hintText = hint } }
-    val styled = applyStyleModifier(nodeModifier, style)
+    val styled = nodeModifier.applyUiStyle(style)
     when (node.type) {
         "Screen" -> Column(modifier = styled) {
             text("title")?.takeIf { it.isNotEmpty() }?.let { ScreenTitle(it) }

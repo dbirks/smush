@@ -3,6 +3,7 @@ package com.smush.app
 import android.app.Activity
 import android.content.Context
 import android.graphics.Rect
+import androidx.core.content.edit
 import com.smush.core.DebugLogEntry
 import com.smush.core.DebugProtocol
 import com.smush.core.DebugServerSession
@@ -128,19 +129,17 @@ class SharedPrefsRemoteDebuggingStore(context: Context) : RemoteDebuggingStore {
 
     override fun setEnabled(enabled: Boolean, serverKey: String) {
         val key = RemoteDebuggingStore.storageKey(serverKey)
-        val editor = prefs.edit()
-        if (enabled) editor.putBoolean(key, true) else editor.remove(key)
-        editor.commit()
+        // commit = true: the toggle has to reach disk before a possible process death.
+        prefs.edit(commit = true) {
+            if (enabled) putBoolean(key, true) else remove(key)
+        }
     }
 
     override fun clearAll() {
-        val editor = prefs.edit()
-        for (key in prefs.all.keys) {
-            if (key.startsWith(RemoteDebuggingStore.KEY_PREFIX)) {
-                editor.remove(key)
-            }
+        val stale = prefs.all.keys.filter { it.startsWith(RemoteDebuggingStore.KEY_PREFIX) }
+        prefs.edit(commit = true) {
+            stale.forEach { remove(it) }
         }
-        editor.commit()
     }
 
     companion object {

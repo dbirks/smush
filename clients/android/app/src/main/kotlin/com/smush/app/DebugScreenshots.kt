@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.PixelCopy
 import android.view.Window
 import android.view.WindowManager
+import androidx.core.graphics.createBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import com.smush.core.AppScreenshotSource
@@ -149,7 +150,7 @@ class WindowScreenshotCapture(
             }
 
             bitmapAllocations.incrementAndGet()
-            val bitmap = Bitmap.createBitmap(dstWidth, dstHeight, Bitmap.Config.ARGB_8888)
+            val bitmap = createBitmap(dstWidth, dstHeight, Bitmap.Config.ARGB_8888)
             val bitmapLock = Any()
             var abandoned = false
             var completed = false
