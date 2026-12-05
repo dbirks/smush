@@ -30,8 +30,12 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Install Android build tools
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
+        # Pinned cmdline-tools instead of the image's `cmdline-tools/latest` alias, which floats
+        # (the SDK repo serves 24.0 behind it; the ubuntu-24.04 image README records 12.0 and
+        # ubuntu-26.04 ships 20.0). scripts/install-android-sdk.sh downloads the exact
+        # cmdline-tools;24.0 archive and runs that sdkmanager, so the tool that installs the pins
+        # is pinned too (docs/research/android-toolchain-2026-12-05.md recommendation 9, WF-07).
+        run: scripts/install-android-sdk.sh 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
       # Cache the Gradle user home (plugins, modules, wrapper) so a transient repository error cannot fail a cold
       # resolution (docs/research/gradle-ci-flake.md); read-only off main.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
@@ -103,8 +107,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Install Android build tools
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
+        # Same pinned cmdline-tools bootstrap as the build job; see the note there.
+        run: scripts/install-android-sdk.sh 'platforms;android-37.1' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
       # Cache the Gradle user home (plugins, modules, wrapper) so a transient repository error cannot fail a cold
       # resolution (docs/research/gradle-ci-flake.md); read-only off main.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
