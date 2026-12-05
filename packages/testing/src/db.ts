@@ -140,6 +140,19 @@ export function jsonBytes(value: unknown): number {
   return encoded === undefined ? 0 : Buffer.byteLength(encoded, "utf8");
 }
 
+/**
+ * Primary key the mock host mints for an id-less insert, following the canonical host behaviour:
+ * the device generates a UUIDv4-shaped key (Android
+ * `clients/android/app/src/main/kotlin/com/smush/app/AppCollectionsSqlite.kt:484-492`, Apple
+ * `clients/apple/Packages/SmushCore/Sources/SmushCore/AppCollections.swift:394`) and the preview fake
+ * mints a deterministic one (`packages/preview/src/providers/db.ts:181-184`). The fake here is
+ * deterministic too, and the shape satisfies the registry `db.insert` output pattern
+ * `^[A-Za-z0-9_.:-]{1,128}$`, so a test can pin the id it was handed.
+ */
+function generatedId(counter: number): string {
+  return `00000000-0000-4000-8000-${counter.toString(16).padStart(12, "0")}`;
+}
+
 function checkFieldTypes(where: unknown): readonly WhereClause[] {
   if (where === undefined) return [];
   if (!Array.isArray(where)) fail("INVALID_ARGUMENT", "where must be an array of clauses");
@@ -263,6 +276,38 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
     return found;
   }
 
+  let idCounter = 0;
+
+  /**
+   * Validate and store one record, minting the primary key when the record carries none — the real host
+   * generates it, and a generated key satisfies a required primary-key field, so it is minted *before*
+   * validation. Throws registry codes exactly like the hosts; returns the stored id.
+   */
+  function insertRow(collection: MockCollection, record: Record<string, unknown>): string {
+    const value = { ...record };
+    const rawId = value[collection.primaryKey];
+    let id: string;
+    if (rawId === undefined || rawId === null) {
+      id = generatedId(idCounter);
+      idCounter += 1;
+      for (let attempt = 0; collection.rows.has(id) && attempt < 1000; attempt += 1) {
+        id = generatedId(idCounter);
+        idCounter += 1;
+      }
+      value[collection.primaryKey] = id;
+    } else {
+      if (typeof rawId !== "string") {
+        fail("INVALID_ARGUMENT", `${collection.name}: primary key "${collection.primaryKey}" must be a string`);
+      }
+      id = rawId;
+      if (!ID_PATTERN.test(id)) fail("INVALID_ARGUMENT", `${collection.name}: invalid primary key ${id}`);
+    }
+    validateRecord(collection, value, false);
+    if (collection.rows.has(id)) fail("CONFLICT", `${collection.name}: record ${id} already exists`);
+    collection.rows.set(id, { ...value });
+    return id;
+  }
+
   function page(records: Record<string, unknown>[], limit: number, offset: number): Record<string, unknown> {
     const slice = records.slice(offset, offset + limit);
     const next = offset + slice.length;
@@ -280,12 +325,7 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       if (record === null || typeof record !== "object" || Array.isArray(record)) {
         fail("INVALID_ARGUMENT", `${collection.name}: insert needs a record object`);
       }
-      const value = record as Record<string, unknown>;
-      validateRecord(collection, value, false);
-      const id = asString(value[collection.primaryKey]);
-      if (!ID_PATTERN.test(id)) fail("INVALID_ARGUMENT", `${collection.name}: invalid primary key ${id}`);
-      if (collection.rows.has(id)) fail("CONFLICT", `${collection.name}: record ${id} already exists`);
-      collection.rows.set(id, { ...value });
+      insertRow(collection, record as Record<string, unknown>);
       return;
     }
     if (kind === "update") {
@@ -354,12 +394,7 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
       if (record === null || typeof record !== "object" || Array.isArray(record)) {
         fail("INVALID_ARGUMENT", `${collection.name}: insert needs a record object`);
       }
-      const value = record as Record<string, unknown>;
-      validateRecord(collection, value, false);
-      const id = asString(value[collection.primaryKey]);
-      if (!ID_PATTERN.test(id)) fail("INVALID_ARGUMENT", `${collection.name}: invalid primary key ${id}`);
-      if (collection.rows.has(id)) fail("CONFLICT", `${collection.name}: record ${id} already exists`);
-      collection.rows.set(id, { ...value });
+      const id = insertRow(collection, record as Record<string, unknown>);
       return { id, created: true };
     },
 

@@ -8,8 +8,8 @@
 import { createMockHost } from "./host.js";
 import { dbFakes } from "./db.js";
 import { filesFakes } from "./files.js";
-import { jobsFakes, outboxFakes, storageFakes, voiceFakes } from "./fakes.js";
-import type { DictationEntry, JobRecord, OutboxRecord, Recording, VoiceOptions } from "./fakes.js";
+import { jobsFakes, logFakes, outboxFakes, storageFakes, voiceFakes } from "./fakes.js";
+import type { DictationEntry, JobRecord, LogLine, OutboxRecord, Recording, VoiceOptions } from "./fakes.js";
 import type { MockCollection } from "./db.js";
 import type { MockFileEntry } from "./files.js";
 
@@ -19,13 +19,15 @@ export { FakeError, fail, capabilityRow, allCapabilityRows, capabilityLimit, val
 export type { CapabilityRow } from "./registry.js";
 export { dbFakes, describe as describeCollection, jsonBytes } from "./db.js";
 export type { MockCollection, FieldDecl, DbState } from "./db.js";
-export { storageFakes, jobsFakes, outboxFakes, voiceFakes, fakeUuid } from "./fakes.js";
+export { storageFakes, jobsFakes, outboxFakes, voiceFakes, logFakes, fakeUuid } from "./fakes.js";
 export { filesFakes } from "./files.js";
 export type { FileEncoding, FilesFakesOptions, FilesState, MockFileEntry } from "./files.js";
 export type {
   DictationEntry,
   JobRecord,
   JobState,
+  LogLine,
+  LogLevel,
   OutboxRecord,
   OutboxStatus,
   Recording,
@@ -50,6 +52,8 @@ export interface MemoryFakesOptions extends VoiceOptions {
   filesMaxAppBytes?: number;
   /** Grants this mock app holds for `files.*`; omit it to keep `storage.files` (AC-27). */
   filesGrants?: readonly string[];
+  /** Override the registry `maxPerMinute` budget for `log.*` (tests only). */
+  logMaxPerMinute?: number;
 }
 
 /** Live state of the in-memory capability fakes, for assertions in tests. */
@@ -63,6 +67,8 @@ export interface MemoryFakes {
   files: Map<string, MockFileEntry>;
   /** Registry limits the files fake budgets against. */
   filesLimits: { maxFileBytes: number; maxAppBytes: number };
+  /** Lines the app logged through `log.*`, oldest first (the mock host's log ring). */
+  logs: LogLine[];
   /** Remaining scripted dictation entries (consumed by `voice.dictate`). */
   dictation: DictationEntry[];
   storageQuotaBytes: number;
@@ -71,9 +77,10 @@ export interface MemoryFakes {
 }
 
 /**
- * Install the offline memory fakes for `storage.*`, `db.*`, `files.*`, `jobs.*`, `outbox.*` and `voice.*`
- * on a mock host and hand back their live state. `dictation` (a plain array, for compatibility) scripts
- * `voice.dictate`. File timestamps come from the mock host clock, so a test controls them with `host.advance()`.
+ * Install the offline memory fakes for `storage.*`, `db.*`, `files.*`, `jobs.*`, `outbox.*`, `voice.*` and
+ * `log.*` on a mock host and hand back their live state. `dictation` (a plain array, for compatibility)
+ * scripts `voice.dictate`. File and log timestamps come from the mock host clock, so a test controls them
+ * with `host.advance()`.
  */
 export function memoryFakes(
   host: ReturnType<typeof createMockHost>,
@@ -91,7 +98,8 @@ export function memoryFakes(
   const jobs = jobsFakes(() => host.now(), { maxPerHour: options.jobsMaxPerHour });
   const outbox = outboxFakes(() => host.now(), { maxItems: options.outboxMaxItems });
   const voice = voiceFakes({ dictation: options.dictation, recordings: options.recordings });
-  for (const group of [storage, db, files, jobs, outbox, voice]) {
+  const logs = logFakes(() => host.now(), { maxPerMinute: options.logMaxPerMinute });
+  for (const group of [storage, db, files, jobs, outbox, voice, logs]) {
     for (const [method, fn] of Object.entries(group.fakes)) host.fake(method, fn);
   }
   return {
@@ -101,6 +109,7 @@ export function memoryFakes(
     outbox: outbox.state.items,
     files: files.state.files,
     filesLimits: { maxFileBytes: files.state.maxFileBytes, maxAppBytes: files.state.maxAppBytes },
+    logs: logs.state.lines,
     recordings: voice.state.recordings,
     dictation: voice.state.dictationScript,
     storageQuotaBytes: storage.state.quotaBytes,

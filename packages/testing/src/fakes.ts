@@ -429,3 +429,90 @@ export function voiceFakes(options: VoiceOptions = {}): { fakes: Record<string, 
 
   return { fakes, state: { recordings, dictationScript: script } };
 }
+
+// ---------------------------------------------------------------- log
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+/** One line the app logged, exactly as the mock host's log ring holds it. */
+export interface LogLine {
+  level: LogLevel;
+  message: string;
+  /** Structured data as the app sent it (absent when it sent none). */
+  data?: unknown;
+  /** Mock host clock (ms) at the moment the line was accepted. */
+  at: number;
+}
+
+export interface LogState {
+  /** Accepted lines, oldest first; the ring keeps the newest `maxLines` of them. */
+  lines: LogLine[];
+}
+
+/** `log.*` budget window; same 60 s window the preview provider uses. */
+const RATE_WINDOW_MS = 60_000;
+/** Mock log ring size — the hosts keep a bounded ring, so the fake bounds theirs too. */
+const DEFAULT_LOG_RING = 1000;
+
+/**
+ * `log.*` fakes. The registry output schema of every log method is `{accepted: true}`
+ * (`protocol/capabilities/log.json`) — a mock that answers anything else makes the host reject its own
+ * reply, which is why this shape is asserted by test/registry-results.test.ts. Argument rules and
+ * budgets follow the preview provider (`packages/preview/src/providers/log.ts`): an empty or over-long
+ * message is `INVALID_ARGUMENT`, oversized data and an over-run per-minute budget are `QUOTA`. The
+ * accepted line goes to an in-memory ring, so a test can assert what the app logged; `now` is the mock
+ * host clock, so `host.advance()` clears the rate window deterministically.
+ */
+export function logFakes(
+  now: () => number = () => 0,
+  options: { maxPerMinute?: number; maxLines?: number } = {},
+): { fakes: Record<string, Fake>; state: LogState } {
+  const maxMessageBytes = capabilityLimit("log.info", "maxMessageBytes", 4096);
+  const maxDataBytes = capabilityLimit("log.info", "maxDataBytes", 8192);
+  const maxPerMinute = options.maxPerMinute ?? capabilityLimit("log.info", "maxPerMinute", 120);
+  const maxLines = options.maxLines ?? DEFAULT_LOG_RING;
+  const lines: LogLine[] = [];
+  const stamps: number[] = [];
+
+  /** Sliding one-minute window on the host clock, like the preview limiter. */
+  function overBudget(at: number): boolean {
+    const cutoff = at - RATE_WINDOW_MS;
+    while (stamps.length > 0 && Number(stamps[0]) <= cutoff) stamps.shift();
+    return stamps.length >= maxPerMinute;
+  }
+
+  function logMethod(level: LogLevel): Fake {
+    return (args) => {
+      const message = args["message"];
+      if (typeof message !== "string" || message.length === 0) {
+        fail("INVALID_ARGUMENT", `log.${level}: message must be a non-empty string`);
+      }
+      const bytes = Buffer.byteLength(message, "utf8");
+      if (bytes > maxMessageBytes) {
+        fail("INVALID_ARGUMENT", `log.${level}: message is ${String(bytes)} bytes, over the registry limit of ${String(maxMessageBytes)}`);
+      }
+      let serialized: string | undefined;
+      if (args["data"] !== undefined) {
+        serialized = JSON.stringify(args["data"]);
+        if (Buffer.byteLength(serialized, "utf8") > maxDataBytes) {
+          fail("QUOTA", `log.${level}: data is over the registry limit of ${String(maxDataBytes)} bytes`);
+        }
+      }
+      const at = now();
+      if (overBudget(at)) fail("QUOTA", `log.${level}: more than ${String(maxPerMinute)} lines per minute`);
+      stamps.push(at);
+      lines.push({ level, message, at, ...(serialized === undefined ? {} : { data: args["data"] }) });
+      while (lines.length > maxLines) lines.shift();
+      return { accepted: true };
+    };
+  }
+
+  const fakes: Record<string, Fake> = {
+    "log.debug": logMethod("debug"),
+    "log.info": logMethod("info"),
+    "log.warn": logMethod("warn"),
+    "log.error": logMethod("error"),
+  };
+
+  return { fakes, state: { lines } };
+}
