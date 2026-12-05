@@ -1684,7 +1684,7 @@
         "record": {
           "id": "d",
           "title": "row",
-          "score": 1e30
+          "score": 1e+30
         }
       },
       "expect": {
@@ -1729,7 +1729,7 @@
         "record": {
           "id": "d",
           "title": "row",
-          "amount": 1e30
+          "amount": 1e+30
         }
       },
       "expect": {
@@ -5114,6 +5114,834 @@
         }
       },
       "note": "rule 2 + rule 4: `!=` null is `IS NOT NULL`, so the row without the property stays out"
+    },
+    {
+      "id": "json-string-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": "note"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a string jsonValue, not only an object or an array"
+    },
+    {
+      "id": "json-number-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": 7
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a number jsonValue (rule 3 bounds it; rule 2 does not narrow it)"
+    },
+    {
+      "id": "json-boolean-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": true
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes a boolean jsonValue"
+    },
+    {
+      "id": "json-array-accepted",
+      "rule": 2,
+      "op": "insert",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "args": {
+        "collection": "t",
+        "record": {
+          "id": "d",
+          "title": "row",
+          "payload": [
+            1,
+            2
+          ]
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d",
+          "created": true
+        }
+      },
+      "note": "rule 2: a `json` field takes an array jsonValue"
+    },
+    {
+      "id": "json-string-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": "note"
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a string jsonValue"
+    },
+    {
+      "id": "json-number-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": 7
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a number jsonValue"
+    },
+    {
+      "id": "json-boolean-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": true
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a boolean jsonValue"
+    },
+    {
+      "id": "json-array-update-accepted",
+      "rule": 2,
+      "op": "update",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "id": "d",
+        "patch": {
+          "payload": [
+            1,
+            2
+          ]
+        }
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "id": "d"
+        }
+      },
+      "note": "rule 2: an update patch may set a `json` field to a array jsonValue"
+    },
+    {
+      "id": "json-scalars-read-back",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r1",
+              "title": "row",
+              "payload": "note"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r2",
+              "title": "row",
+              "payload": 7
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r3",
+              "title": "row",
+              "payload": true
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "r4",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "orderBy": [
+          {
+            "field": "id"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "r1",
+              "title": "row",
+              "payload": "note"
+            },
+            {
+              "id": "r2",
+              "title": "row",
+              "payload": 7
+            },
+            {
+              "id": "r3",
+              "title": "row",
+              "payload": true
+            },
+            {
+              "id": "r4",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      },
+      "note": "rule 2: a scalar written to a `json` field is stored and read back as the same jsonValue"
+    },
+    {
+      "id": "json-update-read-back",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "d",
+              "title": "row",
+              "payload": {
+                "a": 1
+              }
+            }
+          }
+        },
+        {
+          "op": "update",
+          "args": {
+            "collection": "t",
+            "id": "d",
+            "patch": {
+              "payload": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "id",
+            "op": "=",
+            "value": "d"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "d",
+              "title": "row",
+              "payload": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      },
+      "note": "the array a `json` update patch carried is what the stored record holds"
+    },
+    {
+      "id": "in-null-matches-absent-field",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "in",
+            "value": [
+              null
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "a",
+              "title": "row-a"
+            }
+          ]
+        }
+      },
+      "note": "rule 2 + rule 4: an in-list whose only usable item is null is IS NULL, so the row without the property matches"
+    },
+    {
+      "id": "neq-non-null-matches-absent-field",
+      "rule": 2,
+      "op": "query",
+      "collection": {
+        "name": "t",
+        "primaryKey": "id",
+        "fields": {
+          "id": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "score": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "datetime"
+          },
+          "payload": {
+            "type": "json"
+          }
+        }
+      },
+      "setup": [
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "a",
+              "title": "row-a"
+            }
+          }
+        },
+        {
+          "op": "insert",
+          "args": {
+            "collection": "t",
+            "record": {
+              "id": "b",
+              "title": "row-b",
+              "score": 5
+            }
+          }
+        }
+      ],
+      "args": {
+        "collection": "t",
+        "where": [
+          {
+            "field": "score",
+            "op": "!=",
+            "value": 5
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "result": {
+          "records": [
+            {
+              "id": "a",
+              "title": "row-a"
+            }
+          ]
+        }
+      },
+      "note": "rule 4: != a declaration-compatible value is (col IS NULL OR col != ?), so the row without the property matches"
     }
   ]
 }

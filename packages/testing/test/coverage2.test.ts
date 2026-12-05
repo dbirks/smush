@@ -212,7 +212,7 @@ describe("db fakes: argument validation (INVALID_ARGUMENT vectors)", () => {
     expect(insert({ id: "f3", at: "2026-02-30T00:00:00Z" })).toBe("INVALID_ARGUMENT"); // nor is a day that does not exist
     expect(insert({ id: "g", at: "2026-01-01T00:00:00.123456Z" })).toBe("(no error)"); // microsecond precision is
     expect(insert({ id: "h", at: null, body: null, meta: null })).toBe("(no error)"); // explicit nulls are legal
-    expect(insert({ id: "i", meta: "not-json" })).toBe("INVALID_ARGUMENT");
+    expect(insert({ id: "i", meta: "not-json" })).toBe("(no error)"); // ADR-0037 rule 2: a json field takes any jsonValue, a string included
     expect(insert({ id: "j", meta: { nested: [1, { deep: true }] } })).toBe("(no error)");
     for (const bad of ["", "a b", "a/b", "a?b", "ünï", "x".repeat(129), "a%b"]) expect(codeOfFake(db.fakes, "db.insert", { collection: "notes", record: { id: bad } }), JSON.stringify(bad)).toBe("INVALID_ARGUMENT");
     expect(insert({ id: "ok.chars-1_2:3" })).toBe("(no error)");

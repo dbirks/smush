@@ -196,14 +196,13 @@ function matchesWhere(record: Record<string, unknown>, clauses: readonly WhereCl
 }
 
 /**
- * Rule 2 verdict for a non-null `where` value on a field of declared type `fieldType`. Reuses the
- * write-path check (`valueMatchesDecl`) except for `json`, which takes any `jsonValue` here exactly
- * as Android's `DbValues.matchesFieldType` and Apple's `matchesFieldType` read rule 2 - the narrow
- * `json` reading of `valueMatchesDecl` belongs to the write path only.
+ * Rule 2 verdict for a non-null `where` value on a field of declared type `fieldType`: the same
+ * `valueMatchesDecl` the write path uses, exactly as Android's `DbValues.matchesFieldType` and
+ * Apple's `matchesFieldType` reuse one function for both paths. Rule 2 says a `json` field takes any
+ * `jsonValue`, so it does here and on writes alike.
  */
 function compatibleValue(fieldType: FieldDecl["type"], value: unknown): boolean {
   if (value === null || value === undefined) return false;
-  if (fieldType === "json") return true;
   return valueMatchesDecl(value, { name: "", type: fieldType });
 }
 
@@ -483,6 +482,21 @@ export function describe(collection: MockCollection): {
   };
 }
 
+/**
+ * Rule 2: whether a non-null value may be written to a field of declared type `decl`. The `json`
+ * case takes any `jsonValue` (ADR-0037 rule 2, registry `$defs/jsonValue`) rather than only
+ * `null`/object/array — the four host write checks, which one vector file pins:
+ *
+ *   host            | write check                                                | `json` field
+ *   --------------- | ---------------------------------------------------------- | ------------
+ *   @smush/testing  | this function                                              | any `jsonValue`
+ *   preview         | packages/preview/src/providers/db.ts `VALUE_CHECKS.json`   | any `jsonValue`
+ *   Android         | `clients/android/core/.../AppCollections.kt` `DbValues.matchesFieldType` (`"json" -> true`) | any `jsonValue`
+ *   Apple           | `clients/apple/.../AppCollections.swift` `matchesFieldType` (`.json: return true`)          | any `jsonValue`
+ *
+ * Rule 4 keeps `null` out of here and rule 3 measures what is left against the registry bounds on
+ * the same pass (`boundProblem`), so refusing a `json` string, number or boolean here was a divergence, not a bound.
+ */
 function valueMatchesDecl(value: unknown, decl: FieldDecl): boolean {
   switch (decl.type) {
     case "string":
@@ -498,7 +512,9 @@ function valueMatchesDecl(value: unknown, decl: FieldDecl): boolean {
     case "boolean":
       return typeof value === "boolean";
     case "json":
-      return value === null || typeof value === "object";
+      // Rule 2: any `jsonValue` — string, number, boolean, array or object. `null` never reaches
+      // this function (rule 4 drops it first) and rule 3 bounds the value right after it.
+      return true;
   }
 }
 
