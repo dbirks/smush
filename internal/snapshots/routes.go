@@ -220,9 +220,15 @@ func (s *Service) handlePin(w http.ResponseWriter, r *http.Request) error {
 	if err := s.SetPinned(r.Context(), snap.ID, req.Pinned); err != nil {
 		return err
 	}
-	s.auditEvent(r.Context(), "backup.pin", snap.ID, audit.OK, map[string]any{
+	// RR40-002: a pin decides what GC may delete, so it is an administrative change and its journal
+	// write fails closed like every other one. This was the one new write whose error went to stderr
+	// only (auditEvent), which answered 200 with the pin applied and nothing in the trail; the write
+	// is one UPDATE, so there is no durability reason to keep that.
+	if err := audit.Admin(r.Context(), s.db, s.now, "backup.pin", snap.ID, audit.OK, map[string]any{
 		"appId": snap.AppID, "kind": snap.Kind, "pinned": req.Pinned,
-	})
+	}); err != nil {
+		return err
+	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": snap.ID, "pinned": req.Pinned})
 }
 

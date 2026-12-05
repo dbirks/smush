@@ -100,31 +100,36 @@ func (s *Service) SetPassword(ctx context.Context, username, pw string) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE administrators SET password_hash = ?, updated_at = ? WHERE username = ?`,
-		phc, s.nowTS(), username)
-	if err != nil {
-		return errInternal("set password", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return errInternal("set password", err)
-	}
-	if n == 0 {
-		// The username is deliberately not echoed: this error is a *httpx.Problem and could
-		// surface verbatim in an HTTP response body, where leaking the queried administrator
-		// name would enable user enumeration. The CLI (smush admin set-password) prompts for
-		// the username itself, so it loses nothing from the generic message.
-		return httpx.Errorf(httpx.CodeNotFound, "administrator not found")
-	}
-	// S-03 / spec:181: a credential change is an administrative change. The new password (and the
-	// PHC hash of it) never reaches the trail; only the fact and the operator do.
-	var adminID string
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM administrators WHERE username = ?`, username).Scan(&adminID); err != nil {
-		return errInternal("lookup admin for audit", err)
-	}
-	return audit.AdminTx(ctx, s.db, s.now, nil, "admin.password", adminID, audit.OK, map[string]any{
-		"username": username,
+	// RR40-004: the UPDATE, the id lookup and the trail row are one transaction, so a credential
+	// change cannot be permanent with nothing in the trail (which is what the previous
+	// `AdminTx(…, nil, …)` spelling hid: a nil tx is exactly a post-commit Record).
+	return store.Tx(ctx, s.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE administrators SET password_hash = ?, updated_at = ? WHERE username = ?`,
+			phc, s.nowTS(), username)
+		if err != nil {
+			return errInternal("set password", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return errInternal("set password", err)
+		}
+		if n == 0 {
+			// The username is deliberately not echoed: this error is a *httpx.Problem and could
+			// surface verbatim in an HTTP response body, where leaking the queried administrator
+			// name would enable user enumeration. The CLI (smush admin set-password) prompts for
+			// the username itself, so it loses nothing from the generic message.
+			return httpx.Errorf(httpx.CodeNotFound, "administrator not found")
+		}
+		var adminID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM administrators WHERE username = ?`, username).Scan(&adminID); err != nil {
+			return errInternal("lookup admin for audit", err)
+		}
+		// S-03 / spec:181: a credential change is an administrative change. The new password (and the
+		// PHC hash of it) never reaches the trail; only the fact and the operator do.
+		return audit.AdminTx(ctx, s.db, s.now, tx, "admin.password", adminID, audit.OK, map[string]any{
+			"username": username,
+		})
 	})
 }
 

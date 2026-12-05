@@ -196,13 +196,23 @@ func TestAuditWiredAdminChangesWritesEvents(t *testing.T) {
 	}
 	// A rejected attempt names no username: it may be a password typed into the wrong field.
 	misTyped := "typed-into-" + "username-field-0"
+	wrongPass := "wrong" + "-passphrase-0"
 	h.call(t, http.MethodPost, "/api/v1/auth/login", "", jsonBody(t, map[string]string{
-		"username": misTyped, "password": "wrong" + "-passphrase-0"}), "application/json", http.StatusUnauthorized)
+		"username": misTyped, "password": wrongPass}), "application/json", http.StatusUnauthorized)
 	wantAudit(t, h.events(t), "admin.login", "", "error")
 	h.assertAbsent(t, misTyped)
+	// RR40-013: and the passphrase that was actually wrong, so a regression that echoed the
+	// submitted body into the login context fails here instead of staying green on the needle below
+	// (which comes from the successful login and is a different string).
+	h.assertAbsent(t, wrongPass)
 	h.call(t, http.MethodPost, "/api/v1/auth/login", "", jsonBody(t, map[string]string{
 		"username": "admin", "password": passphrase}), "application/json", http.StatusOK)
-	wantAudit(t, h.events(t), "admin.login", "admin", "ok")
+	// RR40-010: a successful login names the administrator it authenticated, so
+	// GET /admin/audit?actor=… can return the logins that opened an admin's activity.
+	loginRow := wantAudit(t, h.events(t), "admin.login", "admin", "ok")
+	if loginRow.ActorID != h.adminID {
+		t.Errorf("admin.login(ok) actor_id = %q, want the authenticated administrator %q", loginRow.ActorID, h.adminID)
+	}
 	h.assertAbsent(t, passphrase)
 
 	// 2. App registration, by the administrator that did it.

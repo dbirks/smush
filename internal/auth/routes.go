@@ -37,33 +37,56 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		return err
 	}
-	cookie, csrf, err := s.Login(r.Context(), body.Username, body.Password, ClientIP(r))
-	// S-03 / spec "Audit administrative changes": every console login attempt is journalled,
-	// successful or not. Only a successful attempt names the username: a rejected one may carry a
-	// password typed into the wrong field, and the trail is append-only. Neither the password nor
-	// the session cookie nor the CSRF token ever reaches the trail.
+	res, err := s.LoginAttempt(r.Context(), body.Username, body.Password, ClientIP(r))
+	// S-03 / spec "Audit administrative changes": a console login attempt is journalled when it is
+	// an attempt — one that cost the server a password verification — and not otherwise (RR40-001).
+	// This route is AuthNone, so journalling every POST would let an anonymous caller append to the
+	// append-only trail at request rate for free: an empty-credential POST never reaches the
+	// verifier, and a POST from a locked-out client is refused *before* the verifier, so both are
+	// cheaper than the request they would record. What the refused requests do get is one
+	// admin.lockout row, written when the limiter transitions into locked-out — one row per lockout,
+	// not one per refusal. Only a successful attempt names the username: a rejected one may carry a
+	// password typed into the wrong field. Neither the password nor the session cookie nor the CSRF
+	// token ever reaches the trail.
 	loginTarget, loginCtx := "", map[string]any{"ip": ClientIP(r)}
-	if err == nil {
-		loginTarget = body.Username
-		loginCtx["username"] = body.Username
+	var auditErr, lockoutErr error
+	if res.Attempted {
+		if err == nil {
+			loginTarget = body.Username
+			loginCtx["username"] = body.Username
+			// RR40-010: name the administrator this login authenticated instead of leaving the row
+			// anonymous, so GET /admin/audit?actor=… returns the logins that opened an admin's
+			// activity. The id is what Login resolved from the verified credential, not a body field.
+			auditErr = audit.AdminActor(r.Context(), s.db, s.now, string(httpx.ActorAdmin), res.AdminID,
+				"admin.login", loginTarget, audit.OK, loginCtx)
+		} else {
+			auditErr = audit.Admin(r.Context(), s.db, s.now, "admin.login", loginTarget, loginOutcome(err), loginCtx)
+		}
 	}
-	auditErr := audit.Admin(r.Context(), s.db, s.now, "admin.login", loginTarget, loginOutcome(err), loginCtx)
+	if res.Lockout && auditErr == nil {
+		lockoutErr = audit.Admin(r.Context(), s.db, s.now, "admin.lockout", "", audit.Denied,
+			map[string]any{"ip": ClientIP(r)})
+	}
+	auditFail := auditFirstError(auditErr, lockoutErr)
 	if err != nil {
-		if auditErr != nil {
-			httpx.Logger(r.Context()).Warn("audit write failed", "requestId", httpx.RequestID(r.Context()), "detail", auditErr.Error())
+		if auditFail != nil {
+			httpx.Logger(r.Context()).Warn("audit write failed", "requestId", httpx.RequestID(r.Context()), "detail", auditFail.Error())
 		}
 		return err
 	}
-	if auditErr != nil {
+	if auditFail != nil {
 		// Fail closed, matching internal/releases/deploy.go and internal/appconfig: an
 		// administrative action that cannot be journalled does not succeed. The session row stays
-		// behind but is dead weight — its cookie was never echoed to the caller.
-		return auditErr
+		// behind but is dead weight — its cookie was never echoed to the caller. RR40-014: this login
+		// was withheld *because the trail was unavailable*, so it logs the way the rejected branch
+		// above does rather than silently 5xx-ing.
+		httpx.Logger(r.Context()).Warn("audit write failed; login refused", "requestId", httpx.RequestID(r.Context()), "detail", auditFail.Error())
+		return auditFail
 	}
 	expiresAt := s.now().UTC().Add(SessionLifetime)
-	http.SetCookie(w, CookieFor(cookie, r.TLS != nil, SessionLifetime))
+	http.SetCookie(w, CookieFor(res.Cookie, r.TLS != nil, SessionLifetime))
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"csrfToken": csrf,
+		"csrfToken": res.CSRF,
 		"scopes":    []string{"admin"},
 		"expiresAt": expiresAt,
 	})
@@ -180,10 +203,22 @@ func (s *Service) handleRevokeToken(w http.ResponseWriter, r *http.Request) erro
 // loginOutcome maps a Login result to an audit outcome: a rejected attempt records error, a
 // successful one records ok. The caller never records a denied login as 'denied': DENIED is
 // reserved for an authorisation decision (internal/permissions), and an authentication failure
-// is a failed action.
+// is a failed action. (admin.lockout is the exception: a lockout *is* a refusal decision, and it
+// records Denied.)
 func loginOutcome(err error) string {
 	if err != nil {
 		return audit.Error
 	}
 	return audit.OK
+}
+
+// auditFirstError returns the first non-nil audit failure, so a login that failed to journal both
+// its event and a lockout reports the failure that blocks it.
+func auditFirstError(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }

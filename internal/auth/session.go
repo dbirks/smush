@@ -52,6 +52,26 @@ func (s *Service) state() *sessionState {
 	return st
 }
 
+// LoginResult is what one console login attempt reports, so its caller can decide what belongs in
+// the audit trail (RR40-001) and who to name as the actor (RR40-010).
+type LoginResult struct {
+	// Cookie and CSRF are set on success only.
+	Cookie string
+	CSRF   string
+	// AdminID is the administrator the successful login authenticated; it is server-derived from the
+	// credentials, never from a body field, which is what makes it safe to journal as the actor.
+	AdminID string
+	// Attempted reports that the request consumed a failed-login budget slot, i.e. it reached
+	// password verification. Only such a request (and a successful one) is worth an admin.login row:
+	// an empty-credential POST and a POST refused by the lockout cost the server nothing, so
+	// journalling them would let an anonymous caller grow the append-only trail at request rate.
+	Attempted bool
+	// Lockout reports that this attempt is the one that exhausted the budget, i.e. the limiter
+	// transitioned into locked-out here. It is true exactly once per lockout, so the trail carries
+	// one admin.lockout row instead of one row per refused request.
+	Lockout bool
+}
+
 // Login authenticates a console administrator and opens a web session. Failed logins are rate
 // limited per client IP and per username (MaxFailedLogins per FailedLoginWindow, in-memory,
 // using the injected clock); further attempts return a QUOTA *httpx.Problem. Attempts are reserved
@@ -62,21 +82,31 @@ func (s *Service) state() *sessionState {
 // timing discloses whether the account exists. On success the caller receives the raw cookie value
 // (only its sha256 is stored) and the CSRF token for the session. Sessions live SessionLifetime
 // absolutely and SessionIdle while unused.
+//
+// Callers that journal the attempt (the console login route) use LoginAttempt, which also reports
+// whether the request was worth an event and whether it started a lockout.
 func (s *Service) Login(ctx context.Context, username, password, clientIP string) (cookie, csrf string, err error) {
+	res, err := s.LoginAttempt(ctx, username, password, clientIP)
+	return res.Cookie, res.CSRF, err
+}
+
+// LoginAttempt is Login with the two facts the audit trail needs (see LoginResult).
+func (s *Service) LoginAttempt(ctx context.Context, username, password, clientIP string) (LoginResult, error) {
 	if username == "" || password == "" {
-		return "", "", httpx.Errorf(httpx.CodeInvalidArgument, "username and password are required")
+		return LoginResult{}, httpx.Errorf(httpx.CodeInvalidArgument, "username and password are required")
 	}
 	keys := []string{"ip:" + clientIP, "user:" + username}
-	reservedAt, ok := s.reserveAttempt(keys)
+	reservedAt, ok, exhausted := s.reserveAttempt(keys)
 	if !ok {
-		return "", "", httpx.Errorf(httpx.CodeQuota, "too many failed logins, try again later")
+		// The client is already locked out. The lockout itself was journalled when it started.
+		return LoginResult{}, httpx.Errorf(httpx.CodeQuota, "too many failed logins, try again later")
 	}
 	st := s.state()
 	select {
 	case st.verifySem <- struct{}{}:
 	default:
 		s.refundAttempt(keys, reservedAt)
-		return "", "", httpx.Errorf(httpx.CodeQuota, "too many concurrent logins, try again later")
+		return LoginResult{}, httpx.Errorf(httpx.CodeQuota, "too many concurrent logins, try again later")
 	}
 	verify := VerifyPassword
 	if st.verifyHook != nil {
@@ -96,20 +126,24 @@ func (s *Service) Login(ctx context.Context, username, password, clientIP string
 	<-st.verifySem
 	if err != nil && err != sql.ErrNoRows {
 		s.refundAttempt(keys, reservedAt)
-		return "", "", err
+		return LoginResult{}, err
 	}
 	if !matched {
-		return "", "", errUnauth("invalid credentials") // do not distinguish user vs password
+		// The attempt cost a password verification, so it is a real (failed) administrative login
+		// attempt worth one trail row; and if it was the attempt that filled the budget, one
+		// admin.lockout row too. No username is named here: it may be a password typed into the wrong
+		// field, and the trail is append-only.
+		return LoginResult{Attempted: true, Lockout: exhausted}, errUnauth("invalid credentials") // do not distinguish user vs password
 	}
-	cookie, err = newSecret(32)
+	cookie, err := newSecret(32)
 	if err != nil {
 		s.refundAttempt(keys, reservedAt)
-		return "", "", err
+		return LoginResult{}, err
 	}
-	csrf, err = newSecret(32)
+	csrf, err := newSecret(32)
 	if err != nil {
 		s.refundAttempt(keys, reservedAt)
-		return "", "", err
+		return LoginResult{}, err
 	}
 	now := s.now().UTC()
 	scopes := encodeJSON([]string{"admin"})
@@ -120,10 +154,10 @@ func (s *Service) Login(ctx context.Context, username, password, clientIP string
 		store.FormatTime(now), store.FormatTime(now.Add(SessionLifetime)), store.FormatTime(now))
 	if err != nil {
 		s.refundAttempt(keys, reservedAt)
-		return "", "", errInternal("create session", err)
+		return LoginResult{}, errInternal("create session", err)
 	}
 	s.clearFails(keys)
-	return cookie, csrf, nil
+	return LoginResult{Cookie: cookie, CSRF: csrf, AdminID: adminID, Attempted: true}, nil
 }
 
 // Logout drops the session identified by a raw cookie value. Unknown values are a no-op.
@@ -211,8 +245,11 @@ func (s *Service) dropSession(ctx context.Context, cookie string) error {
 	return err
 }
 
-// reserveAttempt atomically prunes expired entries and checks/reserves one failure slot across all keys.
-func (s *Service) reserveAttempt(keys []string) (time.Time, bool) {
+// reserveAttempt atomically prunes expired entries and checks/reserves one failure slot across all
+// keys. The third result reports that the reservation just *exhausted* the budget, i.e. this is the
+// request that puts the client into locked-out state — reported once, because every later request is
+// refused above the append (RR40-001: that is the transition worth journalling, not each refusal).
+func (s *Service) reserveAttempt(keys []string) (time.Time, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -226,13 +263,17 @@ func (s *Service) reserveAttempt(keys []string) (time.Time, bool) {
 		}
 		s.fails[k] = recent
 		if len(recent) >= MaxFailedLogins {
-			return time.Time{}, false
+			return time.Time{}, false, false
 		}
 	}
+	exhausted := false
 	for _, k := range keys {
 		s.fails[k] = append(s.fails[k], now)
+		if len(s.fails[k]) >= MaxFailedLogins {
+			exhausted = true
+		}
 	}
-	return now, true
+	return now, true, exhausted
 }
 
 func (s *Service) refundAttempt(keys []string, reservedAt time.Time) {

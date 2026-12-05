@@ -8,10 +8,13 @@ package api
 // plane writer except internal/appconfig, internal/permissions, internal/snapshots,
 // internal/debugsess and one branch of internal/releases/deploy.go wrote no audit event. The
 // requirement is per administrative change, so the failure mode is a new route nobody thought
-// about. TestAdminMutatingRoutesAreCovered enumerates the live route table (which is where such
-// a route appears) and fails any admin mutating route that is neither covered by an audit action
-// below nor explicitly allowlisted with a reason, so skipping the trail has to be a decision
-// written into this file rather than an oversight.
+// about. TestAuditGateAdminMutatingRoutesAreCovered enumerates the live route table (which is
+// where such a route appears) and fails any admin mutating route that is neither covered by an
+// audit action below nor explicitly allowlisted with a reason, so skipping the trail has to be a
+// decision written into this file rather than an oversight. RR40-014 renamed it from
+// TestAdminMutatingRoutesAreCovered: the gate must not look covered by a `-run Audit` selector,
+// which selects only the behavioural half in audit_events_test.go — run
+// `-run 'Audit|TestAuditGate'` to get both.
 //
 // Two checks keep the table honest, in the spirit of internal/httpx/codes_gate_test.go:
 //
@@ -69,7 +72,8 @@ var auditRouteCoverage = map[string]auditCoverage{
 	"POST /apps/{id}/archive": {action: "app.archive", pkg: "registry"},
 
 	// --- auth: credentials and tokens ------------------------------------------------------------
-	"POST /auth/login":               {action: "admin.login", pkg: "auth", auth: []httpx.Auth{httpx.AuthNone}},
+	"POST /auth/login": {action: "admin.login", also: []string{"admin.lockout"}, pkg: "auth",
+		auth: []httpx.Auth{httpx.AuthNone}},
 	"POST /auth/logout":              {action: "admin.logout", pkg: "auth"},
 	"POST /admin/tokens":             {action: "token.create", pkg: "auth"},
 	"POST /admin/tokens/{id}/revoke": {action: "token.revoke", pkg: "auth"},
@@ -104,7 +108,7 @@ var auditRouteCoverage = map[string]auditCoverage{
 	// --- releases: publish, pin, deploy, rollback --------------------------------------------------
 	"POST /apps/{id}/generations":           {action: "release.publish", pkg: "releases"},
 	"POST /apps/{id}/generations/{gen}/pin": {action: "release.pin", pkg: "releases"},
-	"POST /apps/{id}/deployments":           {action: "deployment.rollback", pkg: "releases"},
+	"POST /apps/{id}/deployments":           {action: "deployment.create", also: []string{"deployment.rollback"}, pkg: "releases"},
 
 	// --- snapshots: backup lifecycle (backup.restore/-restore-config/-prune/-rekey already existed;
 	//     the rekey route journals backup.rekey-run, so that action is what the row names) ---------
@@ -173,7 +177,7 @@ var adminMintRoutes = map[string]bool{
 	"POST /auth/bootstrap": true,
 }
 
-func TestAdminMutatingRoutesAreCovered(t *testing.T) {
+func TestAuditGateAdminMutatingRoutesAreCovered(t *testing.T) {
 	s, err := New(t.Context(), Options{Paths: testPaths(t)})
 	if err != nil {
 		t.Fatal(err)

@@ -29,6 +29,14 @@ const RedactedValue = "[redacted]"
 
 // Event is one audit record. ActorKind/ActorID/RequestID are taken from the context
 // (httpx.ActorFrom / httpx.RequestID) when left empty; Context is always redacted.
+//
+// Set ActorKind/ActorID explicitly only when the identity is server-derived but not yet in the
+// context - the case that exists is a successful console login, which is what authenticates the
+// actor (see audit.AdminActor). They are not a place for a caller-supplied actor from a body.
+//
+// Target passes through the same *value* redaction rules as a context value (redactString,
+// RR40-005): a credential-shaped target is stored as RedactedValue. The *key* rules do not apply
+// to it, because a target carries no key; a server-minted id, secret name or alias is untouched.
 type Event struct {
 	Seq       int64          `json:"seq"`
 	At        time.Time      `json:"at"`
@@ -123,7 +131,9 @@ func (l *Log) prepare(ctx context.Context, e Event) ([]any, error) {
 		e.ActorKind,
 		nullStr(e.ActorID),
 		e.Action,
-		nullStr(e.Target),
+		// RR40-005: the target is judged by the value rules, so "the trail holds no credential" is
+		// held by the redactor and not only by each writer's own validators.
+		nullStr(redactString(e.Target)),
 		e.Outcome,
 		ctxJSON,
 		nullStr(e.RequestID),
@@ -249,11 +259,26 @@ const sepClass = `\t\n\x0B\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}
 // value of `keyboard`, `monkey` and `codepage` because those merely *contain* the letters of
 // `key` / `code`. isSecretKey splits camelCase, snake_case, kebab-case and dotted keys, so
 // `apiKey`, `api_key`, `privateKey`, `tokenType`, `dpopNonce` and `authorization` still redact.
-// Plurals are covered by a trailing 's' (max_tokens, signing_keys, secrets).
+// Plurals are covered by a trailing 's' (max_tokens, signing_keys, secrets). `phc` and `verifier`
+// are RR40-006 additions: that is what a stored password hash gets called (PHC format in
+// internal/auth, RFC 9126 / SCRAM `verifier`).
 var secretKeyWords = map[string]bool{
 	"secret": true, "token": true, "password": true, "authorization": true, "cookie": true,
 	"key": true, "phrase": true, "code": true, "audio": true, "prompt": true, "dpop": true,
+	"phc": true, "verifier": true,
 }
+
+// secretWholeKeys are RR40-006 names that redact only when the key *is* the word (in its glued
+// form), never as one token of a compound name. `hash` and `credential` cannot join secretKeyWords
+// as token words: this platform journals content addresses under qualified hash names
+// (`manifestHash` in internal/releases/generations.go, `objectHash`/`plainHash`/`oldObjectHash` in
+// internal/snapshots), and an object digest is audit metadata, not a credential — the documented
+// exception pinned by TestRedact and TestAuditRedactsStructsAndLongBlobs. `hashes` is therefore
+// listed by hand (the plural of a whole-key word is not derived), and `credentials` is not listed
+// at all: that key is a container the redactor walks field by field, which the same test pins.
+// A bare `hash`/`hashes`/`credential` key does name the material itself, so it blanks; and any
+// value formatted like a password hash blanks whatever its key, by phcRe.
+var secretWholeKeys = map[string]bool{"hash": true, "hashes": true, "credential": true}
 
 // isSecretKey reports whether key names a secret: any whole word token of the key is a secret
 // word (or one plus a trailing 's'), or the key with its separators removed is such a word -
@@ -265,7 +290,8 @@ func isSecretKey(key string) bool {
 			return true
 		}
 	}
-	return secretWord(gluedKey(key))
+	glued := gluedKey(key)
+	return secretWord(glued) || secretWholeKeys[glued]
 }
 
 // secretWord reports whether tok is a secret word, tolerating a plural 's'.
@@ -337,6 +363,15 @@ var (
 	// anchored rule is belt-and-braces for a value that *begins* with a scheme word.
 	bearerRe = regexp.MustCompile(`(?i)^[` + sepClass + `]*bearer[` + sepClass + `]+[^` + sepClass + `]`)
 	pemRe    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*-----`)
+	// phcRe is the RR40-006 password-hash rule: the PHC framing this platform stores credentials in
+	// (`$argon2id$v=19$m=65536,t=3,p=2$<salt>$<digest>`, internal/auth phcEncode) plus the scrypt
+	// and bcrypt framings a compatible hash column may carry. It is unanchored, so a hash inside a
+	// longer value ("phc in label: $argon2id$…") blanks the whole value, which is what internal/auth
+	// password.go assumed of the backstop its comment points at. It is deliberately a separate rule
+	// rather than another credentialShapeRe alternative: that regex's alternatives are held
+	// byte-identical with internal/obs and the Android/Apple host sanitizers, and a password hash
+	// never travels to those surfaces.
+	phcRe = regexp.MustCompile(`(?i)\$(?:argon2(?:id|i|d)?|scrypt|2[abxy])\$`)
 	// blobRe is the whole-string rule for an unbroken standard-or-url-safe base64
 	// run (32+ characters, optional "=" padding). '+' and '/' are in the class so a
 	// standard-base64 blob is caught as well as a base64url one. redactString still keeps
@@ -381,10 +416,11 @@ var (
 // Redact returns a deep copy of m with credential-looking values replaced by
 // RedactedValue: values under a secret-named key (isSecretKey: a key word such as
 // token, secret, password, authorization, cookie, key, phrase, code, audio, prompt
-// or dpop appears as a whole token of the key), and strings that look like or
-// contain a bearer/DPoP token (in any case), a smush_* platform token, a bare JWT,
-// a PEM block or a long base64url/base64/hex blob. A value that is exactly a
-// canonical UUID is kept: it is an identifier (session, app, device), not a
+// or dpop appears as a whole token of the key, or the key is itself `hash`, `hashes` or
+// `credential`), and strings that look like or contain a bearer/DPoP token (in any
+// case), a smush_* platform token, a bare JWT, a PEM block, a password hash in PHC
+// form (argon2/scrypt/bcrypt) or a long base64url/base64/hex blob. A value that is
+// exactly a canonical UUID is kept: it is an identifier (session, app, device), not a
 // credential, and the blob rule alone is what exempts it.
 //
 // Best-effort by design (spec §O-01): callers must not put raw secrets in Context in
@@ -482,7 +518,7 @@ func redactString(s string) string {
 	if strings.Contains(s, "smush_adm_") || credentialShapeRe.MatchString(s) {
 		return RedactedValue
 	}
-	if bearerRe.MatchString(s) || pemRe.MatchString(s) {
+	if bearerRe.MatchString(s) || pemRe.MatchString(s) || phcRe.MatchString(s) {
 		return RedactedValue
 	}
 	if len(s) >= 32 && blobRe.MatchString(s) && !isCanonicalUUID(s) {
