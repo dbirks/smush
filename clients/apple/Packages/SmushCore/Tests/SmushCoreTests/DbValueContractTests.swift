@@ -347,7 +347,7 @@ final class DbValueContractTests: XCTestCase {
             let verdict = boundary.2 ? "OK" : "INVALID_ARGUMENT"
 
             let written = await insert(
-                broker, ["id": "ins-\(index)", "title": "row", "payload": value], requestId: "bounds-insert"
+                broker, ["id": .string("ins-\(index)"), "title": .string("row"), "payload": value], requestId: "bounds-insert"
             )
             XCTAssertEqual(code(written), verdict, "db.insert \(label)")
 

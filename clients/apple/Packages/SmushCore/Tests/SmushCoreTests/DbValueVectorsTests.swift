@@ -89,7 +89,7 @@ final class DbValueVectorsTests: XCTestCase {
             )
             let response = await invoke(
                 "db.\(stepOp)",
-                Self.expandArgs(stepArgs, definition: .object(definition)),
+                Self.expandArgs(stepArgs, definition: definition),
                 requestId: "setup-\(stepOp)"
             )
             // A setup call that does not succeed is a failure of this host, never an expected outcome.
@@ -100,7 +100,7 @@ final class DbValueVectorsTests: XCTestCase {
             vector["args"]?.objectValue, "\(label): the call under test has no args"
         )
         let response = await invoke(
-            "db.\(op)", Self.expandArgs(callArgs, definition: .object(definition)), requestId: "call"
+            "db.\(op)", Self.expandArgs(callArgs, definition: definition), requestId: "call"
         )
 
         if let wantCode = expected["code"]?.stringValue {
@@ -147,7 +147,7 @@ final class DbValueVectorsTests: XCTestCase {
                 }
                 continue
             }
-            if key == "records", case .array(let wantRows)? = want, case .array(let gotRows)? = result[key] {
+            if key == "records", case .array(let wantRows) = want, case .array(let gotRows)? = result[key] {
                 XCTAssertEqual(gotRows.count, wantRows.count, "\(label): result.records length")
                 for index in 0 ..< min(gotRows.count, wantRows.count) {
                     XCTAssertEqual(gotRows[index], wantRows[index], "\(label): result.records[\(index)]")
