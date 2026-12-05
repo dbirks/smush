@@ -129,6 +129,62 @@ class ConfigSchemaTest {
     }
 
     /**
+     * `propertyNames` and `not` — the two keywords the protocol validator
+     * (`packages/protocol/src/schema.ts`, SDK-01) enforces and the canonical capability registry
+     * schemas use: `db.insert`/`db.update` records and `db.createCollection` fields key their names
+     * by `propertyNames`, `navigation.*` params cap a param name at 64 characters the same way, and
+     * every `files.*` path carries a `not`. The registry states both as `pattern`, which is outside
+     * the per-install config subset, so the in-subset spellings below are checked against the
+     * verdicts `internal/appconfig/keywords_test.go` records for the identical pairs; the pairs are
+     * mirrored in `config-schema-vectors.json` too.
+     *
+     * The `db.insert` cases declare `BAD NAME` under `properties` as well, so the rejection can only
+     * come from `propertyNames`: the server hard-codes `additionalProperties: false`, and an
+     * undeclared key would trip that rule first on every platform.
+     */
+    private fun keywordCases(): List<Case> {
+        val longKey = "k".repeat(65)
+        val dbRecordSchema =
+            """{"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name","count"]}}}}"""
+        val navigationParamsSchema =
+            """{"type":"object","properties":{"params":{"type":"object","propertyNames":{"type":"string","maxLength":64},"properties":{"a":{"type":"string"},"$longKey":{"type":"string"}}}}}"""
+        val filesPathSchema =
+            """{"type":"object","properties":{"path":{"type":"string","not":{"type":"string","enum":[".."]}}}}"""
+        val groupSchema =
+            """{"type":"object","properties":{"group":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"not":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"required":["token"]}}}}"""
+        val combinedSchema =
+            """{"type":"object","properties":{"fields":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["a"]},"not":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"required":["BAD NAME"]}}}}"""
+        return listOf(
+            Case("db.insert record field name with a space", false, dbRecordSchema, """{"record":{"BAD NAME":"x"}}"""),
+            Case("db.insert record with declared field names", true, dbRecordSchema, """{"record":{"name":"a","count":1}}"""),
+            Case("navigation params with a declared short key", true, navigationParamsSchema, """{"params":{"a":"v"}}"""),
+            Case("navigation params key over maxLength 64", false, navigationParamsSchema, """{"params":{"$longKey":"v"}}"""),
+            Case("files path matching its not-schema", false, filesPathSchema, """{"path":".."}"""),
+            Case("files path not matching its not-schema", true, filesPathSchema, """{"path":"notes/a.md"}"""),
+            Case("object matching its not-schema", false, groupSchema, """{"group":{"host":"h","token":"t"}}"""),
+            Case("object not matching its not-schema", true, groupSchema, """{"group":{"host":"h"}}"""),
+            Case("propertyNames and not refuse the same object", false, combinedSchema, """{"fields":{"BAD NAME":"x"}}"""),
+            Case("propertyNames on a scalar schema constrains nothing", true, """{"type":"object","properties":{"s":{"type":"string","propertyNames":{"type":"string","maxLength":1}}}}""", """{"s":"abc"}"""),
+            Case("default violates its own propertyNames", false, """{"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name"]},"default":{"BAD NAME":"x"}}}}""", """{}"""),
+            // A malformed or out-of-subset subschema rejects the whole schema, on every platform.
+            Case("propertyNames is not an object", false, """{"type":"object","propertyNames":"name"}""", """{}"""),
+            Case("propertyNames is null", false, """{"type":"object","propertyNames":null}""", """{}"""),
+            Case("propertyNames has no type", false, """{"type":"object","propertyNames":{"maxLength":64}}""", """{}"""),
+            Case("propertyNames uses the registry pattern keyword", false, """{"type":"object","propertyNames":{"type":"string","pattern":"^[a-z][A-Za-z0-9_]{0,63}$"}}""", """{}"""),
+            Case("not is not an object", false, """{"type":"object","not":true}""", """{}"""),
+            // Exactly the files.json `not` subschema: no `type`, so this subset refuses the schema
+            // rather than half-enforcing a rule the host would then leak to the guest.
+            Case("not uses the registry pattern keyword", false, """{"type":"object","properties":{"path":{"type":"string","not":{"pattern":"\\.\\."}}}}""", """{"path":"notes/a.md"}"""),
+        )
+    }
+
+    @Test fun propertyNamesAndNotFollowTheProtocolSubset() {
+        for (case in keywordCases()) {
+            assertEquals(case.name, case.valid, ConfigSchema.matches(values(case.values), schema(case.schema)))
+        }
+    }
+
+    /**
      * Parity with the control plane: every case in `config-schema-vectors.json` is a schema/values
      * pair mirrored from the Go suite (`TestConfigVersions`, `TestConfigAuditSetAndRollback`,
      * `internal/releases/sync_test.go:TestDeviceSyncPerInstallConfig`,

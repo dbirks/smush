@@ -103,4 +103,81 @@ final class ConfigCacheTests: XCTestCase {
         XCTAssertEqual(other.result?["values"], .object([:]))
         XCTAssertEqual(other.result?["aliases"], .object([:]))
     }
+
+    /// CFG-01 / AC-28 keyword parity: the host refuses a config whose keys violate the active
+    /// release's `propertyNames` / `not` subschemas and keeps the last compatible config. The same
+    /// schema and value pairs are asserted by `internal/appconfig/keywords_test.go` (control plane)
+    /// and by `ConfigSchemaTest` through `config-schema-vectors.json` (Android host); this is the
+    /// only Swift-side proof, and the Apple CI lane is the only thing that can run it.
+    func testPropertyNamesAndNotRefuseIncompatibleConfig() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let appId = "dev.smush.config"
+        let appDir = dir.appendingPathComponent("apps/\(appId)")
+        let genDir = appDir.appendingPathComponent("generations/1")
+        try FileManager.default.createDirectory(at: genDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(ReleaseCache.AppReleaseState(currentGeneration: 1))
+            .write(to: appDir.appendingPathComponent("state.json"))
+        let cache = ReleaseCache(baseDirectory: dir)
+
+        func activate(_ schemaJSON: String) throws {
+            let schema = try JSONDecoder().decode(JSONValue.self, from: Data(schemaJSON.utf8))
+            let manifest = ReleaseManifest(appId: appId, appUuid: "fake-uuid", generation: 1,
+                runtimeRange: "*", sdkVersion: "1", targets: ["ios"], entryKind: "script",
+                entryObject: "fake", entryBytes: 0, configSchema: schema, createdAt: "fake")
+            try JSONEncoder().encode(manifest).write(to: genDir.appendingPathComponent("manifest.json"))
+        }
+        func storedConfig() async throws -> DeviceAppConfig? {
+            try await ReleaseCache(baseDirectory: dir).state(for: appId).config
+        }
+
+        // `db.insert` `record` (protocol/capabilities/db.json): a record field name never contains
+        // a space. The registry states that as `pattern`, which no config-subset validator supports,
+        // so an enum of the declared names stands in for it; `BAD NAME` is declared under
+        // `properties` as well, so only `propertyNames` can refuse it.
+        let dbFieldsSchema = "{\"type\":\"object\",\"properties\":{\"fields\":{\"type\":\"object\","
+            + "\"properties\":{\"name\":{\"type\":\"string\"},\"BAD NAME\":{\"type\":\"string\"}},"
+            + "\"propertyNames\":{\"type\":\"string\",\"enum\":[\"name\"]}}}}"
+        try activate(dbFieldsSchema)
+        let goodRecord = DeviceAppConfig(version: 1, values: ["fields": ["name": "a"]], aliases: [:])
+        try await cache.updateConfig(goodRecord, for: appId)
+        XCTAssertEqual(try await storedConfig(), goodRecord)
+        try await cache.updateConfig(
+            DeviceAppConfig(version: 2, values: ["fields": ["BAD NAME": "x"]], aliases: [:]), for: appId)
+        XCTAssertEqual(try await storedConfig(), goodRecord,
+            "a record field name with a space must not replace the cached config")
+
+        // `navigation.push` `params` (protocol/capabilities/navigation.json): every param name is a
+        // string of at most 64 characters.
+        let longKey = String(repeating: "k", count: 65)
+        try activate("{\"type\":\"object\",\"properties\":{\"params\":{\"type\":\"object\","
+            + "\"propertyNames\":{\"type\":\"string\",\"maxLength\":64},"
+            + "\"properties\":{\"a\":{\"type\":\"string\"},\"" + longKey + "\":{\"type\":\"string\"}}}}}")
+        let shortParams = DeviceAppConfig(version: 3, values: ["params": ["a": "v"]], aliases: [:])
+        try await cache.updateConfig(shortParams, for: appId)
+        XCTAssertEqual(try await storedConfig(), shortParams)
+        try await cache.updateConfig(
+            DeviceAppConfig(version: 4, values: ["params": [longKey: "v"]], aliases: [:]), for: appId)
+        XCTAssertEqual(try await storedConfig(), shortParams,
+            "a param name over maxLength 64 must not replace the cached config")
+
+        // `files.read` `path` (protocol/capabilities/files.json) states its traversal rule as `not`;
+        // an in-subset `not` refuses exactly the value it negates.
+        try activate("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\","
+            + "\"not\":{\"type\":\"string\",\"enum\":[\"..\"]}}}}")
+        let insideSandbox = DeviceAppConfig(version: 5, values: ["path": "notes/a.md"], aliases: [:])
+        try await cache.updateConfig(insideSandbox, for: appId)
+        XCTAssertEqual(try await storedConfig(), insideSandbox)
+        try await cache.updateConfig(DeviceAppConfig(version: 6, values: ["path": ".."], aliases: [:]), for: appId)
+        XCTAssertEqual(try await storedConfig(), insideSandbox,
+            "a value that matches its not-schema must not replace the cached config")
+
+        // The registry spells the files.* traversal rule as a bare `not: {pattern: ...}` with no
+        // `type`, which is outside this subset: the whole schema fails closed, as it already does
+        // on the server and on Android, rather than being ignored.
+        try activate("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"not\":{\"pattern\":\"\\\\.\\\\.\"}}}}")
+        try await cache.updateConfig(DeviceAppConfig(version: 7, values: ["path": "notes/a.md"], aliases: [:]), for: appId)
+        XCTAssertEqual(try await storedConfig(), insideSandbox,
+            "a not-subschema outside the config subset must fail closed, as the server refuses that schema")
+    }
 }

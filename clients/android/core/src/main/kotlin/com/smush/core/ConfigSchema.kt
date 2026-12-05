@@ -14,7 +14,11 @@ import kotlin.math.floor
  *    `additionalProperties: false` and does not accept the keyword itself);
  *  - `enum` (any type, compared like decoded JSON), `minLength`/`maxLength` (code points),
  *    `minimum`/`maximum` (inclusive), `default` (must itself validate), and `x-smush-secret`
- *    (string only, value must be an opaque alias matching the server's `aliasRE`).
+ *    (string only, value must be an opaque alias matching the server's `aliasRE`);
+ *  - `propertyNames` (every key of an object instance is validated as a string against the
+ *    subschema) and `not` (a value that validates cleanly against the subschema is refused), each
+ *    with the semantics of `packages/protocol/src/schema.ts`. Both subschemas must themselves be
+ *    inside this subset, so a registry-shaped `not: {pattern: "\\.\\."}` still fails closed.
  *
  * No other JSON Schema keyword is supported — not `array`, not `items`, not `additionalProperties`,
  * not `$ref`/`$defs`. A schema that uses one is rejected by the server, so `matches` returns false
@@ -45,12 +49,16 @@ object ConfigSchema {
     private val KEYWORDS = setOf(
         "type", "properties", "required", "default", "enum",
         "minLength", "maxLength", "minimum", "maximum", "x-smush-secret",
+        "propertyNames", "not",
     )
 
     /** `aliasRE` in `internal/appconfig/schema.go`: the opaque form of a secret binding. */
     private val ALIAS = Regex("^[a-z0-9][a-z0-9_.-]{0,63}$")
 
     private val BOUND_KEYWORDS = listOf("minimum", "maximum", "minLength", "maxLength")
+
+    /** Keywords whose value is one subschema rather than a scalar (mirrors `check` in the server). */
+    private val SUBSCHEMA_KEYWORDS = listOf("propertyNames", "not")
 
     private val NO_PROPERTIES = JsonObject(emptyMap())
 
@@ -100,6 +108,14 @@ object ConfigSchema {
             if (choices.isEmpty()) return false
         }
 
+        // `propertyNames` and `not` each carry one subschema, which must itself be inside the
+        // subset; anything else (including an explicit null) rejects the whole schema.
+        for (keyword in SUBSCHEMA_KEYWORDS) {
+            if (!m.containsKey(keyword)) continue
+            val subschema = m[keyword] as? JsonObject ?: return false
+            if (!checkSchema(subschema, depth + 1)) return false
+        }
+
         var properties = NO_PROPERTIES
         if (type == "object") {
             if (m.containsKey("properties")) {
@@ -143,6 +159,14 @@ object ConfigSchema {
                     val childSchema = properties[key] as? JsonObject ?: return false
                     if (!valid(childSchema, child, depth + 1)) return false
                 }
+                // `propertyNames` in `packages/protocol/src/schema.ts`: each key is validated as a
+                // string against the subschema, so the check never depends on map iteration order.
+                val nameRules = m["propertyNames"] as? JsonObject
+                if (nameRules != null) {
+                    for (key in o.keys.sorted()) {
+                        if (!valid(nameRules, JsonPrimitive(key), depth + 1)) return false
+                    }
+                }
             }
             type == "string" -> {
                 val text = v as? JsonPrimitive ?: return false
@@ -165,6 +189,11 @@ object ConfigSchema {
                 val flag = v as? JsonPrimitive ?: return false
                 if (flag.isString || flag.booleanOrNull == null) return false
             }
+        }
+
+        // `not` in `packages/protocol/src/schema.ts`: the value must fail the subschema.
+        (m["not"] as? JsonObject)?.let { negated ->
+            if (valid(negated, v, depth + 1)) return false
         }
 
         val choices = m["enum"] as? JsonArray ?: return true

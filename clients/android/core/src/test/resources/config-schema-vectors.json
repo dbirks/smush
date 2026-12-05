@@ -1,5 +1,5 @@
 {
-  "note": "Server-side config-schema vectors for ConfigSchemaTest (CFG-01, Android core). internal/appconfig/schema.go is the contract and appconfig_test.go has no table cases, so each vector names the Go test its schema/values were mirrored from, or 'derived' when it only exercises a documented rule of that subset. Expectations below are appconfig.Validate's own verdicts over these exact schema/values pairs, not hand-guessed ones. A vector with valid=false covers both failure shapes: a value mismatch and an unsupported or malformed schema (ConfigSchema.matches fails closed). All values are synthetic and every secret binding is an obviously fake alias.",
+  "note": "Server-side config-schema vectors for ConfigSchemaTest (CFG-01, Android core). internal/appconfig/schema.go is the contract and appconfig_test.go has no table cases, so each vector names the Go test its schema/values were mirrored from, or 'derived' when it only exercises a documented rule of that subset. Expectations below are appconfig.Validate's own verdicts over these exact schema/values pairs, not hand-guessed ones. A vector with valid=false covers both failure shapes: a value mismatch and an unsupported or malformed schema (ConfigSchema.matches fails closed). Cases named TestSchemaKeywords* are the `propertyNames` / `not` pairs from `internal/appconfig/keywords_test.go` (protocol-validator keyword parity). All values are synthetic and every secret binding is an obviously fake alias.",
   "cases": [
     {
       "name": "TestConfigVersions/valid-app-level-values",
@@ -399,6 +399,118 @@
       "valid": false,
       "schema": {"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"object","properties":{"c":{"type":"string"}}}}}}},
       "values": {"a":{"b":"str"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/db.insert record field name with a space is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name","count"]}}}},
+      "values": {"record":{"BAD NAME":"x"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/db.insert record with declared field names validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name","count"]}}}},
+      "values": {"record":{"name":"a","count":1}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/navigation.push params key over maxLength 64 is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"params":{"type":"object","propertyNames":{"type":"string","maxLength":64},"properties":{"a":{"type":"string"},"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"type":"string"}}}}},
+      "values": {"params":{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":"v"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/navigation.push params key within maxLength 64 validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"params":{"type":"object","propertyNames":{"type":"string","maxLength":64},"properties":{"a":{"type":"string"},"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk":{"type":"string"}}}}},
+      "values": {"params":{"a":"v"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/files path matching its not-schema is rejected",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"type":"string","enum":[".."]}}}},
+      "values": {"path":".."}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/files path not matching its not-schema validates",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"type":"string","enum":[".."]}}}},
+      "values": {"path":"notes/a.md"}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/not on an object shape refuses the forbidden combination",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"group":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"not":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"required":["token"]}}}},
+      "values": {"group":{"host":"h","token":"t"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/not on an object shape allows every other combination",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"group":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"not":{"type":"object","properties":{"host":{"type":"string"},"token":{"type":"string"}},"required":["token"]}}}},
+      "values": {"group":{"host":"h"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/propertyNames and not on one object both report",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": false,
+      "schema": {"type":"object","properties":{"fields":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["a"]},"not":{"type":"object","properties":{"a":{"type":"string"},"BAD NAME":{"type":"string"}},"required":["BAD NAME"]}}}},
+      "values": {"fields":{"BAD NAME":"x"}}
+    },
+    {
+      "name": "TestSchemaKeywordsFieldErrors/propertyNames on a scalar schema constrains nothing",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsFieldErrors",
+      "valid": true,
+      "schema": {"type":"object","properties":{"s":{"type":"string","propertyNames":{"type":"string","maxLength":1}}}},
+      "values": {"s":"abc"}
+    },
+    {
+      "name": "TestSchemaKeywordsDefaultIsChecked/a default that violates its own propertyNames is refused",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsDefaultIsChecked",
+      "valid": false,
+      "schema": {"type":"object","properties":{"record":{"type":"object","properties":{"name":{"type":"string"},"BAD NAME":{"type":"string"}},"propertyNames":{"type":"string","enum":["name"]},"default":{"BAD NAME":"x"}}}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames not an object",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":"name"},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames without type",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":{"maxLength":64}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/propertyNames with the registry pattern keyword",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","propertyNames":{"type":"string","pattern":"^[a-z][A-Za-z0-9_]{0,63}$"}},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/not not an object",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","not":true},
+      "values": {}
+    },
+    {
+      "name": "TestSchemaKeywordsParseRejections/files.json style not is unsupported",
+      "source": "internal/appconfig/keywords_test.go:TestSchemaKeywordsParseRejections",
+      "valid": false,
+      "schema": {"type":"object","properties":{"path":{"type":"string","not":{"pattern":"\\.\\."}}}},
+      "values": {"path":"notes/a.md"}
     }
   ]
 }

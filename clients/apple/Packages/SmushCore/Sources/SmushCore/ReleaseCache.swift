@@ -351,15 +351,79 @@ public actor ReleaseCache {
         try saveState(state, in: appDir)
     }
 
+    /// Keywords the per-install config subset accepts, i.e. the `allowed` set in `check` in
+    /// `internal/appconfig/schema.go` and the `KEYWORDS` set in Android's `ConfigSchema`.
+    private static let configSchemaKeywords: Set<String> = [
+        "type", "properties", "required", "default", "enum",
+        "minLength", "maxLength", "minimum", "maximum", "x-smush-secret",
+        "propertyNames", "not",
+    ]
+
+    /// The schema-validity half of `check` (`internal/appconfig/schema.go`) / `checkSchema`
+    /// (`ConfigSchema.kt`) for one `propertyNames` or `not` subschema, so a subschema outside the
+    /// subset — including the registry's `not: {pattern: "\\.\\."}` on files.* paths, which has no
+    /// `type` at all — fails closed here exactly as it does on the other two platforms instead of
+    /// being quietly ignored.
+    private static func configSubschemaSupported(_ schema: JSONValue, depth: Int = 1) -> Bool {
+        guard depth <= 64, case .object(let rules) = schema else { return false }
+        guard case .string(let type) = rules["type"],
+              ["object", "string", "number", "integer", "boolean"].contains(type) else { return false }
+        for keyword in rules.keys where !configSchemaKeywords.contains(keyword) { return false }
+        if let secret = rules["x-smush-secret"] {
+            guard type == "string", case .string(let alias) = secret,
+                  alias.range(of: "^[a-z0-9][a-z0-9_.-]{0,63}$", options: .regularExpression) != nil else { return false }
+        }
+        for keyword in ["minLength", "maxLength", "minimum", "maximum"] {
+            guard let bound = rules[keyword] else { continue }
+            guard case .number = bound else { return false }
+        }
+        if let declared = rules["enum"] {
+            guard case .array(let choices) = declared, !choices.isEmpty else { return false }
+        }
+        for keyword in ["propertyNames", "not"] where rules.keys.contains(keyword) {
+            guard let subschema = rules[keyword], configSubschemaSupported(subschema, depth: depth + 1) else { return false }
+        }
+        if type == "object" {
+            if rules.keys.contains("properties") {
+                guard case .object(let properties) = rules["properties"] else { return false }
+                for child in properties.values where !configSubschemaSupported(child, depth: depth + 1) { return false }
+            }
+            if rules.keys.contains("required") {
+                guard case .array(let required) = rules["required"] else { return false }
+                let properties = rules["properties"]?.objectValue ?? [:]
+                for item in required {
+                    guard case .string(let key) = item, properties[key] != nil else { return false }
+                }
+            }
+        } else if rules["properties"] != nil || rules["required"] != nil {
+            return false
+        }
+        return true
+    }
+
     private static func configValue(_ value: JSONValue, matches schema: JSONValue) -> Bool {
         guard case .object(let rules) = schema, case .string(let type) = rules["type"] else { return false }
         if case .array(let choices) = rules["enum"], !choices.contains(value) { return false }
+        // `not` in `packages/protocol/src/schema.ts`: a value that validates cleanly against the
+        // subschema is refused.
+        if rules.keys.contains("not") {
+            guard let negated = rules["not"], configSubschemaSupported(negated),
+                  !configValue(value, matches: negated) else { return false }
+        }
         switch (type, value) {
         case ("object", .object(let object)):
             let properties = rules["properties"]?.objectValue ?? [:]
             if case .array(let required) = rules["required"] {
                 for item in required {
                     guard case .string(let key) = item, object[key] != nil else { return false }
+                }
+            }
+            // `propertyNames` in `packages/protocol/src/schema.ts`: every key of the object is
+            // validated as a string against the subschema.
+            if rules.keys.contains("propertyNames") {
+                guard let nameRules = rules["propertyNames"], configSubschemaSupported(nameRules) else { return false }
+                for key in object.keys where !configValue(.string(key), matches: nameRules) {
+                    return false
                 }
             }
             return object.allSatisfy { key, child in

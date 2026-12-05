@@ -34,7 +34,7 @@ func parse(schema json.RawMessage) (map[string]any, error) {
 	return m, nil
 }
 func check(m map[string]any, path string) error {
-	allowed := map[string]bool{"type": true, "properties": true, "required": true, "default": true, "enum": true, "minLength": true, "maxLength": true, "minimum": true, "maximum": true, "x-smush-secret": true}
+	allowed := map[string]bool{"type": true, "properties": true, "required": true, "default": true, "enum": true, "minLength": true, "maxLength": true, "minimum": true, "maximum": true, "x-smush-secret": true, "propertyNames": true, "not": true}
 	for k := range m {
 		if !allowed[k] {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "unsupported schema keyword %s at %s", k, path)
@@ -62,6 +62,20 @@ func check(m map[string]any, path string) error {
 		v, yes := a.([]any)
 		if !yes || len(v) == 0 {
 			return httpx.Errorf(httpx.CodeInvalidArgument, "invalid enum at %s", path)
+		}
+	}
+	// `propertyNames` and `not` each carry one subschema, which must itself be inside this
+	// subset. A `not: {"pattern": ".."}` subschema (the shape protocol/capabilities/files.json
+	// uses) has no `type`, so `check` still rejects it and the whole schema stays unsupported.
+	for _, keyword := range []string{"propertyNames", "not"} {
+		if v, exists := m[keyword]; exists {
+			child, ok := v.(map[string]any)
+			if !ok {
+				return httpx.Errorf(httpx.CodeInvalidArgument, "invalid %s at %s", keyword, path)
+			}
+			if e := check(child, path+"."+keyword); e != nil {
+				return e
+			}
 		}
 	}
 	if t == "object" {
@@ -159,6 +173,22 @@ func validate(m map[string]any, v any, path string, errs *[]FieldError) {
 				validate(p, x, path+"."+k, errs)
 			}
 		}
+		// Same semantics as `propertyNames` in packages/protocol/src/schema.ts: every key of the
+		// object is validated as a string against the subschema, keyed under the child path.
+		if names, ok := m["propertyNames"].(map[string]any); ok {
+			keys := make([]string, 0, len(o))
+			for k := range o {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				var sub []FieldError
+				validate(names, k, path+"."+k, &sub)
+				for _, e := range sub {
+					*errs = append(*errs, FieldError{Path: path + "." + k, Message: "property name \"" + k + "\": " + e.Message})
+				}
+			}
+		}
 	case "string":
 		s, ok := v.(string)
 		if !ok {
@@ -190,6 +220,15 @@ func validate(m map[string]any, v any, path string, errs *[]FieldError) {
 		if _, ok := v.(bool); !ok {
 			add("must be a boolean")
 			return
+		}
+	}
+	// Same semantics as `not` in packages/protocol/src/schema.ts: the value must fail the
+	// subschema; validating cleanly against it is the error.
+	if negated, ok := m["not"].(map[string]any); ok {
+		var sub []FieldError
+		validate(negated, v, path, &sub)
+		if len(sub) == 0 {
+			add("matches a schema it must not match (not)")
 		}
 	}
 	if a, ok := m["enum"].([]any); ok {
