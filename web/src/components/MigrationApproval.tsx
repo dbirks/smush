@@ -57,7 +57,7 @@ export function MigrationApprovalPanel({
   onCancel: () => void;
 }) {
   return (
-    <section className="card" role="alert" aria-live="assertive">
+    <section className="card" role="alert" aria-live="assertive" style={{ marginBottom: 16 }}>
       <h2>Storage migration approval required</h2>
       {subject && <p>{subject}</p>}
       <p>
