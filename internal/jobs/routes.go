@@ -54,8 +54,23 @@ func viewJob(j *Job) JobView {
 		UpdatedAt:   j.UpdatedAt.UTC(),
 		FinishedAt:  j.FinishedAt,
 		Result:      j.Result,
-		Error:       j.Error,
+		Error:       maskInternalError(j.Error),
 	}
+}
+
+// maskInternalError renders an INTERNAL job problem with the fixed client message, keeping
+// its code and retryability. Job error_json written before RR47-002 was fixed stored the raw
+// handler text (SQL driver output, filesystem paths, subprocess stderr) and these views are
+// served verbatim inside a successful 200 body, so the mask is applied on read as well as on
+// write. The stored row is left untouched for operators and reconciliation tooling.
+func maskInternalError(p *httpx.Problem) *httpx.Problem {
+	if p == nil || p.Code != httpx.CodeInternal {
+		return p
+	}
+	if p.Message == internalErrorMessage && p.Details == nil {
+		return p
+	}
+	return &httpx.Problem{Code: p.Code, Message: internalErrorMessage, Retryable: p.Retryable}
 }
 
 func viewJobs(js []Job) []JobView {

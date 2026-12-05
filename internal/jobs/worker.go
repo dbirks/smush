@@ -254,7 +254,7 @@ func (r *Runner) execute(runCtx context.Context, job *Job, lease time.Duration) 
 			Retryable: true,
 		}, log)
 	case err != nil:
-		r.reportFail(runCtx, job, toProblem(err), log)
+		r.reportFail(runCtx, job, toProblem(err, log), log)
 	default:
 		if cerr := r.Queue.Complete(context.WithoutCancel(runCtx), r.Owner, job.ID, result, ""); cerr != nil {
 			log.Error("jobs: complete failed", "err", cerr)
@@ -355,14 +355,42 @@ func (h *heartbeater) stop() (cancelled bool, lostLease error) {
 	return h.wantStop && h.lost == nil, h.lost
 }
 
-// toProblem normalises a handler error into a *httpx.Problem.
-func toProblem(err error) *httpx.Problem {
+// internalErrorMessage is the only text an INTERNAL job failure may ever carry into
+// error_json. Job rows are served verbatim by GET /jobs/{id} inside an otherwise successful
+// 200 body, so the blanket INTERNAL mask in httpx.WriteError never sees them: the detail has
+// to be masked before it is persisted (RR47-002). The original cause is logged server-side,
+// exactly as httpx.WriteError does for live requests.
+const internalErrorMessage = "internal error"
+
+// logInternalDetail keeps the real cause of an INTERNAL job failure server-side.
+func logInternalDetail(log *slog.Logger, msg string) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if msg == "" {
+		msg = "job handler failed without a message"
+	}
+	log.Error("jobs: internal handler failure, detail kept server-side", "detail", msg)
+}
+
+// toProblem normalises a handler error into a *httpx.Problem that is safe to persist. A bare
+// error, and a Problem whose code is missing or INTERNAL, becomes an INTERNAL problem carrying
+// only the fixed client message; its original text is logged through the runner's logger.
+// Non-INTERNAL Problem messages are deliberate and user-facing, so they are kept unchanged.
+func toProblem(err error, log *slog.Logger) *httpx.Problem {
 	var p *httpx.Problem
 	if errors.As(err, &p) {
-		if p.Code == "" {
-			p.Code = httpx.CodeInternal
+		code := p.Code
+		if code == "" {
+			code = httpx.CodeInternal
 		}
-		return p
+		if code != httpx.CodeInternal {
+			return p
+		}
+		logInternalDetail(log, p.Message)
+		// INTERNAL details are dropped too, mirroring httpx.WriteError.
+		return &httpx.Problem{Code: httpx.CodeInternal, Message: internalErrorMessage, Retryable: p.Retryable}
 	}
-	return &httpx.Problem{Code: httpx.CodeInternal, Message: err.Error(), Retryable: true}
+	logInternalDetail(log, err.Error())
+	return &httpx.Problem{Code: httpx.CodeInternal, Message: internalErrorMessage, Retryable: true}
 }
