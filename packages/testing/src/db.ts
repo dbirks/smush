@@ -1,4 +1,4 @@
-import { capabilityLimit, fail } from "./registry.js";
+import { capabilityLimit, capabilityRow, fail } from "./registry.js";
 import type { Fake } from "./host.js";
 
 /** Declared field of a mock collection (db.createCollection). */
@@ -169,19 +169,66 @@ function checkFieldTypes(where: unknown): readonly WhereClause[] {
   });
 }
 
-function checkOrderBy(orderBy: unknown): readonly OrderClause[] {
+/**
+ * Registry `db.query` input `orderBy.maxItems` (8): the clause-list bound every host applies.
+ * Read from the registry like the other budgets, with the shipped constant as the fallback.
+ */
+function maxOrderClauses(): number {
+  const input = capabilityRow("db.query")?.input as { properties?: { orderBy?: { maxItems?: number } } } | undefined;
+  return input?.properties?.orderBy?.maxItems ?? 8;
+}
+
+/**
+ * Validate an `orderBy` clause list the way the three hosts do, so a test written against this
+ * fake fails on exactly the queries a device would refuse (INVALID_ARGUMENT, never a silently
+ * unsorted or empty result set):
+ *
+ *  - the list is an array of 1..maxItems clauses — preview
+ *    `packages/preview/src/providers/db.ts:388`, Android
+ *    `clients/android/core/src/main/kotlin/com/smush/core/AppCollections.kt:151`, Apple
+ *    `clients/apple/Packages/SmushCore/Sources/SmushCore/CapabilityBroker.swift:1286`;
+ *  - each clause is an object carrying only `field` and optional `dir` — preview `:393`, Android
+ *    `AppCollections.kt:154`, Apple `CapabilityBroker.swift:1297`;
+ *  - `field` is a lowercase identifier — preview `:398`, Android `AppCollections.kt:157`, Apple
+ *    `AppCollections.swift:281` (`isValidSQLIdentifier`);
+ *  - `field` is declared by the collection (the primary key counts) — preview `:400`
+ *    `${col.name}: orderBy field '<f>' is not declared`, Android
+ *    `AppCollectionsSqlite.kt:276-279` `unknown field '<f>' in collection '<name>'`, Apple
+ *    `AppCollections.swift:282` `Unknown or invalid field in orderBy: <f>`;
+ *  - `dir` is `asc` or `desc` — preview `:401` and Apple `CapabilityBroker.swift:1304` both say
+ *    `orderBy dir must be 'asc' or 'desc'`, Android `AppCollections.kt:159` says the same in words.
+ *
+ * No host requires the ordering field to be `indexed` (Android and Apple test the column list, the
+ * preview the declared keys), so neither does this fake.
+ */
+function checkOrderBy(collection: MockCollection, orderBy: unknown): readonly OrderClause[] {
   if (orderBy === undefined) return [];
-  if (!Array.isArray(orderBy)) fail("INVALID_ARGUMENT", "orderBy must be an array of clauses");
-  return (orderBy as unknown[]).map((raw) => {
-    const clause = raw as Partial<OrderClause>;
-    if (typeof clause?.field !== "string" || !NAME_PATTERN.test(clause.field)) {
-      fail("INVALID_ARGUMENT", `orderBy field name is not a valid identifier: ${String(clause?.field)}`);
+  const maxClauses = maxOrderClauses();
+  if (!Array.isArray(orderBy) || orderBy.length < 1 || orderBy.length > maxClauses) {
+    fail("INVALID_ARGUMENT", `orderBy must be an array of 1..${String(maxClauses)} clauses`);
+  }
+  const clauses: OrderClause[] = [];
+  for (const raw of orderBy as unknown[]) {
+    const clause = raw as Partial<OrderClause> | null;
+    const shapeOk =
+      clause !== null && typeof clause === "object" && !Array.isArray(clause) &&
+      Object.keys(clause).every((key) => key === "field" || key === "dir");
+    if (!shapeOk) {
+      fail("INVALID_ARGUMENT", "orderBy clause must be an object with field and optional dir");
     }
-    if (clause.dir !== undefined && clause.dir !== "asc" && clause.dir !== "desc") {
-      fail("INVALID_ARGUMENT", `unsupported orderBy direction: ${String(clause.dir)}`);
+    const field = (clause as Record<string, unknown>)["field"];
+    if (typeof field !== "string" || !NAME_PATTERN.test(field)) {
+      fail("INVALID_ARGUMENT", `orderBy field name must be a lowercase identifier, got '${String(field)}'`);
     }
-    return { field: clause.field, ...(clause.dir ? { dir: clause.dir } : {}) };
-  });
+    const declared = field === collection.primaryKey || collection.fields.some((decl) => decl.name === field);
+    if (!declared) fail("INVALID_ARGUMENT", `${collection.name}: orderBy field '${field}' is not declared`);
+    const dir = (clause as Record<string, unknown>)["dir"];
+    if (dir !== undefined && dir !== "asc" && dir !== "desc") {
+      fail("INVALID_ARGUMENT", "orderBy dir must be 'asc' or 'desc'");
+    }
+    clauses.push({ field, ...(dir === "asc" || dir === "desc" ? { dir } : {}) });
+  }
+  return clauses;
 }
 
 function parseCursor(cursor: unknown): number {
@@ -401,7 +448,7 @@ export function dbFakes(): { fakes: Record<string, Fake>; state: DbState } {
     "db.query": (args) => {
       const collection = need(args["collection"]);
       const where = checkFieldTypes(args["where"]);
-      const orderBy = checkOrderBy(args["orderBy"]);
+      const orderBy = checkOrderBy(collection, args["orderBy"]);
       const maxLimit = maxQueryLimit();
       const rawLimit = args["limit"];
       // Same bounds and the same strictness as the preview fake and both hosts: an integer
