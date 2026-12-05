@@ -1126,3 +1126,19 @@ window can repeat an upstream side effect. (a) is the fail-closed direction (res
 server's dedupe. (b) is the protocol's stated guarantee, the same on Android, and making it unbounded would mean
 unbounded server storage. Consequence: outbox items older than the receipt window are the owner-visible risk; the
 Android and Apple outboxes must keep sharing this rule, and any change to the receipt lifetime is an ADR change.
+
+*Amended 2026-12-05 (RR45-006).* `docs/reviews/rereview-45.md` §5 found the paragraph above understates what it
+accepts, and this amendment is the authoritative wording. "(a) is the fail-closed direction (resend, never drop)"
+is too strong: the requeue branch preserves the stored attempt count (`Outbox.swift:376-396` sets `.pending` without
+touching `attempts`), which is correct for acceptance but leaves the count where it was, so an item the server has
+already accepted can still be terminalised later. That is the third residual, recorded by rereview-27 and the
+register and omitted above: **(c) an item the server already accepted keeps its attempt count, so a later transient
+delivery failure runs `recordRetryableFailure` (`Outbox.swift:424-435`) and, at `maxAttempts = 8` (`Outbox.swift:46`),
+marks that accepted item `.failed`** — with or without a store fault on the requeue write. "Never drop" therefore
+holds only for the accepted item at the moment of the failed settle-write; from the next flush onward it is subject
+to the ordinary attempt cap. This is accepted as a Medium-class residual on the same basis as (a) and (b): the
+terminalisation is owner-visible — a failed item stays in the store and keeps answering through the
+`outbox.status` projection, so the owner sees the terminal state and can retry or discard it by hand rather than
+losing it silently — and the fix (a separate accepted-and-durable marker) would widen the outbox schema for a path
+that requires two independent faults in the same window. Consistent with `docs/reviews/rereview-27.md`, which recorded
+the same limit. No code change is implied by this amendment.

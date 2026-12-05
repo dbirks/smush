@@ -47,7 +47,12 @@ func TestAckDispositionVectorCopiesAreIdenticalAndComplete(t *testing.T) {
 		known[s] = true
 	}
 	wants := map[string]bool{"terminal": true, "superseded": true, "backoff": true, "unsupported": true}
-	pairs := map[string]bool{}
+	// pairs maps (sent × live) to the want the first vector for that cell pinned; a repeat of the
+	// same cell with a different want is a self-contradictory table (RR45-003), which the hosts would
+	// each fail on but which the cheap cross-host gate must see too.
+	pairs := map[string]string{}
+	// vectorByPair remembers the first vector per cell so the failure can name both of them.
+	vectorByPair := map[string]string{}
 	names := map[string]bool{}
 	for _, v := range vectors {
 		if v.Name == "" || names[v.Name] {
@@ -67,11 +72,20 @@ func TestAckDispositionVectorCopiesAreIdenticalAndComplete(t *testing.T) {
 		if (live == "<missing>" || live == "<unknown>") && v.Want != "unsupported" {
 			t.Fatalf("vector %s: an unusable currentStatus must be unsupported (ADR-0032), got %s", v.Name, v.Want)
 		}
-		pairs[v.Sent+"|"+live] = true
+		pair := v.Sent + "|" + live
+		if want, seen := pairs[pair]; seen {
+			if want != v.Want {
+				t.Fatalf("vectors %s and %s give contradicting wants for %s/%s: %s vs %s",
+					vectorByPair[pair], v.Name, v.Sent, live, want, v.Want)
+			}
+		} else {
+			pairs[pair] = v.Want
+			vectorByPair[pair] = v.Name
+		}
 	}
 	for _, sent := range statuses {
 		for _, live := range append(append([]string{}, statuses...), "<missing>", "<unknown>") {
-			if !pairs[sent+"|"+live] {
+			if _, ok := pairs[sent+"|"+live]; !ok {
 				t.Errorf("no vector for sent=%s currentStatus=%s", sent, live)
 			}
 		}

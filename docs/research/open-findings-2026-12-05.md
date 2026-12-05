@@ -79,8 +79,8 @@ and the hardware/CI release gates live in `docs/RELEASE-CHECKLIST.md` independen
 | M0-005 | Medium | M0-review | OPEN per register (substance superseded — register row stale) | register row still reads `open (partial ce6ae95)`; the named staleness is gone: `df689cb` reconciled STATUS AC/P rows, `ce8eb38`/`46dc4d7` refresh gates, CI run-ID pattern row in RELEASE-CHECKLIST | register owner (fold row to CLOSED on next rereview) |
 | RR10-001 | Medium | rereview-10 | fixed `d993086`, **independent re-check owed** | fix in HEAD; not in rereview-11/14/-15/-17 scopes, not in the 20 rows of `independent-dispositions` (`af91683`) | next rereview worker |
 | RR10-003 | Medium | rereview-10 | fixed `063e350`, **independent re-check owed** | same — no later independent verdict found by grep across `docs/` | next rereview worker |
-| RR26-004 | Medium | rereview-26 | PARTIAL — addressed for reported shape | `6cb9183` accepted-but-unsettled item neither counts nor fails (Apple `Outbox.swift`); documented residuals: requeue-write failure keeps `sending` state; replay after the 24-h receipt window can duplicate an upstream effect | Apple host owner |
-| QJS-PV-02 | Medium | qjs-preview-switch-review | PARTIAL — mitigated, rebuild owed | `874325a`: try/finally free + 12× OOM dispose regression test green; the assert-enabled wasm `-DNDEBUG` rebuild is still named as a follow-up in the review's Fixes section | preview-engine build owner |
+| RR26-004 | Medium | rereview-26 | ACCEPTED-RISK (ADR-0038, `369998d`; amended RR45-006) | `6cb9183` accepted-but-unsettled item neither counts nor fails (Apple `Outbox.swift`); documented residuals: requeue-write failure keeps `sending` state; an accepted item keeps its attempt count, so a later transient failure can still exhaust attempts and mark it `failed` (ADR-0038 as amended, accepted Medium-class residual with owner visibility); replay after the 24-h receipt window can duplicate an upstream effect | Apple host owner |
+| QJS-PV-02 | Medium | qjs-preview-switch-review | ACCEPTED-RISK (ADR-0038, `369998d`; amended RR45-006) | `874325a`: try/finally free + 12× OOM dispose regression test green; the assert-enabled wasm is kept as built — ADR-0038 records that a `-DNDEBUG` rebuild would remove detection, not the leak, so the rebuild is no longer owed | preview-engine build owner |
 | RR39-001 | Medium | rereview-39 | **OPEN** | Android leg of the shared db vectors still runs the JVM mirror (`DbValueVectorsTest.kt`), not `AppCollectionsSqlite`; no instrumented vector runner in `app/src/androidTest` at HEAD | Android client owner |
 | RR39-002 | Medium | rereview-39 | **OPEN** | Apple `prefix` guard still accepts only `.string`/`.datetime` (`AppCollections.swift:1093` at HEAD) → `prefix` over a `json` field matches on the other three hosts, never on Apple | Apple host owner |
 | RR39-003 | Medium | rereview-39 | **OPEN** | TS hosts still compare json ordering numerically (`providers/db.ts:398-430`, `testing/src/db.ts:142-193` at HEAD) vs canonical TEXT on both SQLite ports | TS/protocol owner |
@@ -115,7 +115,7 @@ rereview-39 (`29df88f`), RR38-007 superseded by the ADR-0037 convergence (`e9737
 - **Critical/High open (not CLOSED/ACCEPTED-RISK): 0.** (Plus 2 Highs whose remaining half is an owner-run
   hardware procedure by design: M0-002, NATIVE-013; and a set of C/H closed under explicit ADR policy:
   ADR-0009/0010/0030/0031/0032.)
-- **Medium open/partial: 8** (M0-005 register-stale, RR10-001, RR10-003, RR26-004, QJS-PV-02, RR39-001/002/003);
+- **Medium open/partial: 6** (M0-005 register-stale, RR10-001, RR10-003, RR39-001/002/003; RR26-004 and QJS-PV-02 moved to ACCEPTED-RISK by ADR-0038, amended RR45-006);
   2 more (NATIVE-014/015, re-graded Low) fixed at HEAD pending independent closure.
 - **Milestones without a recorded independent review: 0** of M0–M9 (M6/M9 via combined reviews; flagged by
   `milestone-review-audit.md` §1).
