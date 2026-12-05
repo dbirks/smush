@@ -164,6 +164,14 @@ export function validateWithSchema(
         }
       }
     }
+    const propertyNames = schema["propertyNames"];
+    if (isRecord(propertyNames)) {
+      for (const key of Object.keys(value)) {
+        for (const e of validateWithSchema(key, propertyNames, root, schemas, `${path}.${key}`)) {
+          errors.push({ path: e.path, message: `property name "${key}": ${e.message}` });
+        }
+      }
+    }
     const additional = schema["additionalProperties"];
     if (additional === false) {
       for (const key of Object.keys(value)) {
@@ -200,6 +208,10 @@ export function validateWithSchema(
         seen.push(key);
       }
     }
+  }
+
+  if (isRecord(schema["not"]) && validateWithSchema(value, schema["not"], root, schemas, path).length === 0) {
+    errors.push({ path, message: "matches a schema it must not match (not)" });
   }
 
   for (const keyword of ["allOf", "anyOf", "oneOf"] as const) {
