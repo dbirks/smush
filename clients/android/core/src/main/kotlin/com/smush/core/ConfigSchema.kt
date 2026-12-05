@@ -40,7 +40,11 @@ import kotlin.math.floor
  */
 object ConfigSchema {
 
-    /** `maxNesting` bounds recursion; the server relies on its JSON decoder's own depth bound. */
+    /**
+     * `maxNesting` bounds recursion; the server refuses at the same bound
+     * (`maxSchemaDepth` in `internal/appconfig/schema.go`), so a schema this constant rejects can
+     * never be stored and synced to a host, and one the server accepts is deep enough to check.
+     */
     private const val MAX_NESTING = 64
 
     private val TYPES = setOf("object", "string", "number", "integer", "boolean")

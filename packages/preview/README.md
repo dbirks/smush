@@ -38,3 +38,7 @@ Verified in Chromium:
 
 4. **Default-Deny Permissions (M1-R-009)**:
    - `PreviewHost` defaults all capability permissions to `"denied"` unless granted by `manifest.grants` or `sim.permissions` (or upgraded from `"prompt"` via `permissions.request`).
+
+## Capability availability vs. unknown methods (RR35-002)
+- `capabilities.status` answers an availability report only for a method that **has a registry record**. A well-formed `method` id with no record (a typo, a method no host declares) is the protocol error `NOT_FOUND` with message `Unknown capability method: <id>` — the same answer both native hosts give (`CapabilityBroker.kt` `capabilitiesStatusResult`, `CapabilityBroker.swift` `handleCapabilities`), and the same answer `capabilities.describe` gives in this file.
+- `supported: false` with `reason: "not_supported"` stays reserved for a registered method the preview host itself does not implement, which is what the hosts' contract suite pins. Apps therefore never see a silent "unsupported, fall back" where a device throws.

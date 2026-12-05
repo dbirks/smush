@@ -97,7 +97,19 @@ export function createCapabilitiesMethods(getCatalog: () => MethodMetadata[]): M
         }
         const online = !ctx.sim.offline;
         const meta = getCatalog().find((m) => m.id === methodId);
+        if (!meta && !rowsById.has(methodId)) {
+          // No registry record at all: this is the protocol's NOT_FOUND, not an availability
+          // report. Both native hosts answer the same way for an id they do not know
+          // (CapabilityBroker.kt `capabilitiesStatusResult`: "Unknown capability method: $method";
+          // CapabilityBroker.swift `handleCapabilities` reads `registryMetadataById` the same way),
+          // and capabilities.describe already fails like this in this file.
+          return fail("NOT_FOUND", `Unknown capability method: ${methodId}`);
+        }
         if (!meta) {
+          // A method that *is* in the registry but that this preview host does not implement:
+          // an ordinary availability report with the registry's `not_supported` reason, exactly
+          // what the hosts answer for a registered method outside their implemented set
+          // (CapabilityContractTest.statusAdvertisesExactlyTheMethodsThisHostSupports).
           return ok({
             supported: false,
             configured: false,

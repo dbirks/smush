@@ -1121,10 +1121,15 @@ describe("BUG candidates pinned against protocol/capabilities", () => {
     // Preview used to answer reason "unsupported" and "denied", and describe rows carried none of
     // interaction/timeoutMs/errors/sensitive/idempotent/description. `packages/sdk` hands both
     // results straight to apps.
+    //
+    // RR35-002: `capabilities.status` for an id with *no registry record* is NOT_FOUND on both
+    // native hosts (CapabilityBroker.kt:273-274, CapabilityBroker.swift:969-973), so it is here;
+    // `supported:false`/`reason:"not_supported"` is reserved for a registered method this host does
+    // not implement (see test/capabilities-status.test.ts for both branches).
     const { host } = makeHost();
     expect(host.invokeProvider("capabilities.status", { method: "zz.no" })).toMatchObject({
-      ok: true,
-      result: { supported: false, reason: "not_supported" },
+      ok: false,
+      error: { code: "NOT_FOUND", message: "Unknown capability method: zz.no" },
     });
     host.configure({ profile: "watch", manifest: { grants: [] } });
     expect(host.invokeProvider("capabilities.status", { method: "ai.chat" })).toMatchObject({
