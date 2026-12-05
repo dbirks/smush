@@ -66,7 +66,16 @@ export default function IdeaInbox(): ReactElement {
       saved = true;
       setStatus('Saved');
       await haptics.play('success');
-      setStatus(await queueResearch(ideaId, text));
+      // A refused enqueue is a sync failure, not a lost idea: the row is already in the
+      // local database, so the refusal copy goes on screen AND the list refreshes — the
+      // committed UI never lags the device's own ideas.
+      let ack: string;
+      try {
+        ack = await queueResearch(ideaId, text);
+      } catch (err: unknown) {
+        ack = `Saved; sync failed: ${codeOf(err)}`;
+      }
+      setStatus(ack);
       await refresh(setIdeas);
     } catch (err: unknown) {
       setStatus(saved ? `Saved; sync failed: ${codeOf(err)}` : `Not saved: ${codeOf(err)}`);

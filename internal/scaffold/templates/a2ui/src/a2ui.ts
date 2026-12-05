@@ -220,16 +220,8 @@ function buildComponent(id: string, depth: number, walk: Walk): Child[] {
   if (walk.nodes > MAX_NODES) throw new A2uiError('budget', `rendered tree exceeds ${MAX_NODES} nodes`);
 
   if (!SUPPORTED_COMPONENTS.includes(component.name)) {
-    walk.report.unsupported.push(`${component.name}:${id}`);
-    for (const ref of references(component)) walk.report.ignored.push(`unsupported-child:${id}->${ref}`);
-    return [
-      node('Text', {
-        text: `Unsupported component: ${component.name}`,
-        key: id,
-        testId: id,
-        style: { fontSize: 'caption', color: 'muted' },
-      }),
-    ];
+    recordUnsupported(component, walk);
+    return [placeholderNode(component.name, id)];
   }
 
   for (const key of Object.keys(component.props)) {
@@ -368,10 +360,43 @@ function buttonNode(component: Component, id: string, walk: Walk): Child[] {
   return [node('Button', props)];
 }
 
-/** Label text of a Button's child component (only Text children yield a label). */
+/**
+ * Refusal of a component outside the rendered subset: the `unsupported` entry plus an
+ * `unsupported-child` entry for everything that hung beneath it. Shared by the placeholder
+ * path in `buildComponent` and by a Button child, which is never built as its own node.
+ */
+function recordUnsupported(component: Component, walk: Walk): void {
+  walk.report.unsupported.push(`${component.name}:${component.id}`);
+  for (const ref of references(component)) walk.report.ignored.push(`unsupported-child:${component.id}->${ref}`);
+}
+
+/** The visible fallback every unsupported component gets. */
+function placeholderText(name: string): string {
+  return `Unsupported component: ${name}`;
+}
+
+function placeholderNode(name: string, id: string): VNode {
+  return node('Text', {
+    text: placeholderText(name),
+    key: id,
+    testId: id,
+    style: { fontSize: 'caption', color: 'muted' },
+  });
+}
+
+/**
+ * Label text of a Button's child component (only Text children yield a label). An unsupported
+ * child is refused exactly like a standalone one — recorded, with its own children recorded —
+ * and the fallback line becomes the button's label, since a Button renders a label, not
+ * children. Nothing an agent pointed at disappears without an entry in the report.
+ */
 function childText(id: string, walk: Walk): string | undefined {
   const component = walk.message.components.get(id);
   if (component === undefined) throw new A2uiError('reference', `button child "${id}" is never declared`);
+  if (!SUPPORTED_COMPONENTS.includes(component.name)) {
+    recordUnsupported(component, walk);
+    return placeholderText(component.name);
+  }
   if (component.name !== 'Text') return undefined;
   return resolveString(component.props['text'], walk);
 }

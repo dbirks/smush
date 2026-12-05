@@ -212,9 +212,10 @@ describe('idea-inbox example (coverage 2)', () => {
       expect(app.rows).toHaveLength(2);
       expect(app.rows[0]).toMatchObject({ text: 'Second idea', status: 'captured' });
       expect(app.queue).toHaveLength(1);
-      // The refused enqueue short-circuits the refresh, so the committed list is one idea
-      // behind the local database: the idea is stored, only the redraw is missing.
-      expect(ideaTexts(app.host)).toEqual(['First idea']);
+      // A refused enqueue is a sync failure, not a lost idea: the list still refreshes,
+      // so the committed UI matches the local database instead of lagging one idea behind.
+      expect(ideaTexts(app.host)).toEqual(['Second idea', 'First idea']);
+      expect(app.host.find('idea-1')).not.toBeUndefined();
     } finally {
       app.host.dispose();
     }

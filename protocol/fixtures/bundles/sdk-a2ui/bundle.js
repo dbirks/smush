@@ -826,16 +826,8 @@
     walk.nodes += 1;
     if (walk.nodes > MAX_NODES2) throw new A2uiError("budget", `rendered tree exceeds ${MAX_NODES2} nodes`);
     if (!SUPPORTED_COMPONENTS.includes(component.name)) {
-      walk.report.unsupported.push(`${component.name}:${id}`);
-      for (const ref of references(component)) walk.report.ignored.push(`unsupported-child:${id}->${ref}`);
-      return [
-        node("Text", {
-          text: `Unsupported component: ${component.name}`,
-          key: id,
-          testId: id,
-          style: { fontSize: "caption", color: "muted" }
-        })
-      ];
+      recordUnsupported(component, walk);
+      return [placeholderNode(component.name, id)];
     }
     for (const key of Object.keys(component.props)) {
       if (!ALLOWED_PROPS[component.name]?.includes(key) && !ENVELOPE_KEYS.includes(key)) {
@@ -964,9 +956,28 @@
     };
     return [node("Button", props)];
   }
+  function recordUnsupported(component, walk) {
+    walk.report.unsupported.push(`${component.name}:${component.id}`);
+    for (const ref of references(component)) walk.report.ignored.push(`unsupported-child:${component.id}->${ref}`);
+  }
+  function placeholderText(name) {
+    return `Unsupported component: ${name}`;
+  }
+  function placeholderNode(name, id) {
+    return node("Text", {
+      text: placeholderText(name),
+      key: id,
+      testId: id,
+      style: { fontSize: "caption", color: "muted" }
+    });
+  }
   function childText(id, walk) {
     const component = walk.message.components.get(id);
     if (component === void 0) throw new A2uiError("reference", `button child "${id}" is never declared`);
+    if (!SUPPORTED_COMPONENTS.includes(component.name)) {
+      recordUnsupported(component, walk);
+      return placeholderText(component.name);
+    }
     if (component.name !== "Text") return void 0;
     return resolveString(component.props["text"], walk);
   }

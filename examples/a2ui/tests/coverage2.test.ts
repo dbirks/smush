@@ -83,7 +83,7 @@ describe('a2ui unsupported-node fallback (coverage 2)', () => {
     expect(report.ignored).toContain('unsupported-child:panel->tab');
   });
 
-  it('labels a Button by its action when its child is a component it will not render', () => {
+  it('labels a Button with the fallback line when its child names an unsupported component', () => {
     const { root, report } = run(
       message([
         { id: 'root', component: 'Button', child: 'icon', action: { event: { name: 'submit' } } },
@@ -93,15 +93,46 @@ describe('a2ui unsupported-node fallback (coverage 2)', () => {
     );
     const button = root.children[0];
     expect(button?.type).toBe('Button');
-    // The image is not rendered; the button is still pressable and says what it does.
-    expect(button?.props['label']).toBe('submit');
+    // The image is not rendered; the refusal becomes the button's own label, exactly the
+    // fallback every other unsupported component gets, and the button stays pressable.
+    expect(button?.props['label']).toBe('Unsupported component: Image');
     expect(typeof button?.props['onPress']).toBe('function');
     expect(button?.props['disabled']).toBeUndefined();
-    // Recorded nowhere: a Button child is read for its label and otherwise not built, so an
-    // unsupported child disappears without an `unsupported` or `ignored` entry (see NOTES).
-    expect(report.unsupported).toEqual([]);
+    // Recorded like any other unsupported node: the refusal names the component and its id,
+    // and no testId for the child enters the tree (a Button renders a label, not children).
+    expect(report.unsupported).toEqual(['Image:icon']);
     expect(report.ignored).toEqual([]);
     expect(walk(root).map(node => node.props['testId'])).not.toContain('icon');
+  });
+
+  it('records the children hanging behind an unsupported Button child and renders none of them', () => {
+    const { root, report } = run(
+      message([
+        { id: 'root', component: 'Button', child: 'panel', action: { event: { name: 'submit' } } },
+        { id: 'panel', component: 'Tabs', titles: ['a'], children: ['tab'] },
+        { id: 'tab', component: 'Text', text: 'MUST NOT APPEAR' },
+      ]),
+      { actions: ['submit'] },
+    );
+    expect(root.children[0]?.props['label']).toBe('Unsupported component: Tabs');
+    expect(walk(root).map(node => String(node.props['text'] ?? ''))).not.toContain('MUST NOT APPEAR');
+    expect(report.unsupported).toEqual(['Tabs:panel']);
+    expect(report.ignored).toEqual(['unsupported-child:panel->tab']);
+  });
+
+  it('refuses a disabled Button whose unsupported child sits behind an unregistered action', () => {
+    const { root, report } = run(
+      message([
+        { id: 'root', component: 'Button', child: 'icon', action: { event: { name: 'open-treasury' } } },
+        { id: 'icon', component: 'Image', alt: 'a picture' },
+      ]),
+      { actions: ['submit'] },
+    );
+    // Both refusals stand on their own: the child is unsupported and the action unregistered.
+    expect(root.children[0]?.props['label']).toBe('Unsupported component: Image');
+    expect(root.children[0]?.props['disabled']).toBe(true);
+    expect(report.unsupported).toEqual(['Image:icon']);
+    expect(report.ignored).toContain('action:open-treasury:root');
   });
 
   it('marks a mixed List: supported rows render, the refusal is one more row', () => {
