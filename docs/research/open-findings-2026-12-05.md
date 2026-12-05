@@ -28,7 +28,7 @@ fix claim against git/CI), extended with the later chain (rereviews 14→39, the
 | M4 persistence + recovery | `M4-M7-review.md` (`2631f40`); rereview-4/-5 | M4-001..005 H | all **Fixed** `1c6681a`/`24e0392`/`2c8970c` (rereview-4/-5) |
 | M5 voice + outbox + jobs | `M3-M5-M6-review.md`, `native-clients-review.md`, `rereview-4.md` (J-01) | M5-001/002 H, J-01-001/002 H, NATIVE-011/013 H | server side **Fixed**; NATIVE-011 **Closed** (CI delivered, rereview-17); NATIVE-013 **Partial — owner hardware half** (§(b)) |
 | M6 iOS + Android clients | `native-clients-review.md` (+append `c98ee2c`, `0377215`); rereview-11/-12/-14/-16; `mediums-rereview` | NATIVE-001..005, 010, 011 H | **Fixed/Closed** across rereview-4/5/8/14/15/16/17, CI delivered. No M6-scoped review of its own — covered by the native-clients review (audit §1 flags this) |
-| M7 backends + services | `M4-M7-review.md`, `M0-review.md` (RR-007) | M7-001 H, M7-002 H | M7-001 **Fixed** `ea7237a`; M7-002 **ACCEPTED-RISK** (ADR-0010, `2288435`) — rereview-47 re-graded the accepted class Medium and found the actionable scrub bypassable (`RR47-001`, High, fixed `d568d12`, pending rereview-48) |
+| M7 backends + services | `M4-M7-review.md`, `M0-review.md` (RR-007) | M7-001 H, M7-002 H | M7-001 **Fixed** `ea7237a`; M7-002 **CLOSED as High** (actionable scrub `ea7237a` + `d568d12`, independently verified by `docs/reviews/rereview-48.md` `cb8867c`); residual **accepted Medium** per ADR-0010 as amended — rereview-47 §B2 re-graded the accepted class Medium and found the actionable scrub bypassable (`RR47-001`, High), and rereview-48 CLOSED RR47-001 and agreed Medium as a second independent reviewer |
 | M8 agent UX + admin | `M8-M9-review.md` (`4188482`); rereview-8/-10/-14 | M8-001/002 H | both **Fixed** `379f573` (rereview-8 `4c390aa`, re-confirmed rereview-10) |
 | M9 hardening + release | `M8-M9-review.md`, status-gap audits, rereview chain 4→39 | none owned (M9-001..003 Medium) | M9-001 **CLOSED** (`mediums-rereview`, probe); M9-002/003 **Fixed** `379f573`. No M9-scoped review of its own — evidenced by the re-review chain (audit §1 flags this) |
 
@@ -50,19 +50,21 @@ code landed (worker or orchestrator verdict only). All `git cat-file -t` checks 
 ### Critical / High
 
 Every one of the 1 Critical and all Highs carries a CLOSED or ACCEPTED-RISK verdict **except** the two
-owner-hardware gates below; none is an open code defect. The one post-sweep row added here (`RR47-001`, from
-rereview-47) is a landed fix awaiting its own independent verdict, so it is neither CLOSED nor ACCEPTED-RISK yet.
+owner-hardware gates below; none is an open code defect. The post-sweep rows added here (`RR47-001` High and `RR47-002` Medium, from
+rereview-47) were landed fixes awaiting their own independent verdict when this sweep was written; both are now
+**CLOSED by `docs/reviews/rereview-48.md`** (`cb8867c`), so the sweep's 0-Critical/High-open conclusion stands.
 
 | ID | Severity | Source review | State | Evidence at HEAD | Suggested owner |
 |---|---|---|---|---|---|
 | M0-002 | High | M0-review | PARTIAL — CLOSED-HARDWARE; physical half owner-gated | rereview-14 (`4313f75`) verdict CLOSED-HARDWARE: simulator/CI gates met (`0dce2da`, `8fe5f19`); no physical Watch/iPhone result claimed anywhere; owner procedure RELEASE-CHECKLIST §2 (`docs/RELEASE-CHECKLIST.md:670+`) exists at HEAD | release owner (hardware) |
 | NATIVE-013 | High | native-clients-review | PARTIAL — power-loss half owner-gated | code half verified fixed at HEAD: real child-process restart in `scripts/testserver/main.go:3-6,197-202` (`fd46fcb`), CI delivered (Linux `47342422859`, Android `47342286230`); successors RR16-001/RR17-001/RR18-001/RR19-001 all CLOSED (rereview-17/-19/-20); power-loss evidence is owner procedure RELEASE-CHECKLIST §6 `:1301` / §7 `:1386` — present at HEAD, no result claimed | release owner (hardware) |
-| RR47-001 | High | rereview-47 (`docs/reviews/rereview-47.md`, post-sweep) | fixed `d568d12`, **independent closure owed (rereview-48)** — the sweep's Critical/High open count in §(c) is the `d609369`-time state and is not amended | the connections broker scrubbed response bodies before decompression (`DisableCompression: true` at `internal/connections/dialer.go:250`, no `Content-Encoding` check in `internal/connections/broker.go`), so an always-compressing honest upstream defeated the M7-002 scrub without any deliberate transformation of the secret (outside ADR-0010); fix pins `Accept-Encoding: identity` and refuses content-encoded / non-chunked transfer-encoded responses before reading a byte, with gzip negative-control tests; local `connections -race` + `api` green, no CI run at that head | next rereview worker |
+| RR47-001 | High | rereview-47 (`docs/reviews/rereview-47.md`, post-sweep) | **CLOSED by rereview-48** (`cb8867c`) — fix `d568d12` independently verified (identity pin + pre-read encoding refusal, all `Broker.Do` return paths audited, 6 new tests, `connections -race` and `api` green); residuals re-filed as Info `RR48-001`/`RR48-002`; the sweep's Critical/High open count in §(c) is the `d609369`-time state and is not amended | the connections broker scrubbed response bodies before decompression (`DisableCompression: true` at `internal/connections/dialer.go:250`, no `Content-Encoding` check in `internal/connections/broker.go`), so an always-compressing honest upstream defeated the M7-002 scrub without any deliberate transformation of the secret (outside ADR-0010); fix pins `Accept-Encoding: identity` and refuses content-encoded / non-chunked transfer-encoded responses before reading a byte, with gzip negative-control tests; local `connections -race` + `api` green, no CI run at that head | next rereview worker |
 
-Closed-with-caveat Highs worth naming (recorded, not open): M7-002 ACCEPTED-RISK ADR-0010 (with its actionable
-scrub half PARTIAL behind `RR47-001` above, and the accepted class re-graded Medium by rereview-47);
-`api-error-leaks` (register row, no RR id) **independently CLOSED as High by rereview-47**, which left only the
-Medium job-error-text residual `RR47-002` (fixed `ab1694b`, closure owed); M2-002 closed within
+Closed-with-caveat Highs worth naming (recorded, not open): M7-002 **CLOSED as High** with its residual accepted
+**Medium** under ADR-0010 as amended (the actionable scrub half closed by `d568d12`, independently verified by
+rereview-48, which re-graded the accepted class Medium as second reviewer);
+`api-error-leaks` (register row, no RR id) **CLOSED as High by rereview-47**, and the
+Medium job-error-text residual `RR47-002` it left is **CLOSED by rereview-48**; M2-002 closed within
 the amended ADR-0009 trust boundary; RR26-001/002, RR27-001/002 closed by rereview-28 **for supported servers**
 (older servers unsupported per the ADR-0032 amendment); RR28-001 closed by rereview-32; RR29-001 closed by
 rereview-30 (source + local ICU repro; Apple green CI at that head still owed then — later Apple lanes green);
@@ -89,7 +91,7 @@ and the hardware/CI release gates live in `docs/RELEASE-CHECKLIST.md` independen
 | RR39-001 | Medium | rereview-39 | **OPEN** | Android leg of the shared db vectors still runs the JVM mirror (`DbValueVectorsTest.kt`), not `AppCollectionsSqlite`; no instrumented vector runner in `app/src/androidTest` at HEAD | Android client owner |
 | RR39-002 | Medium | rereview-39 | **OPEN** | Apple `prefix` guard still accepts only `.string`/`.datetime` (`AppCollections.swift:1093` at HEAD) → `prefix` over a `json` field matches on the other three hosts, never on Apple | Apple host owner |
 | RR39-003 | Medium | rereview-39 | **OPEN** | TS hosts still compare json ordering numerically (`providers/db.ts:398-430`, `testing/src/db.ts:142-193` at HEAD) vs canonical TEXT on both SQLite ports | TS/protocol owner |
-| RR47-002 | Medium | rereview-47 (`docs/reviews/rereview-47.md`, post-sweep) | fixed `ab1694b`, **independent closure owed (rereview-48)** — not counted in the `6` above, which is the `d609369`-time state | `toProblem` persisted `INTERNAL` with `err.Error()` verbatim and `GET /apps/{id}/jobs[/{id}]` served it inside a 200 `JobView`, bypassing the blanket mask the *API error surfaces* register row asserted; fix persists only `"internal error"` (original logged at ERROR) and masks pre-fix rows at serve time; local `jobs -race` + vet + gofmt green, no CI run at that head | next rereview worker |
+| RR47-002 | Medium | rereview-47 (`docs/reviews/rereview-47.md`, post-sweep) | **CLOSED by rereview-48** (`cb8867c`) — fix `ab1694b` independently verified (masked on write *and* on read, so legacy rows are covered; four job routes only; no other error surface; 4 new tests, `jobs -race` green); not counted in the `6` above, which is the `d609369`-time state | `toProblem` persisted `INTERNAL` with `err.Error()` verbatim and `GET /apps/{id}/jobs[/{id}]` served it inside a 200 `JobView`, bypassing the blanket mask the *API error surfaces* register row asserted; fix persists only `"internal error"` (original logged at ERROR) and masks pre-fix rows at serve time; local `jobs -race` + vet + gofmt green, no CI run at that head | next rereview worker |
 
 Mediums closed at/just before HEAD pending their own re-review verdict (not counted open, listed for
 completeness): NATIVE-006/007/008/009/012, M0-003, M9-001, RR19-002 — all CLOSED with file:line + green-lane
@@ -121,11 +123,13 @@ rereview-39 (`29df88f`), RR38-007 superseded by the ADR-0037 convergence (`e9737
 - **Critical/High open (not CLOSED/ACCEPTED-RISK): 0.** (Plus 2 Highs whose remaining half is an owner-run
   hardware procedure by design: M0-002, NATIVE-013; and a set of C/H closed under explicit ADR policy:
   ADR-0009/0010/0030/0031/0032.) **Post-sweep addition (this file's counts above are the `d609369`-time state and
-  are unchanged):** `RR47-001` (High, rereview-47) is **fixed at `d568d12` with independent closure owed**
-  (rereview-48) — a code change under T-03, not yet a CLOSED verdict.
+  are unchanged):** `RR47-001` (High, rereview-47) and `RR47-002` (Medium, rereview-47) were **fixed at `d568d12`/`ab1694b`
+  with independent closure owed**; `docs/reviews/rereview-48.md` (`cb8867c`, flash, wrote none of the code under review)
+  **CLOSED both**, so no independent closure is outstanding on that pair — leaving only `RR48-001`/`RR48-002` (Info) and the
+  ADR-0010 accepted Medium.
 - **Medium open/partial: 6** (M0-005 register-stale, RR10-001, RR10-003, RR39-001/002/003; RR26-004 and QJS-PV-02 moved to ACCEPTED-RISK by ADR-0038, amended RR45-006);
   2 more (NATIVE-014/015, re-graded Low) fixed at HEAD pending independent closure. Post-sweep, `RR47-002` (Medium,
-  rereview-47) joins that pending-closure set: fixed `ab1694b`, independent closure owed (rereview-48).
+  rereview-47) joined that pending-closure set and has since been **CLOSED by rereview-48**.
 - **Milestones without a recorded independent review: 0** of M0–M9 (M6/M9 via combined reviews; flagged by
   `milestone-review-audit.md` §1).
 - Latest independent verdicts: rereview-38 (`5c4d650`) and rereview-39 (`29df88f`) — 0 Critical/High each. The

@@ -71,6 +71,24 @@ re-encoding) cannot be detected generically and are accepted: the administrator 
 secret should only be attached to origins trusted not to reflect it. Consequences: documented in THREAT-MODEL residual risks; revisit if
 a typed-adapter mechanism (response schema allowlist per connection) is added.
 
+*Amended 2026-12-05 (rereview-47 §B2, rereview-48 §3, RR48-002).* The **actionable** scrub is complete after `ea7237a` +
+`d568d12`: the broker serves **identity-only** responses (it pins `Accept-Encoding: identity` and strips any caller-supplied
+`Accept-Encoding`) and **refuses encoded responses** — any non-`identity` `Content-Encoding` token or any `Transfer-Encoding`
+other than Go's `chunked` framing — before reading a byte, with a fixed-message `UNAVAILABLE`, so the scrub now sees every byte a
+guest can receive and no caller-reachable negotiation can put unscrubbed bytes in front of guest JS (`internal/connections/broker.go`,
+`TestBrokerForcesIdentityAcceptEncoding`, `TestBrokerRefusesGzippedUpstreamBody`, `TestRefusesEncodingUnit`); [rereview-48](reviews/rereview-48.md)
+§1 audited every remaining return path in `Broker.Do` and found none. **M7-002 is therefore closed as High.** The accepted residual
+under this ADR is now only *deliberate* transformation of the secret by an administrator-approved upstream (hashing, splitting, custom
+re-encoding), plus a spec-violating upstream that sends compressed bytes without declaring them (RR48-001, Info): independently
+graded **Medium** by two reviewers — rereview-47 §B2 and rereview-48 §3 — because the administrator chooses the origin and the secret
+binding, so it is not attacker-triggerable without first winning an admin registration decision, and the approved upstream already
+holds the secret; the blast radius (a vault credential reaching guest JS) keeps it out of Low. **Scope extension per RR48-002:** the
+same accepted trust boundary covers provider adapters that inject a vault credential into an administrator-configured provider
+endpoint (`internal/providers/service.go`, which returns upstream body content with no response scrub — see the *Voice transcription*
+row at `docs/THREAT-MODEL.md:39`), because chat/transcript content from such a provider is arbitrary upstream text by design and the
+administrator configured that endpoint; an echoed credential is the same accepted reflection class, and the next audit should not
+re-open it as a new finding.
+
 ## ADR-0011 Apple signing path: owner-run personal or team signing outside CI; CI never signs
 Status: accepted. Amended by ADR-0025 (CI ad-hoc signs simulator test builds — no identity, no secrets). Context: P-09/M0 require a decided signing path; the repo is public and CI must hold no signing secrets.
 Decision: GitHub Actions builds and tests the watchOS and iOS targets with `CODE_SIGNING_ALLOWED=NO` on hosted macOS simulators only.
