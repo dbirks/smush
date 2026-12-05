@@ -50,6 +50,19 @@ type deployHandler struct {
 	objs     ObjectSource
 }
 
+// DeploymentCreateRequest is the JSON body of POST /apps/{id}/deployments: the Go counterpart of the
+// `DeploymentCreateRequest` schema in api/openapi.json. It is exported, and named, so that
+// internal/api can reflect over it and pin the two field sets against each other (RR38-005) — an
+// anonymous struct here could drift from the spec in either direction with every gate staying green,
+// which is the class of defect RR36-001 was about.
+type DeploymentCreateRequest struct {
+	DeviceID         string `json:"deviceId"`
+	Generation       int64  `json:"generation"`
+	Rollback         bool   `json:"rollback"`
+	Confirm          bool   `json:"confirm"`
+	ApproveMigration bool   `json:"approveMigration"`
+}
+
 // handleDeploy: POST /apps/{id}/deployments
 // {"deviceId":…,"generation":N,"rollback":true,"confirm":true,"approveMigration":false}.
 // A rollback is a destructive-feeling action (it re-publishes older code), so the
@@ -58,13 +71,7 @@ func (h *deployHandler) handleDeploy(w http.ResponseWriter, r *http.Request) err
 	if _, err := deployActor(r); err != nil {
 		return err
 	}
-	var body struct {
-		DeviceID         string `json:"deviceId"`
-		Generation       int64  `json:"generation"`
-		Rollback         bool   `json:"rollback"`
-		Confirm          bool   `json:"confirm"`
-		ApproveMigration bool   `json:"approveMigration"`
-	}
+	var body DeploymentCreateRequest
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		return err
 	}

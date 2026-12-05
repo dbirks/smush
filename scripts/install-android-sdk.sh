@@ -9,10 +9,21 @@
 # "CI OS" and "CI sdkmanager bootstrap", recommendation 9). The tool that installs the pins
 # is now pinned too, and its bytes are hash-verified instead of trusted from the image.
 #
-# Trust model, mirroring scripts/fetch-quickjs.sh and scripts/actionlint.sh: the download must
-# match the pinned byte size, the sha1 published by the metadata and the pinned sha256 below.
-# Nothing is executed before those checks pass, and the extracted install is published with a
-# rename, so a cache hit can only ever mean "bytes we already hashed".
+# Trust model, mirroring scripts/fetch-quickjs.sh and scripts/actionlint.sh: the archive must match
+# the pinned byte size, the sha1 published by the metadata and the pinned sha256 below, and nothing
+# is executed before those checks pass. The trust root is this script's pins, never $DEST (RR38-002):
+# every run extracts a fresh copy of the archive it verified *in that same run* and renames it over
+# $DEST, so the bytes of the sdkmanager this script execs always come from the pinned archive. A
+# "cache hit" therefore means "the retained archive re-hashed to the pins in this run", not
+# "a directory that looks right": the marker file, source.properties and the executable
+# bit inside $DEST are bookkeeping/shape checks and prove nothing on their own — a planted directory
+# carrying all three is replaced, not executed (see scripts/test-install-android-sdk.sh). To keep
+# that republish cheap, the verified archive itself is retained at
+#   $ANDROID_HOME/cmdline-tools/.smush-cache/<pinned sha256>.zip
+# (172 MB, best-effort) and re-hashed on the next run; a missing, altered or unreadable retained
+# archive is simply a cache miss and costs one re-download, never a trusted byte.
+# Consequence worth knowing: if `sdkmanager` ever upgrades the cmdline-tools package inside $DEST, the
+# next run of this script overwrites that upgrade. That is the pin holding, not a bug.
 #
 # Pins read from Google's SDK repository metadata
 # <https://dl.google.com/android/repository/repository2-3.xml>, `<remotePackage
@@ -35,6 +46,8 @@
 #   ANDROID_HOME (or ANDROID_SDK_ROOT)  existing SDK directory to install into
 # Output:
 #   $ANDROID_HOME/cmdline-tools/24.0/bin/sdkmanager  (the only sdkmanager this script uses)
+#   $ANDROID_HOME/cmdline-tools/.smush-cache/<pinned sha256>.zip  (retained verified archive; the
+#   only state that can make a later run skip the download, and it is re-hashed on every such run)
 # Exit: 0 = packages installed (or bootstrap-only), 1 = refused or install failed
 set -euo pipefail
 
@@ -59,7 +72,7 @@ Linux/*) ;;
 *) die "no pinned cmdline-tools;${CMDLINE_TOOLS_VERSION} archive for $(uname -s)/$(uname -m); add its sha256 here instead of using an unpinned sdkmanager" ;;
 esac
 
-for tool in curl uname mktemp mkdir mv rm chmod wc grep sed; do
+for tool in curl cp uname mktemp mkdir mv rm chmod wc grep sed; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool '$tool' not found on PATH"
 done
 # Two extractors, in preference order. `unzip` restores the archive's unix mode bits and is
@@ -115,16 +128,24 @@ esac
 
 DEST="$sdk_root/cmdline-tools/$CMDLINE_TOOLS_VERSION"
 MARKER="$DEST/.smush-sha256"
-# The pin the marker must equal: url + archive sha256. A marker is only ever written by this
-# script, after a hash-verified extraction, so a matching marker means the bytes are ours.
+# The pin the marker records: url + archive sha256. This file is bookkeeping written by this script
+# after a verified publish. It is checked for shape only and is never the reason to trust $DEST: a
+# marker the caller can write cannot prove the caller did not write it (RR38-002).
 WANT_MARKER="$CMDLINE_TOOLS_SHA256  $CMDLINE_TOOLS_URL"
+# Retained copy of the hash-verified archive. Its path is derived from the pinned sha256 and its
+# bytes are re-verified against every pin before they are used, so substituting this file is
+# equivalent to substituting the download: it fails and the script re-downloads.
+CACHE_DIR="$sdk_root/cmdline-tools/.smush-cache"
+CACHE_ZIP="$CACHE_DIR/$CMDLINE_TOOLS_SHA256.zip"
 
-# Install counts as good only when the marker matches, the published revision is the pinned
-# one and the entry point is executable. Gated on source.properties, not `sdkmanager
-# --version`: the pinned 24.0 archive prints `1.1.16919734 (Android CLI)` for --version (a CLI
-# build number, not the package revision — checked locally), whereas Pkg.Revision=24.0 is what
-# the SDK tooling itself records and what sdkmanager --list_installed reports as 24.0.0.
-install_is_pinned() {
+# install_has_expected_shape is the post-publish shape check: marker written, published revision is
+# the pinned one, entry point executable. Gated on source.properties, not `sdkmanager --version`:
+# the pinned 24.0 archive prints `1.1.16919734 (Android CLI)` for --version (a CLI build number, not
+# the package revision — checked locally), whereas Pkg.Revision=24.0 is what the SDK tooling itself
+# records and what sdkmanager --list_installed reports as 24.0.0. It is NOT the trust gate: it only
+# ever runs on a directory this script just extracted and renamed into place, so it guards against a
+# malformed archive rather than against a planted install.
+install_has_expected_shape() {
   [ -f "$MARKER" ] && [ "$(<"$MARKER")" = "$WANT_MARKER" ] || return 1
   [ -x "$DEST/bin/sdkmanager" ] || return 1
   [ -f "$DEST/source.properties" ] || return 1
@@ -135,36 +156,52 @@ tmp=""
 cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
 trap cleanup EXIT
 
-# Download, hash-verify, extract, then publish with a rename. Any pre-existing directory at
-# $DEST (for instance an image that starts preinstalling this version) is replaced rather
-# than reused, so this script never executes bytes it did not hash.
-install_pinned() {
-  tmp="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$tmp/$CMDLINE_TOOLS_ZIP" "$CMDLINE_TOOLS_URL" \
-    || die "download of $CMDLINE_TOOLS_URL failed"
-  size="$(wc -c <"$tmp/$CMDLINE_TOOLS_ZIP" | sed 's/[^0-9]//g')"
-  [ "$size" = "$CMDLINE_TOOLS_SIZE" ] \
-    || die "size mismatch for $CMDLINE_TOOLS_ZIP: got $size bytes, want $CMDLINE_TOOLS_SIZE (published by repository2-3.xml)"
-  got1="$(sha_of "$tmp/$CMDLINE_TOOLS_ZIP" 1)"
-  [ "$got1" = "$CMDLINE_TOOLS_SHA1" ] \
-    || die "sha1 mismatch for $CMDLINE_TOOLS_ZIP: got $got1, want $CMDLINE_TOOLS_SHA1 (published by repository2-3.xml)"
-  got256="$(sha_of "$tmp/$CMDLINE_TOOLS_ZIP" 256)"
-  if [ "$got256" != "$CMDLINE_TOOLS_SHA256" ]; then
-    printf 'install-android-sdk: sha256 mismatch for %s\n' "$CMDLINE_TOOLS_ZIP" >&2
-    printf '  got:  %s\n' "$got256" >&2
-    printf '  want: %s\n' "$CMDLINE_TOOLS_SHA256" >&2
-    exit 1
+# verify_archive <file> -> 0 iff the bytes match every pin of the pinned archive: the byte size and
+# sha1 published by the metadata and the pinned sha256. This is the only fact in this script that
+# can license executing sdkmanager.
+verify_archive() {
+  local file="$1" label size got1 got256
+  [ -f "$file" ] || return 1
+  label="${file##*/}"
+  size="$(wc -c <"$file" | sed 's/[^0-9]//g')"
+  if [ "$size" != "$CMDLINE_TOOLS_SIZE" ]; then
+    printf 'install-android-sdk: size mismatch for %s: got %s bytes, want %s (published by repository2-3.xml)\n' \
+      "$label" "$size" "$CMDLINE_TOOLS_SIZE" >&2
+    return 1
   fi
+  got1="$(sha_of "$file" 1)"
+  if [ "$got1" != "$CMDLINE_TOOLS_SHA1" ]; then
+    printf 'install-android-sdk: sha1 mismatch for %s: got %s, want %s (published by repository2-3.xml)\n' \
+      "$label" "$got1" "$CMDLINE_TOOLS_SHA1" >&2
+    return 1
+  fi
+  got256="$(sha_of "$file" 256)"
+  if [ "$got256" != "$CMDLINE_TOOLS_SHA256" ]; then
+    printf 'install-android-sdk: sha256 mismatch for %s\n  got:  %s\n  want: %s\n' \
+      "$label" "$got256" "$CMDLINE_TOOLS_SHA256" >&2
+    return 1
+  fi
+  return 0
+}
+
+# publish_from_archive <archive already verified in this run>: extract it, then publish with a
+# rename. This is the only way $DEST is ever created or replaced, which is what makes the executed
+# bytes provably the pinned archive's bytes: any pre-existing directory at $DEST (an image that
+# starts preinstalling this version, or a planted one) is deleted, never reused.
+publish_from_archive() {
+  local archive="$1"
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/unz"
   if [ "$EXTRACT_TOOL" = unzip ]; then
-    unzip -q "$tmp/$CMDLINE_TOOLS_ZIP" -d "$tmp/unz" || die "could not extract $CMDLINE_TOOLS_ZIP (corrupt archive?)"
+    unzip -q "$archive" -d "$tmp/unz" || die "could not extract $archive (corrupt archive?)"
   else
-    mkdir -p "$tmp/unz"
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-      "$tmp/$CMDLINE_TOOLS_ZIP" "$tmp/unz" || die "could not extract $CMDLINE_TOOLS_ZIP (corrupt archive?)"
+      "$archive" "$tmp/unz" || die "could not extract $archive (corrupt archive?)"
   fi
   # The archive's single top-level directory is `cmdline-tools/`; the pinned install lives
   # under the versioned path sdkmanager itself uses.
-  [ -f "$tmp/unz/cmdline-tools/bin/sdkmanager" ] || die "pinned archive has no cmdline-tools/bin/sdkmanager"
+  [ -f "$tmp/unz/cmdline-tools/bin/sdkmanager" ] || die "verified archive has no cmdline-tools/bin/sdkmanager"
+  # python3's zipfile does not preserve unix modes; sdkmanager must be executable after either one.
   chmod 0755 "$tmp/unz/cmdline-tools/bin/"* 2>/dev/null || true
   mkdir -p "$sdk_root/cmdline-tools"
   part="$sdk_root/cmdline-tools/.${CMDLINE_TOOLS_VERSION}.part.$$"
@@ -177,11 +214,50 @@ install_pinned() {
     *) die "refusing to replace unexpected install directory $DEST" ;;
   esac
   mv "$part" "$DEST"
+  rm -rf "$tmp"
+  tmp=""
+  install_has_expected_shape \
+    || die "install at $DEST is not the pinned cmdline-tools;${CMDLINE_TOOLS_VERSION} after extraction"
 }
 
-if ! install_is_pinned; then
-  install_pinned
-  install_is_pinned || die "install at $DEST is not the pinned cmdline-tools;${CMDLINE_TOOLS_VERSION} after extraction"
+# retain_archive <archive already verified in this run>: best-effort copy so the next run can
+# republish offline. Failing to retain costs a re-download next run, never a trusted byte.
+retain_archive() {
+  local stale
+  if ! mkdir -p "$CACHE_DIR" 2>/dev/null; then
+    printf 'install-android-sdk: note: cannot create %s; the next run will re-download\n' "$CACHE_DIR" >&2
+    return 0
+  fi
+  chmod 700 "$CACHE_DIR" 2>/dev/null || true
+  if cp "$1" "$CACHE_ZIP.tmp.$$" && chmod 600 "$CACHE_ZIP.tmp.$$" && mv -f "$CACHE_ZIP.tmp.$$" "$CACHE_ZIP"; then
+    # Drop retained archives of any other pin: only the pinned sha256 path is ever read back.
+    for stale in "$CACHE_DIR"/*.zip "$CACHE_DIR"/*.zip.tmp.*; do
+      [ -e "$stale" ] || continue
+      [ "$stale" = "$CACHE_ZIP" ] || rm -f -- "$stale"
+    done
+    return 0
+  fi
+  rm -f -- "$CACHE_ZIP.tmp.$$"
+  printf 'install-android-sdk: note: cannot retain %s; the next run will re-download\n' "$CACHE_ZIP" >&2
+  return 0
+}
+
+# Cache hit = the retained archive re-hashes to the pins in this run. Cache miss (absent, truncated,
+# substituted, unreadable) = download and verify. Either way the run ends by publishing $DEST from
+# bytes it hashed moments earlier, so no execution path can reach an sdkmanager that is not the pinned
+# archive's.
+if verify_archive "$CACHE_ZIP"; then
+  printf 'install-android-sdk: republishing from the retained archive %s (size, sha1 and sha256 re-verified against this script)\n' "$CACHE_ZIP" >&2
+  publish_from_archive "$CACHE_ZIP"
+else
+  [ -e "$CACHE_ZIP" ] && printf 'install-android-sdk: retained archive %s does not match the pins; re-downloading\n' "$CACHE_ZIP" >&2
+  tmp="$(mktemp -d)"
+  curl -fsSL --retry 3 -o "$tmp/$CMDLINE_TOOLS_ZIP" "$CMDLINE_TOOLS_URL" \
+    || die "download of $CMDLINE_TOOLS_URL failed"
+  verify_archive "$tmp/$CMDLINE_TOOLS_ZIP" \
+    || die "downloaded $CMDLINE_TOOLS_ZIP does not match the pins in this script"
+  retain_archive "$tmp/$CMDLINE_TOOLS_ZIP"
+  publish_from_archive "$tmp/$CMDLINE_TOOLS_ZIP"
 fi
 
 if [ "$#" -eq 0 ]; then

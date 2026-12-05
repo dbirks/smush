@@ -138,6 +138,7 @@ step actionlint    bash scripts/actionlint.sh  # pinned actionlint v1.7.12 over 
 step engine-versions bash -c 'node --test scripts/check-engine-versions.test.mjs && node scripts/check-engine-versions.mjs'
 step engine-source bash scripts/fetch-quickjs.sh  # sha256-pinned, skips when present; third-party verifies the license in it
 step quickjs-cache-test bash scripts/test-fetch-quickjs.sh  # RR14-002: the committed manifest, not the cache's own, is the trust anchor
+step android-sdk-cache-test bash scripts/test-install-android-sdk.sh  # RR38-002: a planted/pre-existing cmdline-tools install is republished, never executed
 step third-party   third_party_fresh
 step license-selftest node --test scripts/test-license-audit.mjs
 step test-go       make test-go

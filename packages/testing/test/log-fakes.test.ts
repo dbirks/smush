@@ -16,7 +16,13 @@ import { call } from "@smush/runtime";
 import { createMockHost, logFakes, memoryFakes } from "../src/index.js";
 import type { Fake } from "../src/host.js";
 
-/** Exactly the texts `packages/preview/src/providers/log.ts` produces for these inputs. */
+/**
+ * Exactly the messages `packages/preview/src/providers/log.ts` produces for these inputs, measured
+ * against the built provider rather than inferred: `log.ts:134-137` passes `validateJsonValue`'s text
+ * to `fail` untouched, so the fake's answer is the whole payload with no method-id prefix — RR38-004
+ * removed the `log.<level>: ` prefix this suite used to assert, on the strength of a claim about the
+ * preview that only `rejectUnexpectedKeys` and the QUOTA line actually honour.
+ */
 const CIRCULAR = "data.self contains a circular reference";
 const NOT_JSON = "data must be a JSON value";
 const NOT_FINITE = "data must be a finite number";
@@ -26,7 +32,7 @@ function fake(method: string, args: Record<string, unknown>): unknown {
   return fakes[method]!(args, { requestId: "r1", method, methodVersion: 1, args } as never);
 }
 
-/** The preview provider prefixes the method id; the payload wording is the preview's own. */
+/** The preview provider passes the validator's text through bare, so the fake must add nothing. */
 function expectInvalid(level: string, data: unknown, payload: string): void {
   let caught: unknown;
   try {
@@ -39,7 +45,7 @@ function expectInvalid(level: string, data: unknown, payload: string): void {
     name: "FakeError",
     code: "INVALID_ARGUMENT",
   });
-  expect(error.message).toBe(`log.${level}: ${payload}`);
+  expect(error.message).toBe(payload);
 }
 
 function cyclic(): Record<string, unknown> {
@@ -53,6 +59,15 @@ describe("log fakes answer bad data like the preview provider (RR36-009)", () =>
     for (const level of ["debug", "info", "warn", "error"]) {
       expectInvalid(level, cyclic(), CIRCULAR);
     }
+    // Byte-for-byte, not "contains": a prefixed copy of the preview's text is still a different answer
+    // from the one the platform under test gives (RR38-004).
+    let caught: unknown;
+    try {
+      fake("log.warn", { message: "m", data: cyclic() });
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as { message?: string }).message).toBe(CIRCULAR);
   });
 
   it("finds the cycle wherever the registry's jsonValue grammar would", () => {

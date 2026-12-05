@@ -477,7 +477,10 @@ function isPlainJsonValueHost(value: unknown): value is Record<string, unknown> 
  * message texts, same root path (`data`). A cyclic `data` used to escape `JSON.stringify` as a bare
  * `TypeError`, which the mock host reported as `INTERNAL`: a caller bug answered with a non-retryable
  * server-fault code, where the preview answers `INVALID_ARGUMENT` (a code the registry does declare for
- * `log.*`). Keeping the texts identical is what makes a harness failure read like a preview failure.
+ * `log.*`). Keeping the texts identical is what makes a harness failure read like a preview failure,
+ * which is why the fake fails with this string *unprefixed*: the preview passes `dataErr` straight to
+ * `fail` (`packages/preview/src/providers/log.ts:134-137`), so the only way the fake's answer can be
+ * the preview's answer byte for byte is to add nothing around it (RR38-004).
  */
 function validateLogData(value: unknown, path = "data", seen = new Set<object>()): string | null {
   if (value === null || typeof value === "boolean") return null;
@@ -533,8 +536,11 @@ function validateLogData(value: unknown, path = "data", seen = new Set<object>()
  * reply, which is why this shape is asserted by test/registry-results.test.ts. Argument rules and
  * budgets follow the preview provider (`packages/preview/src/providers/log.ts`): an empty or over-long
  * message is `INVALID_ARGUMENT`, a `data` value outside the registry's `jsonValue` grammar (a cycle, a
- * `BigInt`, a function, a non-finite number) is `INVALID_ARGUMENT` with that provider's wording, and
- * oversized data or an over-run per-minute budget is `QUOTA`. The accepted line goes to an in-memory
+ * `BigInt`, a function, a non-finite number) is `INVALID_ARGUMENT` carrying that provider's text
+ * verbatim — unprefixed, because that is what the provider emits (RR38-004) — and oversized data or an
+ * over-run per-minute budget is `QUOTA`. The `log.<level>: ` prefix on the answers whose wording is
+ * this package's own is house style for method-scoped failures (`checkLimit`, the `storage.*` and
+ * `jobs.*` fakes), not a preview habit. The accepted line goes to an in-memory
  * ring, so a test can assert what the app logged; the ring is bounded by `maxLines` (default: the
  * preview host's 500), `now` is the mock host clock, so `host.advance()` clears the rate window
  * deterministically.
@@ -570,13 +576,16 @@ export function logFakes(
       let serialized: string | undefined;
       if (args["data"] !== undefined) {
         const dataError = validateLogData(args["data"]);
-        if (dataError !== null) fail("INVALID_ARGUMENT", `log.${level}: ${dataError}`);
+        // No `log.<level>: ` prefix here or in the catch below: these two texts are the preview's, and
+        // the preview emits them bare (RR38-004). The prefix stays on the answers whose wording is
+        // this package's own.
+        if (dataError !== null) fail("INVALID_ARGUMENT", dataError);
         try {
           serialized = JSON.stringify(args["data"]);
         } catch {
           // Defensive: a getter that throws, or a `toJSON` that produces a cycle, must not escape as a
           // bare TypeError either (RR36-009) — the preview answers the same code for the same cause.
-          fail("INVALID_ARGUMENT", `log.${level}: data must be a JSON value`);
+          fail("INVALID_ARGUMENT", "data must be a JSON value");
         }
         if (Buffer.byteLength(serialized, "utf8") > maxDataBytes) {
           fail("QUOTA", `log.${level}: data is over the registry limit of ${String(maxDataBytes)} bytes`);
