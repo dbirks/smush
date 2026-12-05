@@ -163,9 +163,9 @@ class AppDataIsolationInstrumentedTest {
         val configA = AppConfigCache.pathFor(filesDir, APP_A)
         val configB = AppConfigCache.pathFor(filesDir, APP_B)
         assertNotEquals("two installs must not share a config file", configA.toString(), configB.toString())
-        assertTrue(String(Files.readAllBytes(configA)).contains(MARK_A))
-        assertFalse("app A's config file must not hold app B's value", String(Files.readAllBytes(configA)).contains(MARK_B))
-        assertFalse("app B's config file must not hold app A's value", String(Files.readAllBytes(configB)).contains(MARK_A))
+        assertTrue(String(Files.readAllBytes(configA), Charsets.UTF_8).contains(MARK_A))
+        assertFalse("app A's config file must not hold app B's value", String(Files.readAllBytes(configA), Charsets.UTF_8).contains(MARK_B))
+        assertFalse("app B's config file must not hold app A's value", String(Files.readAllBytes(configB), Charsets.UTF_8).contains(MARK_A))
         assertEquals(DeviceConfig.EMPTY_RESULT, AppConfigCache.read(filesDir, APP_C))
 
         // Activity relaunch: the launcher still knows both installs and both datasets are intact.
@@ -451,10 +451,10 @@ class AppDataIsolationInstrumentedTest {
             // (b) Nor through a symlink planted in app B's own directory: the foreign release directory
             // is refused by the app-id binding and quarantined, and app A's files are left alone.
             Files.createSymbolicLink(rootB.resolve(releaseId), bundleAPath.parent)
-            Files.write(rootB.resolve("journal.json"), """{"current":"$releaseId","sequence":1,"appId":"$APP_B","name":"App B"}""".toByteArray())
+            Files.write(rootB.resolve("journal.json"), """{"current":"$releaseId","sequence":1,"appId":"$APP_B","name":"App B"}""".toByteArray(Charsets.UTF_8))
             assertNull("app B must not be served app A's bundle through a symlink", ReleaseCache(rootB, verifier, appId = APP_B).current())
             assertTrue("the refused symlink must have been quarantined, not followed", Files.notExists(rootB.resolve(releaseId)))
-            assertFalse("app B's journal may not keep the foreign pointer", String(Files.readAllBytes(rootB.resolve("journal.json"))).contains(releaseId))
+            assertFalse("app B's journal may not keep the foreign pointer", String(Files.readAllBytes(rootB.resolve("journal.json")), Charsets.UTF_8).contains(releaseId))
             assertArrayEquals("app A's bytes must be untouched by app B's refusal", bundleA, Files.readAllBytes(bundleAPath))
 
             // (c) App B's cache still works for app B's own release, and app A's files survive a restart.

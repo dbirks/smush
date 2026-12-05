@@ -41,14 +41,46 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
         setRollback(sequence, mapOf("failed" to false, "rolled_back" to false), "fallback journal for deployment $sequence")
     }
 
+    private fun backoffPath(sequence: Long) = root.resolve("ack-backoff-$sequence")
+
+    /**
+     * The retry-backoff journal of [sequence] as (stamped-at, delay), or null when it is absent,
+     * unreadable or malformed — every degradation points at "back off for the smallest window", so
+     * a corrupt journal can never disable the backoff into a hot retry loop.
+     *
+     * RR32-005: the stamp comes from the host wall clock (`HostDeps.clock`, i.e.
+     * `System.currentTimeMillis`), so a device whose clock was briefly set far ahead and later
+     * corrected would otherwise sit behind a window the corrected clock cannot reach for days, and
+     * the deployment would be skipped at every sync with no user-visible reason. A monotonic base
+     * (`SystemClock.elapsedRealtime`) was rejected instead of clamped: that counter restarts at zero
+     * on reboot, so a journaled window would be nonsense (and instantly expired) exactly in the
+     * restart case the journal exists to survive, and the wall clock is what the rest of the ack
+     * path stamps — the journal is read on a different process/device boot than it was written.
+     * A future stamp is therefore treated as evidence that the clock moved backwards through it:
+     * the window is unusable, the journal is deleted and the next conflict re-arms at 1 s.
+     */
+    private fun readBackoff(sequence: Long, now: Long): Pair<Long, Long>? {
+        val file = backoffPath(sequence)
+        val parts = runCatching { String(Files.readAllBytes(file), Charsets.UTF_8).split('\n').map(String::toLong) }.getOrNull()
+            ?: return null
+        if (parts.size != 2) return null
+        val (stampedAt, delay) = parts
+        if (stampedAt > now) {
+            log("Deployment $sequence backoff journal is stamped ${stampedAt - now} ms in the future; the host clock moved backwards, discarding the window")
+            runCatching { io.delete(file) }.onFailure { log("Could not discard the future backoff journal for deployment $sequence: ${it.message}") }
+            return null
+        }
+        return stampedAt to delay
+    }
+
     fun backoffActive(sequence: Long, now: Long): Boolean {
-        val parts = runCatching { String(Files.readAllBytes(root.resolve("ack-backoff-$sequence")), Charsets.UTF_8).split('\n').map { it.toLong() } }.getOrNull() ?: return false
-        return parts.size == 2 && now < parts[0] + parts[1]
+        val (stampedAt, delay) = readBackoff(sequence, now) ?: return false
+        return now < stampedAt + delay
     }
 
     fun recordConflict(sequence: Long, now: Long) {
-        val file = root.resolve("ack-backoff-$sequence")
-        val old = runCatching { String(Files.readAllBytes(file), Charsets.UTF_8).split('\n')[1].toLong() }.getOrDefault(0L)
+        val file = backoffPath(sequence)
+        val old = readBackoff(sequence, now)?.second ?: 0L
         val delay = if (old <= 0) 1000L else (old * 2).coerceAtMost(3600000L)
         atomicWrite(file, "$now\n$delay", "conflict backoff for deployment $sequence")
         log("Deployment $sequence conflicted without usable current status; retrying after backoff")
@@ -165,9 +197,9 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
     }
 
     /**
-     * Delete leftover `.ack-*.tmp` temp files and the journals (ack and rollback) of sequences
-     * older than [current], after a committed ready(). Best-effort (AND-ACK-005): a failed sweep
-     * never fails the deployment that is already committed.
+     * Delete leftover `.ack-*.tmp` temp files and the journals (ack, rollback and conflict backoff)
+     * of sequences older than [current], after a committed ready(). Best-effort (AND-ACK-005): a
+     * failed sweep never fails the deployment that is already committed.
      */
     fun sweep(current: Long) {
         try {
@@ -178,7 +210,13 @@ internal class AckProgress(private val root: Path, private val io: CacheIo, host
                         name.removePrefix("ack-").toLongOrNull()?.let { it < current } == true
                     val olderRollback = name.startsWith("rollback-") &&
                         name.removePrefix("rollback-").toLongOrNull()?.let { it < current } == true
-                    if (name.startsWith(".ack-") || olderAck || olderRollback) {
+                    // RR32-004: `ack-backoff-<n>` is not matched by olderAck (`removePrefix("ack-")`
+                    // yields the non-numeric "backoff-<n>"), so superseded backoff windows used to
+                    // leak one file per conflicted sequence — and a recycled sequence number would
+                    // inherit a stale window.
+                    val olderBackoff = name.startsWith("ack-backoff-") &&
+                        name.removePrefix("ack-backoff-").toLongOrNull()?.let { it < current } == true
+                    if (name.startsWith(".ack-") || olderAck || olderRollback || olderBackoff) {
                         runCatching { io.delete(file) }.onFailure { log("Could not delete $name: ${it.message}") }
                     }
                 }

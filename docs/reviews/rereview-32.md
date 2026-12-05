@@ -196,3 +196,73 @@ since rereview-28), and it removes the two lint errors that had Android CI red a
   `AndroidApiLevelGuardTest` 1/0/0. `grep -E '^e: |BUILD FAILED|FAILURE'` over all three logs → no match.
 - https://developer.android.com/reference/java/nio/file/Files — `Files.readAllBytes` "Added in API level 26";
   `Files` summary contains no `readString`/`writeString` (shaped the RR28-001 verdict and RR32-003).
+
+## Fixes
+
+Applied by the `fix-rr32` worker on top of `02e0ec7`. No emulator, device or instrumentation run was
+performed — `androidTest` changes are compile-verified only.
+
+- **RR32-001 (Medium)** — `clients/android/core/src/test/kotlin/com/smush/core/AndroidApiLevelGuardTest.kt`
+  now scans every device-facing source root instead of just `:core` main: `../core/src/main` and
+  `../app/src/main` are **required** (a missing one aborts the test with `error(...)`, so a moved module
+  cannot turn the guard into a silent pass), plus `../quickjs/src/main`, `../app/src/debug` and
+  `../app/src/androidTest` when present. The stream rule is narrowed to
+  `Regex("""(?<!Files)\.readAllBytes\(\)""")`, so the API-26 static `Files.readAllBytes(path)` the RR28-001
+  fix adopted is allowed while `input.readAllBytes()` (API 33) is still rejected; `\.transferTo\(` and the
+  `Files.readString`/`Files.writeString` rule are kept. The test was renamed
+  `mainSourcesAvoidJdkApisMissingOnAndroidMinSdk` → `deviceSourcesAvoidJdkApisMissingOnAndroidMinSdk`.
+  No workflow change: `:core` is a plain Kotlin/JVM module (`core/build.gradle.kts` applies only
+  `kotlin.jvm` + `serialization`), so it has no lint task —
+  `./gradlew --no-daemon :core:tasks --all` lists no lint task (the only `grep -i lint` hit is the
+  substring in `buildKotlinToolingMetadata`) and `.github/workflows/android.yml` was left alone.
+  Proof: `… flock ~/.cache/pi-orch/smush/gradle.lock ./gradlew --no-daemon --no-build-cache --rerun-tasks :core:test`
+  → `BUILD SUCCESSFUL`, `TEST-com.smush.core.AndroidApiLevelGuardTest.xml` `tests="1" failures="0" errors="0"`.
+  Coverage of the new roots was measured independently with the same patterns over the real tree
+  (`jdk/bin/jshell` probe): 62 `.kt` files scanned (core/main 22, app/main 20, quickjs/main 1,
+  app/debug 1, app/androidTest 18), 0 hits; a planted `i.readAllBytes()` / `Files.writeString(p,"x")` pair
+  was reported while the planted `Files.readAllBytes(f)` was not.
+- **RR32-002 (Low)** — new `clients/android/app/src/test/kotlin/com/smush/app/AckBackoffJournalTest.kt`
+  (7 tests) pins the `ack-backoff-<n>` journal directly against `RealCacheIo` in a `TemporaryFolder` with an
+  injected `now`: first conflict → `"<now>\n1000"` (and the bytes are pure ASCII digits + one newline, so no
+  platform charset can distort it); doubling 1000 → 2000 → … → 3 600 000 and the cap holding at the 13th and
+  14th conflict; half-open window arithmetic (`active` at `stamp+delay-1`, `inactive` at `stamp+delay`);
+  per-sequence isolation; corrupt journal → `backoffActive == false` and re-arm at 1000. No clock seam was
+  needed: `recordConflict`/`backoffActive` already take `now` as a parameter.
+  Proof: `… :app:testDebugUnitTest` → `TEST-com.smush.app.AckBackoffJournalTest.xml`
+  `tests="7" failures="0" errors="0"`.
+- **RR32-003 (Low)** — `app/src/androidTest/kotlin/com/smush/app/AppDataIsolationInstrumentedTest.kt`: the
+  three `String(Files.readAllBytes(...))` sites (166-168, 457) now pass `Charsets.UTF_8` and the journal write
+  at 454 uses `.toByteArray(Charsets.UTF_8)`; `HostUiInstrumentedTest.kt` needed no change — it already had
+  `Charsets.UTF_8` on its single `Files.write` and contains no `readString`/`writeString` (the finding's
+  `Files.writeString`/`readString` pair is gone from both files in this tree; the residual defect was the
+  omitted charset). Both androidTest files are now also covered by the RR32-001 guard.
+  Proof: `… flock … ./gradlew --no-daemon :app:compileDebugAndroidTestKotlin` → `BUILD SUCCESSFUL`, no `^e:`
+  line (no emulator here: the classes were compiled, never executed; no device result is claimed).
+- **RR32-004 (Low)** — `AckProgress.sweep` gained the `olderBackoff` predicate
+  (`name.startsWith("ack-backoff-") && name.removePrefix("ack-backoff-").toLongOrNull()?.let { it < current } == true`)
+  to its deletion condition, so a superseded conflict window no longer leaks one file per sequence and a
+  recycled sequence number cannot inherit a stale window; `committedInstallSweepsOldAckJournalsAndTempFiles`
+  seeds `ack-backoff-0` (deleted) and `ack-backoff-9` (kept) and asserts both.
+  Proof: `… :app:testDebugUnitTest` → `TEST-com.smush.app.AckRobustnessTest.xml`
+  `tests="17" failures="0" errors="0"`.
+- **RR32-005 (Low)** — chose the **clamp**, not the monotonic base, in `AckProgress`: a shared
+  `readBackoff(sequence, now)` returns the journal only when its stamp is not in the future; a future stamp
+  means the wall clock moved backwards through it, so the window is unusable — the journal is deleted, a
+  host-log line says so, `backoffActive` returns `false` and the next conflict re-arms at 1 s. Rationale
+  (in the kdoc): `SystemClock.elapsedRealtime` restarts at zero on reboot, so a journaled window would be
+  meaningless exactly in the restart case the journal exists to survive, and `HostDeps.clock` is the same
+  wall clock the rest of the ack path and grant expiry (NATIVE-001) use.
+  Proof: `AckBackoffJournalTest.journalStampedInTheFutureIsDiscardedInsteadOfParkingTheSequence` and
+  `aJournalStampedNowSurvivesTheSameReading` → both pass in the run above.
+
+Combined gate run (fresh `rm -rf app/build/test-results core/build/test-results app/build/reports`, then one
+locked invocation each):
+`:core:test :app:testDebugUnitTest :app:lintDebug :app:compileDebugAndroidTestKotlin` → `BUILD SUCCESSFUL`;
+`:core:test :app:testDebugUnitTest` re-run with `--no-build-cache --rerun-tasks` (45 actionable tasks: 45 executed)
+→ `:core` 31 classes / 177 tests / 0 failures / 0 errors / 6 skipped, `:app` 26 classes / **147 tests / 0 failures
+/ 0 errors / 0 skipped** (140 before this change, +7 from `AckBackoffJournalTest`);
+`lint-results-debug.txt` footer `0 errors, 28 warnings`, `grep -c NewApi lint-results-debug.xml` → `0`
+(census unchanged from the review: 12 `UseKtx`, 9 `UseTomlInstead`, 2 `QueryPermissionsNeeded`,
+2 `ApplySharedPref`, 1 each `MissingPermission`, `MissingApplicationIcon`, `ModifierFactoryExtensionFunction`).
+`grep -E '^e: |BUILD FAILED|FAILURE'` over all logs → no match. `gitleaks dir <each changed file> --no-banner`
+→ `no leaks found` for all five. `scripts/actionlint.sh` not run: no workflow file was touched.

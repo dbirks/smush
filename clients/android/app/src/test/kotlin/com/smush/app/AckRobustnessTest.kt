@@ -926,7 +926,8 @@ class AckRobustnessTest {
 
     /**
      * AND-ACK-005: after a committed ready() the leftover `.ack-*.tmp` temp files and the
-     * journals of older sequences are deleted; the journals of newer sequences are kept.
+     * journals of older sequences (ack, rollback and conflict backoff, RR32-004) are deleted; the
+     * journals of newer sequences are kept.
      */
     @Test fun committedInstallSweepsOldAckJournalsAndTempFiles() {
         val fixture = HostRepositorySyncTest().also { it.setUp() }
@@ -953,17 +954,24 @@ class AckRobustnessTest {
             Files.writeString(dir.resolve("ack-0"), "terminal\nfalse") // an older sequence
             Files.writeString(dir.resolve(".ack-leak-123.tmp"), "") // a leaked temp file
             Files.writeString(dir.resolve("ack-9"), "downloading\nfalse") // a future sequence: keep
+            // RR32-004: a superseded conflict-backoff window of an older sequence must not leak, and a
+            // recycled sequence number must not inherit a stale window.
+            Files.writeString(dir.resolve("ack-backoff-0"), "1\n1000")
+            Files.writeString(dir.resolve("ack-backoff-9"), "1\n1000") // a future sequence: keep
             offer(1, 1, r1)
             repo().sync()
             assertTrue(Files.exists(dir.resolve("ack-1")))
             assertFalse(Files.exists(dir.resolve("ack-0")))
             assertFalse(Files.exists(dir.resolve(".ack-leak-123.tmp")))
             assertTrue(Files.exists(dir.resolve("ack-9")))
+            assertFalse("an older backoff journal is swept (RR32-004)", Files.exists(dir.resolve("ack-backoff-0")))
+            assertTrue("a newer backoff journal survives (RR32-004)", Files.exists(dir.resolve("ack-backoff-9")))
             offer(2, 2, r2)
             repo().sync()
             assertFalse(Files.exists(dir.resolve("ack-1")))
             assertTrue(Files.exists(dir.resolve("ack-2")))
             assertTrue(Files.exists(dir.resolve("ack-9")))
+            assertTrue(Files.exists(dir.resolve("ack-backoff-9")))
         } finally {
             fixture.tearDown()
         }
