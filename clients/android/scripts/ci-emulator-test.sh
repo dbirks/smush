@@ -42,6 +42,63 @@ fi
 if ! scripts/ci-scheduled-notification-test.sh; then
   test_status=1
 fi
+# RR39-010: name every failed instrumented case. Until now a red emulator lane printed only
+# `> Task :app:connectedDebugAndroidTest FAILED` plus the two scripted `am instrument` phases, so five
+# consecutive reds each required opening the uploaded HTML artifact — which is how a production pairing
+# bug (fixed by `ebce7c6`) sat undiscovered-by-log for four heads. Gradle's connected-test XML is the
+# source, and the line shape matches the other lanes: `FAILED <classname>.<name>: <first message line>`.
+# POSIX tools only; it never touches the exit status and never fails the script.
+report_failed_tests() {
+  local dir xml joined name cls msg suite count=0
+  for dir in "$@"; do
+    [ -d "$dir" ] || continue
+    while IFS= read -r xml; do
+      # Only the fallback for a testcase that carries no `classname` attribute of its own.
+      suite=$(sed -n 's:.*<testsuite[^>]*[[:space:]]name="\([^"]*\)".*:\1:p' "$xml" | head -n 1)
+      # One tag per line, then each opening `<testcase …>` joined to the tag that follows it, so a
+      # failure and the test it belongs to meet on one line however the writer laid the file out.
+      while IFS= read -r joined; do
+        case $joined in *'<failure'* | *'<error'*) ;; *) continue ;; esac
+        name=$(printf '%s' "$joined" | sed -n 's/.*<testcase[^>]*[[:space:]]name="\([^"]*\)".*/\1/p')
+        [ -n "$name" ] || continue
+        cls=$(printf '%s' "$joined" | sed -n 's/.*<testcase[^>]*[[:space:]]classname="\([^"]*\)".*/\1/p')
+        [ -n "$cls" ] || cls=$suite
+        msg=$(printf '%s' "$joined" | sed -n 's/.*<\(failure\|error\)[^>]*message="\([^"]*\)".*/\2/p')
+        if [ -z "$msg" ]; then
+          msg=$(printf '%s' "$joined" | sed -n 's/.*<\(failure\|error\)[^>]*>\([^<]*\).*/\2/p')
+        fi
+        # The first line of the message, whatever the writer escaped its newlines as.
+        msg=$(printf '%s' "$msg" | sed -e 's/&#10;.*//' -e 's/&#xA;.*//' -e 's/&#xa;.*//' \
+                             -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&gt;/>/g' -e 's/&lt;/</g' \
+                             -e 's/&amp;/\&/g' | tr -d '\000-\010\013\014\016-\037' | cut -c1-400)
+        [ -n "$msg" ] || msg='(no failure message)'
+        printf 'FAILED %s.%s: %s\n' "${cls:-unknown-class}" "$name" "$msg"
+        count=$((count + 1))
+      done < <(
+        # Stage 1 puts every `<` at the start of a line, so a failing testcase and its `<failure>` /
+        # `<error>` child are adjacent whatever layout the writer chose; stage 2 drops the blank lines
+        # that split leaves behind (and the failure body's stack lines never start with `<testcase`);
+        # stage 3 keeps only opening testcase tags — one ending `/>` has no children, so it passed — and
+        # `N` joins each to the tag that follows it.
+        sed -e 's/</\n</g' "$xml" |
+          sed -e '/^[[:space:]]*$/d' |
+          sed -n -e '/^<testcase/!d' -e '/\/>$/d' -e '{N;s/\n/ /;p}'
+      )
+    done < <(find "$dir" -name '*.xml' -type f 2>/dev/null | sort)
+  done
+  if [ "$count" -eq 0 ]; then
+    echo 'no failed case found in the connected XML reports: the run died before writing results' >&2
+  else
+    echo "$count failed instrumented case(s) named above"
+  fi
+  return 0
+}
+if [ "$test_status" -ne 0 ]; then
+  echo '--- failed instrumented tests (RR39-010) ---'
+  report_failed_tests \
+    app/build/outputs/androidTest-results/connected \
+    core/build/outputs/androidTest-results/connected || true
+fi
 rm -rf build/screenshots
 if ! adb pull /sdcard/Android/data/com.smush.app/files/screenshots build/screenshots; then
   rm -rf build/screenshots

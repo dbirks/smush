@@ -80,7 +80,11 @@ import org.junit.runner.RunWith
  * server), [`failed`][conflictWithFailedCurrentStatusClosesTheSequenceWithoutRetry] (the server closed
  * the row) or [unrecognised][conflictWithUnrecognisedCurrentStatusBehavesLikeNoCurrentStatus]; the
  * fourth case shows the retained intent is not merely retried but lands once the server stops
- * conflicting (ADR-0032 fail-closed behaviour, AND-ACK-001..005).
+ * conflicting (ADR-0032 fail-closed behaviour, AND-ACK-001..005). The
+ * [fifth][wrongRecordedPinFailsTheTlsHandshakeAndSendsNoRequestAtAll] case is the negative TLS pin case
+ * RR39-010 asked for: with a deliberately wrong recorded pin the sync must die in the handshake, so a
+ * regression that dropped the pin from [com.smush.core.ApiClient.pinnedClient] cannot keep this class
+ * green.
  *
  * This class runs on the CI emulator lane only (`android.yml` `emulator` job); it cannot be executed
  * locally because this environment has no emulator image.
@@ -98,6 +102,12 @@ class AckConflictBackoffInstrumentedTest {
     private lateinit var hostLogs: MutableList<String>
     /** The `status` of every ack the server saw, including the refused ones, in arrival order. */
     private lateinit var ackStatuses: MutableList<String>
+    /**
+     * The `spkiPin` the pairing record carries, when a case overrides it. Null uses the real pin of the
+     * test leaf; the RR39-010 negative TLS case sets it to that pin with one byte flipped, which is the
+     * only way a *recorded* pin can be wrong on a device (a re-pair, a corrupted record, an attacker).
+     */
+    @Volatile private var recordedPin: String? = null
     private lateinit var filesDir: Path
     private lateinit var release: JsonElement
     private lateinit var bundle: ByteArray
@@ -302,6 +312,51 @@ class AckConflictBackoffInstrumentedTest {
         assertText("the install is the new bundle", String(bundle, Charsets.UTF_8), repo.bundle(APP_UUID))
     }
 
+    /**
+     * RR39-010: the negative TLS case the four conflict cases cannot cover. The pairing record names the
+     * test leaf's SPKI digest with one byte flipped, so the client is pinned to a key the server does not
+     * present while the injected trust anchor still accepts the certificate itself — the pin check, not
+     * the chain build, is what has to refuse.
+     *
+     * Every AC-11 case above runs with the *correct* recorded pin, so a regression that dropped the pin
+     * from [com.smush.core.ApiClient.pinnedClient] (or normalised it into oblivion) would keep them all
+     * green: the handshake would still succeed on the test CA and the sync would behave as before. Here
+     * such a regression makes the sync *succeed*, which is exactly what this case forbids — and it also
+     * pins that the refusal happens before the request, so a pin failure never reaches the server as an answered request.
+     */
+    @Test fun wrongRecordedPinFailsTheTlsHandshakeAndSendsNoRequestAtAll() {
+        val real = spkiPin()
+        recordedPin = flippedPin(real)
+        assertTrue(
+            "the flipped pin must stay a valid 32-byte digest shape${evidence()}",
+            flippedPin(real) != real && flippedPin(real).length == real.length,
+        )
+        val repo = repository()
+
+        val result = sync(repo)
+        assertSync(result, expectSuccess = false, "a wrong recorded pin must fail the sync")
+        val tree = result.exceptionOrNull()?.treeText() ?: "sync succeeded with no exception"
+        assertTrue(
+            "the sync must fail with the pin check, not some other TLS or HTTP error: $tree${evidence()}",
+            tree.contains("ServerPinMismatchException") || tree.contains("SSLPeerUnverifiedException"),
+        )
+        // The handshake never completed, so the test server never parsed a request: nothing to answer.
+        assertCount("a pin failure answered no request", 0, requests.size)
+        assertCount("MockWebServer parsed no request at all", 0, server.requestCount)
+        assertCount("no sync poll was sent", 0, syncCalls())
+        assertCount("no ack was sent", 0, ackCalls())
+        assertCount("no object was downloaded", 0, downloadCalls())
+        assertText("nothing was journalled: the sequence was never offered", null, journal("ack-1"))
+        assertNull("nothing may be installed behind a refused handshake${evidence()}", repo.bundle(APP_UUID))
+    }
+
+    /** [spkiPin] with its first digest byte XORed by 1: the same length and shape, the wrong value. */
+    private fun flippedPin(pin: String): String {
+        val digest = Base64.getUrlDecoder().decode(pin)
+        digest[0] = (digest[0].toInt() xor 0x01).toByte()
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
     // ---- Device-level server + host harness ----
 
     /**
@@ -465,7 +520,7 @@ class AckConflictBackoffInstrumentedTest {
     private fun credentialsJson(): String = buildJsonObject {
         put("server", serverBase)
         put("serverId", SERVER_ID)
-        put("spkiPin", spkiPin())
+        put("spkiPin", recordedPin ?: spkiPin())
         put("credentials", buildJsonObject {
             put("accessToken", "fake-access")
             put("refreshToken", "fake-refresh")

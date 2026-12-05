@@ -644,17 +644,20 @@ class HostRepository internal constructor(
                     // A conflict means the row is in a state that does not allow this transition.
                     if (e.status != 409 || e.code != "CONFLICT") throw AckRequestException(e)
                     val current = e.currentStatus
-                    val forward = listOf("queued", "downloading", "activating", "healthy")
-                    if (status in forward && current in setOf("failed", "rolled_back")) {
-                        progress.markTerminal(sequence, "live status $current")
-                        throw AckTerminalException(e)
-                    }
-                    if ((status in forward && current in forward && forward.indexOf(current) >= forward.indexOf(status)) ||
-                        (status == "failed" && current in setOf("healthy", "rolled_back"))) {
-                        Unit
-                    } else {
-                        progress.recordConflict(sequence, deps.clock())
-                        throw AckConflictException(e)
+                    // RR39-009: the four outcomes live in ackConflictDisposition, shared with Apple and
+                    // pinned by protocol/fixtures/ack-conflict-dispositions.json. UNSUPPORTED (no usable
+                    // currentStatus, ADR-0032) and BACKOFF read the same way here: the observation stays
+                    // owed, the sequence is parked behind the conflict window, and nothing is installed.
+                    when (ackConflictDisposition(status, current)) {
+                        AckDisposition.TERMINAL -> {
+                            progress.markTerminal(sequence, "live status $current")
+                            throw AckTerminalException(e)
+                        }
+                        AckDisposition.SUPERSEDED -> Unit
+                        else -> {
+                            progress.recordConflict(sequence, deps.clock())
+                            throw AckConflictException(e)
+                        }
                     }
                 } catch (e: Exception) { throw AckRequestException(e) }
                 val order = listOf("downloading", "activating", "healthy")

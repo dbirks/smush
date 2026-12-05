@@ -1,0 +1,378 @@
+[
+  {
+    "name": "queued-vs-queued",
+    "sent": "queued",
+    "currentStatus": "queued",
+    "want": "superseded"
+  },
+  {
+    "name": "queued-vs-downloading",
+    "sent": "queued",
+    "currentStatus": "downloading",
+    "want": "superseded"
+  },
+  {
+    "name": "queued-vs-activating",
+    "sent": "queued",
+    "currentStatus": "activating",
+    "want": "superseded"
+  },
+  {
+    "name": "queued-vs-healthy",
+    "sent": "queued",
+    "currentStatus": "healthy",
+    "want": "superseded"
+  },
+  {
+    "name": "queued-vs-failed",
+    "sent": "queued",
+    "currentStatus": "failed",
+    "want": "terminal"
+  },
+  {
+    "name": "queued-vs-blocked",
+    "sent": "queued",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "queued-vs-rolled_back",
+    "sent": "queued",
+    "currentStatus": "rolled_back",
+    "want": "terminal"
+  },
+  {
+    "name": "queued-vs-missing",
+    "sent": "queued",
+    "currentStatus": null,
+    "want": "unsupported"
+  },
+  {
+    "name": "queued-vs-unknown",
+    "sent": "queued",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "downloading-vs-queued",
+    "sent": "downloading",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "downloading-vs-downloading",
+    "sent": "downloading",
+    "currentStatus": "downloading",
+    "want": "superseded"
+  },
+  {
+    "name": "downloading-vs-activating",
+    "sent": "downloading",
+    "currentStatus": "activating",
+    "want": "superseded"
+  },
+  {
+    "name": "downloading-vs-healthy",
+    "sent": "downloading",
+    "currentStatus": "healthy",
+    "want": "superseded"
+  },
+  {
+    "name": "downloading-vs-failed",
+    "sent": "downloading",
+    "currentStatus": "failed",
+    "want": "terminal"
+  },
+  {
+    "name": "downloading-vs-blocked",
+    "sent": "downloading",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "downloading-vs-rolled_back",
+    "sent": "downloading",
+    "currentStatus": "rolled_back",
+    "want": "terminal"
+  },
+  {
+    "name": "downloading-vs-missing",
+    "sent": "downloading",
+    "want": "unsupported"
+  },
+  {
+    "name": "downloading-vs-unknown",
+    "sent": "downloading",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "activating-vs-queued",
+    "sent": "activating",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "activating-vs-downloading",
+    "sent": "activating",
+    "currentStatus": "downloading",
+    "want": "backoff"
+  },
+  {
+    "name": "activating-vs-activating",
+    "sent": "activating",
+    "currentStatus": "activating",
+    "want": "superseded"
+  },
+  {
+    "name": "activating-vs-healthy",
+    "sent": "activating",
+    "currentStatus": "healthy",
+    "want": "superseded"
+  },
+  {
+    "name": "activating-vs-failed",
+    "sent": "activating",
+    "currentStatus": "failed",
+    "want": "terminal"
+  },
+  {
+    "name": "activating-vs-blocked",
+    "sent": "activating",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "activating-vs-rolled_back",
+    "sent": "activating",
+    "currentStatus": "rolled_back",
+    "want": "terminal"
+  },
+  {
+    "name": "activating-vs-missing",
+    "sent": "activating",
+    "currentStatus": null,
+    "want": "unsupported"
+  },
+  {
+    "name": "activating-vs-unknown",
+    "sent": "activating",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "healthy-vs-queued",
+    "sent": "healthy",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "healthy-vs-downloading",
+    "sent": "healthy",
+    "currentStatus": "downloading",
+    "want": "backoff"
+  },
+  {
+    "name": "healthy-vs-activating",
+    "sent": "healthy",
+    "currentStatus": "activating",
+    "want": "backoff"
+  },
+  {
+    "name": "healthy-vs-healthy",
+    "sent": "healthy",
+    "currentStatus": "healthy",
+    "want": "superseded"
+  },
+  {
+    "name": "healthy-vs-failed",
+    "sent": "healthy",
+    "currentStatus": "failed",
+    "want": "terminal"
+  },
+  {
+    "name": "healthy-vs-blocked",
+    "sent": "healthy",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "healthy-vs-rolled_back",
+    "sent": "healthy",
+    "currentStatus": "rolled_back",
+    "want": "terminal"
+  },
+  {
+    "name": "healthy-vs-missing",
+    "sent": "healthy",
+    "currentStatus": null,
+    "want": "unsupported"
+  },
+  {
+    "name": "healthy-vs-unknown",
+    "sent": "healthy",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "failed-vs-queued",
+    "sent": "failed",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "failed-vs-downloading",
+    "sent": "failed",
+    "currentStatus": "downloading",
+    "want": "backoff"
+  },
+  {
+    "name": "failed-vs-activating",
+    "sent": "failed",
+    "currentStatus": "activating",
+    "want": "backoff"
+  },
+  {
+    "name": "failed-vs-healthy",
+    "sent": "failed",
+    "currentStatus": "healthy",
+    "want": "superseded"
+  },
+  {
+    "name": "failed-vs-failed",
+    "sent": "failed",
+    "currentStatus": "failed",
+    "want": "backoff"
+  },
+  {
+    "name": "failed-vs-blocked",
+    "sent": "failed",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "failed-vs-rolled_back",
+    "sent": "failed",
+    "currentStatus": "rolled_back",
+    "want": "superseded"
+  },
+  {
+    "name": "failed-vs-missing",
+    "sent": "failed",
+    "currentStatus": null,
+    "want": "unsupported"
+  },
+  {
+    "name": "failed-vs-unknown",
+    "sent": "failed",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "blocked-vs-queued",
+    "sent": "blocked",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-downloading",
+    "sent": "blocked",
+    "currentStatus": "downloading",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-activating",
+    "sent": "blocked",
+    "currentStatus": "activating",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-healthy",
+    "sent": "blocked",
+    "currentStatus": "healthy",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-failed",
+    "sent": "blocked",
+    "currentStatus": "failed",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-blocked",
+    "sent": "blocked",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-rolled_back",
+    "sent": "blocked",
+    "currentStatus": "rolled_back",
+    "want": "backoff"
+  },
+  {
+    "name": "blocked-vs-missing",
+    "sent": "blocked",
+    "currentStatus": null,
+    "want": "unsupported"
+  },
+  {
+    "name": "blocked-vs-unknown",
+    "sent": "blocked",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  },
+  {
+    "name": "rolled_back-vs-queued",
+    "sent": "rolled_back",
+    "currentStatus": "queued",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-downloading",
+    "sent": "rolled_back",
+    "currentStatus": "downloading",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-activating",
+    "sent": "rolled_back",
+    "currentStatus": "activating",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-healthy",
+    "sent": "rolled_back",
+    "currentStatus": "healthy",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-failed",
+    "sent": "rolled_back",
+    "currentStatus": "failed",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-blocked",
+    "sent": "rolled_back",
+    "currentStatus": "blocked",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-rolled_back",
+    "sent": "rolled_back",
+    "currentStatus": "rolled_back",
+    "want": "backoff"
+  },
+  {
+    "name": "rolled_back-vs-missing",
+    "sent": "rolled_back",
+    "want": "unsupported"
+  },
+  {
+    "name": "rolled_back-vs-unknown",
+    "sent": "rolled_back",
+    "currentStatus": "provisioning",
+    "want": "unsupported"
+  }
+]

@@ -93,30 +93,90 @@ public actor SyncService {
         let delay: TimeInterval
     }
 
-    /// What an acknowledgement CONFLICT means, decided only from the live status the server
-    /// reported in `error.details.currentStatus` (never the sync snapshot).
-    private enum AckConflictDisposition {
-        /// The row is `failed` / `rolled_back`: the server closed the sequence.
+    /// What an acknowledgement CONFLICT means, decided only from the status the client reported and
+    /// the live status the server named in `error.details.currentStatus` (never the sync snapshot).
+    ///
+    /// This is RR39-009's AC-11 parity table, shared with Android's `ackConflictDisposition`
+    /// (`clients/android/app/src/main/kotlin/com/smush/app/AckConflictDisposition.kt`) through
+    /// `protocol/fixtures/ack-conflict-dispositions.json`, which both hosts run.
+    enum AckConflictDisposition: Equatable {
+        /// The client was still climbing the forward ladder and the server closed the row: the sequence
+        /// is terminal, so the owed observation is dropped and the release is never installed.
         case terminal
-        /// The row is in another known deployment status: the observation is superseded.
+        /// The row already reports this status or a later rung of the ladder (or an owed `failed` report
+        /// was overtaken by `healthy` / `rolled_back`): the server has nothing left to learn, so the
+        /// acknowledgement counts as satisfied and the install proceeds.
         case superseded
+        /// A status this client knows that is neither terminal nor a later rung — today `blocked`, or a
+        /// row that moved backwards. The transition is ambiguous, so the acknowledgement stays owed and
+        /// is retried behind the conflict window: Android's `recordConflict` leg, parked and retried.
+        case backoff
         /// No usable status at all: the server does not implement ADR-0032, so the transition is
         /// ambiguous and the acknowledgement is kept (fail closed) instead of discarded.
         case unsupportedServer
     }
 
-    /// A CONFLICT answer whose `error.details.currentStatus` is missing or is not a deployment
-    /// status this client knows. ADR-0032 requires the field, so such a server is unsupported:
-    /// the acknowledgement stays owed, the sequence is neither closed nor installed, and the sync
-    /// surfaces this error rather than guessing that the ack had been superseded.
+    /// The B-04 forward ladder, in the order a healthy install walks it.
+    nonisolated private static let ackForwardLadder: [DeviceAckStatus] =
+        [.queued, .downloading, .activating, .healthy]
+
+    /// The disposition table itself: a pure function of the reported status and the live status the
+    /// server named (`nil` when the CONFLICT carried none). Ambiguous means parked, never installed:
+    /// only a forward-ladder status the row has reached or passed satisfies the owed acknowledgement.
+    nonisolated static func ackConflictDisposition(
+        sent: DeviceAckStatus,
+        currentStatus: String?
+    ) -> AckConflictDisposition {
+        guard let raw = currentStatus, let current = DeviceAckStatus(rawValue: raw) else {
+            return .unsupportedServer
+        }
+        guard let sentIndex = ackForwardLadder.firstIndex(of: sent) else {
+            if sent == .failed, current == .healthy || current == .rolledBack { return .superseded }
+            return .backoff
+        }
+        if current == .failed || current == .rolledBack { return .terminal }
+        if let currentIndex = ackForwardLadder.firstIndex(of: current), currentIndex >= sentIndex {
+            return .superseded
+        }
+        return .backoff
+    }
+
+    /// The `error.details.currentStatus` a CONFLICT answer carried, or nil when it carried none.
+    nonisolated static func ackConflictCurrentStatus(_ error: Error) -> String? {
+        guard let apiError = error as? APIClientError,
+              case .httpError(_, let problem) = apiError,
+              case .string(let status)? = problem?.details?["currentStatus"] else {
+            return nil
+        }
+        return status
+    }
+
+    /// A CONFLICT answer this client cannot conclude the sequence from: its
+    /// `error.details.currentStatus` is missing, is not a deployment status this client knows, or names a
+    /// known status that is neither terminal nor a later rung of the ladder (RR39-009). Either way the
+    /// acknowledgement stays owed, the sequence is neither closed nor installed, and the sync surfaces
+    /// this error rather than guessing that the ack had been superseded. ADR-0032 requires the field, so
+    /// an answer without one is an unsupported server; `currentStatus` names the reported status when
+    /// there was one to read.
     struct AckConflictUnsupportedServerError: Error, Sendable, Equatable, LocalizedError {
         let appId: String
         let sequence: Int
+        /// The live status the server reported, when it reported one this client knows. Nil means the
+        /// answer carried no usable status (an older server) or that the armed window was read back from
+        /// the journal, which does not record what armed it.
+        var currentStatus: String? = nil
 
         var reason: String {
-            "Unsupported server: the server refused an acknowledgement of deployment sequence \(sequence) "
-            + "of app \(appId) without error.details.currentStatus (ADR-0032); the acknowledgement is "
-            + "retained and retried behind backoff, and the deployment is not installed"
+            let cause: String
+            if let currentStatus {
+                cause = "the server reports the deployment row in \(currentStatus), a known status that "
+                    + "neither closes the sequence nor supersedes this acknowledgement"
+            } else {
+                cause = "the server refused the acknowledgement without a usable "
+                    + "error.details.currentStatus (ADR-0032)"
+            }
+            return "Unsupported server: \(cause) for deployment sequence \(sequence) of app \(appId); the "
+                + "acknowledgement is retained and retried behind backoff, and the deployment is not installed"
         }
 
         var errorDescription: String? { reason }
@@ -827,15 +887,22 @@ public actor SyncService {
         return false
     }
 
-    private static func ackConflictDisposition(_ error: Error, appId: String) -> AckConflictDisposition {
-        guard let apiError = error as? APIClientError,
-              case .httpError(_, let problem) = apiError,
-              case .string(let status)? = problem?.details?["currentStatus"],
-              DeviceAckStatus(rawValue: status) != nil else {
+    /// The disposition of a CONFLICT answer, read through the pure table above. The reported status is
+    /// the ack's own status, so a `blocked` row and a backwards row are ambiguous rather than superseded
+    /// (RR39-009), and only a missing or unknown status calls the server unsupported.
+    private static func ackConflictDisposition(
+        _ error: Error,
+        sent: DeviceAckStatus,
+        appId: String
+    ) -> AckConflictDisposition {
+        let disposition = ackConflictDisposition(
+            sent: sent,
+            currentStatus: ackConflictCurrentStatus(error)
+        )
+        if disposition == .unsupportedServer {
             logger.warning("Server is unsupported: acknowledgement conflict lacks usable currentStatus (ADR-0032), app \(appId, privacy: .private)")
-            return .unsupportedServer
         }
-        return status == "failed" || status == "rolled_back" ? .terminal : .superseded
+        return disposition
     }
 
     /// The armed window for `key` while it is still usable. A window stamped in the future (the
@@ -1250,7 +1317,9 @@ public actor SyncService {
                 // Inside the conflict retry window: the observation stays queued, nothing is sent
                 // for it, and this cycle does not install the sequence (Android's `backoffActive`
                 // leg, which skips the deployment). The sequence is neither closed nor reported
-                // failed; the caller is told the server is still unsupported.
+                // failed; the caller is told the transition is unresolved. The journaled window holds
+                // only the stamp and the delay, so this path cannot say which ambiguous conflict — an
+                // unusable status (ADR-0032) or an unconvincing known one (RR39-009) — armed it.
                 Self.enqueueAck(bounded, into: &remaining)
                 sendBlocked = true
                 unsupportedAckServer = AckConflictUnsupportedServerError(appId: appId, sequence: bounded.sequence)
@@ -1272,20 +1341,24 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    switch Self.ackConflictDisposition(error, appId: appId) {
+                    let liveStatus = Self.ackConflictCurrentStatus(error).flatMap { DeviceAckStatus(rawValue: $0)?.rawValue }
+                    switch Self.ackConflictDisposition(error, sent: bounded.status, appId: appId) {
                     case .terminal:
                         await clearAckConflictBackoff(appId: appId, for: seqKey)
                         closedAcks.append(bounded)
                     case .superseded:
                         break
-                    case .unsupportedServer:
-                        // Fail closed (ADR-0032): the ack stays owed, the retry ladder advances,
-                        // the queue is blocked behind it, and the caller learns the server is
-                        // unsupported instead of installing against an ambiguous live state.
+                    case .backoff, .unsupportedServer:
+                        // Fail closed (ADR-0032 / RR39-009): the ack stays owed, the retry ladder advances,
+                        // the queue is blocked behind it, and the caller learns the transition was
+                        // ambiguous instead of installing against it — the disposition Android's BACKOFF
+                        // leg takes (park the sequence, retry behind the window).
                         Self.enqueueAck(bounded, into: &remaining)
                         sendBlocked = true
                         await recordAckConflictBackoff(appId: appId, for: seqKey, now: nowProvider())
-                        unsupportedAckServer = AckConflictUnsupportedServerError(appId: appId, sequence: bounded.sequence)
+                        unsupportedAckServer = AckConflictUnsupportedServerError(
+                            appId: appId, sequence: bounded.sequence, currentStatus: liveStatus
+                        )
                     }
                     continue
                 }
@@ -1379,19 +1452,23 @@ public actor SyncService {
                     continue
                 }
                 if Self.isConflictAckError(error) {
-                    switch Self.ackConflictDisposition(error, appId: appId) {
+                    let liveStatus = Self.ackConflictCurrentStatus(error).flatMap { DeviceAckStatus(rawValue: $0)?.rawValue }
+                    switch Self.ackConflictDisposition(error, sent: bounded.status, appId: appId) {
                     case .terminal:
                         await clearAckConflictBackoff(appId: appId, for: seqKey)
                         closedAcks.append(bounded)
                     case .superseded:
                         break
-                    case .unsupportedServer:
-                        // Fail closed (ADR-0032): keep the owed observation, advance the retry
-                        // ladder, block the queue behind it, and surface the unsupported server.
+                    case .backoff, .unsupportedServer:
+                        // Fail closed (ADR-0032 / RR39-009): keep the owed observation, advance the retry
+                        // ladder, block the queue behind it, and surface the ambiguous transition instead
+                        // of installing against it — the disposition Android's BACKOFF leg takes.
                         Self.enqueueAck(bounded, into: &remaining)
                         sendBlocked = true
                         await recordAckConflictBackoff(appId: appId, for: seqKey, now: nowProvider())
-                        unsupportedAckServer = AckConflictUnsupportedServerError(appId: appId, sequence: bounded.sequence)
+                        unsupportedAckServer = AckConflictUnsupportedServerError(
+                            appId: appId, sequence: bounded.sequence, currentStatus: liveStatus
+                        )
                     }
                     continue
                 }
