@@ -579,6 +579,63 @@ public actor ReleaseCache {
         try io.write(data, to: url)
     }
 
+    // MARK: - Conflict-backoff journal (Android's `ack-backoff-<sequence>` parity)
+
+    /// The conflict-retry windows `SyncService` armed for `appId`, journalled in the same app
+    /// directory as `pending-acks.json` so a relaunch keeps waiting out the window instead of
+    /// retrying immediately. Reading mirrors `pendingAcksForSync`'s error handling: an absent
+    /// journal is empty, an oversized one is discarded, and undecodable bytes are quarantined and
+    /// never trusted. The journal is bounded (one window per owed sequence, capped by the pending
+    /// queue's own sequence limit), so its cap is far smaller than the ack queue's.
+    func ackConflictBackoff(for appId: String) throws -> [AckConflictBackoffEntry] {
+        let appDir = try validatedAppDirectory(appId)
+        let url = appDir.appendingPathComponent("ack-backoff.json")
+        guard io.fileExists(atPath: url.path) else { return [] }
+        let maxBytes = 262_144
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        if size > maxBytes {
+            NSLog("Discarding oversized conflict-backoff journal")
+            return []
+        }
+        let data: Data
+        if io is FileManagerReleaseCacheIO {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        } else {
+            // Injected I/O is used by tests to simulate read failures.
+            data = try io.read(from: url)
+        }
+        if data.count > maxBytes {
+            NSLog("Discarding oversized conflict-backoff journal")
+            return []
+        }
+        do {
+            return try JSONDecoder().decode([AckConflictBackoffEntry].self, from: data)
+        } catch is DecodingError {
+            let suffix = "\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString)"
+            let quarantined = appDir.appendingPathComponent("ack-backoff.json.corrupt-\(suffix)")
+            try io.moveItem(at: url, to: quarantined)
+            return []
+        }
+    }
+
+    /// Replace the journaled ladder of `appId`; an empty ladder deletes the file, so a journal
+    /// never outlives the windows it holds. Unlike a pre-send ack journal, a write failure here is
+    /// never a deployment failure: the caller keeps the in-memory window for this cycle.
+    func setAckConflictBackoff(_ entries: [AckConflictBackoffEntry], for appId: String) throws {
+        let appDir = try validatedAppDirectory(appId)
+        let url = appDir.appendingPathComponent("ack-backoff.json")
+        if entries.isEmpty {
+            if io.fileExists(atPath: url.path) {
+                try io.removeItem(at: url)
+            }
+            return
+        }
+        try io.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try io.write(try JSONEncoder().encode(entries), to: url)
+    }
+
     public func listQuarantinedGenerations(for appId: String) throws -> [String] {
         let appDir = try validatedAppDirectory(appId)
         let quarantineDir = appDir.appendingPathComponent("quarantine", isDirectory: true)

@@ -36,6 +36,20 @@ public struct SyncReport: Sendable, Equatable {
     }
 }
 
+/// One journaled conflict-retry window: the deployment it belongs to, when it was armed, and how
+/// long it runs. Stamped in epoch seconds rather than `Date` so the file does not depend on
+/// `JSONEncoder`'s date strategy. `SyncService` journals the ladder through `ReleaseCache`
+/// (`ack-backoff.json`, next to that app's `pending-acks.json`); Android journals the same state as
+/// `<stamped-at>\n<delay>` milliseconds per sequence in `ack-backoff-<sequence>`.
+struct AckConflictBackoffEntry: Codable, Sendable, Equatable {
+    var appUuid: String
+    var sequence: Int
+    /// Seconds since the unix epoch.
+    var stampedAt: Double
+    /// Seconds.
+    var delay: Double
+}
+
 public actor SyncService {
     private static let logger = Logger(subsystem: "dev.smush", category: "SyncService")
     private let apiClient: APIClient
@@ -55,8 +69,15 @@ public actor SyncService {
     private var ackWaitersByAppId: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var pendingAckLoadTasksByAppId: [String: (id: UUID, task: Task<(acks: [DeviceAckRequest], discarded: Bool), Error>)] = [:]
     /// The bounded retry window armed by a CONFLICT that carried no usable
-    /// `error.details.currentStatus` (ADR-0032), keyed by `(appUuid, sequence)`.
-    private var ackConflictBackoff: [AckSequenceKey: AckConflictBackoff] = [:]
+    /// `error.details.currentStatus` (ADR-0032), keyed by `(appId, appUuid, sequence)`. The map is
+    /// the live copy of a journal written next to the app's pending-ack queue, so a relaunch keeps
+    /// waiting out the window instead of resetting to an immediate retry (Android's
+    /// `AckProgress.recordConflict` journals the same ladder).
+    private var ackConflictBackoff: [AckBackoffKey: AckConflictBackoff] = [:]
+    /// Apps whose journaled ladder has been read into `ackConflictBackoff` (lazily, like the queue).
+    private var loadedAckBackoffAppIds: Set<String> = []
+    /// Apps whose live ladder no longer matches its journal.
+    private var dirtyAckBackoffAppIds: Set<String> = []
 
     static let maxAckDetailScalars = 512
     private static let maxPendingAckSequences = 64
@@ -101,13 +122,33 @@ public actor SyncService {
         var errorDescription: String? { reason }
     }
 
-    private struct AckSequenceKey: Hashable {
+    struct AckSequenceKey: Hashable, Sendable {
         let appUuid: String
         let sequence: Int
 
         init(_ ack: DeviceAckRequest) {
             self.appUuid = ack.appUuid.lowercased()
             self.sequence = ack.sequence
+        }
+
+        init(appUuid: String, sequence: Int) {
+            self.appUuid = appUuid.lowercased()
+            self.sequence = sequence
+        }
+    }
+
+    /// A journaled window's identity. `AckSequenceKey` is the queue-side key (an acknowledgement
+    /// only carries its own uuid), while the journal is one file per app directory, so the key that
+    /// addresses a window also names the app whose directory holds it.
+    private struct AckBackoffKey: Hashable {
+        let appId: String
+        let appUuid: String
+        let sequence: Int
+
+        init(_ appId: String, _ key: AckSequenceKey) {
+            self.appId = appId
+            self.appUuid = key.appUuid
+            self.sequence = key.sequence
         }
     }
 
@@ -800,31 +841,163 @@ public actor SyncService {
     /// The armed window for `key` while it is still usable. A window stamped in the future (the
     /// wall clock moved backwards through it) or holding a delay outside the ladder can only be
     /// corruption: it is dropped, which shortens the wait to one window rather than removing it —
-    /// the same degradation Android's `readBackoff` chooses (RR34-004).
-    private func usableAckConflictBackoff(_ key: AckSequenceKey, now: Date) -> AckConflictBackoff? {
+    /// the same degradation Android's `readBackoff` chooses (RR34-004). A drop also dirties the
+    /// journal, so the unusable entry is not read again on the next launch.
+    private func usableAckConflictBackoff(_ key: AckBackoffKey, now: Date) -> AckConflictBackoff? {
         guard let window = ackConflictBackoff[key] else { return nil }
         guard window.stampedAt <= now,
               window.delay >= Self.firstAckConflictBackoff,
               window.delay <= Self.maxAckConflictBackoff else {
             ackConflictBackoff[key] = nil
+            dirtyAckBackoffAppIds.insert(key.appId)
             return nil
         }
         return window
     }
 
     /// True while a conflicted acknowledgement must not be re-sent (Android's `backoffActive`).
-    private func ackConflictBackoffActive(for key: AckSequenceKey, now: Date) -> Bool {
-        guard let window = usableAckConflictBackoff(key, now: now) else { return false }
+    /// Reads the journal on first use per app, so a relaunch is held by the window its predecessor
+    /// armed.
+    func ackConflictBackoffActive(appId: String, for key: AckSequenceKey, now: Date) async -> Bool {
+        await loadAckConflictBackoffIfNeeded(appId: appId)
+        let window = usableAckConflictBackoff(AckBackoffKey(appId, key), now: now)
+        await flushAckBackoffJournal(appId: appId)
+        guard let window else { return false }
         return window.delay > now.timeIntervalSince(window.stampedAt)
     }
 
     /// Arm or advance the retry window (Android's `recordConflict`): 1 s, then doubling to the cap.
-    private func recordAckConflictBackoff(for key: AckSequenceKey, now: Date) {
-        let previous = usableAckConflictBackoff(key, now: now)?.delay ?? 0
+    /// A journal write failure is logged, never thrown: the live window still holds this cycle and
+    /// the acknowledgement it guards is durable on its own.
+    func recordAckConflictBackoff(appId: String, for key: AckSequenceKey, now: Date) async {
+        await loadAckConflictBackoffIfNeeded(appId: appId)
+        let backoffKey = AckBackoffKey(appId, key)
+        let previous = usableAckConflictBackoff(backoffKey, now: now)?.delay ?? 0
         let delay = previous < Self.firstAckConflictBackoff
             ? Self.firstAckConflictBackoff
             : min(previous * 2, Self.maxAckConflictBackoff)
-        ackConflictBackoff[key] = AckConflictBackoff(stampedAt: now, delay: delay)
+        ackConflictBackoff[backoffKey] = AckConflictBackoff(stampedAt: now, delay: delay)
+        dirtyAckBackoffAppIds.insert(appId)
+        await flushAckBackoffJournal(appId: appId)
+    }
+
+    /// Forget a window: the server accepted the acknowledgement, closed the sequence as terminal,
+    /// or reported the row stale — the three places Android deletes `ack-backoff-<sequence>`.
+    func clearAckConflictBackoff(appId: String, for key: AckSequenceKey) async {
+        await loadAckConflictBackoffIfNeeded(appId: appId)
+        guard ackConflictBackoff.removeValue(forKey: AckBackoffKey(appId, key)) != nil else { return }
+        dirtyAckBackoffAppIds.insert(appId)
+        await flushAckBackoffJournal(appId: appId)
+    }
+
+    /// Drop every window of `appId` whose sequence is no longer owed. `sequences` is the queue that
+    /// survived `normalizedPendingAcks`, so a sequence evicted by its caps loses its window too —
+    /// the per-app form of Android's `sweep()` of superseded `ack-backoff-<n>` (RR32-004: a
+    /// recycled sequence number must never inherit a stale window).
+    private func pruneAckConflictBackoff(appId: String, keeping sequences: Set<Int>) async {
+        await loadAckConflictBackoffIfNeeded(appId: appId)
+        guard loadedAckBackoffAppIds.contains(appId) else { return }
+        var changed = false
+        for key in Array(ackConflictBackoff.keys) where key.appId == appId && !sequences.contains(key.sequence) {
+            ackConflictBackoff.removeValue(forKey: key)
+            changed = true
+        }
+        if changed {
+            dirtyAckBackoffAppIds.insert(appId)
+        }
+        await flushAckBackoffJournal(appId: appId)
+    }
+
+    /// Read `appId`'s journal once into the live map, dropping unusable entries. An unreadable
+    /// journal is Android's `readBackoff` returning null: no window, so the next conflict re-arms at
+    /// the 1 s bottom of the ladder instead of the sync failing over a backoff file.
+    private func loadAckConflictBackoffIfNeeded(appId: String) async {
+        guard !loadedAckBackoffAppIds.contains(appId) else { return }
+        loadedAckBackoffAppIds.insert(appId)
+        let entries: [AckConflictBackoffEntry]
+        do {
+            entries = try await releaseCache.ackConflictBackoff(for: appId)
+        } catch {
+            Self.logger.error(
+                "Conflict-backoff journal read failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)"
+            )
+            return
+        }
+        let now = nowProvider()
+        var dropped = 0
+        for entry in entries {
+            guard let window = Self.ackConflictWindow(from: entry, now: now) else {
+                dropped += 1
+                continue
+            }
+            let key = AckSequenceKey(appUuid: entry.appUuid, sequence: entry.sequence)
+            ackConflictBackoff[AckBackoffKey(appId, key)] = window
+        }
+        if dropped > 0 || entries.count > Self.maxPendingAckSequences {
+            Self.logger.warning("Discarded \(dropped) unusable conflict-backoff entries for \(appId, privacy: .private)")
+            dirtyAckBackoffAppIds.insert(appId)
+            await flushAckBackoffJournal(appId: appId)
+        }
+    }
+
+    /// Write `appId`'s live ladder back to its journal, bounded to `maxPendingAckSequences`
+    /// sequences — the cap `normalizedPendingAcks` puts on the queue the windows guard — by dropping
+    /// the oldest sequences first. The whole ladder lives in one file, so an empty ladder deletes it.
+    private func flushAckBackoffJournal(appId: String) async {
+        guard dirtyAckBackoffAppIds.contains(appId), loadedAckBackoffAppIds.contains(appId) else { return }
+        dirtyAckBackoffAppIds.remove(appId)
+        var windows: [AckBackoffKey: AckConflictBackoff] = [:]
+        for (key, window) in ackConflictBackoff where key.appId == appId {
+            windows[key] = window
+        }
+        let sequences = Set(windows.keys.map(\.sequence)).sorted()
+        let dropped = Set(sequences.prefix(max(sequences.count - Self.maxPendingAckSequences, 0)))
+        if !dropped.isEmpty {
+            Self.logger.warning("Dropped \(dropped.count) conflict-backoff windows beyond the sequence cap")
+        }
+        for key in Array(windows.keys) where dropped.contains(key.sequence) {
+            ackConflictBackoff.removeValue(forKey: key)
+        }
+        let entries = windows.keys
+            .filter { !dropped.contains($0.sequence) }
+            .sorted { $0.sequence < $1.sequence }
+            .compactMap { key -> AckConflictBackoffEntry? in
+                guard let window = windows[key] else { return nil }
+                return AckConflictBackoffEntry(
+                    appUuid: key.appUuid,
+                    sequence: key.sequence,
+                    stampedAt: window.stampedAt.timeIntervalSince1970,
+                    delay: window.delay
+                )
+            }
+        do {
+            try await releaseCache.setAckConflictBackoff(entries, for: appId)
+        } catch {
+            // Only the window's durability is lost; the live ladder still holds this cycle.
+            Self.logger.error(
+                "Conflict-backoff journal write failed for \(appId, privacy: .private): \(String(describing: error), privacy: .private)"
+            )
+            dirtyAckBackoffAppIds.insert(appId)
+        }
+    }
+
+    /// A journalled entry as a window, or nil when it cannot be one: an empty uuid, a negative
+    /// sequence, a stamp before the epoch, a stamp the current clock has not reached (the host clock
+    /// moved backwards through it), or a delay outside the ladder. The same refusals
+    /// `usableAckConflictBackoff` makes in memory, and Android's `readBackoff` deletes rather than
+    /// believes them (RR32-005, RR34-004): a discard costs one window, never a sequence parked for
+    /// centuries.
+    private static func ackConflictWindow(from entry: AckConflictBackoffEntry, now: Date) -> AckConflictBackoff? {
+        guard !entry.appUuid.isEmpty, entry.sequence >= 0,
+              entry.stampedAt.isFinite, entry.stampedAt >= 0,
+              entry.delay.isFinite,
+              entry.delay >= firstAckConflictBackoff,
+              entry.delay <= maxAckConflictBackoff else {
+            return nil
+        }
+        let stampedAt = Date(timeIntervalSince1970: entry.stampedAt)
+        guard stampedAt <= now else { return nil }
+        return AckConflictBackoff(stampedAt: stampedAt, delay: entry.delay)
     }
 
     private static func enqueueAck(_ ack: DeviceAckRequest, into queue: inout [DeviceAckRequest]) {
@@ -1073,7 +1246,7 @@ public actor SyncService {
             if droppedStaleSequences.contains(seqKey) {
                 continue
             }
-            if ackConflictBackoffActive(for: seqKey, now: nowProvider()) {
+            if await ackConflictBackoffActive(appId: appId, for: seqKey, now: nowProvider()) {
                 // Inside the conflict retry window: the observation stays queued, nothing is sent
                 // for it, and this cycle does not install the sequence (Android's `backoffActive`
                 // leg, which skips the deployment). The sequence is neither closed nor reported
@@ -1089,19 +1262,19 @@ public actor SyncService {
             }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
-                ackConflictBackoff.removeValue(forKey: seqKey)
+                await clearAckConflictBackoff(appId: appId, for: seqKey)
                 if bounded.status == .failed || bounded.status == .rolledBack { closedAcks.append(bounded) }
             } catch {
                 if Self.isStaleOrMissingAckError(error) {
                     droppedStaleSequences.insert(seqKey)
-                    ackConflictBackoff.removeValue(forKey: seqKey)
+                    await clearAckConflictBackoff(appId: appId, for: seqKey)
                     remaining.removeAll { AckSequenceKey($0) == seqKey }
                     continue
                 }
                 if Self.isConflictAckError(error) {
                     switch Self.ackConflictDisposition(error, appId: appId) {
                     case .terminal:
-                        ackConflictBackoff.removeValue(forKey: seqKey)
+                        await clearAckConflictBackoff(appId: appId, for: seqKey)
                         closedAcks.append(bounded)
                     case .superseded:
                         break
@@ -1111,7 +1284,7 @@ public actor SyncService {
                         // unsupported instead of installing against an ambiguous live state.
                         Self.enqueueAck(bounded, into: &remaining)
                         sendBlocked = true
-                        recordAckConflictBackoff(for: seqKey, now: nowProvider())
+                        await recordAckConflictBackoff(appId: appId, for: seqKey, now: nowProvider())
                         unsupportedAckServer = AckConflictUnsupportedServerError(appId: appId, sequence: bounded.sequence)
                     }
                     continue
@@ -1124,7 +1297,9 @@ public actor SyncService {
             }
         }
 
-        setInMemoryPendingAcks(Self.normalizedPendingAcks(remaining), forAppId: appId)
+        let retainedAcks = Self.normalizedPendingAcks(remaining)
+        setInMemoryPendingAcks(retainedAcks, forAppId: appId)
+        await pruneAckConflictBackoff(appId: appId, keeping: Set(retainedAcks.map(\.sequence)))
         if !acks.isEmpty || remaining != previous || dirtyPendingAckAppIds.contains(appId) {
             do {
                 try await updatePendingAcks(remaining, forAppId: appId)
@@ -1155,7 +1330,12 @@ public actor SyncService {
             Self.logger.error("Pending acknowledgement cleanup failed: \(String(describing: error), privacy: .private)")
             return []
         }
-        guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else { return [] }
+        guard let previous = pendingAcksByAppId[appId], !previous.isEmpty else {
+            // Nothing is owed, so no window may be owed either: a journal left by an acknowledgement
+            // that has since been delivered, closed or evicted is dead state (Android's `sweep()`).
+            await pruneAckConflictBackoff(appId: appId, keeping: [])
+            return []
+        }
         // Older persisted observations must be attempted before newer deployments.
         let queue = previous
         guard !queue.isEmpty else {
@@ -1174,7 +1354,7 @@ public actor SyncService {
             if droppedStaleSequences.contains(seqKey) {
                 continue
             }
-            if ackConflictBackoffActive(for: seqKey, now: nowProvider()) {
+            if await ackConflictBackoffActive(appId: appId, for: seqKey, now: nowProvider()) {
                 // Inside the conflict retry window: keep the observation, send nothing for it, and
                 // skip the deployment this cycle (Android's `backoffActive` leg). No terminal mark,
                 // no failure reported to the server; the caller is told the server is unsupported.
@@ -1189,19 +1369,19 @@ public actor SyncService {
             }
             do {
                 try await sendAck(bounded, deviceKey: deviceKey)
-                ackConflictBackoff.removeValue(forKey: seqKey)
+                await clearAckConflictBackoff(appId: appId, for: seqKey)
                 if bounded.status == .failed || bounded.status == .rolledBack { closedAcks.append(bounded) }
             } catch {
                 if Self.isStaleOrMissingAckError(error) {
                     droppedStaleSequences.insert(seqKey)
-                    ackConflictBackoff.removeValue(forKey: seqKey)
+                    await clearAckConflictBackoff(appId: appId, for: seqKey)
                     remaining.removeAll { AckSequenceKey($0) == seqKey }
                     continue
                 }
                 if Self.isConflictAckError(error) {
                     switch Self.ackConflictDisposition(error, appId: appId) {
                     case .terminal:
-                        ackConflictBackoff.removeValue(forKey: seqKey)
+                        await clearAckConflictBackoff(appId: appId, for: seqKey)
                         closedAcks.append(bounded)
                     case .superseded:
                         break
@@ -1210,7 +1390,7 @@ public actor SyncService {
                         // ladder, block the queue behind it, and surface the unsupported server.
                         Self.enqueueAck(bounded, into: &remaining)
                         sendBlocked = true
-                        recordAckConflictBackoff(for: seqKey, now: nowProvider())
+                        await recordAckConflictBackoff(appId: appId, for: seqKey, now: nowProvider())
                         unsupportedAckServer = AckConflictUnsupportedServerError(appId: appId, sequence: bounded.sequence)
                     }
                     continue
@@ -1223,6 +1403,7 @@ public actor SyncService {
             }
         }
 
+        await pruneAckConflictBackoff(appId: appId, keeping: Set(remaining.map(\.sequence)))
         if remaining != previous {
             do {
                 try await updatePendingAcks(remaining, forAppId: appId)
