@@ -6,12 +6,22 @@ offline. Acknowledgement is never shown as completion — the status line says
 `Saved; queued` until the outbox reports delivery (`Saved; submitted`).
 
 **Demonstrates:** `entry_kind = "react"`, collection declaration at start
-(`db.createCollection`, `CONFLICT` ignored — it means "already there"), insert →
+(`db.createCollection`, `CONFLICT` ignored — it means "already there", and the app then reads
+the stored field list with `db.collections` because K-03 has no ALTER), insert →
 haptic → outbox ordering, an idempotency key derived from the record id so a
-retry cannot double-submit, a double-tap guard, a five-row list, and typed error
+retry cannot double-submit, a double-tap guard, a five-row list ordered newest-first by the
+registry's `orderBy` clause, and typed error
 codes (`Not saved: QUOTA`) reported *before* any success haptic.
 
-**Flow:** start → ensure `ideas` exists → tap **Capture idea** (`testId: capture`)
+**Schema evolution:** every row this build writes carries a `createdAt` datetime stamp, and the
+list sorts on it — but the field is declared indexed *not required*, and both the stamp and the
+ordering clause are only used when the device's stored schema really has the field. A device
+whose `ideas` was created by the build before the stamp answers `CONFLICT` to the richer
+declaration, refuses `createdAt` on `db.insert` and refuses it in `orderBy` (all three hosts,
+`INVALID_ARGUMENT`); the app probes, drops the ordering, and keeps saving.
+
+**Flow:** start → ensure `ideas` exists (and learn whether it has `createdAt`) → tap
+**Capture idea** (`testId: capture`)
 → `voice.dictate({ mode: 'capture' })` → cancelled → `Cancelled`; otherwise
 `db.insert` → `Saved` → `haptics.play('success')` →
 `outbox.enqueue({ operation: 'jobs.submit', payload: { type: 'research', input: { ideaId, text } }, idempotencyKey: ideaId })`
@@ -40,7 +50,8 @@ smush.toml             manifest (entry src/main.tsx, entry_kind react; [backend]
 src/main.tsx           entry component (status line, capture button, 5 rows)
 backend/handler.ts     wasm-js backend: the `research` job (J-01)
 fixtures/preview.json  dictation answers (incl. a cancelled one), sample rows
-tests/                 vitest suite: order of operations, cancel, error, list cap, double tap, research job
+tests/                 vitest suite: order of operations, cancel, error, list cap, double tap,
+                       newest-first ordering + the no-stamp upgrade path, research job
 ```
 
 ## Build, validate, preview

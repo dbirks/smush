@@ -38,7 +38,9 @@ const IDEAS_DECL = {
     id: { type: 'string', indexed: true },
     text: { type: 'string', required: true },
     status: { type: 'string' },
-    createdAt: { type: 'datetime', indexed: true, required: true },
+    // Indexed, and NOT required: K-03 registers no ALTER, so a device whose `ideas` predates the
+    // stamp keeps its stampless field list forever (see src/main.tsx, and the upgrade test below).
+    createdAt: { type: 'datetime', indexed: true },
   },
 };
 
